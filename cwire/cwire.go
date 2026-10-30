@@ -1,15 +1,10 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-// Package cwire is the cgo bridge to libpigeon's wire-format helpers
-// (varint, stream-header, AEAD-channel-id datagram framing).
-//
-// This package is the foundation for 🎯T34 — folding the Go peer
-// library into a thin cgo wrapper over libpigeon. Today it covers
-// only the pure wire-format primitives; once the multi-stream
-// ngtcp2 transport lands (T32 step 3), this same bridge will expose
-// pigeon_session_open_stream et al. and the remainder of the Go
-// pigeon package can be reimplemented on top.
+// Package cwire is the cgo bridge to libpigeon: wire-format helpers
+// (varint, stream-header, AEAD-channel-id datagram framing) plus
+// connect, pairing, session, and listener wrappers over the C peer
+// library.
 //
 // Build mode: cgo. Compiles the shipped dist/pigeon.c and links against
 // system libsodium (pkg-config libsodium). Consumers need the libsodium
