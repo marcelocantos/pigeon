@@ -1,7 +1,15 @@
 # Copyright 2026 Marcelo Cantos
 # SPDX-License-Identifier: Apache-2.0
 
-JDK21 ?= /opt/homebrew/Cellar/openjdk@21/21.0.11/libexec/openjdk.jdk/Contents/Home
+# JDK for Kotlin/Android tests. Honor an explicit JDK21= make var, else
+# JAVA_HOME, else macOS /usr/libexec/java_home -v 21. No host Cellar pin.
+ifndef JDK21
+  ifneq ($(JAVA_HOME),)
+    JDK21 := $(JAVA_HOME)
+  else
+    JDK21 := $(shell /usr/libexec/java_home -v 21 2>/dev/null)
+  endif
+endif
 
 # Android SDK location for AGP (android/pigeon's AAR build).
 # Default to the standard Android Studio install path on macOS.

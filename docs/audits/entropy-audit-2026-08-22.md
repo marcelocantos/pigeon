@@ -624,6 +624,18 @@ stale script in both entry points. Verification: `npm test` and
   `git ls-files 'formal/*.old'` empty.
 - **Ratchet candidate:** `.gitignore` line + Makefile JDK discovery.
 
+**Resolution (2026-10-31): closed by 🎯T60.12.** The observed evidence above
+remains the 2026-08-22 snapshot, not a claim about the current tree.
+`Makefile` discovers JDK 21 via an explicit `JDK21=` make var, else
+`JAVA_HOME`, else `/usr/libexec/java_home -v 21` (no Cellar pin).
+`formal/Session.old` and `formal/Session_Transport.old` are untracked.
+`cwire/cwire.go`'s package comment describes the cgo bridge (wire
+primitives plus connect, pairing, session, listener). `c/vendor/build/`
+was already ignored by `c/vendor/.gitignore` (`build/` since c0ccc68,
+🎯T11.4); no duplicate root `.gitignore` line. Verification:
+`make test-kotlin` with only `JAVA_HOME` set; `git ls-files 'formal/*.old'`
+empty.
+
 ### ENT-013: `faultproxy` uses the functional-options pattern
 
 - **Priority:** P3
