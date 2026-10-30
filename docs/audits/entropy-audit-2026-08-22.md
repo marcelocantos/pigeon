@@ -643,6 +643,13 @@ stale script in both entry points. Verification: `npm test` and
 - **Verification:** grep `type Option func` is empty.
 - **Ratchet candidate:** grep in CI or a sawmill convention check.
 
+**Resolution (2026-10-30): closed by 🎯T60.13.** The observed evidence above
+remains the 2026-08-22 snapshot, not a claim about the current tree.
+`faultproxy.New` and `UpdateProfile` now take `*Profile` (nil is zero /
+passthrough; replacement does not accumulate). The `Option` type and
+`With*` helpers are gone. Verification: `git grep 'type Option func' -- '*.go'`
+is empty on the shipped path.
+
 ## Redundancy and competing-source-of-truth inventory
 
 | Concept | Live authorities | Can they disagree? | Owner if converged |

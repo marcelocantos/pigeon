@@ -31,7 +31,7 @@ func echoServer(t *testing.T) *net.UDPConn {
 
 func TestPassthrough(t *testing.T) {
 	echo := echoServer(t)
-	proxy, err := New(echo.LocalAddr().String())
+	proxy, err := New(echo.LocalAddr().String(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ func TestPassthrough(t *testing.T) {
 
 func TestLatency(t *testing.T) {
 	echo := echoServer(t)
-	proxy, err := New(echo.LocalAddr().String(), WithLatency(100*time.Millisecond, 0))
+	proxy, err := New(echo.LocalAddr().String(), &Profile{Latency: 100 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestLatency(t *testing.T) {
 
 func TestPacketLoss(t *testing.T) {
 	echo := echoServer(t)
-	proxy, err := New(echo.LocalAddr().String(), WithPacketLoss(1.0))
+	proxy, err := New(echo.LocalAddr().String(), &Profile{PacketLoss: 1.0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestPacketLoss(t *testing.T) {
 
 func TestCorruption(t *testing.T) {
 	echo := echoServer(t)
-	proxy, err := New(echo.LocalAddr().String(), WithCorrupt(1.0))
+	proxy, err := New(echo.LocalAddr().String(), &Profile{Corrupt: 1.0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +177,7 @@ func TestCorruption(t *testing.T) {
 
 func TestUpdateProfile(t *testing.T) {
 	echo := echoServer(t)
-	proxy, err := New(echo.LocalAddr().String())
+	proxy, err := New(echo.LocalAddr().String(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +199,7 @@ func TestUpdateProfile(t *testing.T) {
 	}
 
 	// Enable 100% loss.
-	proxy.UpdateProfile(WithPacketLoss(1.0))
+	proxy.UpdateProfile(&Profile{PacketLoss: 1.0})
 
 	client.Write([]byte("after"))
 	client.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
@@ -211,9 +211,10 @@ func TestUpdateProfile(t *testing.T) {
 
 func TestBlackhole(t *testing.T) {
 	echo := echoServer(t)
-	proxy, err := New(echo.LocalAddr().String(),
-		WithBlackhole(200*time.Millisecond, 100*time.Millisecond),
-	)
+	proxy, err := New(echo.LocalAddr().String(), &Profile{
+		BlackholeDuration: 200 * time.Millisecond,
+		BlackholeInterval: 100 * time.Millisecond,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +255,7 @@ func TestBlackhole(t *testing.T) {
 func TestBandwidthThrottle(t *testing.T) {
 	echo := echoServer(t)
 	// 10KB/s — sending 10KB should take about 1 second.
-	proxy, err := New(echo.LocalAddr().String(), WithBandwidth(10000))
+	proxy, err := New(echo.LocalAddr().String(), &Profile{BandwidthBytesPerSec: 10000})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +295,7 @@ func TestBandwidthThrottle(t *testing.T) {
 func TestDropAfter(t *testing.T) {
 	echo := echoServer(t)
 	// Let 4 packets through (2 round-trips), then drop everything.
-	proxy, err := New(echo.LocalAddr().String(), WithDropAfter(4))
+	proxy, err := New(echo.LocalAddr().String(), &Profile{DropAfter: 4})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +335,7 @@ func TestDropWindow(t *testing.T) {
 	// Second round-trip: client send=pkt3 (dropped), so no reply.
 	// We burn through the window by sending more packets.
 	// After pkt8, forwarding resumes.
-	proxy, err := New(echo.LocalAddr().String(), WithDropWindow(3, 9))
+	proxy, err := New(echo.LocalAddr().String(), &Profile{DropWindowStart: 3, DropWindowEnd: 9})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,12 +377,14 @@ func TestDropWindow(t *testing.T) {
 func TestPacketHook(t *testing.T) {
 	echo := echoServer(t)
 	// Drop every 3rd packet.
-	proxy, err := New(echo.LocalAddr().String(), WithPacketHook(func(pktNum int, _ []byte) Action {
-		if pktNum%3 == 0 {
-			return Drop
-		}
-		return Forward
-	}))
+	proxy, err := New(echo.LocalAddr().String(), &Profile{
+		PacketHook: func(pktNum int, _ []byte) Action {
+			if pktNum%3 == 0 {
+				return Drop
+			}
+			return Forward
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

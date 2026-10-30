@@ -393,18 +393,20 @@ The `faultproxy` package provides a transparent UDP proxy for testing
 under adverse network conditions:
 
 ```go
-proxy, _ := faultproxy.New(relayAddr,
-    faultproxy.WithLatency(50*time.Millisecond, 20*time.Millisecond),
-    faultproxy.WithPacketLoss(0.05),
-    faultproxy.WithCorrupt(0.01),
-)
+proxy, _ := faultproxy.New(relayAddr, &faultproxy.Profile{
+    Latency:    50 * time.Millisecond,
+    Jitter:     20 * time.Millisecond,
+    PacketLoss: 0.05,
+    Corrupt:    0.01,
+})
 defer proxy.Close()
 // Connect to proxy.Addr() instead of the real relay.
 ```
 
 Supports latency, jitter, packet loss, corruption, bandwidth
-throttling, blackhole periods, sequence-aware drop (`WithDropAfter`,
-`WithDropWindow`), and programmable per-packet hooks (`WithPacketHook`).
+throttling, blackhole periods, sequence-aware drop (`DropAfter`,
+`DropWindowStart`/`DropWindowEnd`), and programmable per-packet hooks
+(`PacketHook`). A nil profile is passthrough.
 
 ## Running the Relay Server
 

@@ -997,26 +997,15 @@ session API (Session/Stream/Datagram/connect) is new in v0.21.0.*
 ```go
 type Proxy struct { /* unexported fields */ }
 type Profile struct { /* see source */ }
-type Option func(*Profile)
 type Action int   // Forward, Drop
 type Stats struct { /* atomic counters */ }
 
-func New(target string, opts ...Option) (*Proxy, error)
+func New(target string, profile *Profile) (*Proxy, error) // nil profile = passthrough
 func (*Proxy) Addr() string
 func (*Proxy) GetStats() *Stats
 func (*Proxy) PacketCount() int
-func (*Proxy) UpdateProfile(opts ...Option)
+func (*Proxy) UpdateProfile(profile *Profile) // nil resets to zero; does not accumulate
 func (*Proxy) Close() error
-
-func WithLatency(base, jitter time.Duration) Option
-func WithPacketLoss(rate float64) Option
-func WithReorder(rate float64) Option
-func WithCorrupt(rate float64) Option
-func WithBandwidth(bytesPerSec int) Option
-func WithBlackhole(duration, interval time.Duration) Option
-func WithDropAfter(n int) Option
-func WithDropWindow(start, end int) Option
-func WithPacketHook(fn func(pktNum int, data []byte) Action) Option
 ```
 
 *Stability: Fluid — testing utility, API may evolve freely.*

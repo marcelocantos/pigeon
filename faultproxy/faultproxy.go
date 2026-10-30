@@ -8,12 +8,14 @@
 //
 // Usage:
 //
-//	proxy, _ := faultproxy.New(relayAddr,
-//	    faultproxy.WithLatency(50*time.Millisecond, 20*time.Millisecond),
-//	    faultproxy.WithPacketLoss(0.05),
-//	)
+//	proxy, _ := faultproxy.New(relayAddr, &faultproxy.Profile{
+//	    Latency:    50 * time.Millisecond,
+//	    Jitter:     20 * time.Millisecond,
+//	    PacketLoss: 0.05,
+//	})
 //	defer proxy.Close()
 //	// Connect to proxy.Addr() instead of the relay.
+//	// A nil profile is passthrough (zero faults).
 package faultproxy
 
 import (
@@ -71,59 +73,6 @@ type Profile struct {
 	PacketHook func(pktNum int, data []byte) Action
 }
 
-// Option configures a Proxy.
-type Option func(*Profile)
-
-// WithLatency sets fixed latency and jitter.
-func WithLatency(base, jitter time.Duration) Option {
-	return func(p *Profile) { p.Latency = base; p.Jitter = jitter }
-}
-
-// WithPacketLoss sets the packet loss probability.
-func WithPacketLoss(rate float64) Option {
-	return func(p *Profile) { p.PacketLoss = rate }
-}
-
-// WithReorder sets the reordering probability.
-func WithReorder(rate float64) Option {
-	return func(p *Profile) { p.Reorder = rate }
-}
-
-// WithCorrupt sets the corruption probability.
-func WithCorrupt(rate float64) Option {
-	return func(p *Profile) { p.Corrupt = rate }
-}
-
-// WithBandwidth sets the bandwidth limit in bytes per second.
-func WithBandwidth(bytesPerSec int) Option {
-	return func(p *Profile) { p.BandwidthBytesPerSec = bytesPerSec }
-}
-
-// WithBlackhole configures periodic connectivity blackouts.
-func WithBlackhole(duration, interval time.Duration) Option {
-	return func(p *Profile) { p.BlackholeDuration = duration; p.BlackholeInterval = interval }
-}
-
-// WithDropAfter drops all packets after the first n have been
-// forwarded. This lets the QUIC handshake complete, then kills
-// everything — triggering mid-protocol error paths.
-func WithDropAfter(n int) Option {
-	return func(p *Profile) { p.DropAfter = n }
-}
-
-// WithDropWindow drops packets numbered [start, end) and forwards
-// all others. Packet numbers are 1-based and count both directions.
-func WithDropWindow(start, end int) Option {
-	return func(p *Profile) { p.DropWindowStart = start; p.DropWindowEnd = end }
-}
-
-// WithPacketHook sets a programmable per-packet decision function.
-// Called before all other fault processing. Return Drop to discard
-// the packet, Forward to continue with normal fault processing.
-func WithPacketHook(fn func(pktNum int, data []byte) Action) Option {
-	return func(p *Profile) { p.PacketHook = fn }
-}
-
 // Stats tracks proxy traffic counters.
 type Stats struct {
 	PacketsForwarded atomic.Int64
@@ -150,7 +99,8 @@ type Proxy struct {
 
 // New creates and starts a fault-injection proxy that forwards UDP
 // packets to target. The proxy listens on a random local port.
-func New(target string, opts ...Option) (*Proxy, error) {
+// A nil profile is passthrough (zero faults).
+func New(target string, profile *Profile) (*Proxy, error) {
 	targetAddr, err := net.ResolveUDPAddr("udp", target)
 	if err != nil {
 		return nil, err
@@ -161,24 +111,24 @@ func New(target string, opts ...Option) (*Proxy, error) {
 		return nil, err
 	}
 
-	var profile Profile
-	for _, o := range opts {
-		o(&profile)
+	var pProfile Profile
+	if profile != nil {
+		pProfile = *profile
 	}
 
 	p := &Proxy{
 		conn:    conn,
 		target:  targetAddr,
-		profile: profile,
+		profile: pProfile,
 		done:    make(chan struct{}),
 		clients: make(map[string]*net.UDPConn),
 	}
 
-	if profile.BandwidthBytesPerSec > 0 {
-		p.throttle = newThrottle(profile.BandwidthBytesPerSec)
+	if pProfile.BandwidthBytesPerSec > 0 {
+		p.throttle = newThrottle(pProfile.BandwidthBytesPerSec)
 	}
 
-	if profile.BlackholeInterval > 0 && profile.BlackholeDuration > 0 {
+	if pProfile.BlackholeInterval > 0 && pProfile.BlackholeDuration > 0 {
 		p.wg.Add(1)
 		go p.blackholeLoop()
 	}
@@ -205,14 +155,15 @@ func (p *Proxy) PacketCount() int {
 	return int(p.pktCount.Load())
 }
 
-// UpdateProfile atomically replaces the fault profile. The profile is
-// reset to zero before applying options, so callers get exactly the
-// faults they specify — previous faults don't accumulate.
-func (p *Proxy) UpdateProfile(opts ...Option) {
+// UpdateProfile atomically replaces the fault profile. A nil profile
+// resets to zero (passthrough). Callers get exactly the faults they
+// specify — previous faults don't accumulate.
+func (p *Proxy) UpdateProfile(profile *Profile) {
 	p.mu.Lock()
-	p.profile = Profile{}
-	for _, o := range opts {
-		o(&p.profile)
+	if profile == nil {
+		p.profile = Profile{}
+	} else {
+		p.profile = *profile
 	}
 	if p.profile.BandwidthBytesPerSec > 0 {
 		p.throttle = newThrottle(p.profile.BandwidthBytesPerSec)
