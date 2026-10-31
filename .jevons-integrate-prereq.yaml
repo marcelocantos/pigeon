@@ -1,4 +1,4 @@
 submodules: true
 script: c/vendor/build.sh
-args: [libsodium]
+args: [all]
 test_tags: [csdke2e]
