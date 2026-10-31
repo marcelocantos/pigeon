@@ -1,0 +1,279 @@
+# Formal verification architecture contract (v2)
+
+**Target:** 🎯T55.1 (architecture contract). **Implementation of this contract**
+(live guards, generated `SessionEnrollment.tla`, TLC cfg, negative oracle module)
+is **🎯T55.2** — not claimed here.
+
+**Audience:** protogen maintainers, TLC operators, and anyone arguing session
+security from a green `make bullseye`.
+
+**Related:** [`formal-state-machines.md`](formal-state-machines.md),
+[`session-protocol.md`](session-protocol.md), [`DESIGN.md`](DESIGN.md) §4,
+[`audit/fable-2026-07.md`](audit/fable-2026-07.md) F7, bullseye 🎯T39.2 (achieved),
+🎯T55 (identified).
+
+---
+
+## 1. Versioned supersession of 🎯T39.2
+
+🎯T39.2 (achieved 2026-05-06) remains **historical fact** in the ledger: at that
+time the authoritative model-checked pairing surface was
+`formal/PairingCeremony.tla`, and the authoritative transport surface was
+`formal/SessionMachine.tla`, joined by a `ValidPairingRecord(r)` operator.
+
+**Contract v2** is a **forward supersession** for work under 🎯T55 / 🎯T55.2. It
+does **not** rewrite or reopen 🎯T39.2. It names what must become true before
+pigeon may claim the five Session Phase-1 security invariants are model-checked
+(see §5).
+
+| Aspect | 🎯T39.2 (achieved) | Contract v2 (🎯T55.1 → 🎯T55.2) |
+|--------|-------------------|----------------------------------|
+| Authoritative TLC modules | 2 (`PairingCeremony`, `SessionMachine`) | **4** (§2) |
+| Session YAML Pairing phase | Not exported (`Session_Pairing` suppressed) | Exported as **`SessionEnrollment.tla`** (§2.2) |
+| Join to transport | `ValidPairingRecord` only | **`ValidPairingRecord`** (ceremony → enrollment) + **`EnrollmentComplete`** (enrollment → transport) (§3) |
+| Composed session TLA+ | Forbidden (already) | Still forbidden; legacy names banned (§2.3) |
+| PathSwitch | Not part of T39.2 acceptance | **Listed** as fourth module; documents `api.go` / legacy fidelity gap (§2.4) |
+
+---
+
+## 2. Four authoritative TLC modules
+
+Each module is checked **independently** with its own `.cfg`. There is **no**
+composed pairing+session+transport spec in TLC.
+
+### 2.1 `formal/PairingCeremony.tla`
+
+- **Source:** `protocol/pairing.yaml` via `cmd/protogen`.
+- **Scope:** Ephemeral hello / welcome / confirm ceremony (acceptor / initiator).
+- **Role:** Proves ceremony-level properties and **`PairingProducesValidRecord`**
+  (postcondition form of `ValidPairingRecord` on the implicit record at `Paired`).
+- **CI:** `./tlc PairingCeremony` (existing `PairingCeremony.cfg`).
+
+### 2.2 `formal/SessionEnrollment.tla` (planned — 🎯T55.2)
+
+- **Source:** `protocol/session.yaml` **Pairing** phase only (`ExportTLAPhase "Pairing"`).
+- **Scope:** Token lifecycle, ECDH + confirmation path in the unified session YAML,
+  `paired_devices`, device secret, **`AuthCheck` → `SessionActive`**, adversary
+  actions from `session.yaml` (`adversary_guard` limits interleaving to enrollment).
+- **Why technically required for 🎯T55:** The five security invariants in
+  §5 live in the Pairing phase variables and transitions of `session.yaml`. They
+  are **not** in `PairingCeremony.tla` (different protocol slice) and are **not**
+  checked by `SessionMachine.tla` (Transport-only export). Without this module,
+  F7’s “model-checked by nothing” gap remains.
+- **Naming:** **`SessionEnrollment.tla`** is the canonical export name. Protogen
+  must **not** emit `Session_Pairing.tla` (deprecated duplicate naming).
+
+**Status at 🎯T55.1:** File **does not exist** yet; protogen still skips Pairing
+phase export (see `cmd/protogen/main.go`). That is expected until 🎯T55.2.
+
+### 2.3 `formal/SessionMachine.tla`
+
+- **Source:** `protocol/session.yaml` **Transport** phase only.
+- **Scope:** Path selection, candidate-pair handshake, health monitor, backoff,
+  dispatcher bindings — **transport-only budget**.
+- **Initial state:** `Init` sets `backend_state = backend_RelayConnected` (and
+  matching client transport entry). Pairing/enrollment states may appear as
+  constants in generated output but are **not** part of the checked transition
+  system.
+- **Properties:** Only Transport-phase invariants and leads-to properties listed
+  in `SessionMachine.cfg` (see `docs/session-protocol.md` §Transport Properties).
+- **CI:** `./tlc SessionMachine`.
+
+**Forbidden artifacts (must not be reintroduced):**
+
+| Artifact | Reason |
+|----------|--------|
+| `formal/Session.tla` | Composed cross-phase spec; state space explosion (historical incident) |
+| `formal/Session_Pairing.tla` | Deprecated name; use `SessionEnrollment.tla` |
+
+Protogen already suppresses composed `Session.tla`; Pairing phase export remains
+off until renamed to `SessionEnrollment.tla` in 🎯T55.2.
+
+### 2.4 `formal/PathSwitch.tla`
+
+- **Source:** Hand-maintained reference model (legacy LAN path-switch slice),
+  **not** generated from `session.yaml`.
+- **Role:** Standing TLC step in `make bullseye` alongside the two session-related
+  specs today; guards against unbounded rot in path-switch semantics that
+  `SessionMachine` alone does not pin to `api.go` (entropy audit ENT-006; 🎯T55
+  fidelity gate).
+- **Not** a substitute for `SessionEnrollment` or `PairingCeremony`.
+
+---
+
+## 3. Interface contracts (checkable predicates)
+
+Cross-machine properties use **modus ponens** between local proofs, not a joined
+TLC model.
+
+### 3.1 `ValidPairingRecord(r)` — **PairingCeremony → SessionEnrollment**
+
+**Definition** (already shared across specs):
+
+```tla
+ValidPairingRecord(r) ==
+  r.peer_instance_id /= "none" /\ r.peer_eph_pub /= "none"
+```
+
+| Side | Obligation |
+|------|------------|
+| **Producer** (`PairingCeremony.tla`) | **`PairingProducesValidRecord`:** whenever acceptor or initiator reaches `Paired`, the record built from received peer fields satisfies `ValidPairingRecord`. |
+| **Consumer** (`SessionEnrollment.tla`) | **Assumption:** any persisted enrollment input derived from ceremony success satisfies `ValidPairingRecord` before enrollment transitions mutate `paired_devices` / secrets. |
+
+This preserves the 🎯T39.2 join **and** refines it: ceremony hands off to
+**enrollment**, not directly to transport.
+
+### 3.2 `EnrollmentComplete(e)` — **SessionEnrollment → SessionMachine**
+
+**Definition** (contract; to be emitted into TLA+ in 🎯T55.2):
+
+```tla
+EnrollmentComplete(e) ==
+  /\ e.device_id \in e.paired_devices
+  /\ e.device_secret /= "none"
+  /\ e.backend_session = backend_SessionActive
+  /\ e.client_session = client_SessionActive
+  /\ e.auth_nonce \in e.auth_nonces_used
+  /\ used_tokens \intersect active_tokens = {}
+```
+
+Where `e` bundles the enrollment-facing slice of state at the
+**`SessionActive` choke point** (both actors), immediately before
+`session_established` moves the backend/client into Transport (`RelayConnected`).
+
+| Side | Obligation |
+|------|------------|
+| **Producer** (`SessionEnrollment.tla`) | **`EnrollmentCompletes`:** any reachable state where both sides have completed enrollment (backend and client in `SessionActive` with consistent `paired_devices`, consumed auth nonce, token hygiene) satisfies `EnrollmentComplete`. |
+| **Consumer** (`SessionMachine.tla`) | **Assumption:** transport execution starts from a world where enrollment has completed — equivalently, reconnection may skip ceremony/enrollment and begin at `RelayConnected` with a **`ValidPairingRecord`**-compatible persisted record, but **must not** violate transport invariants under that axiom. |
+
+**Note:** `SessionMachine` today does not re-check Phase-1 invariants; it
+**assumes** enrollment already enforced them. That is intentional (transport-only
+budget).
+
+---
+
+## 4. Bounded state space (`SessionEnrollment.cfg`)
+
+🎯T55.2 must ship a TLC config that keeps enrollment checking **sub-second** on
+developer machines (same engineering bar as `SessionMachine`):
+
+1. **Phase export only** — Pairing phase variables/adversary from `session.yaml`;
+   no Transport states in the same module.
+2. **Channel elimination** — protogen’s single-slot `received_*` structs (no
+   sequence channels).
+3. **`adversary_guard`** — adversary disabled once backend enters Transport
+   states (already in YAML).
+4. **Finite constants** — bounded token/code/auth nonce universes (pattern:
+   `PairingCeremony.cfg` / `SessionMachine.cfg`); document chosen bounds in the
+   cfg comment block.
+5. **No composed spec** — do not “fix” vacuity by joining modules.
+
+---
+
+## 5. Five 🎯T55 security invariants (SessionEnrollment scope)
+
+These must be listed in **`SessionEnrollment.cfg` `INVARIANTS`** and must be
+**non-vacuous** when 🎯T55 closes:
+
+| Property | Intent |
+|----------|--------|
+| `NoTokenReuse` | Revoked tokens never re-enter `active_tokens` |
+| `AuthRequiresCompletedPairing` | `SessionActive` ⇒ device ∈ `paired_devices` |
+| `NoNonceReuse` | Auth nonces consumed at most once **checkably** (§5.1) |
+| `DeviceSecretSecrecy` | Adversary knowledge never contains plaintext device secret |
+| `MitMPrevented` | Adversary-held ECDH key ⇒ backend never reaches post-pair success states |
+
+Properties such as `MitMDetectedByCodeMismatch` may remain in the YAML for
+authoring clarity but are **not** part of the five-invariant 🎯T55 acceptance
+set.
+
+### 5.1 `NoNonceReuse` and live `nonce_fresh` (not implemented at 🎯T55.1)
+
+**Current gap (observed):**
+
+- Invariant in `session.yaml` uses
+  `received_auth_nonce \notin (auth_nonces_used \ {received_auth_nonce})`,
+  which is a **tautology** (always true).
+- Guard `nonce_fresh` exists but is **not** on the `AuthCheck → SessionActive`
+  `verify` transition (only `device_known` is wired).
+
+**Contract requirement (🎯T55.2):**
+
+1. **Live guard:** `AuthCheck → SessionActive` on `verify` must include
+   **`nonce_fresh`** alongside `device_known`.
+2. **Checkable invariant** (replace tautology), e.g.:
+
+   ```tla
+   NoNonceReuse ==
+     backend_state = backend_SessionActive =>
+       received_auth_nonce \in auth_nonces_used
+   ```
+
+   With (1), reaching `SessionActive` without recording the nonce violates the
+   invariant; replay with an already-used nonce fails the guard instead of
+   advancing.
+
+### 5.2 Semantic negative oracle (🎯T55.2)
+
+Following `formal/PairingCeremonyOracleBroken.tla`, ship
+**`formal/SessionEnrollmentOracleBroken.tla`**: a deliberate mutation (e.g. drop
+`nonce_fresh` or restore the tautological `NoNonceReuse`) such that TLC **must**
+report an invariant violation. Wired into CI negative-control script (same class
+as existing pairing oracle broken test).
+
+**At 🎯T55.1:** only the **pattern** is specified; the broken module is **not**
+required to exist yet.
+
+---
+
+## 6. What bullseye runs today vs contract v2
+
+| Module | In `make bullseye` TLC step today | Checks 🎯T55 five invariants |
+|--------|-----------------------------------|------------------------------|
+| `PairingCeremony` | Yes | No (ceremony slice) |
+| `SessionMachine` | Yes | No (transport only) |
+| `PathSwitch` | Yes | No |
+| `SessionEnrollment` | **No** (not generated) | **Required** for 🎯T55 |
+
+Do **not** claim Session Phase-1 security invariants are model-checked until
+`SessionEnrollment` is on the bullseye TLC line with §4–§5 satisfied.
+
+---
+
+## 7. Explicit non-claims
+
+- **No** runtime Session security implementation (wire fixes, executor changes)
+  is part of 🎯T55.1 or this contract.
+- **No** claim that `SessionEnrollment.tla` or fixed `NoNonceReuse` already
+  exists in the tree at 🎯T55.1.
+- **No** composed `Session.tla` / `Session_Pairing.tla`.
+- **`SessionMachine` stays transport-only** — do not add Phase-1 invariants to
+  `SessionMachine.cfg` as a shortcut.
+
+---
+
+## 8. 🎯T55.2 implementation checklist (reference)
+
+1. Protogen: export Pairing phase as `formal/SessionEnrollment.tla`; keep
+   suppressing `Session.tla` and `Session_Pairing.tla`.
+2. Add `SessionEnrollment.cfg` (§4) with §5 invariants.
+3. Fix `NoNonceReuse` + wire `nonce_fresh` in `session.yaml`; regenerate.
+4. Add `SessionEnrollmentOracleBroken.tla` + CI negative oracle (§5.2).
+5. Extend `make bullseye` TLC step: `./tlc SessionEnrollment` and bump expected
+   success count.
+6. Update prose in `session-protocol.md` / `DESIGN.md` only as needed to point
+   here; preserve 🎯T39.2 achievement text in bullseye history.
+
+---
+
+## 9. One-paragraph summary
+
+> Verify pigeon session security with **four independent TLC modules**
+> (`PairingCeremony`, **`SessionEnrollment`**, `SessionMachine`, `PathSwitch`),
+> never a composed session spec. Ceremony proves **`ValidPairingRecord`** into
+> enrollment; enrollment proves **`EnrollmentComplete`** into transport.
+> **`SessionMachine` keeps a transport-only property budget.** The five 🎯T55
+> invariants are checked only in **`SessionEnrollment`**, with a **live
+> `nonce_fresh` guard** and a **non-tautological `NoNonceReuse`**, plus a
+> **semantic negative oracle**. 🎯T39.2 remains achieved history; this document
+> is **versioned forward supersession** for 🎯T55.2 implementation.

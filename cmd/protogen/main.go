@@ -237,16 +237,14 @@ func main() {
 		fmt.Printf("wrote %s\n", g.path)
 	}
 
-	// Phase-specific TLA+ specs. Two pieces of phase-export policy
-	// for the Session protocol live here (🎯T39.2):
-	//   * The Pairing phase is *not* exported. PairingCeremony.tla
-	//     (generated separately from protocol/pairing.yaml) is the
-	//     authoritative pairing spec; emitting Session_Pairing.tla
-	//     alongside it would just duplicate that work.
-	//   * The Transport phase exports as SessionMachine.tla, the
-	//     canonical name for the post-pairing transport state
-	//     machine. Other protocols keep the default <Name>_<Phase>.tla
-	//     scheme.
+	// Phase-specific TLA+ specs. Session export policy (🎯T39.2 history;
+	// forward contract 🎯T55.1 docs/formal-verification-architecture-contract.md):
+	//   * PairingCeremony.tla (pairing.yaml) is the ephemeral ceremony spec.
+	//   * Session Pairing phase export is suppressed until 🎯T55.2; then it
+	//     must emit formal/SessionEnrollment.tla — never Session_Pairing.tla
+	//     or composed Session.tla.
+	//   * Transport phase exports as SessionMachine.tla (transport-only TLC
+	//     budget). PathSwitch.tla is a separate hand-maintained module.
 	for _, ph := range p.Phases {
 		if p.Name == "Session" && ph.Name == "Pairing" {
 			continue

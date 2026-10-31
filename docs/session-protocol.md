@@ -442,6 +442,9 @@ YAML line.
 
 ## TLA+ Verification
 
+**Architecture contract (four independent modules, enrollment gap, 🎯T55):**
+[`formal-verification-architecture-contract.md`](formal-verification-architecture-contract.md).
+
 The generated TLA+ is verified by TLC (the TLA+ model checker) in
 under 1 second:
 

@@ -524,6 +524,7 @@ pigeon invents them.
 | [`DESIGN.md`](DESIGN.md) §4 | Wire protocols: generate everything; verification first; no composed TLA+ |
 | [`DESIGN.md`](DESIGN.md) §1–2 | Goals, non-goals, threat model (product context) |
 | [`protocol/*.yaml`](../protocol/) | Live formal specs (`adversary:` on pairing) |
+| [`formal-verification-architecture-contract.md`](formal-verification-architecture-contract.md) | Four-module TLC map, 🎯T39.2 supersession, 🎯T55 enrollment contract |
 | [`formal/`](../formal/) | Generated / maintained TLA+ and TLC configs |
 | [`audit/fable-2026-07.md`](audit/fable-2026-07.md) | Case study of seam failures and fidelity gaps |
 

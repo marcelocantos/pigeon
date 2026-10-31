@@ -384,6 +384,8 @@ symmetry-reduce identical components, and treat the result as a
 sanity check rather than primary verification. Independent
 verification stays the default.
 
+**Formal verification contract v2 (🎯T55.1):** see [`formal-verification-architecture-contract.md`](formal-verification-architecture-contract.md) for the four-module TLC map (`PairingCeremony`, `SessionEnrollment`, `SessionMachine`, `PathSwitch`), interface contracts, and explicit non-claims while 🎯T55 security invariants remain unchecked.
+
 **Concretely for pigeon:** `formal/PairingCeremony.tla` exists today.
 A separate `formal/SessionMachine.tla` will exist when the session
 machine is in YAML. There is no plan for a `formal/Joined.tla`. The
