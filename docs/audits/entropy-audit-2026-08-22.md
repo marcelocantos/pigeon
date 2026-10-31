@@ -533,6 +533,16 @@ No scalar. Change-from-baseline is “n/a — first report under this contract�
 - **Ratchet candidate:** release skill check that those three strings
   equal `vX.Y.0`.
 
+**Resolution (2026-10-31): closed by 🎯T60.9.** The observed evidence above
+remains the 2026-08-22 snapshot, not a claim that SDK semver fields must equal
+the git tag. Remediation path taken: **documented mapping** (not false strict
+equality). `STABILITY.md` § SDK and release version lines (`<!-- version-mapping-table -->`)
+lists independent SDK literals (`web/package.json` `0.2.0`, Gradle fallback
+`0.6.0`), tag-driven relay/Go/JitPack lines at immutable `v0.35.0`, npm
+**not published**, and ahead-of-tag semantics. Verification:
+`go test -run 'TestStabilityVersionMapping' ./` (also
+`TestStabilityVersionMappingMutatedFieldFailsClosed` for drift on those literals).
+
 ### ENT-010: Hygiene posture is not declared; SDLC scanners are absent
 
 - **Priority:** P3
@@ -673,7 +683,7 @@ is empty on the shipped path.
 | Relay HTTP routes | Code `/pigeon`; STABILITY `/register` `/ws/{id}`; webtransport comment | **Yes** (ENT-005) | `webtransport.go` handlers |
 | Public Go API | `api.go` RegisterArgs; CLAUDE WithToken/Conn; STABILITY DialRelay | **Yes** (ENT-005) | `api.go` + README |
 | Swift generated sources | Protogen `Sources/Pigeon/`; package `Sources/PigeonCore/` | **Yes** (ENT-001) | PigeonCore |
-| SDK version | git tag v0.32.0; Gradle 0.6.0; npm 0.2.0; STABILITY v0.22.0 | **Yes** (ENT-009) | git tag |
+| SDK version | git tag vs SDK semver fields — mapped in STABILITY § SDK and release version lines (ENT-009 closed 🎯T60.9) | Documented (was ENT-009) | STABILITY mapping table + tag for relay/Go/JitPack |
 | “Tests are green” | `make bullseye` vs GitHub `ci.yml` | **Yes** (ENT-002) | bullseye, required in CI |
 | Legacy vs Session client | PigeonConn + Session in Swift/Kotlin | **Yes** (ENT-008) | Session |
 

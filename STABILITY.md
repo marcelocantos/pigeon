@@ -6,6 +6,31 @@ breaking changes to any public surface listed below require a major version bump
 
 The pre-1.0 period (currently v0.x.x) exists to get the interaction surface right.
 
+## SDK and release version lines
+
+Pre-1.0, SDK package version fields are **not** required to equal the git release
+tag. Use this table to resolve what a checkout or release artifact reports — do
+not assume one number everywhere.
+
+<!-- version-mapping-table -->
+
+| Surface | Source | Field semantics | At immutable tag `v0.35.0` | Tracks git release tag? |
+|---|---|---|---|---|
+| GitHub release / Go module | Annotated tag `vX.Y.Z` | Release identity; tag name includes **`v` prefix**; Go: `go get github.com/marcelocantos/pigeon@vX.Y.Z` | `v0.35.0` | — (release line) |
+| Relay binary / Homebrew | `.github/workflows/release.yml` → `-ldflags "-X main.version=…"` | Same string as the release **tag name** (with `v`) | `v0.35.0` | Yes |
+| npm `@marcelocantos/pigeon` | `web/package.json` `"version"` | **SDK semver** (no `v` prefix); install from git checkout — **not published** to the public npm registry | `0.2.0` | No (independent SDK line) |
+| Android AAR (local / checkout) | `android/pigeon/build.gradle.kts` `version = jitpackVersion ?: "…"` | **SDK semver** fallback when `pigeon.jitpackVersion` is unset | `0.6.0` | No (fallback literal) |
+| Android AAR (JitPack) | `com.github.marcelocantos:pigeon:<tag>` | Maven coordinate uses the **git tag**; JitPack sets `pigeon.jitpackVersion` from that tag | POM/report `v0.35.0` at the tag build | Tag-driven; differs from `0.6.0` checkout fallback |
+
+**Ahead of latest tag:** when `master` is ahead of the newest tag, `git describe --tags`
+reads `v0.35.0-N-g<sha>`. SDK fields above stay at their checkout literals until a
+release retargets them; the relay / Go release line advances on the next annotated
+`vX.Y.Z` tag only.
+
+**Consumer resolution:** use the git tag (or Go pseudo-version from it) for the relay
+binary and Go module; use `web/package.json` / Gradle `version` only for SDK semver
+inside those trees. Do not infer SDK semver from the release tag without this table.
+
 ---
 
 ## Interaction Surface Catalogue
