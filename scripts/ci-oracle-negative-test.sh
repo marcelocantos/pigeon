@@ -16,6 +16,10 @@ enrollment_negative_module=SessionEnrollmentOracleBroken
 enrollment_negative_cfg=testdata/SessionEnrollmentBroken.cfg
 enrollment_negative_invariant=NoNonceReuse
 
+enrollment_guard_negative_module=SessionEnrollmentOracleBrokenGuard
+enrollment_guard_negative_cfg=testdata/SessionEnrollmentBrokenGuard.cfg
+enrollment_guard_negative_invariant=AuthCheckImpliesFreshNonce
+
 tlc_log_semantic_invariant_violation() {
     grep -qE 'Error: Invariant .+ is violated\.' "$1"
 }
@@ -77,6 +81,28 @@ if ! tlc_log_semantic_invariant_violation "$enrollment_neg_log"; then
 fi
 if ! grep -q "Error: Invariant ${enrollment_negative_invariant} is violated." "$enrollment_neg_log"; then
     echo "error: expected invariant ${enrollment_negative_invariant} violation in enrollment negative oracle log" >&2
+    exit 1
+fi
+
+enrollment_guard_neg_log="$(mktemp)"
+: >"$enrollment_guard_neg_log"
+./tlc "$enrollment_guard_negative_module" -config "$enrollment_guard_negative_cfg" >>"$enrollment_guard_neg_log" 2>&1 || true
+if tlc_log_model_check_success "$enrollment_guard_neg_log"; then
+    echo "error: SessionEnrollment guard-drop oracle did not fail TLC (model check succeeded)" >&2
+    exit 1
+fi
+if tlc_log_parser_or_cli_failure "$enrollment_guard_neg_log"; then
+    echo "error: SessionEnrollment guard-drop oracle must be invariant violation, not parser/CLI failure" >&2
+    cat "$enrollment_guard_neg_log" >&2
+    exit 1
+fi
+if ! tlc_log_semantic_invariant_violation "$enrollment_guard_neg_log"; then
+    echo "error: SessionEnrollment guard-drop oracle missing TLC invariant violation signature" >&2
+    cat "$enrollment_guard_neg_log" >&2
+    exit 1
+fi
+if ! grep -q "Error: Invariant ${enrollment_guard_negative_invariant} is violated." "$enrollment_guard_neg_log"; then
+    echo "error: expected invariant ${enrollment_guard_negative_invariant} violation in guard-drop oracle log" >&2
     exit 1
 fi
 
@@ -161,7 +187,7 @@ if [ ! -d "$ANDROID_HOME" ]; then
 fi
 
 kotlin_log="$(mktemp)"
-trap 'rm -f "$neg_log" "$enrollment_neg_log" "$kotlin_log"' EXIT
+trap 'rm -f "$neg_log" "$enrollment_neg_log" "$enrollment_guard_neg_log" "$kotlin_log"' EXIT
 set +e
 PIGEON_CI_ORACLE_NEGATIVE=1 "$root/android/gradlew" -p "$root/android" :pigeon:testDebugUnitTest \
     --no-daemon --console=plain \

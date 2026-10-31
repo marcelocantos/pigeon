@@ -76,6 +76,7 @@ export namespace SessionProtocol {
         DeviceKnown = "device_known",
         DeviceUnknown = "device_unknown",
         DeviceKnownAndNonceFresh = "device_known_and_nonce_fresh",
+        IncomingAuthNonceFresh = "incoming_auth_nonce_fresh",
         NonceFresh = "nonce_fresh",
         ChallengeValid = "challenge_valid",
         ChallengeInvalid = "challenge_invalid",
@@ -131,6 +132,7 @@ export namespace SessionProtocol {
         CheckCode = "check_code",
         Finalise = "finalise",
         Verify = "verify",
+        ReauthProbe = "reauth_probe",
         SessionEstablished = "session_established",
         CandidatesGathered = "candidates_gathered",
         CandidatesChanged = "candidates_changed",
@@ -251,9 +253,10 @@ export namespace SessionProtocol {
             { from: "ValidateCode", to: "StorePaired", on: "check_code", onKind: "internal", guard: "code_correct" },
             { from: "ValidateCode", to: "Idle", on: "check_code", onKind: "internal", guard: "code_wrong" },
             { from: "StorePaired", to: "Paired", on: "finalise", onKind: "internal", action: "store_device", sends: [{ to: "client", msg: "pair_complete" }] },
-            { from: "Paired", to: "AuthCheck", on: "auth_request", onKind: "recv" },
+            { from: "Paired", to: "AuthCheck", on: "auth_request", onKind: "recv", guard: "incoming_auth_nonce_fresh" },
             { from: "AuthCheck", to: "SessionActive", on: "verify", onKind: "internal", guard: "device_known_and_nonce_fresh", action: "verify_device", sends: [{ to: "client", msg: "auth_ok" }] },
             { from: "AuthCheck", to: "Idle", on: "verify", onKind: "internal", guard: "device_unknown" },
+            { from: "SessionActive", to: "Paired", on: "reauth_probe", onKind: "internal" },
             { from: "SessionActive", to: "RelayConnected", on: "session_established", onKind: "internal" },
             { from: "RelayConnected", to: "CandidatesAdvertised", on: "candidates_gathered", onKind: "internal", sends: [{ to: "client", msg: "candidates" }] },
             { from: "CandidatesAdvertised", to: "AltActive", on: "pair_check", onKind: "recv", guard: "challenge_valid", action: "activate_lan", sends: [{ to: "client", msg: "pair_check_ack" }] },
@@ -321,6 +324,7 @@ export namespace SessionProtocol {
             { from: "Paired", to: "Reconnect", on: "app_launch", onKind: "internal" },
             { from: "Reconnect", to: "SendAuth", on: "relay_connected", onKind: "internal", sends: [{ to: "backend", msg: "auth_request" }] },
             { from: "SendAuth", to: "SessionActive", on: "auth_ok", onKind: "recv" },
+            { from: "SessionActive", to: "Reconnect", on: "reauth_probe", onKind: "internal" },
             { from: "SessionActive", to: "RelayConnected", on: "session_established", onKind: "internal" },
             { from: "RelayConnected", to: "PairDialing", on: "candidates", onKind: "recv", guard: "alt_enabled", action: "dial_candidate" },
             { from: "RelayConnected", to: "RelayConnected", on: "candidates", onKind: "recv", guard: "alt_disabled" },
@@ -397,6 +401,8 @@ export class SessionBackendMachine {
     pairedDevices: Set<string> = new Set(); // device IDs that completed pairing
     receivedDeviceId: string = "none"; // device_id from auth_request
     authNoncesUsed: Set<string> = new Set(); // set of consumed auth nonces
+    authAcceptCount: number = 0; // successful verify transitions (bounded replay counterexample aid)
+    pendingAuthNonce: string = "nonce_a"; // nonce wired on the next auth_request (nonce_a first auth, nonce_b after reauth_probe)
     receivedAuthNonce: string = "none"; // nonce from auth_request
     secretPublished: boolean = false; // whether token has been published via backchannel
     pingFailures: number = 0; // consecutive failed pings
@@ -475,7 +481,7 @@ export class SessionBackendMachine {
                 this.state = SessionBackendState.Paired;
                 return [];
             }
-            case this.state === SessionBackendState.Paired && ev === SessionProtocol.EventID.RecvAuthRequest: {
+            case this.state === SessionBackendState.Paired && ev === SessionProtocol.EventID.RecvAuthRequest && this.guards.get(SessionProtocol.GuardID.IncomingAuthNonceFresh)?.() === true: {
                 // received_device_id: recv_msg.device_id (set by action)
                 // received_auth_nonce: recv_msg.nonce (set by action)
                 this.state = SessionBackendState.AuthCheck;
@@ -484,11 +490,17 @@ export class SessionBackendMachine {
             case this.state === SessionBackendState.AuthCheck && ev === SessionProtocol.EventID.Verify && this.guards.get(SessionProtocol.GuardID.DeviceKnownAndNonceFresh)?.() === true: {
                 this.actions.get(SessionProtocol.ActionID.VerifyDevice)?.();
                 // auth_nonces_used: auth_nonces_used \union {received_auth_nonce} (set by action)
+                // auth_accept_count: auth_accept_count + 1 (set by action)
                 this.state = SessionBackendState.SessionActive;
                 return [];
             }
             case this.state === SessionBackendState.AuthCheck && ev === SessionProtocol.EventID.Verify && this.guards.get(SessionProtocol.GuardID.DeviceUnknown)?.() === true: {
                 this.state = SessionBackendState.Idle;
+                return [];
+            }
+            case this.state === SessionBackendState.SessionActive && ev === SessionProtocol.EventID.ReauthProbe: {
+                this.pendingAuthNonce = "nonce_b";
+                this.state = SessionBackendState.Paired;
                 return [];
             }
             case this.state === SessionBackendState.SessionActive && ev === SessionProtocol.EventID.SessionEstablished: {
@@ -809,6 +821,10 @@ export class SessionClientMachine {
             }
             case this.state === SessionClientState.SendAuth && ev === SessionProtocol.EventID.RecvAuthOk: {
                 this.state = SessionClientState.SessionActive;
+                return [];
+            }
+            case this.state === SessionClientState.SessionActive && ev === SessionProtocol.EventID.ReauthProbe: {
+                this.state = SessionClientState.Reconnect;
                 return [];
             }
             case this.state === SessionClientState.SessionActive && ev === SessionProtocol.EventID.SessionEstablished: {

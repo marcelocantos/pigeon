@@ -87,6 +87,7 @@ typedef enum {
 	PIGEON_SESSION_GUARD_DEVICE_KNOWN,
 	PIGEON_SESSION_GUARD_DEVICE_UNKNOWN,
 	PIGEON_SESSION_GUARD_DEVICE_KNOWN_AND_NONCE_FRESH,
+	PIGEON_SESSION_GUARD_INCOMING_AUTH_NONCE_FRESH,
 	PIGEON_SESSION_GUARD_NONCE_FRESH,
 	PIGEON_SESSION_GUARD_CHALLENGE_VALID,
 	PIGEON_SESSION_GUARD_CHALLENGE_INVALID,
@@ -146,6 +147,7 @@ typedef enum {
 	PIGEON_SESSION_EVENT_CHECK_CODE,
 	PIGEON_SESSION_EVENT_FINALISE,
 	PIGEON_SESSION_EVENT_VERIFY,
+	PIGEON_SESSION_EVENT_REAUTH_PROBE,
 	PIGEON_SESSION_EVENT_SESSION_ESTABLISHED,
 	PIGEON_SESSION_EVENT_CANDIDATES_GATHERED,
 	PIGEON_SESSION_EVENT_CANDIDATES_CHANGED,
@@ -254,6 +256,8 @@ typedef struct {
 	int code_attempts; // failed code submission attempts
 	const char * device_secret; // persistent device secret
 	const char * received_device_id; // device_id from auth_request
+	int auth_accept_count; // successful verify transitions (bounded replay counterexample aid)
+	const char * pending_auth_nonce; // nonce wired on the next auth_request (nonce_a first auth, nonce_b after reauth_probe)
 	const char * received_auth_nonce; // nonce from auth_request
 	bool secret_published; // whether token has been published via backchannel
 	int ping_failures; // consecutive failed pings

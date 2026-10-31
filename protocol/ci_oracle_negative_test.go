@@ -114,6 +114,31 @@ func TestSessionEnrollmentBrokenOracleFixturePresent(t *testing.T) {
 	}
 }
 
+func TestSessionEnrollmentBrokenGuardOracleFixturePresent(t *testing.T) {
+	root := repoRoot(t)
+	p := filepath.Join(root, "formal", "testdata", "SessionEnrollmentBrokenGuard.cfg")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "AuthCheckImpliesFreshNonce") {
+		t.Fatal("SessionEnrollmentBrokenGuard.cfg must check AuthCheckImpliesFreshNonce")
+	}
+	modPath := filepath.Join(root, "formal", "SessionEnrollmentOracleBrokenGuard.tla")
+	mb, err := os.ReadFile(modPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(mb)
+	idx := strings.Index(s, "backend_AuthCheck_to_SessionActive")
+	if idx < 0 {
+		t.Fatal("guard oracle missing verify transition")
+	}
+	if strings.Contains(s[idx:idx+500], "received_auth_nonce \\notin auth_nonces_used") {
+		t.Fatal("guard oracle must drop verify freshness guard")
+	}
+}
+
 func TestCIOOracleNegativeScriptRejectsParserOnlyFailures(t *testing.T) {
 	root := repoRoot(t)
 	script := filepath.Join(root, "scripts", "ci-oracle-negative-test.sh")
@@ -127,6 +152,7 @@ func TestCIOOracleNegativeScriptRejectsParserOnlyFailures(t *testing.T) {
 		"tlc_log_semantic_invariant_violation",
 		"PairingCeremonyOracleBroken",
 		"SessionEnrollmentOracleBroken",
+		"SessionEnrollmentOracleBrokenGuard",
 		"CLI typo must not count",
 		"undefined invariant cfg must not count",
 	} {

@@ -306,6 +306,7 @@ actors:
       - from: Paired
         to: AuthCheck
         on: recv auth_request
+        guard: incoming_auth_nonce_fresh
         updates:
           received_device_id: recv_msg.device_id
           received_auth_nonce: recv_msg.nonce
@@ -320,11 +321,18 @@ actors:
             msg: auth_ok
         updates:
           auth_nonces_used: 'auth_nonces_used \union {received_auth_nonce}'
+          auth_accept_count: auth_accept_count + 1
 
       - from: AuthCheck
         to: Idle
         on: verify
         guard: device_unknown
+
+      - from: SessionActive
+        to: Paired
+        on: reauth_probe
+        updates:
+          pending_auth_nonce: '"nonce_b"'
 
       # ============================================================
       # Phase 1 → Phase 2 bridge
@@ -652,12 +660,16 @@ actors:
             fields:
               device_id: '"device_1"'
               secret: device_secret
-              nonce: '"nonce_1"'
+              nonce: pending_auth_nonce
               key: client_shared_key
 
       - from: SendAuth
         to: SessionActive
         on: recv auth_ok
+
+      - from: SessionActive
+        to: Reconnect
+        on: reauth_probe
 
       # ============================================================
       # Phase 1 → Phase 2 bridge
@@ -982,6 +994,14 @@ vars:
     type: set<string>
     initial: '{}'
     desc: set of consumed auth nonces
+  auth_accept_count:
+    type: int
+    initial: '0'
+    desc: successful verify transitions (bounded replay counterexample aid)
+  pending_auth_nonce:
+    type: string
+    initial: '"nonce_a"'
+    desc: nonce wired on the next auth_request (nonce_a first auth, nonce_b after reauth_probe)
   received_auth_nonce:
     type: string
     initial: '"none"'
@@ -1113,6 +1133,7 @@ guards:
   device_known: 'received_device_id \in paired_devices'
   device_unknown: 'received_device_id \notin paired_devices'
   device_known_and_nonce_fresh: 'received_device_id \in paired_devices /\ received_auth_nonce \notin auth_nonces_used'
+  incoming_auth_nonce_fresh: 'received_auth_request.type = MSG_auth_request /\ received_auth_request.nonce \notin auth_nonces_used'
   nonce_fresh: 'received_auth_nonce \notin auth_nonces_used'
   # Phase 2
   challenge_valid: 'received_pair_check_challenge = local_pair_check_challenge'
@@ -1196,6 +1217,8 @@ phases:
       - paired_devices
       - received_device_id
       - auth_nonces_used
+      - auth_accept_count
+      - pending_auth_nonce
       - received_auth_nonce
       - secret_published
       - recv_msg
@@ -1238,10 +1261,8 @@ phases:
       - alt_signal
     adversary: false
 
-# The adversary is only active during the pairing phase. Once the
-# backend reaches transport states, the adversary self-disables.
-# This prevents combinatorial explosion from adversary interleavings
-# with transport events that can never interact with pairing.
+# Pairing-phase adversary guard (MitM/token attacks). Session replay uses a
+# narrower guard in protocol/tla_adversary.go (backend Paired only).
 adversary_guard: 'backend_state /= backend_SessionActive'
 
 adversary:
@@ -1301,6 +1322,10 @@ constants:
     type: set<string>
     values: [c1, c2]
     desc: possible challenge values (verifies protocol works for any challenge)
+  - name: AuthNonces
+    type: set<string>
+    values: [nonce_a, nonce_b]
+    desc: bounded auth nonces for first enrollment and reauth replay slice
 
 properties:
   # --- Phase 1: Security ---
@@ -1324,6 +1349,18 @@ properties:
     kind: invariant
     expr: 'backend_state = backend_SessionActive => received_auth_nonce \in auth_nonces_used'
     desc: Each auth nonce accepted at most once
+  - name: AuthCheckImpliesFreshNonce
+    kind: invariant
+    expr: 'backend_state = backend_AuthCheck => received_auth_nonce \notin auth_nonces_used'
+    desc: Stale nonces never enter AuthCheck (recv guard + verify guard)
+  - name: NoDuplicateAuthAccept
+    kind: invariant
+    expr: 'auth_accept_count <= Cardinality(auth_nonces_used)'
+    desc: Each successful verify consumes a distinct nonce slot in the bounded model
+  - name: EnrollmentAssumesValidPairingRecord
+    kind: invariant
+    expr: 'paired_devices /= {} => ValidPairingRecord([peer_instance_id |-> "device_1", peer_eph_pub |-> received_client_pub])'
+    desc: Enrollment consumer assumes PairingCeremony established a valid PairingRecord
   - name: DeviceSecretSecrecy
     kind: invariant
     expr: '\A m \in adversary_knowledge : "type" \in DOMAIN m => m.type /= "plaintext_secret"'

@@ -28,83 +28,85 @@ func appendSessionEnrollmentAdversary(b *strings.Builder, p *Protocol, allVarNam
 	if p.Name != "Session" || p.AdvGuard == "" {
 		return
 	}
-	guard := p.AdvGuard
+	pairingGuard := p.AdvGuard
+	replayGuard := `backend_state = backend_Paired`
 	type adv struct {
-		name string
-		body string
+		name  string
+		guard string
+		body  string
 	}
 	actions := []adv{
 		{
-			name: "Adv_QR_shoulder_surf",
-			body: fmt.Sprintf(`    /\ %s
-    /\ current_token /= "none"
+			name:  "Adv_QR_shoulder_surf",
+			guard: pairingGuard,
+			body: `    /\ current_token /= "none"
     /\ adversary_knowledge' = adversary_knowledge \union {[type |-> "qr_token", token |-> current_token]}
-`, guard),
+`,
 		},
 		{
-			name: "Adv_MitM_pair_hello",
-			body: fmt.Sprintf(`    /\ %s
-    /\ received_pair_hello.type = MSG_pair_hello
+			name:  "Adv_MitM_pair_hello",
+			guard: pairingGuard,
+			body: `    /\ received_pair_hello.type = MSG_pair_hello
     /\ adv_saved_client_pub' = received_pair_hello.pubkey
     /\ received_pair_hello' = [type |-> MSG_pair_hello, token |-> received_pair_hello.token, pubkey |-> adv_ecdh_pub]
-`, guard),
+`,
 		},
 		{
-			name: "Adv_MitM_pair_hello_ack",
-			body: fmt.Sprintf(`    /\ %s
-    /\ received_pair_hello_ack.type = MSG_pair_hello_ack
+			name:  "Adv_MitM_pair_hello_ack",
+			guard: pairingGuard,
+			body: `    /\ received_pair_hello_ack.type = MSG_pair_hello_ack
     /\ adv_saved_server_pub' = received_pair_hello_ack.pubkey
     /\ adversary_keys' = adversary_keys \union {DeriveKey(adv_ecdh_pub, adv_saved_server_pub), DeriveKey(adv_ecdh_pub, adv_saved_client_pub)}
     /\ received_pair_hello_ack' = [type |-> MSG_pair_hello_ack, pubkey |-> adv_ecdh_pub]
-`, guard),
+`,
 		},
 		{
-			name: "Adv_MitM_reencrypt_secret",
-			body: fmt.Sprintf(`    /\ %s
-    /\ received_pair_complete.type = MSG_pair_complete
+			name:  "Adv_MitM_reencrypt_secret",
+			guard: pairingGuard,
+			body: `    /\ received_pair_complete.type = MSG_pair_complete
     /\ received_pair_complete.key \in adversary_keys
     /\ adversary_knowledge' = adversary_knowledge \union {[type |-> "plaintext_secret", secret |-> received_pair_complete.secret]}
     /\ received_pair_complete' = [type |-> MSG_pair_complete, key |-> DeriveKey(adv_ecdh_pub, adv_saved_client_pub), secret |-> received_pair_complete.secret]
-`, guard),
+`,
 		},
 		{
-			name: "Adv_concurrent_pair",
-			body: fmt.Sprintf(`    /\ %s
-    /\ current_token /= "none"
+			name:  "Adv_concurrent_pair",
+			guard: pairingGuard,
+			body: `    /\ current_token /= "none"
     /\ \E m \in adversary_knowledge : m = [type |-> "qr_token", token |-> current_token]
     /\ received_pair_hello.type = "none"
     /\ received_pair_hello' = [type |-> MSG_pair_hello, token |-> current_token, pubkey |-> adv_ecdh_pub]
-`, guard),
+`,
 		},
 		{
-			name: "Adv_token_bruteforce",
-			body: fmt.Sprintf(`    /\ %s
-    /\ received_pair_hello.type = "none"
+			name:  "Adv_token_bruteforce",
+			guard: pairingGuard,
+			body: `    /\ received_pair_hello.type = "none"
     /\ received_pair_hello' = [type |-> MSG_pair_hello, token |-> "fake_token", pubkey |-> adv_ecdh_pub]
-`, guard),
+`,
 		},
 		{
-			name: "Adv_code_guess",
-			body: fmt.Sprintf(`    /\ %s
-    /\ backend_state = backend_WaitingForCode
+			name:  "Adv_code_guess",
+			guard: pairingGuard,
+			body: `    /\ backend_state = backend_WaitingForCode
     /\ cli_entered_code' = <<"guess", "000000">>
-`, guard),
+`,
 		},
 		{
-			name: "Adv_session_replay",
-			body: fmt.Sprintf(`    /\ %s
-    /\ \E m \in adversary_knowledge : m.type = MSG_auth_request
+			name:  "Adv_session_replay",
+			guard: replayGuard,
+			body: `    /\ \E m \in adversary_knowledge : m.type = MSG_auth_request
     /\ received_auth_request.type = "none"
     /\ \E m \in {mm \in adversary_knowledge : mm.type = MSG_auth_request} :
          received_auth_request' = m
-`, guard),
+`,
 		},
 		{
-			name: "Adv_capture_auth_request",
-			body: fmt.Sprintf(`    /\ %s
-    /\ received_auth_request.type = MSG_auth_request
+			name:  "Adv_capture_auth_request",
+			guard: pairingGuard,
+			body: `    /\ received_auth_request.type = MSG_auth_request
     /\ adversary_knowledge' = adversary_knowledge \union {received_auth_request}
-`, guard),
+`,
 		},
 	}
 
@@ -112,6 +114,7 @@ func appendSessionEnrollmentAdversary(b *strings.Builder, p *Protocol, allVarNam
 		modified := adversaryModifiedVars(a.name)
 		fmt.Fprintf(b, "\\* Adversary: %s\n", strings.TrimPrefix(a.name, "Adv_"))
 		fmt.Fprintf(b, "%s ==\n", a.name)
+		fmt.Fprintf(b, "    /\\ %s\n", a.guard)
 		b.WriteString(a.body)
 		var unchanged []string
 		for _, v := range allVarNames {

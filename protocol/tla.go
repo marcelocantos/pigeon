@@ -848,6 +848,10 @@ func (p *Protocol) ExportTLAPhase(w io.Writer, phaseName string) error {
 			fmt.Fprintf(&b, "%s == (%s) ~> (%s)\n", sanitiseTLA(prop.Name), prop.FromExpr, prop.ToExpr)
 		}
 	}
+	if phase != nil && phase.Name == "Pairing" && p.Name == "Session" {
+		b.WriteString("\\* Enrollment consumer assumes PairingCeremony ValidPairingRecord (yaml property filtered by phase var substring guard)\n")
+		b.WriteString("EnrollmentAssumesValidPairingRecord == paired_devices /= {} => ValidPairingRecord([peer_instance_id |-> \"device_1\", peer_eph_pub |-> received_client_pub])\n")
+	}
 	// --- Command-consistency invariants ---
 	// These verify that state changes implied by commands are
 	// reflected in the transition's variable updates. Generated

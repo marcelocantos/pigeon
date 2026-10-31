@@ -244,6 +244,8 @@ void pigeon_backend_machine_init(pigeon_backend_machine *m)
 	m->code_attempts = 0;
 	m->device_secret = "none";
 	m->received_device_id = "none";
+	m->auth_accept_count = 0;
+	m->pending_auth_nonce = "nonce_a";
 	m->received_auth_nonce = "none";
 	m->secret_published = false;
 	m->ping_failures = 0;
@@ -273,7 +275,7 @@ int pigeon_backend_handle_message(pigeon_backend_machine *m, session_msg_type ms
 		m->state = PIGEON_BACKEND_IDLE;
 		return 1;
 	}
-	if (m->state == PIGEON_BACKEND_PAIRED && msg == PIGEON_SESSION_MSG_AUTH_REQUEST) {
+	if (m->state == PIGEON_BACKEND_PAIRED && msg == PIGEON_SESSION_MSG_AUTH_REQUEST && m->guards[PIGEON_SESSION_GUARD_INCOMING_AUTH_NONCE_FRESH] && m->guards[PIGEON_SESSION_GUARD_INCOMING_AUTH_NONCE_FRESH](m->userdata)) {
 		// received_device_id: recv_msg.device_id (set by action)
 		// received_auth_nonce: recv_msg.nonce (set by action)
 		m->state = PIGEON_BACKEND_AUTH_CHECK;
@@ -385,11 +387,19 @@ int pigeon_backend_step(pigeon_backend_machine *m, session_event_id event)
 			if (err) return -err;
 		}
 		// auth_nonces_used: auth_nonces_used \union {received_auth_nonce} (set by action)
+		m->auth_accept_count = m->auth_accept_count + 1;
+		if (m->on_change) m->on_change("auth_accept_count", m->userdata);
 		m->state = PIGEON_BACKEND_SESSION_ACTIVE;
 		return 1;
 	}
 	if (m->state == PIGEON_BACKEND_AUTH_CHECK && event == PIGEON_SESSION_EVENT_VERIFY && m->guards[PIGEON_SESSION_GUARD_DEVICE_UNKNOWN] && m->guards[PIGEON_SESSION_GUARD_DEVICE_UNKNOWN](m->userdata)) {
 		m->state = PIGEON_BACKEND_IDLE;
+		return 1;
+	}
+	if (m->state == PIGEON_BACKEND_SESSION_ACTIVE && event == PIGEON_SESSION_EVENT_REAUTH_PROBE) {
+		m->pending_auth_nonce = "nonce_b";
+		if (m->on_change) m->on_change("pending_auth_nonce", m->userdata);
+		m->state = PIGEON_BACKEND_PAIRED;
 		return 1;
 	}
 	if (m->state == PIGEON_BACKEND_SESSION_ACTIVE && event == PIGEON_SESSION_EVENT_SESSION_ESTABLISHED) {
@@ -777,6 +787,10 @@ int pigeon_client_step(pigeon_client_machine *m, session_event_id event)
 	}
 	if (m->state == PIGEON_CLIENT_RECONNECT && event == PIGEON_SESSION_EVENT_RELAY_CONNECTED) {
 		m->state = PIGEON_CLIENT_SEND_AUTH;
+		return 1;
+	}
+	if (m->state == PIGEON_CLIENT_SESSION_ACTIVE && event == PIGEON_SESSION_EVENT_REAUTH_PROBE) {
+		m->state = PIGEON_CLIENT_RECONNECT;
 		return 1;
 	}
 	if (m->state == PIGEON_CLIENT_SESSION_ACTIVE && event == PIGEON_SESSION_EVENT_SESSION_ESTABLISHED) {
