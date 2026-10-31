@@ -193,6 +193,35 @@ func noNonceReuseExpr(p *Protocol) string {
 }
 
 // 🎯T55.2.step1: replay-capable bounded enrollment model and guard-drop negative oracle.
+
+func TestT55_2Step2RuntimeDoesNotLeakFormalSlice(t *testing.T) {
+	for _, path := range []string{
+		filepath.Join("..", "protocol", "session_gen.go"),
+		filepath.Join("..", "c", "src", "session_gen.c"),
+		filepath.Join("..", "Sources", "PigeonCore", "SessionMachine.swift"),
+		filepath.Join("..", "web", "src", "SessionMachine.ts"),
+	} {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		s := string(b)
+		for _, forbidden := range []string{
+			"reauth_probe",
+			"ReauthProbe",
+			"REAUTH_PROBE",
+			"nonce_a",
+			"nonce_b",
+			"pending_auth_nonce",
+			"pendingAuthNonce",
+		} {
+			if strings.Contains(s, forbidden) {
+				t.Fatalf("%s must not contain formal-only runtime leak %q (T55.2.step2)", path, forbidden)
+			}
+		}
+	}
+}
+
 func TestT55_2Step1ReplayCapableFormalModel(t *testing.T) {
 	formal := filepath.Join("..", "formal")
 	enrollmentTLA := filepath.Join(formal, "SessionEnrollment.tla")

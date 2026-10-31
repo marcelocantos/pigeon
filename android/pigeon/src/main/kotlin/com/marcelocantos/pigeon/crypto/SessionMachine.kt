@@ -140,7 +140,6 @@ object SessionProtocol {
         PairCheckOk("pair_check_ok"),
         PingTick("ping_tick"),
         PingTimeout("ping_timeout"),
-        ReauthProbe("reauth_probe"),
         RecvAuthOk("recv_auth_ok"),
         RecvAuthRequest("recv_auth_request"),
         RecvCandidates("recv_candidates"),
@@ -254,7 +253,6 @@ object SessionProtocol {
             Transition("Paired", "AuthCheck", "auth_request", "recv", "incoming_auth_nonce_fresh", null, emptyList()),
             Transition("AuthCheck", "SessionActive", "verify", "internal", "device_known_and_nonce_fresh", "verify_device", listOf("client" to "auth_ok")),
             Transition("AuthCheck", "Idle", "verify", "internal", "device_unknown", null, emptyList()),
-            Transition("SessionActive", "Paired", "reauth_probe", "internal", null, null, emptyList()),
             Transition("SessionActive", "RelayConnected", "session_established", "internal", null, null, emptyList()),
             Transition("RelayConnected", "CandidatesAdvertised", "candidates_gathered", "internal", null, null, listOf("client" to "candidates")),
             Transition("CandidatesAdvertised", "AltActive", "pair_check", "recv", "challenge_valid", "activate_lan", listOf("client" to "pair_check_ack")),
@@ -333,7 +331,6 @@ object SessionProtocol {
             Transition("Paired", "Reconnect", "app_launch", "internal", null, null, emptyList()),
             Transition("Reconnect", "SendAuth", "relay_connected", "internal", null, null, listOf("backend" to "auth_request")),
             Transition("SendAuth", "SessionActive", "auth_ok", "recv", null, null, emptyList()),
-            Transition("SessionActive", "Reconnect", "reauth_probe", "internal", null, null, emptyList()),
             Transition("SessionActive", "RelayConnected", "session_established", "internal", null, null, emptyList()),
             Transition("RelayConnected", "PairDialing", "candidates", "recv", "alt_enabled", "dial_candidate", emptyList()),
             Transition("RelayConnected", "RelayConnected", "candidates", "recv", "alt_disabled", null, emptyList()),
@@ -421,8 +418,6 @@ class SessionBackendMachine {
     var pairedDevices: String = "" // device IDs that completed pairing
     var receivedDeviceId: String = "none" // device_id from auth_request
     var authNoncesUsed: String = "" // set of consumed auth nonces
-    var authAcceptCount: Int = 0 // successful verify transitions (bounded replay counterexample aid)
-    var pendingAuthNonce: String = "nonce_a" // nonce wired on the next auth_request (nonce_a first auth, nonce_b after reauth_probe)
     var receivedAuthNonce: String = "none" // nonce from auth_request
     var secretPublished: Boolean = false // whether token has been published via backchannel
     var pingFailures: Int = 0 // consecutive failed pings
@@ -527,12 +522,6 @@ class SessionBackendMachine {
             state == SessionBackendState.AuthCheck && ev == SessionProtocol.EventID.Verify && guards[SessionProtocol.GuardID.DeviceUnknown]?.invoke() == true ->
                 run {
                     state = SessionBackendState.Idle
-                    emptyList()
-                }
-            state == SessionBackendState.SessionActive && ev == SessionProtocol.EventID.ReauthProbe ->
-                run {
-                    pendingAuthNonce = "nonce_b"
-                    state = SessionBackendState.Paired
                     emptyList()
                 }
             state == SessionBackendState.SessionActive && ev == SessionProtocol.EventID.SessionEstablished ->
@@ -911,11 +900,6 @@ class SessionClientMachine {
             state == SessionClientState.SendAuth && ev == SessionProtocol.EventID.RecvAuthOk ->
                 run {
                     state = SessionClientState.SessionActive
-                    emptyList()
-                }
-            state == SessionClientState.SessionActive && ev == SessionProtocol.EventID.ReauthProbe ->
-                run {
-                    state = SessionClientState.Reconnect
                     emptyList()
                 }
             state == SessionClientState.SessionActive && ev == SessionProtocol.EventID.SessionEstablished ->

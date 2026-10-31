@@ -72,7 +72,7 @@ func NewMachine(p *Protocol, actorName string) (*Machine, error) {
 		internalIndex: make(map[stateEvent][]Transition),
 	}
 
-	for _, t := range actor.FlattenedTransitions() {
+	for _, t := range actor.RuntimeFlattenedTransitions() {
 		switch t.On.Kind {
 		case TriggerRecv:
 			key := stateMsg{t.From, t.On.Msg}

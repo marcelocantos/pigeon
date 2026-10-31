@@ -260,8 +260,8 @@ func (p *Protocol) ExportGo(w io.Writer, pkgName, funcName string) error {
 			fmt.Fprintf(&b, "\t\t\t{Name: %q, Machines: []SubMachine{\n", a.Name)
 			for _, sm := range a.Machines {
 				fmt.Fprintf(&b, "\t\t\t\t{Name: %q, Initial: %q, Transitions: []Transition{\n", sm.Name, sm.Initial)
-				for _, t := range sm.FlattenedTransitions() {
-					writeGoTransitionLiteral(&b, t, "\t\t\t\t\t")
+				for _, t := range sm.RuntimeFlattenedTransitions() {
+					writeGoTransitionLiteral(&b, p, t, "\t\t\t\t\t")
 				}
 				b.WriteString("\t\t\t\t}},\n")
 			}
@@ -288,8 +288,8 @@ func (p *Protocol) ExportGo(w io.Writer, pkgName, funcName string) error {
 			b.WriteString("\t\t\t},\n")
 		} else {
 			fmt.Fprintf(&b, "\t\t\t{Name: %q, Initial: %q, Transitions: []Transition{\n", a.Name, a.Initial)
-			for _, t := range a.FlattenedTransitions() {
-				writeGoTransitionLiteral(&b, t, "\t\t\t\t")
+			for _, t := range a.RuntimeFlattenedTransitions() {
+				writeGoTransitionLiteral(&b, p, t, "\t\t\t\t")
 			}
 			b.WriteString("\t\t\t}},\n")
 		}
@@ -304,6 +304,9 @@ func (p *Protocol) ExportGo(w io.Writer, pkgName, funcName string) error {
 
 	b.WriteString("\t\tVars: []VarDef{\n")
 	for _, v := range p.Vars {
+		if !p.RuntimeVar(v) {
+			continue
+		}
 		fmt.Fprintf(&b, "\t\t\t{Name: %q, Initial: %q, Desc: %q},\n", v.Name, v.Initial, v.Desc)
 	}
 	b.WriteString("\t\t},\n")
@@ -375,7 +378,7 @@ func (p *Protocol) ExportGo(w io.Writer, pkgName, funcName string) error {
 
 		// Collect vars updated by this actor's transitions.
 		actorVarSet := map[string]bool{}
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			for _, u := range t.Updates {
 				actorVarSet[u.Var] = true
 			}
@@ -388,6 +391,9 @@ func (p *Protocol) ExportGo(w io.Writer, pkgName, funcName string) error {
 
 		// Typed variable fields owned by this actor.
 		for _, v := range p.Vars {
+			if !p.RuntimeVar(v) {
+				continue
+			}
 			if !actorVarSet[v.Name] {
 				continue
 			}
@@ -410,6 +416,9 @@ func (p *Protocol) ExportGo(w io.Writer, pkgName, funcName string) error {
 
 		// Initial values for owned vars.
 		for _, v := range p.Vars {
+			if !p.RuntimeVar(v) {
+				continue
+			}
 			if !actorVarSet[v.Name] {
 				continue
 			}
@@ -426,7 +435,7 @@ func (p *Protocol) ExportGo(w io.Writer, pkgName, funcName string) error {
 		// HandleMessage.
 		fmt.Fprintf(&b, "func (m *%sMachine) HandleMessage(msg MsgType) (bool, error) {\n", prefix)
 		b.WriteString("\tswitch {\n")
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			if t.On.Kind != TriggerRecv {
 				continue
 			}
@@ -439,7 +448,7 @@ func (p *Protocol) ExportGo(w io.Writer, pkgName, funcName string) error {
 				stateType, goCamel(string(t.From)),
 				cPrefix, goCamel(string(t.On.Msg)), guard)
 
-			writeGoTransitionBody(&b, t, stateType, cPrefix)
+			writeGoTransitionBody(&b, p, t, stateType, cPrefix)
 			b.WriteString("\t\treturn true, nil\n")
 		}
 		b.WriteString("\t}\n\treturn false, nil\n}\n\n")
@@ -447,7 +456,7 @@ func (p *Protocol) ExportGo(w io.Writer, pkgName, funcName string) error {
 		// Step — takes an EventID to disambiguate internal transitions.
 		fmt.Fprintf(&b, "func (m *%sMachine) Step(event EventID) (bool, error) {\n", prefix)
 		b.WriteString("\tswitch {\n")
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			if t.On.Kind != TriggerInternal {
 				continue
 			}
@@ -460,7 +469,7 @@ func (p *Protocol) ExportGo(w io.Writer, pkgName, funcName string) error {
 				stateType, goCamel(string(t.From)),
 				cPrefix, goCamel(t.On.Desc), guard)
 
-			writeGoTransitionBody(&b, t, stateType, cPrefix)
+			writeGoTransitionBody(&b, p, t, stateType, cPrefix)
 			b.WriteString("\t\treturn true, nil\n")
 		}
 		b.WriteString("\t}\n\treturn false, nil\n}\n\n")
@@ -469,7 +478,7 @@ func (p *Protocol) ExportGo(w io.Writer, pkgName, funcName string) error {
 		// Maps recv messages to EventRecv* and internal events to Event*.
 		fmt.Fprintf(&b, "func (m *%sMachine) HandleEvent(ev EventID) ([]CmdID, error) {\n", prefix)
 		b.WriteString("\tswitch {\n")
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			guard := ""
 			if t.Guard != "" {
 				guard = fmt.Sprintf(" && m.Guards[%sGuard%s] != nil && m.Guards[%sGuard%s]()",
@@ -487,7 +496,7 @@ func (p *Protocol) ExportGo(w io.Writer, pkgName, funcName string) error {
 			fmt.Fprintf(&b, "\tcase m.State == %s%s && ev == %s%s:\n",
 				stateType, goCamel(string(t.From)), eventConst, guard)
 
-			writeGoEventTransitionBody(&b, t, stateType, cPrefix)
+			writeGoEventTransitionBody(&b, p, t, stateType, cPrefix)
 		}
 		b.WriteString("\t}\n\treturn nil, nil\n}\n\n")
 	}
@@ -508,7 +517,7 @@ func writeGoComposedActor(b *strings.Builder, p *Protocol, a Actor, cPrefix stri
 
 		// Collect vars updated by this sub-machine.
 		varSet := map[string]bool{}
-		for _, t := range m.FlattenedTransitions() {
+		for _, t := range m.RuntimeFlattenedTransitions() {
 			for _, u := range t.Updates {
 				varSet[u.Var] = true
 			}
@@ -521,6 +530,9 @@ func writeGoComposedActor(b *strings.Builder, p *Protocol, a Actor, cPrefix stri
 		fmt.Fprintf(b, "\tState State\n")
 
 		for _, v := range p.Vars {
+			if !p.RuntimeVar(v) {
+				continue
+			}
 			if !varSet[v.Name] {
 				continue
 			}
@@ -541,6 +553,9 @@ func writeGoComposedActor(b *strings.Builder, p *Protocol, a Actor, cPrefix stri
 		fmt.Fprintf(b, "\treturn &%sMachine{\n", machPrefix)
 		fmt.Fprintf(b, "\t\tState: %s%s,\n", stateType, goCamel(string(m.Initial)))
 		for _, v := range p.Vars {
+			if !p.RuntimeVar(v) {
+				continue
+			}
 			if !varSet[v.Name] {
 				continue
 			}
@@ -556,7 +571,7 @@ func writeGoComposedActor(b *strings.Builder, p *Protocol, a Actor, cPrefix stri
 		// Step — internal event dispatch.
 		fmt.Fprintf(b, "func (m *%sMachine) Step(event EventID) (bool, error) {\n", machPrefix)
 		b.WriteString("\tswitch {\n")
-		for _, t := range m.FlattenedTransitions() {
+		for _, t := range m.RuntimeFlattenedTransitions() {
 			if t.On.Kind != TriggerInternal {
 				continue
 			}
@@ -568,7 +583,7 @@ func writeGoComposedActor(b *strings.Builder, p *Protocol, a Actor, cPrefix stri
 			fmt.Fprintf(b, "\tcase m.State == %s%s && event == %sEvent%s%s:\n",
 				stateType, goCamel(string(t.From)),
 				cPrefix, goCamel(t.On.Desc), guard)
-			writeGoTransitionBody(b, t, stateType, cPrefix)
+			writeGoTransitionBody(b, p, t, stateType, cPrefix)
 			b.WriteString("\t\treturn true, nil\n")
 		}
 		b.WriteString("\t}\n\treturn false, nil\n}\n\n")
@@ -576,7 +591,7 @@ func writeGoComposedActor(b *strings.Builder, p *Protocol, a Actor, cPrefix stri
 		// HandleMessage — recv message dispatch.
 		fmt.Fprintf(b, "func (m *%sMachine) HandleMessage(msg MsgType) (bool, error) {\n", machPrefix)
 		b.WriteString("\tswitch {\n")
-		for _, t := range m.FlattenedTransitions() {
+		for _, t := range m.RuntimeFlattenedTransitions() {
 			if t.On.Kind != TriggerRecv {
 				continue
 			}
@@ -588,7 +603,7 @@ func writeGoComposedActor(b *strings.Builder, p *Protocol, a Actor, cPrefix stri
 			fmt.Fprintf(b, "\tcase m.State == %s%s && msg == %sMsg%s%s:\n",
 				stateType, goCamel(string(t.From)),
 				cPrefix, goCamel(string(t.On.Msg)), guard)
-			writeGoTransitionBody(b, t, stateType, cPrefix)
+			writeGoTransitionBody(b, p, t, stateType, cPrefix)
 			b.WriteString("\t\treturn true, nil\n")
 		}
 		b.WriteString("\t}\n\treturn false, nil\n}\n\n")
@@ -649,7 +664,7 @@ func writeGoComposedActor(b *strings.Builder, p *Protocol, a Actor, cPrefix stri
 
 // writeGoTransitionLiteral emits a single Transition struct literal with the
 // given indent prefix. Used when building the protocol table literal.
-func writeGoTransitionLiteral(b *strings.Builder, t Transition, indent string) {
+func writeGoTransitionLiteral(b *strings.Builder, p *Protocol, t Transition, indent string) {
 	b.WriteString(indent + "{")
 	fmt.Fprintf(b, "From: %q, To: %q, ", t.From, t.To)
 	if t.On.Kind == TriggerRecv {
@@ -667,10 +682,11 @@ func writeGoTransitionLiteral(b *strings.Builder, t Transition, indent string) {
 		b.WriteString(", Sends: []Send{")
 		for _, s := range t.Sends {
 			fmt.Fprintf(b, "{To: %q, Msg: %q", s.To, s.Msg)
-			if len(s.Fields) > 0 {
+			fields := p.RuntimeSendFields(s.Fields)
+			if len(fields) > 0 {
 				b.WriteString(", Fields: map[string]string{")
-				for _, k := range sortedKeys(s.Fields) {
-					fmt.Fprintf(b, "%q: %q, ", k, s.Fields[k])
+				for _, k := range sortedKeys(fields) {
+					fmt.Fprintf(b, "%q: %q, ", k, fields[k])
 				}
 				b.WriteString("}")
 			}
@@ -680,7 +696,7 @@ func writeGoTransitionLiteral(b *strings.Builder, t Transition, indent string) {
 	}
 	if len(t.Updates) > 0 {
 		b.WriteString(", Updates: []VarUpdate{")
-		for _, u := range t.Updates {
+		for _, u := range p.RuntimeUpdates(t.Updates) {
 			fmt.Fprintf(b, "{Var: %q, Expr: %q}, ", u.Var, u.Expr)
 		}
 		b.WriteString("}")
@@ -690,7 +706,7 @@ func writeGoTransitionLiteral(b *strings.Builder, t Transition, indent string) {
 
 // writeGoTransitionBody emits the action call, variable updates, state
 // change, and change notifications for a single transition.
-func writeGoTransitionBody(b *strings.Builder, t Transition, stateType, cPrefix string) {
+func writeGoTransitionBody(b *strings.Builder, p *Protocol, t Transition, stateType, cPrefix string) {
 	// Action.
 	if t.Do != "" {
 		fmt.Fprintf(b, "\t\tif fn := m.Actions[%sAction%s]; fn != nil {\n", cPrefix, goCamel(string(t.Do)))
@@ -699,7 +715,7 @@ func writeGoTransitionBody(b *strings.Builder, t Transition, stateType, cPrefix 
 	}
 
 	// Variable updates — emit simple assignments directly.
-	for _, u := range t.Updates {
+	for _, u := range p.RuntimeUpdates(t.Updates) {
 		field := goCamel(u.Var)
 		if lit, ok := goSimpleLiteral(u.Expr); ok {
 			fmt.Fprintf(b, "\t\tm.%s = %s\n", field, lit)
@@ -719,7 +735,7 @@ func writeGoTransitionBody(b *strings.Builder, t Transition, stateType, cPrefix 
 
 // writeGoEventTransitionBody emits the action call, variable updates,
 // state change, and command list return for HandleEvent.
-func writeGoEventTransitionBody(b *strings.Builder, t Transition, stateType, cPrefix string) {
+func writeGoEventTransitionBody(b *strings.Builder, p *Protocol, t Transition, stateType, cPrefix string) {
 	// Action.
 	if t.Do != "" {
 		fmt.Fprintf(b, "\t\tif fn := m.Actions[%sAction%s]; fn != nil {\n", cPrefix, goCamel(string(t.Do)))
@@ -728,7 +744,7 @@ func writeGoEventTransitionBody(b *strings.Builder, t Transition, stateType, cPr
 	}
 
 	// Variable updates.
-	for _, u := range t.Updates {
+	for _, u := range p.RuntimeUpdates(t.Updates) {
 		field := goCamel(u.Var)
 		if lit, ok := goSimpleLiteral(u.Expr); ok {
 			fmt.Fprintf(b, "\t\tm.%s = %s\n", field, lit)

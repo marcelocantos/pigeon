@@ -170,7 +170,7 @@ func (p *Protocol) ExportKotlin(w io.Writer, pkg string) error {
 				fmt.Fprintf(&b, "        val initial = %s.%s\n\n", stateEnum, m.Initial)
 				b.WriteString(kotlinTransitionDataClass("        "))
 				b.WriteString("        val transitions = listOf(\n")
-				for _, t := range m.FlattenedTransitions() {
+				for _, t := range m.RuntimeFlattenedTransitions() {
 					kotlinWriteTransitionEntry(&b, t, "            ")
 				}
 				b.WriteString("        )\n")
@@ -184,7 +184,7 @@ func (p *Protocol) ExportKotlin(w io.Writer, pkg string) error {
 		fmt.Fprintf(&b, "        val initial = %s.%s\n\n", stateEnum, a.Initial)
 		b.WriteString(kotlinTransitionDataClass("        "))
 		b.WriteString("        val transitions = listOf(\n")
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			kotlinWriteTransitionEntry(&b, t, "            ")
 		}
 		b.WriteString("        )\n")
@@ -205,7 +205,7 @@ func (p *Protocol) ExportKotlin(w io.Writer, pkg string) error {
 
 		// Collect vars updated by this actor's transitions.
 		actorVarSet := map[string]bool{}
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			for _, u := range t.Updates {
 				actorVarSet[u.Var] = true
 			}
@@ -223,6 +223,9 @@ func (p *Protocol) ExportKotlin(w io.Writer, pkg string) error {
 
 		// Typed variable fields owned by this actor.
 		for _, v := range p.Vars {
+			if !p.RuntimeVar(v) {
+				continue
+			}
 			if !actorVarSet[v.Name] {
 				continue
 			}
@@ -252,7 +255,7 @@ func (p *Protocol) ExportKotlin(w io.Writer, pkg string) error {
 		fmt.Fprintf(&b, "    fun handleEvent(ev: %s.EventID): List<%s> {\n", protoPrefix, cmdType)
 		fmt.Fprintf(&b, "        val cmds: List<%s> = when {\n", cmdType)
 
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			// Determine event constant.
 			var eventConst string
 			if t.On.Kind == TriggerRecv {
@@ -338,7 +341,7 @@ func collectKotlinEvents(p *Protocol) []string {
 	for _, a := range p.Actors {
 		if a.IsComposed() {
 			for _, m := range a.Machines {
-				for _, t := range m.FlattenedTransitions() {
+				for _, t := range m.RuntimeFlattenedTransitions() {
 					addTransition(t)
 				}
 			}
@@ -350,7 +353,7 @@ func collectKotlinEvents(p *Protocol) []string {
 				}
 			}
 		} else {
-			for _, t := range a.FlattenedTransitions() {
+			for _, t := range a.RuntimeFlattenedTransitions() {
 				addTransition(t)
 			}
 		}
@@ -527,7 +530,7 @@ func writeKotlinComposedActor(b *strings.Builder, p *Protocol, a Actor, protoNam
 
 		// Collect vars updated by this sub-machine.
 		varSet := map[string]bool{}
-		for _, t := range m.FlattenedTransitions() {
+		for _, t := range m.RuntimeFlattenedTransitions() {
 			for _, u := range t.Updates {
 				varSet[u.Var] = true
 			}
@@ -539,6 +542,9 @@ func writeKotlinComposedActor(b *strings.Builder, p *Protocol, a Actor, protoNam
 		b.WriteString("        private set\n")
 
 		for _, v := range p.Vars {
+			if !p.RuntimeVar(v) {
+				continue
+			}
 			if !varSet[v.Name] {
 				continue
 			}
@@ -562,7 +568,7 @@ func writeKotlinComposedActor(b *strings.Builder, p *Protocol, a Actor, protoNam
 		fmt.Fprintf(b, "    fun handleEvent(ev: %s.EventID): List<%s> {\n", protoPrefix, cmdType)
 		fmt.Fprintf(b, "        val cmds: List<%s> = when {\n", cmdType)
 
-		for _, t := range m.FlattenedTransitions() {
+		for _, t := range m.RuntimeFlattenedTransitions() {
 			var eventConst string
 			if t.On.Kind == TriggerRecv {
 				eventConst = protoPrefix + ".EventID." + kotlinPascalCase("recv_"+string(t.On.Msg))

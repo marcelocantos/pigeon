@@ -1,4 +1,3 @@
-\* Bookkeeping oracle: verify omits auth_nonces_used union (regenerate from SessionEnrollment.tla).
 ---- MODULE SessionEnrollmentOracleBroken ----
 \* Auto-generated from protocol YAML. Do not edit.
 \* Phase: Pairing
@@ -370,7 +369,8 @@ client_SendAuth_to_SessionActive_on_auth_ok ==
 client_SessionActive_to_Reconnect_reauth_probe ==
     /\ client_state = client_SessionActive
     /\ client_state' = client_Reconnect
-    /\ UNCHANGED <<backend_state, current_token, active_tokens, used_tokens, backend_ecdh_pub, received_client_pub, received_backend_pub, backend_shared_key, client_shared_key, backend_code, client_code, received_code, cli_entered_code, code_attempts, device_secret, paired_devices, received_device_id, auth_nonces_used, auth_accept_count, pending_auth_nonce, received_auth_nonce, secret_published, adversary_knowledge, adversary_keys, adv_saved_client_pub, adv_saved_server_pub, received_pair_hello, received_pair_hello_ack, received_pair_confirm, received_pair_complete, received_auth_request, received_auth_ok>>
+    /\ pending_auth_nonce' = "nonce_b"
+    /\ UNCHANGED <<backend_state, current_token, active_tokens, used_tokens, backend_ecdh_pub, received_client_pub, received_backend_pub, backend_shared_key, client_shared_key, backend_code, client_code, received_code, cli_entered_code, code_attempts, device_secret, paired_devices, received_device_id, auth_nonces_used, auth_accept_count, received_auth_nonce, secret_published, adversary_knowledge, adversary_keys, adv_saved_client_pub, adv_saved_server_pub, received_pair_hello, received_pair_hello_ack, received_pair_confirm, received_pair_complete, received_auth_request, received_auth_ok>>
 
 
 \* Honest user enters the displayed confirmation code

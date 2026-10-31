@@ -135,7 +135,7 @@ func (p *Protocol) ExportSwift(w io.Writer) error {
 
 				fmt.Fprintf(&b, "    public static let %sTransitions: [(from: String, to: String, on: String, onKind: String, guard: String?, action: String?, sends: [(to: String, msg: String)])] = [\n",
 					tableKey)
-				for _, t := range m.FlattenedTransitions() {
+				for _, t := range m.RuntimeFlattenedTransitions() {
 					b.WriteString(swiftTransitionTableEntry(t))
 				}
 				b.WriteString("    ]\n")
@@ -173,7 +173,7 @@ func (p *Protocol) ExportSwift(w io.Writer) error {
 			fmt.Fprintf(&b, "    public static let %sTransitions: [(from: String, to: String, on: String, onKind: String, guard: String?, action: String?, sends: [(to: String, msg: String)])] = [\n",
 				strings.ToLower(a.Name[:1])+a.Name[1:])
 
-			for _, t := range a.FlattenedTransitions() {
+			for _, t := range a.RuntimeFlattenedTransitions() {
 				b.WriteString(swiftTransitionTableEntry(t))
 			}
 			b.WriteString("    ]\n")
@@ -194,7 +194,7 @@ func (p *Protocol) ExportSwift(w io.Writer) error {
 
 		// Collect vars updated by this actor's transitions.
 		actorVarSet := map[string]bool{}
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			for _, u := range t.Updates {
 				actorVarSet[u.Var] = true
 			}
@@ -217,6 +217,9 @@ func (p *Protocol) ExportSwift(w io.Writer) error {
 
 		// Typed variable fields owned by this actor.
 		for _, v := range p.Vars {
+			if !p.RuntimeVar(v) {
+				continue
+			}
 			if !actorVarSet[v.Name] {
 				continue
 			}
@@ -239,6 +242,9 @@ func (p *Protocol) ExportSwift(w io.Writer) error {
 		fmt.Fprintf(&b, "    public init() {\n")
 		fmt.Fprintf(&b, "        self.state = .%s\n", swiftCase(string(a.Initial)))
 		for _, v := range p.Vars {
+			if !p.RuntimeVar(v) {
+				continue
+			}
 			if !actorVarSet[v.Name] {
 				continue
 			}
@@ -258,7 +264,7 @@ func (p *Protocol) ExportSwift(w io.Writer) error {
 			b.WriteString("    public func handleEvent(_ ev: EventID) throws -> [String] {\n")
 		}
 		b.WriteString("        switch (state, ev) {\n")
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			// Compute EventID case name.
 			var eventCase string
 			if t.On.Kind == TriggerRecv {
@@ -287,7 +293,7 @@ func (p *Protocol) ExportSwift(w io.Writer) error {
 		fmt.Fprintf(&b, "    @discardableResult\n")
 		fmt.Fprintf(&b, "    public func handleMessage(_ msg: MessageType) throws -> %s%sState? {\n", protoName, typeName)
 		b.WriteString("        switch (state, msg) {\n")
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			if t.On.Kind != TriggerRecv {
 				continue
 			}
@@ -326,7 +332,7 @@ func (p *Protocol) ExportSwift(w io.Writer) error {
 		fromEventCount := map[State]map[string]bool{} // from → distinct event descs
 		fromOrder := []State{}
 		seenFrom := map[State]bool{}
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			if t.On.Kind != TriggerInternal {
 				continue
 			}
@@ -422,7 +428,7 @@ func writeSwiftComposedActor(b *strings.Builder, p *Protocol, a Actor, protoName
 
 		// Collect vars updated by this sub-machine.
 		varSet := map[string]bool{}
-		for _, t := range m.FlattenedTransitions() {
+		for _, t := range m.RuntimeFlattenedTransitions() {
 			for _, u := range t.Updates {
 				varSet[u.Var] = true
 			}
@@ -443,6 +449,9 @@ func writeSwiftComposedActor(b *strings.Builder, p *Protocol, a Actor, protoName
 		fmt.Fprintf(b, "    public private(set) var state: %s\n", stateTypeName)
 
 		for _, v := range p.Vars {
+			if !p.RuntimeVar(v) {
+				continue
+			}
 			if !varSet[v.Name] {
 				continue
 			}
@@ -465,6 +474,9 @@ func writeSwiftComposedActor(b *strings.Builder, p *Protocol, a Actor, protoName
 		b.WriteString("    public init() {\n")
 		fmt.Fprintf(b, "        self.state = .%s\n", swiftCase(string(m.Initial)))
 		for _, v := range p.Vars {
+			if !p.RuntimeVar(v) {
+				continue
+			}
 			if !varSet[v.Name] {
 				continue
 			}
@@ -484,7 +496,7 @@ func writeSwiftComposedActor(b *strings.Builder, p *Protocol, a Actor, protoName
 			b.WriteString("    public func handleEvent(_ ev: EventID) throws -> [String] {\n")
 		}
 		b.WriteString("        switch (state, ev) {\n")
-		for _, t := range m.FlattenedTransitions() {
+		for _, t := range m.RuntimeFlattenedTransitions() {
 			var eventCase string
 			if t.On.Kind == TriggerRecv {
 				eventCase = swiftCase("recv_" + string(t.On.Msg))
@@ -510,7 +522,7 @@ func writeSwiftComposedActor(b *strings.Builder, p *Protocol, a Actor, protoName
 		b.WriteString("    @discardableResult\n")
 		fmt.Fprintf(b, "    public func handleMessage(_ msg: MessageType) throws -> %s? {\n", stateTypeName)
 		b.WriteString("        switch (state, msg) {\n")
-		for _, t := range m.FlattenedTransitions() {
+		for _, t := range m.RuntimeFlattenedTransitions() {
 			if t.On.Kind != TriggerRecv {
 				continue
 			}
@@ -544,7 +556,7 @@ func writeSwiftComposedActor(b *strings.Builder, p *Protocol, a Actor, protoName
 		fromEventCount := map[State]map[string]bool{}
 		fromOrder := []State{}
 		seenFrom := map[State]bool{}
-		for _, t := range m.FlattenedTransitions() {
+		for _, t := range m.RuntimeFlattenedTransitions() {
 			if t.On.Kind != TriggerInternal {
 				continue
 			}
@@ -705,7 +717,7 @@ func collectAllEvents(p *Protocol) []string {
 	}
 	// Internal event descriptors.
 	for _, a := range p.Actors {
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			if t.On.Kind == TriggerInternal {
 				add(t.On.Desc)
 			}
@@ -713,7 +725,7 @@ func collectAllEvents(p *Protocol) []string {
 	}
 	// recv_* events for message receipts.
 	for _, a := range p.Actors {
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			if t.On.Kind == TriggerRecv {
 				add("recv_" + string(t.On.Msg))
 			}
@@ -733,7 +745,7 @@ func collectActions(p *Protocol) []string {
 	seen := map[string]bool{}
 	var result []string
 	for _, a := range p.Actors {
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			if t.Do != "" && !seen[string(t.Do)] {
 				seen[string(t.Do)] = true
 				result = append(result, string(t.Do))

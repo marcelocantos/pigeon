@@ -46,15 +46,16 @@ const (
 
 // Transition defines a single edge in an actor's state machine.
 type Transition struct {
-	From     State
-	To       State
-	On       Trigger      // what causes this transition
-	Guard    GuardID      // optional: must be true to take this edge
-	Do       ActionID     // optional: side-effect on transition
-	Fairness FairnessKind // weak (default) or strong
-	Sends    []Send       // messages emitted when this transition fires
-	Updates  []VarUpdate  // auxiliary variable updates
-	Emits    []CmdID      // commands emitted when this transition fires
+	From       State
+	To         State
+	On         Trigger      // what causes this transition
+	Guard      GuardID      // optional: must be true to take this edge
+	Do         ActionID     // optional: side-effect on transition
+	Fairness   FairnessKind // weak (default) or strong
+	Sends      []Send       // messages emitted when this transition fires
+	Updates    []VarUpdate  // auxiliary variable updates
+	Emits      []CmdID      // commands emitted when this transition fires
+	FormalOnly bool         // TLC/model-only; omitted from runtime codegen
 }
 
 // Send describes a message emitted during a transition.
@@ -118,6 +119,7 @@ const (
 )
 
 type VarDef struct {
+	FormalOnly bool // TLC/model-only; omitted from runtime codegen
 	Name    string  // TLA+ variable name
 	Type    VarType // executor type (string, int, bool, set<string>, or struct name)
 	Initial string  // TLA+ expression for initial value
@@ -203,10 +205,11 @@ type WireConstant struct {
 // TLC substitutes values from the set to verify the protocol works
 // for all possible values, not just one hardcoded scenario.
 type ConstantDef struct {
-	Name   string
-	Type   VarType
-	Values []string // set of values to check (TLA+ expressions)
-	Desc   string
+	Name       string
+	Type       VarType
+	Values     []string // set of values to check (TLA+ expressions)
+	Desc       string
+	FormalOnly bool     // TLC-only constant domain
 }
 
 // StateNode represents a state in the hierarchy. Leaf states have no
@@ -539,11 +542,11 @@ func (p *Protocol) Validate() error {
 // including sub-machine transitions for composed actors.
 func allActorTransitions(a Actor) []Transition {
 	if !a.IsComposed() {
-		return a.FlattenedTransitions()
+		return a.RuntimeFlattenedTransitions()
 	}
 	var all []Transition
 	for _, m := range a.Machines {
-		all = append(all, m.FlattenedTransitions()...)
+		all = append(all, m.RuntimeFlattenedTransitions()...)
 	}
 	return all
 }

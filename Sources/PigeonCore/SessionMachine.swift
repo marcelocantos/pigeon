@@ -166,7 +166,6 @@ public enum SessionProtocol {
         case checkCode = "check_code"
         case finalise = "finalise"
         case verify = "verify"
-        case reauthProbe = "reauth_probe"
         case sessionEstablished = "session_established"
         case candidatesGathered = "candidates_gathered"
         case candidatesChanged = "candidates_changed"
@@ -244,7 +243,6 @@ public enum SessionProtocol {
         (from: "Paired", to: "AuthCheck", on: "auth_request", onKind: "recv", guard: "incoming_auth_nonce_fresh", action: nil, sends: []),
         (from: "AuthCheck", to: "SessionActive", on: "verify", onKind: "internal", guard: "device_known_and_nonce_fresh", action: "verify_device", sends: [(to: "client", msg: "auth_ok")]),
         (from: "AuthCheck", to: "Idle", on: "verify", onKind: "internal", guard: "device_unknown", action: nil, sends: []),
-        (from: "SessionActive", to: "Paired", on: "reauth_probe", onKind: "internal", guard: nil, action: nil, sends: []),
         (from: "SessionActive", to: "RelayConnected", on: "session_established", onKind: "internal", guard: nil, action: nil, sends: []),
         (from: "RelayConnected", to: "CandidatesAdvertised", on: "candidates_gathered", onKind: "internal", guard: nil, action: nil, sends: [(to: "client", msg: "candidates")]),
         (from: "CandidatesAdvertised", to: "AltActive", on: "pair_check", onKind: "recv", guard: "challenge_valid", action: "activate_lan", sends: [(to: "client", msg: "pair_check_ack")]),
@@ -311,7 +309,6 @@ public enum SessionProtocol {
         (from: "Paired", to: "Reconnect", on: "app_launch", onKind: "internal", guard: nil, action: nil, sends: []),
         (from: "Reconnect", to: "SendAuth", on: "relay_connected", onKind: "internal", guard: nil, action: nil, sends: [(to: "backend", msg: "auth_request")]),
         (from: "SendAuth", to: "SessionActive", on: "auth_ok", onKind: "recv", guard: nil, action: nil, sends: []),
-        (from: "SessionActive", to: "Reconnect", on: "reauth_probe", onKind: "internal", guard: nil, action: nil, sends: []),
         (from: "SessionActive", to: "RelayConnected", on: "session_established", onKind: "internal", guard: nil, action: nil, sends: []),
         (from: "RelayConnected", to: "PairDialing", on: "candidates", onKind: "recv", guard: "alt_enabled", action: "dial_candidate", sends: []),
         (from: "RelayConnected", to: "RelayConnected", on: "candidates", onKind: "recv", guard: "alt_disabled", action: nil, sends: []),
@@ -390,8 +387,6 @@ public final class SessionBackendMachine: @unchecked Sendable {
     public var pairedDevices: String // device IDs that completed pairing
     public var receivedDeviceId: String // device_id from auth_request
     public var authNoncesUsed: String // set of consumed auth nonces
-    public var authAcceptCount: Int // successful verify transitions (bounded replay counterexample aid)
-    public var pendingAuthNonce: String // nonce wired on the next auth_request (nonce_a first auth, nonce_b after reauth_probe)
     public var receivedAuthNonce: String // nonce from auth_request
     public var secretPublished: Bool // whether token has been published via backchannel
     public var pingFailures: Int // consecutive failed pings
@@ -419,8 +414,6 @@ public final class SessionBackendMachine: @unchecked Sendable {
         self.pairedDevices = ""
         self.receivedDeviceId = "none"
         self.authNoncesUsed = ""
-        self.authAcceptCount = 0
-        self.pendingAuthNonce = "nonce_a"
         self.receivedAuthNonce = "none"
         self.secretPublished = false
         self.pingFailures = 0
@@ -498,10 +491,6 @@ public final class SessionBackendMachine: @unchecked Sendable {
             return []
         case (.authCheck, .verify) where guards[.deviceUnknown]?() == true:
             state = .idle
-            return []
-        case (.sessionActive, .reauthProbe):
-            pendingAuthNonce = "nonce_b"
-            state = .paired
             return []
         case (.sessionActive, .sessionEstablished):
             state = .relayConnected
@@ -811,6 +800,9 @@ public final class SessionBackendMachine: @unchecked Sendable {
                 return state
             }
             return nil
+        case .sessionActive:
+            state = .relayConnected
+            return state
         default:
             return nil
         }
@@ -888,9 +880,6 @@ public final class SessionClientMachine: @unchecked Sendable {
             return []
         case (.sendAuth, .recvAuthOk):
             state = .sessionActive
-            return []
-        case (.sessionActive, .reauthProbe):
-            state = .reconnect
             return []
         case (.sessionActive, .sessionEstablished):
             state = .relayConnected
@@ -1118,6 +1107,9 @@ public final class SessionClientMachine: @unchecked Sendable {
             return state
         case .reconnect:
             state = .sendAuth
+            return state
+        case .sessionActive:
+            state = .relayConnected
             return state
         default:
             return nil

@@ -161,7 +161,7 @@ func (p *Protocol) ExportTypeScript(w io.Writer) error {
 				fmt.Fprintf(&b, "        initial: %s.%s,\n", stateEnum, m.Initial)
 				b.WriteString("        transitions: [\n")
 
-				for _, t := range m.FlattenedTransitions() {
+				for _, t := range m.RuntimeFlattenedTransitions() {
 					onKind := "internal"
 					onValue := t.On.Desc
 					if t.On.Kind == TriggerRecv {
@@ -203,7 +203,7 @@ func (p *Protocol) ExportTypeScript(w io.Writer) error {
 		fmt.Fprintf(&b, "        initial: %s.%s,\n", stateEnum, a.Initial)
 		b.WriteString("        transitions: [\n")
 
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			onKind := "internal"
 			onValue := t.On.Desc
 			if t.On.Kind == TriggerRecv {
@@ -250,7 +250,7 @@ func (p *Protocol) ExportTypeScript(w io.Writer) error {
 
 		// Collect vars updated by this actor's transitions.
 		actorVarSet := map[string]bool{}
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			for _, u := range t.Updates {
 				actorVarSet[u.Var] = true
 			}
@@ -269,6 +269,9 @@ func (p *Protocol) ExportTypeScript(w io.Writer) error {
 
 		// Typed variable fields owned by this actor.
 		for _, v := range p.Vars {
+			if !p.RuntimeVar(v) {
+				continue
+			}
 			if !actorVarSet[v.Name] {
 				continue
 			}
@@ -302,7 +305,7 @@ func (p *Protocol) ExportTypeScript(w io.Writer) error {
 		}
 		b.WriteString("        switch (true) {\n")
 
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			// Determine event constant name.
 			var eventID string
 			if t.On.Kind == TriggerRecv {
@@ -383,7 +386,7 @@ func writeTSComposedActor(b *strings.Builder, p *Protocol, a Actor, protoName, n
 
 		// Collect vars updated by this sub-machine.
 		varSet := map[string]bool{}
-		for _, t := range m.FlattenedTransitions() {
+		for _, t := range m.RuntimeFlattenedTransitions() {
 			for _, u := range t.Updates {
 				varSet[u.Var] = true
 			}
@@ -396,6 +399,9 @@ func writeTSComposedActor(b *strings.Builder, p *Protocol, a Actor, protoName, n
 		fmt.Fprintf(b, "    state: %s;\n", stateEnum)
 
 		for _, v := range p.Vars {
+			if !p.RuntimeVar(v) {
+				continue
+			}
 			if !varSet[v.Name] {
 				continue
 			}
@@ -424,7 +430,7 @@ func writeTSComposedActor(b *strings.Builder, p *Protocol, a Actor, protoName, n
 		// step() — internal event dispatch.
 		fmt.Fprintf(b, "    step(ev: %s.EventID): boolean {\n", nsName)
 		b.WriteString("        switch (true) {\n")
-		for _, t := range m.FlattenedTransitions() {
+		for _, t := range m.RuntimeFlattenedTransitions() {
 			if t.On.Kind != TriggerInternal {
 				continue
 			}
@@ -459,7 +465,7 @@ func writeTSComposedActor(b *strings.Builder, p *Protocol, a Actor, protoName, n
 		// handleMessage() — recv message dispatch.
 		b.WriteString("    handleMessage(msg: string): boolean {\n")
 		b.WriteString("        switch (true) {\n")
-		for _, t := range m.FlattenedTransitions() {
+		for _, t := range m.RuntimeFlattenedTransitions() {
 			if t.On.Kind != TriggerRecv {
 				continue
 			}
@@ -555,13 +561,13 @@ func tsCollectEvents(p *Protocol) []string {
 	}
 	// Internal events from flat actor transitions and sub-machines.
 	for _, a := range p.Actors {
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			if t.On.Kind == TriggerInternal {
 				add(t.On.Desc)
 			}
 		}
 		for _, m := range a.Machines {
-			for _, t := range m.FlattenedTransitions() {
+			for _, t := range m.RuntimeFlattenedTransitions() {
 				if t.On.Kind == TriggerInternal {
 					add(t.On.Desc)
 				}
@@ -570,13 +576,13 @@ func tsCollectEvents(p *Protocol) []string {
 	}
 	// recv_* events from flat actor transitions and sub-machines.
 	for _, a := range p.Actors {
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			if t.On.Kind == TriggerRecv {
 				add("recv_" + string(t.On.Msg))
 			}
 		}
 		for _, m := range a.Machines {
-			for _, t := range m.FlattenedTransitions() {
+			for _, t := range m.RuntimeFlattenedTransitions() {
 				if t.On.Kind == TriggerRecv {
 					add("recv_" + string(t.On.Msg))
 				}

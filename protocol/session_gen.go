@@ -147,7 +147,6 @@ const (
 	SessionEventPairCheckOk           EventID = "pair_check_ok"
 	SessionEventPingTick              EventID = "ping_tick"
 	SessionEventPingTimeout           EventID = "ping_timeout"
-	SessionEventReauthProbe           EventID = "reauth_probe"
 	SessionEventRecvAuthOk            EventID = "recv_auth_ok"
 	SessionEventRecvAuthRequest       EventID = "recv_auth_request"
 	SessionEventRecvCandidates        EventID = "recv_candidates"
@@ -275,9 +274,8 @@ func Session() *Protocol {
 				{From: "ValidateCode", To: "Idle", On: Internal("check_code"), Guard: "code_wrong", Updates: []VarUpdate{{Var: "code_attempts", Expr: "code_attempts + 1"}}},
 				{From: "StorePaired", To: "Paired", On: Internal("finalise"), Do: "store_device", Sends: []Send{{To: "client", Msg: "pair_complete", Fields: map[string]string{"key": "backend_shared_key", "secret": "\"dev_secret_1\""}}}, Updates: []VarUpdate{{Var: "device_secret", Expr: "\"dev_secret_1\""}, {Var: "paired_devices", Expr: "paired_devices \\union {\"device_1\"}"}, {Var: "active_tokens", Expr: "active_tokens \\ {current_token}"}, {Var: "used_tokens", Expr: "used_tokens \\union {current_token}"}}},
 				{From: "Paired", To: "AuthCheck", On: Recv("auth_request"), Guard: "incoming_auth_nonce_fresh", Updates: []VarUpdate{{Var: "received_device_id", Expr: "recv_msg.device_id"}, {Var: "received_auth_nonce", Expr: "recv_msg.nonce"}}},
-				{From: "AuthCheck", To: "SessionActive", On: Internal("verify"), Guard: "device_known_and_nonce_fresh", Do: "verify_device", Sends: []Send{{To: "client", Msg: "auth_ok"}}, Updates: []VarUpdate{{Var: "auth_nonces_used", Expr: "auth_nonces_used \\union {received_auth_nonce}"}, {Var: "auth_accept_count", Expr: "auth_accept_count + 1"}}},
+				{From: "AuthCheck", To: "SessionActive", On: Internal("verify"), Guard: "device_known_and_nonce_fresh", Do: "verify_device", Sends: []Send{{To: "client", Msg: "auth_ok"}}, Updates: []VarUpdate{{Var: "auth_nonces_used", Expr: "auth_nonces_used \\union {received_auth_nonce}"}}},
 				{From: "AuthCheck", To: "Idle", On: Internal("verify"), Guard: "device_unknown"},
-				{From: "SessionActive", To: "Paired", On: Internal("reauth_probe"), Updates: []VarUpdate{{Var: "pending_auth_nonce", Expr: "\"nonce_b\""}}},
 				{From: "SessionActive", To: "RelayConnected", On: Internal("session_established")},
 				{From: "RelayConnected", To: "CandidatesAdvertised", On: Internal("candidates_gathered"), Sends: []Send{{To: "client", Msg: "candidates", Fields: map[string]string{"challenge": "local_pair_check_challenge", "set": "local_candidates"}}}},
 				{From: "CandidatesAdvertised", To: "AltActive", On: Recv("pair_check"), Guard: "challenge_valid", Do: "activate_lan", Sends: []Send{{To: "client", Msg: "pair_check_ack"}}, Updates: []VarUpdate{{Var: "ping_failures", Expr: "0"}, {Var: "backoff_level", Expr: "0"}, {Var: "b_active_path", Expr: "\"alt\""}, {Var: "b_dispatcher_path", Expr: "\"alt\""}, {Var: "monitor_target", Expr: "\"alt\""}, {Var: "alt_signal", Expr: "\"ready\""}}},
@@ -338,9 +336,8 @@ func Session() *Protocol {
 				{From: "ShowCode", To: "WaitPairComplete", On: Internal("code_displayed")},
 				{From: "WaitPairComplete", To: "Paired", On: Recv("pair_complete"), Do: "store_secret"},
 				{From: "Paired", To: "Reconnect", On: Internal("app_launch")},
-				{From: "Reconnect", To: "SendAuth", On: Internal("relay_connected"), Sends: []Send{{To: "backend", Msg: "auth_request", Fields: map[string]string{"device_id": "\"device_1\"", "key": "client_shared_key", "nonce": "pending_auth_nonce", "secret": "device_secret"}}}},
+				{From: "Reconnect", To: "SendAuth", On: Internal("relay_connected"), Sends: []Send{{To: "backend", Msg: "auth_request", Fields: map[string]string{"device_id": "\"device_1\"", "key": "client_shared_key", "secret": "device_secret"}}}},
 				{From: "SendAuth", To: "SessionActive", On: Recv("auth_ok")},
-				{From: "SessionActive", To: "Reconnect", On: Internal("reauth_probe")},
 				{From: "SessionActive", To: "RelayConnected", On: Internal("session_established")},
 				{From: "RelayConnected", To: "PairDialing", On: Recv("candidates"), Guard: "alt_enabled", Do: "dial_candidate"},
 				{From: "RelayConnected", To: "RelayConnected", On: Recv("candidates"), Guard: "alt_disabled"},
@@ -423,8 +420,6 @@ func Session() *Protocol {
 			{Name: "paired_devices", Initial: "{}", Desc: "device IDs that completed pairing"},
 			{Name: "received_device_id", Initial: "\"none\"", Desc: "device_id from auth_request"},
 			{Name: "auth_nonces_used", Initial: "{}", Desc: "set of consumed auth nonces"},
-			{Name: "auth_accept_count", Initial: "0", Desc: "successful verify transitions (bounded replay counterexample aid)"},
-			{Name: "pending_auth_nonce", Initial: "\"nonce_a\"", Desc: "nonce wired on the next auth_request (nonce_a first auth, nonce_b after reauth_probe)"},
 			{Name: "received_auth_nonce", Initial: "\"none\"", Desc: "nonce from auth_request"},
 			{Name: "secret_published", Initial: "FALSE", Desc: "whether token has been published via backchannel"},
 			{Name: "recv_msg", Initial: "[type |-> \"none\"]", Desc: "last received message (staging)"},
@@ -564,8 +559,6 @@ type SessionBackendMachine struct {
 	PairedDevices     frozen.Set[string] // device IDs that completed pairing
 	ReceivedDeviceId  string             // device_id from auth_request
 	AuthNoncesUsed    frozen.Set[string] // set of consumed auth nonces
-	AuthAcceptCount   int                // successful verify transitions (bounded replay counterexample aid)
-	PendingAuthNonce  string             // nonce wired on the next auth_request (nonce_a first auth, nonce_b after reauth_probe)
 	ReceivedAuthNonce string             // nonce from auth_request
 	SecretPublished   bool               // whether token has been published via backchannel
 	PingFailures      int                // consecutive failed pings
@@ -592,8 +585,6 @@ func NewSessionBackendMachine() *SessionBackendMachine {
 		CodeAttempts:      0,
 		DeviceSecret:      "none",
 		ReceivedDeviceId:  "none",
-		AuthAcceptCount:   0,
-		PendingAuthNonce:  "nonce_a",
 		ReceivedAuthNonce: "none",
 		SecretPublished:   false,
 		PingFailures:      0,
@@ -755,21 +746,10 @@ func (m *SessionBackendMachine) Step(event EventID) (bool, error) {
 			}
 		}
 		// auth_nonces_used: auth_nonces_used \union {received_auth_nonce} (set by action)
-		m.AuthAcceptCount = m.AuthAcceptCount + 1
-		if m.OnChange != nil {
-			m.OnChange("auth_accept_count")
-		}
 		m.State = SessionBackendSessionActive
 		return true, nil
 	case m.State == SessionBackendAuthCheck && event == SessionEventVerify && m.Guards[SessionGuardDeviceUnknown] != nil && m.Guards[SessionGuardDeviceUnknown]():
 		m.State = SessionBackendIdle
-		return true, nil
-	case m.State == SessionBackendSessionActive && event == SessionEventReauthProbe:
-		m.PendingAuthNonce = "nonce_b"
-		if m.OnChange != nil {
-			m.OnChange("pending_auth_nonce")
-		}
-		m.State = SessionBackendPaired
 		return true, nil
 	case m.State == SessionBackendSessionActive && event == SessionEventSessionEstablished:
 		m.State = SessionBackendRelayConnected
@@ -1159,21 +1139,10 @@ func (m *SessionBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 			}
 		}
 		// auth_nonces_used: auth_nonces_used \union {received_auth_nonce} (set by action)
-		m.AuthAcceptCount = m.AuthAcceptCount + 1
-		if m.OnChange != nil {
-			m.OnChange("auth_accept_count")
-		}
 		m.State = SessionBackendSessionActive
 		return nil, nil
 	case m.State == SessionBackendAuthCheck && ev == SessionEventVerify && m.Guards[SessionGuardDeviceUnknown] != nil && m.Guards[SessionGuardDeviceUnknown]():
 		m.State = SessionBackendIdle
-		return nil, nil
-	case m.State == SessionBackendSessionActive && ev == SessionEventReauthProbe:
-		m.PendingAuthNonce = "nonce_b"
-		if m.OnChange != nil {
-			m.OnChange("pending_auth_nonce")
-		}
-		m.State = SessionBackendPaired
 		return nil, nil
 	case m.State == SessionBackendSessionActive && ev == SessionEventSessionEstablished:
 		m.State = SessionBackendRelayConnected
@@ -1645,9 +1614,6 @@ func (m *SessionClientMachine) Step(event EventID) (bool, error) {
 	case m.State == SessionClientReconnect && event == SessionEventRelayConnected:
 		m.State = SessionClientSendAuth
 		return true, nil
-	case m.State == SessionClientSessionActive && event == SessionEventReauthProbe:
-		m.State = SessionClientReconnect
-		return true, nil
 	case m.State == SessionClientSessionActive && event == SessionEventSessionEstablished:
 		m.State = SessionClientRelayConnected
 		return true, nil
@@ -1877,9 +1843,6 @@ func (m *SessionClientMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 		return nil, nil
 	case m.State == SessionClientSendAuth && ev == SessionEventRecvAuthOk:
 		m.State = SessionClientSessionActive
-		return nil, nil
-	case m.State == SessionClientSessionActive && ev == SessionEventReauthProbe:
-		m.State = SessionClientReconnect
 		return nil, nil
 	case m.State == SessionClientSessionActive && ev == SessionEventSessionEstablished:
 		m.State = SessionClientRelayConnected

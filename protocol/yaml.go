@@ -81,15 +81,16 @@ type yamlStateNode struct {
 }
 
 type yamlTransition struct {
-	From     string     `yaml:"from"`
-	To       string     `yaml:"to"`
-	On       string     `yaml:"on"`
-	Guard    string     `yaml:"guard"`
-	Do       string     `yaml:"do"`
-	Fairness string     `yaml:"fairness"` // "weak" (default) or "strong"
-	Sends    []yamlSend `yaml:"sends"`
-	Updates  yaml.Node  `yaml:"updates"`
-	Emits    []string   `yaml:"emits"`
+	From       string     `yaml:"from"`
+	To         string     `yaml:"to"`
+	On         string     `yaml:"on"`
+	Guard      string     `yaml:"guard"`
+	Do         string     `yaml:"do"`
+	Fairness   string     `yaml:"fairness"` // "weak" (default) or "strong"
+	FormalOnly bool       `yaml:"formal_only"`
+	Sends      []yamlSend `yaml:"sends"`
+	Updates    yaml.Node  `yaml:"updates"`
+	Emits      []string   `yaml:"emits"`
 }
 
 type yamlSend struct {
@@ -99,9 +100,10 @@ type yamlSend struct {
 }
 
 type yamlVar struct {
-	Initial string `yaml:"initial"`
-	Type    string `yaml:"type"`
-	Desc    string `yaml:"desc"`
+	Initial    string `yaml:"initial"`
+	Type       string `yaml:"type"`
+	Desc       string `yaml:"desc"`
+	FormalOnly bool   `yaml:"formal_only"`
 }
 
 type yamlOperator struct {
@@ -111,10 +113,11 @@ type yamlOperator struct {
 }
 
 type yamlConstant struct {
-	Name   string   `yaml:"name"`
-	Type   string   `yaml:"type"`
-	Values []string `yaml:"values"`
-	Desc   string   `yaml:"desc"`
+	Name       string   `yaml:"name"`
+	Type       string   `yaml:"type"`
+	Values     []string `yaml:"values"`
+	Desc       string   `yaml:"desc"`
+	FormalOnly bool     `yaml:"formal_only"`
 }
 
 type yamlAdvAction struct {
@@ -322,10 +325,11 @@ func ParseYAML(data []byte) (*Protocol, error) {
 	}
 	for _, kv := range vars {
 		p.Vars = append(p.Vars, VarDef{
-			Name:    kv.key,
-			Type:    parseVarType(kv.val.Type),
-			Initial: kv.val.Initial,
-			Desc:    kv.val.Desc,
+			Name:       kv.key,
+			Type:       parseVarType(kv.val.Type),
+			Initial:    kv.val.Initial,
+			Desc:       kv.val.Desc,
+			FormalOnly: kv.val.FormalOnly,
 		})
 	}
 
@@ -409,10 +413,11 @@ func ParseYAML(data []byte) (*Protocol, error) {
 	// Constants.
 	for _, yc := range yp.Constants {
 		p.Constants = append(p.Constants, ConstantDef{
-			Name:   yc.Name,
-			Type:   parseVarType(yc.Type),
-			Values: yc.Values,
-			Desc:   yc.Desc,
+			Name:       yc.Name,
+			Type:       parseVarType(yc.Type),
+			Values:     yc.Values,
+			Desc:       yc.Desc,
+			FormalOnly: yc.FormalOnly,
 		})
 	}
 
@@ -445,11 +450,12 @@ func convertTransition(yt yamlTransition) (Transition, error) {
 	}
 
 	t := Transition{
-		From:     State(yt.From),
-		To:       State(yt.To),
-		Guard:    GuardID(yt.Guard),
-		Do:       ActionID(yt.Do),
-		Fairness: fairness,
+		From:       State(yt.From),
+		To:         State(yt.To),
+		Guard:      GuardID(yt.Guard),
+		Do:         ActionID(yt.Do),
+		Fairness:   fairness,
+		FormalOnly: yt.FormalOnly,
 	}
 
 	// Parse trigger: "recv <msg>" or free-form internal description.

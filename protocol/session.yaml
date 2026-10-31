@@ -331,6 +331,7 @@ actors:
       - from: SessionActive
         to: Paired
         on: reauth_probe
+        formal_only: true
         updates:
           pending_auth_nonce: '"nonce_b"'
 
@@ -670,6 +671,9 @@ actors:
       - from: SessionActive
         to: Reconnect
         on: reauth_probe
+        formal_only: true
+        updates:
+          pending_auth_nonce: '"nonce_b"'
 
       # ============================================================
       # Phase 1 → Phase 2 bridge
@@ -997,11 +1001,13 @@ vars:
   auth_accept_count:
     type: int
     initial: '0'
+    formal_only: true
     desc: successful verify transitions (bounded replay counterexample aid)
   pending_auth_nonce:
     type: string
     initial: '"nonce_a"'
-    desc: nonce wired on the next auth_request (nonce_a first auth, nonce_b after reauth_probe)
+    formal_only: true
+    desc: TLC-only nonce schedule for replay slice (nonce_a then nonce_b after reauth_probe)
   received_auth_nonce:
     type: string
     initial: '"none"'
@@ -1324,6 +1330,7 @@ constants:
     desc: possible challenge values (verifies protocol works for any challenge)
   - name: AuthNonces
     type: set<string>
+    formal_only: true
     values: [nonce_a, nonce_b]
     desc: bounded auth nonces for first enrollment and reauth replay slice
 

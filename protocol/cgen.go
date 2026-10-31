@@ -181,7 +181,7 @@ func (p *Protocol) ExportCHeader(w io.Writer) error {
 
 				// Collect vars updated by this sub-machine.
 				varSet := map[string]bool{}
-				for _, t := range m.FlattenedTransitions() {
+				for _, t := range m.RuntimeFlattenedTransitions() {
 					for _, u := range t.Updates {
 						varSet[u.Var] = true
 					}
@@ -249,7 +249,7 @@ func (p *Protocol) ExportCHeader(w io.Writer) error {
 		} else {
 			// Collect vars updated by this actor.
 			actorVarSet := map[string]bool{}
-			for _, t := range a.FlattenedTransitions() {
+			for _, t := range a.RuntimeFlattenedTransitions() {
 				for _, u := range t.Updates {
 					actorVarSet[u.Var] = true
 				}
@@ -329,7 +329,7 @@ func (p *Protocol) ExportCImpl(w io.Writer) error {
 
 		// Collect vars updated by this actor.
 		actorVarSet := map[string]bool{}
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			for _, u := range t.Updates {
 				actorVarSet[u.Var] = true
 			}
@@ -342,6 +342,9 @@ func (p *Protocol) ExportCImpl(w io.Writer) error {
 
 		// Initial values for simple vars.
 		for _, v := range p.Vars {
+			if !p.RuntimeVar(v) {
+				continue
+			}
 			if !actorVarSet[v.Name] {
 				continue
 			}
@@ -360,7 +363,7 @@ func (p *Protocol) ExportCImpl(w io.Writer) error {
 			actorSnake, actorSnake, prefix)
 
 		hasRecv := false
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			if t.On.Kind == TriggerRecv {
 				hasRecv = true
 				break
@@ -368,7 +371,7 @@ func (p *Protocol) ExportCImpl(w io.Writer) error {
 		}
 
 		if hasRecv {
-			for _, t := range a.FlattenedTransitions() {
+			for _, t := range a.RuntimeFlattenedTransitions() {
 				if t.On.Kind != TriggerRecv {
 					continue
 				}
@@ -382,7 +385,7 @@ func (p *Protocol) ExportCImpl(w io.Writer) error {
 					actorUpper, cConstName(string(t.From)),
 					upper, cConstName(string(t.On.Msg)), guard)
 
-				writeCTransitionBody(&b, t, actorUpper, upper)
+				writeCTransitionBody(&b, p, t, actorUpper, upper)
 				b.WriteString("\t\treturn 1;\n")
 				b.WriteString("\t}\n")
 			}
@@ -395,7 +398,7 @@ func (p *Protocol) ExportCImpl(w io.Writer) error {
 			actorSnake, actorSnake, prefix)
 
 		hasInternal := false
-		for _, t := range a.FlattenedTransitions() {
+		for _, t := range a.RuntimeFlattenedTransitions() {
 			if t.On.Kind == TriggerInternal {
 				hasInternal = true
 				break
@@ -403,7 +406,7 @@ func (p *Protocol) ExportCImpl(w io.Writer) error {
 		}
 
 		if hasInternal {
-			for _, t := range a.FlattenedTransitions() {
+			for _, t := range a.RuntimeFlattenedTransitions() {
 				if t.On.Kind != TriggerInternal {
 					continue
 				}
@@ -417,7 +420,7 @@ func (p *Protocol) ExportCImpl(w io.Writer) error {
 					actorUpper, cConstName(string(t.From)),
 					upper, cConstName(t.On.Desc), guard)
 
-				writeCTransitionBody(&b, t, actorUpper, upper)
+				writeCTransitionBody(&b, p, t, actorUpper, upper)
 				b.WriteString("\t\treturn 1;\n")
 				b.WriteString("\t}\n")
 			}
@@ -442,7 +445,7 @@ func writeCComposedActorImpl(b *strings.Builder, p *Protocol, a Actor, prefix, a
 
 		// Collect vars updated by this sub-machine.
 		varSet := map[string]bool{}
-		for _, t := range m.FlattenedTransitions() {
+		for _, t := range m.RuntimeFlattenedTransitions() {
 			for _, u := range t.Updates {
 				varSet[u.Var] = true
 			}
@@ -454,6 +457,9 @@ func writeCComposedActorImpl(b *strings.Builder, p *Protocol, a Actor, prefix, a
 		b.WriteString("\tmemset(m, 0, sizeof(*m));\n")
 		fmt.Fprintf(b, "\tm->state = PIGEON_%s_%s;\n", statePrefix, cConstName(string(m.Initial)))
 		for _, v := range p.Vars {
+			if !p.RuntimeVar(v) {
+				continue
+			}
 			if !varSet[v.Name] {
 				continue
 			}
@@ -471,14 +477,14 @@ func writeCComposedActorImpl(b *strings.Builder, p *Protocol, a Actor, prefix, a
 			actorSnake, machSnake, actorSnake, machSnake, prefix)
 
 		hasRecv := false
-		for _, t := range m.FlattenedTransitions() {
+		for _, t := range m.RuntimeFlattenedTransitions() {
 			if t.On.Kind == TriggerRecv {
 				hasRecv = true
 				break
 			}
 		}
 		if hasRecv {
-			for _, t := range m.FlattenedTransitions() {
+			for _, t := range m.RuntimeFlattenedTransitions() {
 				if t.On.Kind != TriggerRecv {
 					continue
 				}
@@ -491,7 +497,7 @@ func writeCComposedActorImpl(b *strings.Builder, p *Protocol, a Actor, prefix, a
 				fmt.Fprintf(b, "\tif (m->state == PIGEON_%s_%s && msg == PIGEON_%s_MSG_%s%s) {\n",
 					statePrefix, cConstName(string(t.From)),
 					upper, cConstName(string(t.On.Msg)), guard)
-				writeCSubTransitionBody(b, t, statePrefix, upper)
+				writeCSubTransitionBody(b, p, t, statePrefix, upper)
 				b.WriteString("\t\treturn 1;\n")
 				b.WriteString("\t}\n")
 			}
@@ -503,14 +509,14 @@ func writeCComposedActorImpl(b *strings.Builder, p *Protocol, a Actor, prefix, a
 			actorSnake, machSnake, actorSnake, machSnake, prefix)
 
 		hasInternal := false
-		for _, t := range m.FlattenedTransitions() {
+		for _, t := range m.RuntimeFlattenedTransitions() {
 			if t.On.Kind == TriggerInternal {
 				hasInternal = true
 				break
 			}
 		}
 		if hasInternal {
-			for _, t := range m.FlattenedTransitions() {
+			for _, t := range m.RuntimeFlattenedTransitions() {
 				if t.On.Kind != TriggerInternal {
 					continue
 				}
@@ -523,7 +529,7 @@ func writeCComposedActorImpl(b *strings.Builder, p *Protocol, a Actor, prefix, a
 				fmt.Fprintf(b, "\tif (m->state == PIGEON_%s_%s && event == PIGEON_%s_EVENT_%s%s) {\n",
 					statePrefix, cConstName(string(t.From)),
 					upper, cConstName(t.On.Desc), guard)
-				writeCSubTransitionBody(b, t, statePrefix, upper)
+				writeCSubTransitionBody(b, p, t, statePrefix, upper)
 				b.WriteString("\t\treturn 1;\n")
 				b.WriteString("\t}\n")
 			}
@@ -572,14 +578,14 @@ func writeCComposedActorImpl(b *strings.Builder, p *Protocol, a Actor, prefix, a
 
 // writeCSubTransitionBody is like writeCTransitionBody but uses a
 // pre-composed statePrefix (e.g. "BACKEND_RELAY") instead of an actorUpper.
-func writeCSubTransitionBody(b *strings.Builder, t Transition, statePrefix, upper string) {
+func writeCSubTransitionBody(b *strings.Builder, p *Protocol, t Transition, statePrefix, upper string) {
 	if t.Do != "" {
 		fmt.Fprintf(b, "\t\tif (m->actions[PIGEON_%s_ACTION_%s]) {\n", upper, cConstName(string(t.Do)))
 		fmt.Fprintf(b, "\t\t\tint err = m->actions[PIGEON_%s_ACTION_%s](m->userdata);\n", upper, cConstName(string(t.Do)))
 		b.WriteString("\t\t\tif (err) return -err;\n")
 		b.WriteString("\t\t}\n")
 	}
-	for _, u := range t.Updates {
+	for _, u := range p.RuntimeUpdates(t.Updates) {
 		field := cSnake(u.Var)
 		if lit, ok := cSimpleLiteral(u.Expr); ok {
 			fmt.Fprintf(b, "\t\tm->%s = %s;\n", field, lit)
@@ -596,7 +602,7 @@ func writeCSubTransitionBody(b *strings.Builder, t Transition, statePrefix, uppe
 
 // writeCTransitionBody emits the action call, variable updates, and state
 // change for a single transition.
-func writeCTransitionBody(b *strings.Builder, t Transition, actorUpper, upper string) {
+func writeCTransitionBody(b *strings.Builder, p *Protocol, t Transition, actorUpper, upper string) {
 	// Action callback.
 	if t.Do != "" {
 		fmt.Fprintf(b, "\t\tif (m->actions[PIGEON_%s_ACTION_%s]) {\n", upper, cConstName(string(t.Do)))
@@ -606,7 +612,7 @@ func writeCTransitionBody(b *strings.Builder, t Transition, actorUpper, upper st
 	}
 
 	// Variable updates — emit simple assignments directly.
-	for _, u := range t.Updates {
+	for _, u := range p.RuntimeUpdates(t.Updates) {
 		field := cSnake(u.Var)
 		if lit, ok := cSimpleLiteral(u.Expr); ok {
 			fmt.Fprintf(b, "\t\tm->%s = %s;\n", field, lit)
