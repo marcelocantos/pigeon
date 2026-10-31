@@ -31,8 +31,22 @@ if grep -q '\-\-algorithm' "$TLA_FILE" 2>/dev/null; then
 fi
 
 echo "── Running TLC ──"
-java -cp "$JAR" tlc2.TLC \
-    -config "$CFG_FILE" \
-    -workers auto \
-    "$@" \
-    "$TLA_FILE"
+config_override=false
+for arg in "$@"; do
+    if [ "$arg" = "-config" ]; then
+        config_override=true
+        break
+    fi
+done
+if [ "$config_override" = false ]; then
+    java -cp "$JAR" tlc2.TLC \
+        -config "$CFG_FILE" \
+        -workers auto \
+        "$@" \
+        "$TLA_FILE"
+else
+    java -cp "$JAR" tlc2.TLC \
+        -workers auto \
+        "$@" \
+        "$TLA_FILE"
+fi
