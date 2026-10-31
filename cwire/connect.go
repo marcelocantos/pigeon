@@ -31,7 +31,8 @@ package cwire
 //     char *out_device_id, size_t out_device_id_cap,
 //     pigeon_pairing_record *out_record,
 //     uint8_t *out_nonce,
-//     char *out_route, size_t out_route_cap)
+//     char *out_route, size_t out_route_cap,
+//     pigeon_auth_nonce_store *nonce_store)
 // {
 //     return pigeon_run_backend_activation(t, stream,
 //                                          cwire_resolve_trampoline,
@@ -41,7 +42,7 @@ package cwire
 //                                          out_record,
 //                                          out_nonce,
 //                                          out_route, out_route_cap,
-//                                          NULL);
+//                                          nonce_store);
 // }
 import "C"
 
@@ -238,12 +239,12 @@ type RunBackendActivationArgs struct {
 	// SkipPrimaryHeader, when true, reads and discards one leading
 	// message on the primary stream before running the activation
 	// handshake.
-	//
-	// Under T45 activation mode no longer writes a primary stream header
-	// (the client's auth_request is the first message on the bridged
-	// pipe), so this should normally be left false. It is retained for
-	// callers that interpose a leading framing message of their own.
 	SkipPrimaryHeader bool
+
+	// NonceStore holds consumed auth nonces for this backend instance.
+	// Required for cross-connection replay protection in production
+	// listeners; nil uses an ephemeral per-call store (tests only).
+	NonceStore *BackendAuthNonceStore
 }
 
 // RunBackendActivation drives the backend's per-client activation handshake:
@@ -293,6 +294,11 @@ func RunBackendActivation(args *RunBackendActivationArgs) (*BackendActivationRes
 	var outNonce [nonceLen]C.uint8_t
 	var outRoute [maxRoute + 1]C.char
 
+	var nonceStore *C.pigeon_auth_nonce_store
+	if args.NonceStore != nil {
+		nonceStore = args.NonceStore.cPtr()
+	}
+
 	rv := C.cwire_run_backend_activation(
 		&ct,
 		(*C.pigeon_stream_handle)(args.Stream),
@@ -302,6 +308,7 @@ func RunBackendActivation(args *RunBackendActivationArgs) (*BackendActivationRes
 		&outRec,
 		&outNonce[0],
 		&outRoute[0], C.size_t(len(outRoute)),
+		nonceStore,
 	)
 
 	deviceID := C.GoString(&outDeviceID[0])

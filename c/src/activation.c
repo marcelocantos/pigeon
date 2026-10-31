@@ -11,6 +11,8 @@
 // session_gen.h coexist in one TU without enumerator collisions.
 
 #include <string.h>
+#include <pthread.h>
+#include <stdlib.h>
 
 #include "pigeon/pigeon.h"
 #include "pigeon/session_gen.h"
@@ -204,6 +206,35 @@ void pigeon_auth_nonce_store_init(pigeon_auth_nonce_store *store)
 {
     if (store == NULL) return;
     memset(store, 0, sizeof(*store));
+    pthread_mutex_t *mu = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
+    if (mu == NULL) return;
+    if (pthread_mutex_init(mu, NULL) != 0) {
+        free(mu);
+        return;
+    }
+    store->lock = mu;
+}
+
+void pigeon_auth_nonce_store_destroy(pigeon_auth_nonce_store *store)
+{
+    if (store == NULL || store->lock == NULL) return;
+    pthread_mutex_destroy((pthread_mutex_t *)store->lock);
+    free(store->lock);
+    store->lock = NULL;
+}
+
+static void auth_nonce_lock(pigeon_auth_nonce_store *s)
+{
+    if (s != NULL && s->lock != NULL) {
+        pthread_mutex_lock((pthread_mutex_t *)s->lock);
+    }
+}
+
+static void auth_nonce_unlock(pigeon_auth_nonce_store *s)
+{
+    if (s != NULL && s->lock != NULL) {
+        pthread_mutex_unlock((pthread_mutex_t *)s->lock);
+    }
 }
 
 static pigeon_auth_nonce_store *auth_nonce_store(backend_auth_ctx *a)
@@ -211,8 +242,8 @@ static pigeon_auth_nonce_store *auth_nonce_store(backend_auth_ctx *a)
     return a->store != NULL ? a->store : &a->local_store;
 }
 
-static bool auth_nonce_already_used(const pigeon_auth_nonce_store *s,
-                                    const uint8_t *n)
+static bool auth_nonce_already_used_locked(const pigeon_auth_nonce_store *s,
+                                           const uint8_t *n)
 {
     for (size_t i = 0; i < s->used_count; i++) {
         if (memcmp(s->used[i], n, PIGEON_AUTH_NONCE_LEN) == 0) {
@@ -220,6 +251,37 @@ static bool auth_nonce_already_used(const pigeon_auth_nonce_store *s,
         }
     }
     return false;
+}
+
+static bool auth_nonce_already_used(pigeon_auth_nonce_store *s,
+                                    const uint8_t *n)
+{
+    if (s == NULL) return false;
+    auth_nonce_lock(s);
+    bool used = auth_nonce_already_used_locked(s, n);
+    auth_nonce_unlock(s);
+    return used;
+}
+
+// Atomic check-and-record for verify_device: returns true only when the
+// nonce was fresh and is now recorded (single winner under concurrency).
+static bool auth_nonce_try_consume(pigeon_auth_nonce_store *s,
+                                   const uint8_t *n)
+{
+    if (s == NULL) return false;
+    auth_nonce_lock(s);
+    if (auth_nonce_already_used_locked(s, n)) {
+        auth_nonce_unlock(s);
+        return false;
+    }
+    if (s->used_count >= PIGEON_AUTH_USED_NONCE_MAX) {
+        auth_nonce_unlock(s);
+        return false;
+    }
+    memcpy(s->used[s->used_count], n, PIGEON_AUTH_NONCE_LEN);
+    s->used_count++;
+    auth_nonce_unlock(s);
+    return true;
 }
 
 static void auth_nonce_hex_label(const uint8_t *n, char *out, size_t out_cap)
@@ -265,14 +327,12 @@ static int backend_verify_device(void *ctx)
 {
     backend_auth_ctx *a = (backend_auth_ctx *)ctx;
     pigeon_auth_nonce_store *s = auth_nonce_store(a);
-    if (!a->have_wire_nonce || auth_nonce_already_used(s, a->wire_nonce)) {
+    if (!a->have_wire_nonce) {
         return -1;
     }
-    if (s->used_count >= PIGEON_AUTH_USED_NONCE_MAX) {
+    if (!auth_nonce_try_consume(s, a->wire_nonce)) {
         return -1;
     }
-    memcpy(s->used[s->used_count], a->wire_nonce, PIGEON_AUTH_NONCE_LEN);
-    s->used_count++;
     return 0;
 }
 
@@ -350,7 +410,17 @@ int pigeon_run_backend_activation(const void *transport_v,
     backend_auth_ctx auth_ctx;
     memset(&auth_ctx, 0, sizeof(auth_ctx));
     auth_ctx.known = (resolve(resolve_userdata, device_id, out_record) == 0);
-    auth_ctx.store = nonce_store;
+
+    pigeon_auth_nonce_store ephemeral;
+    bool destroy_ephemeral = false;
+    pigeon_auth_nonce_store *active_store = nonce_store;
+    if (active_store == NULL) {
+        pigeon_auth_nonce_store_init(&ephemeral);
+        active_store = &ephemeral;
+        destroy_ephemeral = true;
+    }
+    auth_ctx.store = active_store;
+
     memcpy(auth_ctx.wire_nonce, nonce_buf, PIGEON_AUTH_NONCE_LEN);
     auth_ctx.have_wire_nonce = true;
     auth_nonce_hex_label(nonce_buf, auth_ctx.nonce_label, sizeof(auth_ctx.nonce_label));
@@ -358,19 +428,26 @@ int pigeon_run_backend_activation(const void *transport_v,
 
     backend_auth_bind_machine(machine, &auth_ctx);
 
+#define ACTIVATION_RETURN(code) do {                                      \
+        if (destroy_ephemeral) {                                          \
+            pigeon_auth_nonce_store_destroy(&ephemeral);                  \
+        }                                                                 \
+        return (code);                                                    \
+    } while (0)
+
     // Drive recv auth_request → AuthCheck. The C generator routes
     // `recv`-trigger transitions through handle_message (matched on
     // msg_type); only `internal`-trigger transitions go through step.
     if (pigeon_backend_handle_message(machine, PIGEON_SESSION_MSG_AUTH_REQUEST) <= 0) {
-        return -1;
+        ACTIVATION_RETURN(-1);
     }
     if (machine->state != PIGEON_BACKEND_AUTH_CHECK) {
-        return -1;
+        ACTIVATION_RETURN(-1);
     }
 
     // Drive verify → SessionActive (known) or → Idle (unknown).
     if (pigeon_backend_step(machine, PIGEON_SESSION_EVENT_VERIFY) <= 0) {
-        return -1;
+        ACTIVATION_RETURN(-1);
     }
 
     if (!auth_ctx.known) {
@@ -382,21 +459,22 @@ int pigeon_run_backend_activation(const void *transport_v,
             (void)transport->send_on_stream(transport->userdata, stream,
                                             reply, (size_t)n);
         }
-        return 1;
+        ACTIVATION_RETURN(1);
     }
 
     uint8_t reply[PIGEON_AUTH_MAX_PAYLOAD];
     int n = pigeon_encode_auth_ok(true, NULL, reply, sizeof(reply));
-    if (n < 0) return -1;
+    if (n < 0) ACTIVATION_RETURN(-1);
     if (transport->send_on_stream(transport->userdata, stream,
                                   reply, (size_t)n) != 0) {
-        return -1;
+        ACTIVATION_RETURN(-1);
     }
     if (machine->state != PIGEON_BACKEND_SESSION_ACTIVE) {
-        return -1;
+        ACTIVATION_RETURN(-1);
     }
     if (out_nonce) memcpy(out_nonce, nonce_buf, PIGEON_AUTH_NONCE_LEN);
-    return 0;
+    ACTIVATION_RETURN(0);
+#undef ACTIVATION_RETURN
 }
 
 int pigeon_run_client_activation(const void *transport_v,

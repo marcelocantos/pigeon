@@ -73,6 +73,10 @@ struct pigeon_listener {
     void   *owned_control;
 
     bool                      closed;
+
+    // Consumed auth nonces for this backend instance (cross-connection
+    // replay rejection on every pigeon_listener_accept).
+    pigeon_auth_nonce_store   auth_nonces;
 };
 
 // --- Session lifecycle ---
@@ -181,6 +185,8 @@ int pigeon_listener_init(pigeon_listener **out,
     }
     l->datagram_count = datagram_count;
 
+    pigeon_auth_nonce_store_init(&l->auth_nonces);
+
     *out = l;
     return 0;
 }
@@ -223,7 +229,7 @@ int pigeon_listener_accept(pigeon_listener *l, pigeon_session **out_session)
                                            &record,
                                            session_nonce,
                                            /*out_route=*/NULL, 0,
-                                           NULL);
+                                           &l->auth_nonces);
     if (rc != 0) {
         // -1 (wire failure) or 1 (decoded but rejected): tear down the
         // listen connection. Matches the Go-side behaviour: rejected
@@ -263,6 +269,7 @@ void pigeon_listener_close(pigeon_listener *l)
         l->dial_userdata_free(l->dial_userdata);
         l->dial_userdata = NULL;
     }
+    pigeon_auth_nonce_store_destroy(&l->auth_nonces);
     free(l);
 }
 

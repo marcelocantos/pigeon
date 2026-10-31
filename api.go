@@ -157,6 +157,8 @@ type Listener struct {
 
 	accepted chan acceptResult
 
+	authNonces *cwire.BackendAuthNonceStore
+
 	closeOnce sync.Once
 }
 
@@ -229,6 +231,7 @@ func Register(ctx context.Context, args *RegisterArgs) (*Listener, string, error
 		cancel:     cancel,
 		parked:     make(map[*transport]struct{}),
 		accepted:   make(chan acceptResult, 8),
+		authNonces: cwire.NewBackendAuthNonceStore(),
 	}
 	for range listenPoolSize {
 		go l.acceptWorker()
@@ -261,6 +264,10 @@ func (l *Listener) Accept(ctx context.Context) (*Session, error) {
 func (l *Listener) Close() error {
 	l.closeOnce.Do(func() {
 		l.cancel()
+		if l.authNonces != nil {
+			l.authNonces.Close()
+			l.authNonces = nil
+		}
 		_ = l.control.Close()
 		l.mu.Lock()
 		for tr := range l.parked {
@@ -368,8 +375,9 @@ func (l *Listener) activate(tr *transport) (*Session, error) {
 
 	var rec *crypto.PairingRecord
 	result, err := cwire.RunBackendActivation(&cwire.RunBackendActivationArgs{
-		Ref:    ref,
-		Stream: cwirePrimary,
+		Ref:        ref,
+		Stream:     cwirePrimary,
+		NonceStore: l.authNonces,
 		// Translate the public Pairing func ([id] → *crypto.PairingRecord, error)
 		// to the cwire resolver shape ([id] → *cwire.PairingRecord, bool) and
 		// capture the matched *crypto.PairingRecord for Go-side channel

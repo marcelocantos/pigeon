@@ -1958,6 +1958,102 @@ static void drain_pipes(listener_dial_ctx *d)
     }
 }
 
+
+typedef struct {
+    pigeon_transport *transport;
+    const uint8_t    *req;
+    size_t            req_len;
+    int               rc;
+} listener_fixed_auth_args;
+
+static void *run_listener_client_fixed_auth(void *p)
+{
+    listener_fixed_auth_args *a = (listener_fixed_auth_args *)p;
+    pigeon_stream_handle *h = NULL;
+    if (a->transport->open_stream(a->transport->userdata, &h) != 0) {
+        a->rc = -1;
+        return NULL;
+    }
+    if (a->transport->send_on_stream(a->transport->userdata, h,
+                                     a->req, a->req_len) != 0) {
+        a->rc = -1;
+        return NULL;
+    }
+    uint8_t buf[512];
+    size_t n = 0;
+    if (a->transport->recv_on_stream(a->transport->userdata, h,
+                                     buf, sizeof(buf), &n) != 0) {
+        a->rc = -1;
+        return NULL;
+    }
+    a->rc = 0;
+    return NULL;
+}
+
+static void test_listener_auth_nonce_replay_rejected(void)
+{
+    TEST("listener: replayed wire nonce rejected on second connection (T55.2)");
+
+    loopback_endpoint ctrl_a, ctrl_b;
+    loopback_endpoint_init(&ctrl_a, &ctrl_b);
+    loopback_endpoint_init(&ctrl_b, &ctrl_a);
+    pigeon_transport ctrl_tr;
+    loopback_make_transport(&ctrl_tr, &ctrl_a);
+
+    listener_resolve_ctx rctx = { .want_id_1 = "device-replay-L", .want_id_2 = "" };
+    if (pigeon_generate_keypair(&rctx.kp) != 0) { FAIL("keypair"); return; }
+
+    listener_dial_ctx dctx;
+    stage_pipes(&dctx, 2);
+
+    pigeon_listener *l = NULL;
+    if (pigeon_listener_init(&l, &ctrl_tr, "backend-instance",
+                             listener_test_dial, &dctx,
+                             listener_test_owner_noop, listener_test_owner_noop,
+                             listener_resolve, &rctx,
+                             NULL, 0) != 0) {
+        FAIL("listener_init"); return;
+    }
+
+    uint8_t fixed_nonce[PIGEON_AUTH_NONCE_LEN];
+    memset(fixed_nonce, 0xC3, sizeof(fixed_nonce));
+    uint8_t req[512];
+    int req_len = pigeon_encode_auth_request("device-replay-L", fixed_nonce, "",
+                                             req, sizeof(req));
+    if (req_len <= 0) { FAIL("encode auth_request"); return; }
+
+    listener_fixed_auth_args ca = { &dctx.pipes[0].client_tr, req, (size_t)req_len, -1 };
+    pthread_t tid_a;
+    if (pthread_create(&tid_a, NULL, run_listener_client_fixed_auth, &ca) != 0) {
+        FAIL("pthread_create"); return;
+    }
+
+    pigeon_session *sess0 = NULL;
+    if (pigeon_listener_accept(l, &sess0) != 0) { FAIL("first accept"); return; }
+    pthread_join(tid_a, NULL);
+    if (ca.rc != 0) { FAIL("first client auth_ok"); return; }
+    if (!sess0) { FAIL("missing first session"); return; }
+
+    listener_fixed_auth_args cb = { &dctx.pipes[1].client_tr, req, (size_t)req_len, -1 };
+    pthread_t tid_b;
+    if (pthread_create(&tid_b, NULL, run_listener_client_fixed_auth, &cb) != 0) {
+        FAIL("pthread_create replay"); return;
+    }
+
+    pigeon_session *sess1 = NULL;
+    int accept_rc = pigeon_listener_accept(l, &sess1);
+    pthread_join(tid_b, NULL);
+    if (accept_rc != -1) { FAIL("replay accept must fail"); return; }
+    if (sess1 != NULL) { FAIL("replay must not yield session"); return; }
+
+    pigeon_session_close(sess0); free(sess0);
+    pigeon_listener_close(l);
+    drain_pipes(&dctx);
+    loopback_endpoint_drain(&ctrl_a);
+    loopback_endpoint_drain(&ctrl_b);
+    PASS();
+}
+
 static void test_listener_two_clients(void)
 {
     TEST("listener: two clients, each on its own bridged pipe (T45)");
@@ -2459,6 +2555,7 @@ int main(void)
     test_activation_known_device();
     test_activation_unknown_device();
     test_activation_auth_nonce_replay_rejected();
+    test_listener_auth_nonce_replay_rejected();
     test_listener_two_clients();
     test_listener_substream_demux();
     test_pigeon_connect_loopback();

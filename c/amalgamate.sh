@@ -127,6 +127,8 @@ rm -f "$OUTDIR/.gen_fragment.h"
 
 #include "pigeon.h"
 #include <string.h>
+#include <stdlib.h>
+#include <pthread.h>
 HEADER
 
     # Generated state machine implementations (strip includes + copyright).

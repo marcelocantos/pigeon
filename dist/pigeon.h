@@ -1390,14 +1390,22 @@ int pigeon_decode_auth_ok(const uint8_t *payload, size_t payload_len,
 
 // PIGEON_AUTH_USED_NONCE_MAX is the maximum consumed auth nonces tracked
 // per pigeon_auth_nonce_store (matches bounded TLC slice magnitude).
+//
+// When used_count reaches this cap, further verify_device attempts fail
+// closed (activation rejects). Used entries are never evicted automatically,
+// so replay protection is not silently weakened by dropping old nonces.
 #define PIGEON_AUTH_USED_NONCE_MAX 32
 
-typedef struct {
+typedef struct pigeon_auth_nonce_store pigeon_auth_nonce_store;
+
+struct pigeon_auth_nonce_store {
     uint8_t used[PIGEON_AUTH_USED_NONCE_MAX][PIGEON_AUTH_NONCE_LEN];
     size_t  used_count;
-} pigeon_auth_nonce_store;
+    void   *lock; // opaque pthread_mutex_t; NULL before init
+};
 
 void pigeon_auth_nonce_store_init(pigeon_auth_nonce_store *store);
+void pigeon_auth_nonce_store_destroy(pigeon_auth_nonce_store *store);
 
 // --- Per-side drive helpers ---
 
