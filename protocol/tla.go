@@ -159,6 +159,9 @@ func (p *Protocol) ExportTLAPhase(w io.Writer, phaseName string) error {
 	if p.Name == "Session" && phase != nil && phase.Name == "Transport" {
 		moduleName = "SessionMachine"
 	}
+	if p.Name == "Session" && phase != nil && phase.Name == "Pairing" {
+		moduleName = "SessionEnrollment"
+	}
 
 	fmt.Fprintf(&b, "---- MODULE %s ----\n", moduleName)
 	b.WriteString("\\* Auto-generated from protocol YAML. Do not edit.\n")
@@ -289,7 +292,7 @@ func (p *Protocol) ExportTLAPhase(w io.Writer, phaseName string) error {
 		if phase != nil && !phaseVars[v.Name] {
 			continue
 		}
-		if !modifiedVars[v.Name] {
+		if !modifiedVars[v.Name] && !isSessionEnrollmentAdversaryVar(v.Name, phase, p.Name) {
 			constVars = append(constVars, sanitiseTLA(v.Name))
 		}
 	}
@@ -804,6 +807,20 @@ func (p *Protocol) ExportTLAPhase(w io.Writer, phaseName string) error {
 		}
 	}
 
+	if phase != nil && phase.Adversary && p.Name == "Session" && phase.Name == "Pairing" {
+		appendSessionEnrollmentHonestCodeEntry(&b, allVarNames, &actionNames)
+		appendSessionEnrollmentAdversary(&b, p, allVarNames, &actionNames)
+		b.WriteString("\\* TLC state constraint (SessionEnrollment.cfg CONSTRAINT — contract v2 §4)\n")
+		b.WriteString("EnrollmentStateBound ==\n")
+		b.WriteString("    /\\ Cardinality(adversary_knowledge) <= 6\n")
+		b.WriteString("    /\\ Cardinality(adversary_keys) <= 4\n")
+		b.WriteString("    /\\ Cardinality(auth_nonces_used) <= 2\n")
+		b.WriteString("    /\\ Cardinality(active_tokens) <= 2\n")
+		b.WriteString("    /\\ Cardinality(used_tokens) <= 2\n")
+		b.WriteString("    /\\ Cardinality(paired_devices) <= 2\n")
+		b.WriteString("    /\\ code_attempts <= 5\n\n")
+	}
+
 	// --- Next ---
 	b.WriteString("Next ==\n")
 	for _, name := range actionNames {
@@ -816,7 +833,7 @@ func (p *Protocol) ExportTLAPhase(w io.Writer, phaseName string) error {
 	b.WriteString("\\* Invariants and properties\n")
 	b.WriteString("\\* ================================================================\n\n")
 	for _, prop := range p.Properties {
-		if phase != nil && !propertyRelevant(prop, phaseVars, p.Vars) {
+		if phase != nil && !propertyRelevant(prop, phase, phaseVars, p.Vars) {
 			continue
 		}
 		if prop.Desc != "" {
@@ -1078,9 +1095,22 @@ func guardExpr(p *Protocol, id GuardID) string {
 	return string(id)
 }
 
-func propertyRelevant(prop Property, phaseVars map[string]bool, allVars []VarDef) bool {
+func propertyRelevant(prop Property, phase *Phase, phaseVars map[string]bool, allVars []VarDef) bool {
 	if len(phaseVars) == 0 {
 		return true
+	}
+	// Drop transport-only liveness from Pairing → SessionEnrollment export only.
+	if phase != nil && phase.Name == "Pairing" && (prop.Kind == LeadsTo || prop.Kind == Liveness) {
+		expr := prop.Expr + prop.FromExpr + prop.ToExpr
+		for _, token := range []string{
+			"backend_RelayConnected", "backend_RelayBackoff", "backend_CandidatesAdvertised",
+			"backend_AltActive", "backend_AltDegraded", "backend_LAN",
+			"client_RelayConnected", "client_LAN", "client_Alt",
+		} {
+			if strings.Contains(expr, token) {
+				return false
+			}
+		}
 	}
 	expr := prop.Expr + prop.FromExpr + prop.ToExpr
 	for _, v := range allVars {

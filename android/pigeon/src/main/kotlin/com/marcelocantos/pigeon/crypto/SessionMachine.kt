@@ -74,8 +74,10 @@ object SessionProtocol {
         TokenInvalid("token_invalid"),
         CodeCorrect("code_correct"),
         CodeWrong("code_wrong"),
+        CodeEntered("code_entered"),
         DeviceKnown("device_known"),
         DeviceUnknown("device_unknown"),
+        DeviceKnownAndNonceFresh("device_known_and_nonce_fresh"),
         NonceFresh("nonce_fresh"),
         ChallengeValid("challenge_valid"),
         ChallengeInvalid("challenge_invalid"),
@@ -243,12 +245,12 @@ object SessionProtocol {
             Transition("WaitingForClient", "Idle", "pair_hello", "recv", "token_invalid", null, emptyList()),
             Transition("DeriveSecret", "SendAck", "ecdh_complete", "internal", null, null, listOf("client" to "pair_hello_ack")),
             Transition("SendAck", "WaitingForCode", "signal_code_display", "internal", null, null, listOf("client" to "pair_confirm")),
-            Transition("WaitingForCode", "ValidateCode", "cli_code_entered", "internal", null, null, emptyList()),
+            Transition("WaitingForCode", "ValidateCode", "cli_code_entered", "internal", "code_entered", null, emptyList()),
             Transition("ValidateCode", "StorePaired", "check_code", "internal", "code_correct", null, emptyList()),
             Transition("ValidateCode", "Idle", "check_code", "internal", "code_wrong", null, emptyList()),
             Transition("StorePaired", "Paired", "finalise", "internal", null, "store_device", listOf("client" to "pair_complete")),
             Transition("Paired", "AuthCheck", "auth_request", "recv", null, null, emptyList()),
-            Transition("AuthCheck", "SessionActive", "verify", "internal", "device_known", "verify_device", listOf("client" to "auth_ok")),
+            Transition("AuthCheck", "SessionActive", "verify", "internal", "device_known_and_nonce_fresh", "verify_device", listOf("client" to "auth_ok")),
             Transition("AuthCheck", "Idle", "verify", "internal", "device_unknown", null, emptyList()),
             Transition("SessionActive", "RelayConnected", "session_established", "internal", null, null, emptyList()),
             Transition("RelayConnected", "CandidatesAdvertised", "candidates_gathered", "internal", null, null, listOf("client" to "candidates")),
@@ -474,7 +476,7 @@ class SessionBackendMachine {
                     state = SessionBackendState.WaitingForCode
                     emptyList()
                 }
-            state == SessionBackendState.WaitingForCode && ev == SessionProtocol.EventID.CliCodeEntered ->
+            state == SessionBackendState.WaitingForCode && ev == SessionProtocol.EventID.CliCodeEntered && guards[SessionProtocol.GuardID.CodeEntered]?.invoke() == true ->
                 run {
                     // received_code: cli_entered_code (set by action)
                     state = SessionBackendState.ValidateCode
@@ -508,7 +510,7 @@ class SessionBackendMachine {
                     state = SessionBackendState.AuthCheck
                     emptyList()
                 }
-            state == SessionBackendState.AuthCheck && ev == SessionProtocol.EventID.Verify && guards[SessionProtocol.GuardID.DeviceKnown]?.invoke() == true ->
+            state == SessionBackendState.AuthCheck && ev == SessionProtocol.EventID.Verify && guards[SessionProtocol.GuardID.DeviceKnownAndNonceFresh]?.invoke() == true ->
                 run {
                     actions[SessionProtocol.ActionID.VerifyDevice]?.invoke()
                     // auth_nonces_used: auth_nonces_used \union {received_auth_nonce} (set by action)

@@ -246,10 +246,10 @@ func main() {
 	//   * Transport phase exports as SessionMachine.tla (transport-only TLC
 	//     budget). PathSwitch.tla is a separate hand-maintained module.
 	for _, ph := range p.Phases {
-		if p.Name == "Session" && ph.Name == "Pairing" {
-			continue
-		}
 		name := p.Name + "_" + strings.ReplaceAll(ph.Name, " ", "_")
+		if p.Name == "Session" && ph.Name == "Pairing" {
+			name = "SessionEnrollment"
+		}
 		if p.Name == "Session" && ph.Name == "Transport" {
 			name = "SessionMachine"
 		}

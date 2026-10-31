@@ -72,8 +72,10 @@ export namespace SessionProtocol {
         TokenInvalid = "token_invalid",
         CodeCorrect = "code_correct",
         CodeWrong = "code_wrong",
+        CodeEntered = "code_entered",
         DeviceKnown = "device_known",
         DeviceUnknown = "device_unknown",
+        DeviceKnownAndNonceFresh = "device_known_and_nonce_fresh",
         NonceFresh = "nonce_fresh",
         ChallengeValid = "challenge_valid",
         ChallengeInvalid = "challenge_invalid",
@@ -245,12 +247,12 @@ export namespace SessionProtocol {
             { from: "WaitingForClient", to: "Idle", on: "pair_hello", onKind: "recv", guard: "token_invalid" },
             { from: "DeriveSecret", to: "SendAck", on: "ecdh_complete", onKind: "internal", sends: [{ to: "client", msg: "pair_hello_ack" }] },
             { from: "SendAck", to: "WaitingForCode", on: "signal_code_display", onKind: "internal", sends: [{ to: "client", msg: "pair_confirm" }] },
-            { from: "WaitingForCode", to: "ValidateCode", on: "cli_code_entered", onKind: "internal" },
+            { from: "WaitingForCode", to: "ValidateCode", on: "cli_code_entered", onKind: "internal", guard: "code_entered" },
             { from: "ValidateCode", to: "StorePaired", on: "check_code", onKind: "internal", guard: "code_correct" },
             { from: "ValidateCode", to: "Idle", on: "check_code", onKind: "internal", guard: "code_wrong" },
             { from: "StorePaired", to: "Paired", on: "finalise", onKind: "internal", action: "store_device", sends: [{ to: "client", msg: "pair_complete" }] },
             { from: "Paired", to: "AuthCheck", on: "auth_request", onKind: "recv" },
-            { from: "AuthCheck", to: "SessionActive", on: "verify", onKind: "internal", guard: "device_known", action: "verify_device", sends: [{ to: "client", msg: "auth_ok" }] },
+            { from: "AuthCheck", to: "SessionActive", on: "verify", onKind: "internal", guard: "device_known_and_nonce_fresh", action: "verify_device", sends: [{ to: "client", msg: "auth_ok" }] },
             { from: "AuthCheck", to: "Idle", on: "verify", onKind: "internal", guard: "device_unknown" },
             { from: "SessionActive", to: "RelayConnected", on: "session_established", onKind: "internal" },
             { from: "RelayConnected", to: "CandidatesAdvertised", on: "candidates_gathered", onKind: "internal", sends: [{ to: "client", msg: "candidates" }] },
@@ -450,7 +452,7 @@ export class SessionBackendMachine {
                 this.state = SessionBackendState.WaitingForCode;
                 return [];
             }
-            case this.state === SessionBackendState.WaitingForCode && ev === SessionProtocol.EventID.CliCodeEntered: {
+            case this.state === SessionBackendState.WaitingForCode && ev === SessionProtocol.EventID.CliCodeEntered && this.guards.get(SessionProtocol.GuardID.CodeEntered)?.() === true: {
                 // received_code: cli_entered_code (set by action)
                 this.state = SessionBackendState.ValidateCode;
                 return [];
@@ -479,7 +481,7 @@ export class SessionBackendMachine {
                 this.state = SessionBackendState.AuthCheck;
                 return [];
             }
-            case this.state === SessionBackendState.AuthCheck && ev === SessionProtocol.EventID.Verify && this.guards.get(SessionProtocol.GuardID.DeviceKnown)?.() === true: {
+            case this.state === SessionBackendState.AuthCheck && ev === SessionProtocol.EventID.Verify && this.guards.get(SessionProtocol.GuardID.DeviceKnownAndNonceFresh)?.() === true: {
                 this.actions.get(SessionProtocol.ActionID.VerifyDevice)?.();
                 // auth_nonces_used: auth_nonces_used \union {received_auth_nonce} (set by action)
                 this.state = SessionBackendState.SessionActive;

@@ -271,6 +271,7 @@ actors:
       - from: WaitingForCode
         to: ValidateCode
         on: cli_code_entered
+        guard: code_entered
         updates:
           received_code: cli_entered_code
 
@@ -312,7 +313,7 @@ actors:
       - from: AuthCheck
         to: SessionActive
         on: verify
-        guard: device_known
+        guard: device_known_and_nonce_fresh
         do: verify_device
         sends:
           - to: client
@@ -995,6 +996,10 @@ vars:
     desc: last received message (staging)
 
   # --- Adversary (Phase 1 only) ---
+  adversary_knowledge:
+    type: set<record>
+    initial: '{}'
+    desc: messages and secrets observed by the Dolev-Yao adversary
   adversary_keys:
     type: set<string>
     initial: '{}'
@@ -1104,8 +1109,10 @@ guards:
   token_invalid: 'recv_msg.token \notin active_tokens'
   code_correct: received_code = backend_code
   code_wrong: received_code /= backend_code
+  code_entered: 'cli_entered_code /= <<"none">>'
   device_known: 'received_device_id \in paired_devices'
   device_unknown: 'received_device_id \notin paired_devices'
+  device_known_and_nonce_fresh: 'received_device_id \in paired_devices /\ received_auth_nonce \notin auth_nonces_used'
   nonce_fresh: 'received_auth_nonce \notin auth_nonces_used'
   # Phase 2
   challenge_valid: 'received_pair_check_challenge = local_pair_check_challenge'
@@ -1137,6 +1144,10 @@ operators:
     params: r
     expr: 'r.peer_instance_id /= "none" /\ r.peer_eph_pub /= "none"'
     desc: 'Interface contract with PairingCeremony.tla: a PairingRecord is well-formed iff it carries a non-default peer instance ID and ephemeral pubkey. SessionMachine treats this as an axiom over its initial state — the session begins with a record that PairingCeremony.tla''s PairingProducesValidRecord postcondition has already established.'
+  EnrollmentComplete:
+    params: e
+    expr: '/\ e.device_id \in e.paired_devices /\ e.device_secret /= "none" /\ e.backend_session = backend_SessionActive /\ e.client_session = client_SessionActive /\ e.auth_nonce \in e.auth_nonces_used /\ (e.used_tokens \intersect e.active_tokens) = {}'
+    desc: 'Interface contract with SessionMachine.tla: enrollment choke point before transport.'
 
 # Phases group states for hierarchical diagramming and TLA+ splitting.
 # The names here become PlantUML superstates. For TLA+ export, each
@@ -1192,6 +1203,7 @@ phases:
       - adv_ecdh_pub
       - adv_saved_client_pub
       - adv_saved_server_pub
+      - adversary_knowledge
     adversary: true
   Transport:
     states:
@@ -1230,7 +1242,7 @@ phases:
 # backend reaches transport states, the adversary self-disables.
 # This prevents combinatorial explosion from adversary interleavings
 # with transport events that can never interact with pairing.
-adversary_guard: 'backend_state \notin {backend_RelayConnected, backend_CandidatesAdvertised, backend_AltActive, backend_AltDegraded, backend_RelayBackoff}'
+adversary_guard: 'backend_state /= backend_SessionActive'
 
 adversary:
   - name: QR_shoulder_surf
@@ -1310,12 +1322,15 @@ properties:
     desc: Session requires completed pairing
   - name: NoNonceReuse
     kind: invariant
-    expr: 'backend_state = backend_SessionActive => received_auth_nonce \notin (auth_nonces_used \ {received_auth_nonce})'
+    expr: 'backend_state = backend_SessionActive => received_auth_nonce \in auth_nonces_used'
     desc: Each auth nonce accepted at most once
   - name: DeviceSecretSecrecy
     kind: invariant
     expr: '\A m \in adversary_knowledge : "type" \in DOMAIN m => m.type /= "plaintext_secret"'
     desc: Adversary never learns device secret
+  - name: EnrollmentCompletes
+    kind: invariant
+    expr: '(backend_state = backend_SessionActive /\ client_state = client_SessionActive) => EnrollmentComplete([device_id |-> received_device_id, paired_devices |-> paired_devices, device_secret |-> device_secret, backend_session |-> backend_state, client_session |-> client_state, auth_nonce |-> received_auth_nonce, auth_nonces_used |-> auth_nonces_used, used_tokens |-> used_tokens, active_tokens |-> active_tokens])'
 
   # --- Phase 2: Transport ---
   - name: PathConsistency

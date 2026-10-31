@@ -50,7 +50,7 @@ func TestCIRunTLCScriptListsBullseyeModules(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(b)
-	for _, mod := range []string{"PairingCeremony", "SessionMachine", "PathSwitch"} {
+	for _, mod := range []string{"PairingCeremony", "SessionEnrollment", "SessionMachine", "PathSwitch"} {
 		if !strings.Contains(s, mod) {
 			t.Fatalf("ci-run-tlc.sh missing module %q", mod)
 		}
@@ -93,6 +93,27 @@ func TestPairingCeremonyBrokenOracleFixturePresent(t *testing.T) {
 	}
 }
 
+func TestSessionEnrollmentBrokenOracleFixturePresent(t *testing.T) {
+	root := repoRoot(t)
+	p := filepath.Join(root, "formal", "testdata", "SessionEnrollmentBroken.cfg")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	if !strings.Contains(s, "NoNonceReuse") {
+		t.Fatal("SessionEnrollmentBroken.cfg must check NoNonceReuse")
+	}
+	modPath := filepath.Join(root, "formal", "SessionEnrollmentOracleBroken.tla")
+	mb, err := os.ReadFile(modPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mb), "auth_nonces_used' = auth_nonces_used") {
+		t.Fatal("SessionEnrollmentOracleBroken.tla must omit nonce bookkeeping on verify")
+	}
+}
+
 func TestCIOOracleNegativeScriptRejectsParserOnlyFailures(t *testing.T) {
 	root := repoRoot(t)
 	script := filepath.Join(root, "scripts", "ci-oracle-negative-test.sh")
@@ -105,6 +126,7 @@ func TestCIOOracleNegativeScriptRejectsParserOnlyFailures(t *testing.T) {
 		"tlc_log_parser_or_cli_failure",
 		"tlc_log_semantic_invariant_violation",
 		"PairingCeremonyOracleBroken",
+		"SessionEnrollmentOracleBroken",
 		"CLI typo must not count",
 		"undefined invariant cfg must not count",
 	} {
