@@ -76,7 +76,40 @@ func TestPairingCeremonyBrokenOracleFixturePresent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(b), "CIOacleNegativeNever") {
-		t.Fatal("PairingCeremonyBroken.cfg missing synthetic failing invariant")
+	s := string(b)
+	if !strings.Contains(s, "HonestPairingMatchesCodes") {
+		t.Fatal("PairingCeremonyBroken.cfg must check a real PairingCeremony invariant")
+	}
+	if strings.Contains(s, "CIOacleNegativeNever") {
+		t.Fatal("PairingCeremonyBroken.cfg must not use undefined invariant names")
+	}
+	modPath := filepath.Join(root, "formal", "PairingCeremonyOracleBroken.tla")
+	mb, err := os.ReadFile(modPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mb), "oracle_broken") {
+		t.Fatal("PairingCeremonyOracleBroken.tla missing DeriveCode mutation marker")
+	}
+}
+
+func TestCIOOracleNegativeScriptRejectsParserOnlyFailures(t *testing.T) {
+	root := repoRoot(t)
+	script := filepath.Join(root, "scripts", "ci-oracle-negative-test.sh")
+	b, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	for _, needle := range []string{
+		"tlc_log_parser_or_cli_failure",
+		"tlc_log_semantic_invariant_violation",
+		"PairingCeremonyOracleBroken",
+		"CLI typo must not count",
+		"undefined invariant cfg must not count",
+	} {
+		if !strings.Contains(s, needle) {
+			t.Fatalf("ci-oracle-negative-test.sh missing %q guard", needle)
+		}
 	}
 }

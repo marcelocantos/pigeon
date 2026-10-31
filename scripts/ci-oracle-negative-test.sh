@@ -8,10 +8,93 @@ cd "$root"
 
 bash scripts/formal-fetch-tla2tools.sh
 
+pairing_negative_module=PairingCeremonyOracleBroken
+pairing_negative_cfg=testdata/PairingCeremonyBroken.cfg
+pairing_negative_invariant=HonestPairingMatchesCodes
+
+tlc_log_semantic_invariant_violation() {
+    grep -qE 'Error: Invariant .+ is violated\.' "$1"
+}
+
+tlc_log_parser_or_cli_failure() {
+    grep -qE 'not defined in the specification|\.tla not found|Could not parse|Parse Error|Usage:' "$1"
+}
+
+tlc_log_model_check_success() {
+    grep -q 'Model checking completed. No error has been found' "$1"
+}
+
+assert_pairing_negative_semantic_failure() {
+    local log="$1"
+    if tlc_log_model_check_success "$log"; then
+        echo "error: PairingCeremony broken-invariant oracle did not fail TLC (model check succeeded)" >&2
+        exit 1
+    fi
+    if tlc_log_parser_or_cli_failure "$log"; then
+        echo "error: PairingCeremony negative oracle must be invariant violation, not parser/CLI failure" >&2
+        cat "$log" >&2
+        exit 1
+    fi
+    if ! tlc_log_semantic_invariant_violation "$log"; then
+        echo "error: PairingCeremony negative oracle missing TLC invariant violation signature" >&2
+        cat "$log" >&2
+        exit 1
+    fi
+    if ! grep -q "Error: Invariant ${pairing_negative_invariant} is violated." "$log"; then
+        echo "error: expected invariant ${pairing_negative_invariant} violation in negative oracle log" >&2
+        exit 1
+    fi
+}
+
 cd "$root/formal"
-if ./tlc -config testdata/PairingCeremonyBroken.cfg PairingCeremony 2>&1 \
-    | grep -q "Model checking completed. No error has been found"; then
-    echo "error: PairingCeremony broken-invariant oracle did not fail TLC" >&2
+
+neg_log="$(mktemp)"
+trap 'rm -f "$neg_log"' EXIT
+: >"$neg_log"
+./tlc "$pairing_negative_module" -config "$pairing_negative_cfg" >>"$neg_log" 2>&1 || true
+assert_pairing_negative_semantic_failure "$neg_log"
+
+cli_typo_log="$(mktemp)"
+: >"$cli_typo_log"
+# Wrong argv order used to look like a failing oracle while only missing -config.tla.
+./tlc -config "$pairing_negative_cfg" PairingCeremony >>"$cli_typo_log" 2>&1 || true
+if tlc_log_semantic_invariant_violation "$cli_typo_log"; then
+    echo "error: TLC CLI typo must not count as semantic negative oracle" >&2
+    exit 1
+fi
+if ! tlc_log_parser_or_cli_failure "$cli_typo_log"; then
+    echo "error: expected parser/CLI failure for wrong ./tlc argument order" >&2
+    cat "$cli_typo_log" >&2
+    exit 1
+fi
+
+undefined_inv_log="$(mktemp)"
+: >"$undefined_inv_log"
+cat > /tmp/pigeon-oracle-broken-inv.cfg <<'EOF'
+SPECIFICATION Spec
+CHECK_DEADLOCK FALSE
+CONSTANTS
+  acceptor_identity_pub = "acceptor_id"
+  acceptor_instance_id = "acceptor_instance"
+  initiator_identity_pub = "initiator_id"
+  initiator_instance_id = "initiator_instance"
+  adversary_keys = {}
+  adv_eph_pub = "adv_eph"
+  adv_commit = "adv_commit"
+  adv_saved_acceptor_eph = "none"
+  adv_saved_initiator_eph = "none"
+  adv_saved_initiator_commit = "none"
+INVARIANTS
+  CIOacleNegativeNever
+EOF
+./tlc PairingCeremony -config /tmp/pigeon-oracle-broken-inv.cfg >>"$undefined_inv_log" 2>&1 || true
+rm -f /tmp/pigeon-oracle-broken-inv.cfg
+if tlc_log_semantic_invariant_violation "$undefined_inv_log"; then
+    echo "error: undefined invariant cfg must not count as semantic negative oracle" >&2
+    exit 1
+fi
+if ! grep -q 'not defined in the specification' "$undefined_inv_log"; then
+    echo "error: undefined invariant fixture should fail config parse" >&2
     exit 1
 fi
 
@@ -25,7 +108,7 @@ if [ "$completed" != "3" ]; then
     exit 1
 fi
 : >"$log"
-./tlc -config testdata/PairingCeremonyBroken.cfg PairingCeremony >>"$log" 2>&1 || true
+./tlc "$pairing_negative_module" -config "$pairing_negative_cfg" >>"$log" 2>&1 || true
 ./tlc SessionMachine >>"$log" 2>&1 || true
 ./tlc PathSwitch >>"$log" 2>&1 || true
 completed="$(grep -c "Model checking completed. No error has been found" "$log" || true)"
@@ -52,7 +135,7 @@ if [ ! -d "$ANDROID_HOME" ]; then
 fi
 
 kotlin_log="$(mktemp)"
-trap 'rm -f "$kotlin_log"' EXIT
+trap 'rm -f "$neg_log" "$kotlin_log"' EXIT
 set +e
 PIGEON_CI_ORACLE_NEGATIVE=1 "$root/android/gradlew" -p "$root/android" :pigeon:testDebugUnitTest \
     --no-daemon --console=plain \
