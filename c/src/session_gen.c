@@ -123,7 +123,7 @@ int pigeon_backend_step(pigeon_backend_machine *m, session_event_id event)
 		m->state = PIGEON_BACKEND_WAITING_FOR_CODE;
 		return 1;
 	}
-	if (m->state == PIGEON_BACKEND_WAITING_FOR_CODE && event == PIGEON_SESSION_EVENT_CLI_CODE_ENTERED && m->guards[PIGEON_SESSION_GUARD_CODE_ENTERED] && m->guards[PIGEON_SESSION_GUARD_CODE_ENTERED](m->userdata)) {
+	if (m->state == PIGEON_BACKEND_WAITING_FOR_CODE && event == PIGEON_SESSION_EVENT_CLI_CODE_ENTERED) {
 		// received_code: cli_entered_code (set by action)
 		m->state = PIGEON_BACKEND_VALIDATE_CODE;
 		return 1;
@@ -151,7 +151,7 @@ int pigeon_backend_step(pigeon_backend_machine *m, session_event_id event)
 		m->state = PIGEON_BACKEND_PAIRED;
 		return 1;
 	}
-	if (m->state == PIGEON_BACKEND_AUTH_CHECK && event == PIGEON_SESSION_EVENT_VERIFY && m->guards[PIGEON_SESSION_GUARD_DEVICE_KNOWN_AND_NONCE_FRESH] && m->guards[PIGEON_SESSION_GUARD_DEVICE_KNOWN_AND_NONCE_FRESH](m->userdata)) {
+	if (m->state == PIGEON_BACKEND_AUTH_CHECK && event == PIGEON_SESSION_EVENT_VERIFY && m->guards[PIGEON_SESSION_GUARD_DEVICE_KNOWN] && m->guards[PIGEON_SESSION_GUARD_DEVICE_KNOWN](m->userdata)) {
 		if (m->actions[PIGEON_SESSION_ACTION_VERIFY_DEVICE]) {
 			int err = m->actions[PIGEON_SESSION_ACTION_VERIFY_DEVICE](m->userdata);
 			if (err) return -err;

@@ -106,10 +106,8 @@ public enum SessionProtocol {
         case tokenInvalid = "token_invalid"
         case codeCorrect = "code_correct"
         case codeWrong = "code_wrong"
-        case codeEntered = "code_entered"
         case deviceKnown = "device_known"
         case deviceUnknown = "device_unknown"
-        case deviceKnownAndNonceFresh = "device_known_and_nonce_fresh"
         case nonceFresh = "nonce_fresh"
         case challengeValid = "challenge_valid"
         case challengeInvalid = "challenge_invalid"
@@ -235,12 +233,12 @@ public enum SessionProtocol {
         (from: "WaitingForClient", to: "Idle", on: "pair_hello", onKind: "recv", guard: "token_invalid", action: nil, sends: []),
         (from: "DeriveSecret", to: "SendAck", on: "ecdh_complete", onKind: "internal", guard: nil, action: nil, sends: [(to: "client", msg: "pair_hello_ack")]),
         (from: "SendAck", to: "WaitingForCode", on: "signal_code_display", onKind: "internal", guard: nil, action: nil, sends: [(to: "client", msg: "pair_confirm")]),
-        (from: "WaitingForCode", to: "ValidateCode", on: "cli_code_entered", onKind: "internal", guard: "code_entered", action: nil, sends: []),
+        (from: "WaitingForCode", to: "ValidateCode", on: "cli_code_entered", onKind: "internal", guard: nil, action: nil, sends: []),
         (from: "ValidateCode", to: "StorePaired", on: "check_code", onKind: "internal", guard: "code_correct", action: nil, sends: []),
         (from: "ValidateCode", to: "Idle", on: "check_code", onKind: "internal", guard: "code_wrong", action: nil, sends: []),
         (from: "StorePaired", to: "Paired", on: "finalise", onKind: "internal", guard: nil, action: "store_device", sends: [(to: "client", msg: "pair_complete")]),
         (from: "Paired", to: "AuthCheck", on: "auth_request", onKind: "recv", guard: nil, action: nil, sends: []),
-        (from: "AuthCheck", to: "SessionActive", on: "verify", onKind: "internal", guard: "device_known_and_nonce_fresh", action: "verify_device", sends: [(to: "client", msg: "auth_ok")]),
+        (from: "AuthCheck", to: "SessionActive", on: "verify", onKind: "internal", guard: "device_known", action: "verify_device", sends: [(to: "client", msg: "auth_ok")]),
         (from: "AuthCheck", to: "Idle", on: "verify", onKind: "internal", guard: "device_unknown", action: nil, sends: []),
         (from: "SessionActive", to: "RelayConnected", on: "session_established", onKind: "internal", guard: nil, action: nil, sends: []),
         (from: "RelayConnected", to: "CandidatesAdvertised", on: "candidates_gathered", onKind: "internal", guard: nil, action: nil, sends: [(to: "client", msg: "candidates")]),
@@ -458,7 +456,7 @@ public final class SessionBackendMachine: @unchecked Sendable {
         case (.sendAck, .signalCodeDisplay):
             state = .waitingForCode
             return []
-        case (.waitingForCode, .cliCodeEntered) where guards[.codeEntered]?() == true:
+        case (.waitingForCode, .cliCodeEntered):
             // received_code: cli_entered_code (set by action)
             state = .validateCode
             return []
@@ -482,7 +480,7 @@ public final class SessionBackendMachine: @unchecked Sendable {
             // received_auth_nonce: recv_msg.nonce (set by action)
             state = .authCheck
             return []
-        case (.authCheck, .verify) where guards[.deviceKnownAndNonceFresh]?() == true:
+        case (.authCheck, .verify) where guards[.deviceKnown]?() == true:
             try actions[.verifyDevice]?()
             // auth_nonces_used: auth_nonces_used \union {received_auth_nonce} (set by action)
             state = .sessionActive
@@ -760,12 +758,9 @@ public final class SessionBackendMachine: @unchecked Sendable {
             state = .waitingForCode
             return state
         case .waitingForCode:
-            if guards[.codeEntered]?() == true {
-                // received_code: cli_entered_code (set by action)
-                state = .validateCode
-                return state
-            }
-            return nil
+            // received_code: cli_entered_code (set by action)
+            state = .validateCode
+            return state
         case .validateCode:
             if guards[.codeCorrect]?() == true {
                 state = .storePaired
@@ -786,7 +781,7 @@ public final class SessionBackendMachine: @unchecked Sendable {
             state = .paired
             return state
         case .authCheck:
-            if guards[.deviceKnownAndNonceFresh]?() == true {
+            if guards[.deviceKnown]?() == true {
                 try actions[.verifyDevice]?()
                 // auth_nonces_used: auth_nonces_used \union {received_auth_nonce} (set by action)
                 state = .sessionActive

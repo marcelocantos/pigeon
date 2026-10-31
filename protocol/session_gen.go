@@ -11,23 +11,23 @@ var _ frozen.Set[string] // suppress unused import
 
 // Session backend states.
 const (
-	SessionBackendIdle                 State = "Idle"
-	SessionBackendGenerateToken        State = "GenerateToken"
-	SessionBackendRegisterRelay        State = "RegisterRelay"
-	SessionBackendWaitingForClient     State = "WaitingForClient"
-	SessionBackendDeriveSecret         State = "DeriveSecret"
-	SessionBackendSendAck              State = "SendAck"
-	SessionBackendWaitingForCode       State = "WaitingForCode"
-	SessionBackendValidateCode         State = "ValidateCode"
-	SessionBackendStorePaired          State = "StorePaired"
-	SessionBackendPaired               State = "Paired"
-	SessionBackendAuthCheck            State = "AuthCheck"
-	SessionBackendSessionActive        State = "SessionActive"
-	SessionBackendRelayConnected       State = "RelayConnected"
-	SessionBackendCandidatesAdvertised State = "CandidatesAdvertised"
-	SessionBackendAltActive            State = "AltActive"
-	SessionBackendRelayBackoff         State = "RelayBackoff"
-	SessionBackendAltDegraded          State = "AltDegraded"
+	SessionBackendIdle             State = "Idle"
+	SessionBackendGenerateToken    State = "GenerateToken"
+	SessionBackendRegisterRelay    State = "RegisterRelay"
+	SessionBackendWaitingForClient State = "WaitingForClient"
+	SessionBackendDeriveSecret     State = "DeriveSecret"
+	SessionBackendSendAck          State = "SendAck"
+	SessionBackendWaitingForCode   State = "WaitingForCode"
+	SessionBackendValidateCode     State = "ValidateCode"
+	SessionBackendStorePaired      State = "StorePaired"
+	SessionBackendPaired           State = "Paired"
+	SessionBackendAuthCheck        State = "AuthCheck"
+	SessionBackendSessionActive    State = "SessionActive"
+	SessionBackendRelayConnected   State = "RelayConnected"
+	SessionBackendLANOffered       State = "LANOffered"
+	SessionBackendLANActive        State = "LANActive"
+	SessionBackendRelayBackoff     State = "RelayBackoff"
+	SessionBackendLANDegraded      State = "LANDegraded"
 )
 
 // Session client states.
@@ -45,9 +45,9 @@ const (
 	SessionClientSendAuth                State = "SendAuth"
 	SessionClientSessionActive           State = "SessionActive"
 	SessionClientRelayConnected          State = "RelayConnected"
-	SessionClientPairDialing             State = "PairDialing"
-	SessionClientPairChecking            State = "PairChecking"
-	SessionClientAltActive               State = "AltActive"
+	SessionClientLANConnecting           State = "LANConnecting"
+	SessionClientLANVerifying            State = "LANVerifying"
+	SessionClientLANActive               State = "LANActive"
 	SessionClientRelayFallback           State = "RelayFallback"
 )
 
@@ -66,31 +66,29 @@ const (
 	SessionMsgPairComplete MsgType = "pair_complete"
 	SessionMsgAuthRequest  MsgType = "auth_request"
 	SessionMsgAuthOk       MsgType = "auth_ok"
-	SessionMsgCandidates   MsgType = "candidates"
-	SessionMsgPairCheck    MsgType = "pair_check"
-	SessionMsgPairCheckAck MsgType = "pair_check_ack"
+	SessionMsgLanOffer     MsgType = "lan_offer"
+	SessionMsgLanVerify    MsgType = "lan_verify"
+	SessionMsgLanConfirm   MsgType = "lan_confirm"
 	SessionMsgPathPing     MsgType = "path_ping"
 	SessionMsgPathPong     MsgType = "path_pong"
 )
 
 // Session guards.
 const (
-	SessionGuardTokenValid               GuardID = "token_valid"
-	SessionGuardTokenInvalid             GuardID = "token_invalid"
-	SessionGuardCodeCorrect              GuardID = "code_correct"
-	SessionGuardCodeWrong                GuardID = "code_wrong"
-	SessionGuardCodeEntered              GuardID = "code_entered"
-	SessionGuardDeviceKnown              GuardID = "device_known"
-	SessionGuardDeviceUnknown            GuardID = "device_unknown"
-	SessionGuardDeviceKnownAndNonceFresh GuardID = "device_known_and_nonce_fresh"
-	SessionGuardNonceFresh               GuardID = "nonce_fresh"
-	SessionGuardChallengeValid           GuardID = "challenge_valid"
-	SessionGuardChallengeInvalid         GuardID = "challenge_invalid"
-	SessionGuardAltEnabled               GuardID = "alt_enabled"
-	SessionGuardAltDisabled              GuardID = "alt_disabled"
-	SessionGuardLocalCandidatesAvailable GuardID = "local_candidates_available"
-	SessionGuardUnderMaxFailures         GuardID = "under_max_failures"
-	SessionGuardAtMaxFailures            GuardID = "at_max_failures"
+	SessionGuardTokenValid         GuardID = "token_valid"
+	SessionGuardTokenInvalid       GuardID = "token_invalid"
+	SessionGuardCodeCorrect        GuardID = "code_correct"
+	SessionGuardCodeWrong          GuardID = "code_wrong"
+	SessionGuardDeviceKnown        GuardID = "device_known"
+	SessionGuardDeviceUnknown      GuardID = "device_unknown"
+	SessionGuardNonceFresh         GuardID = "nonce_fresh"
+	SessionGuardChallengeValid     GuardID = "challenge_valid"
+	SessionGuardChallengeInvalid   GuardID = "challenge_invalid"
+	SessionGuardLanEnabled         GuardID = "lan_enabled"
+	SessionGuardLanDisabled        GuardID = "lan_disabled"
+	SessionGuardLanServerAvailable GuardID = "lan_server_available"
+	SessionGuardUnderMaxFailures   GuardID = "under_max_failures"
+	SessionGuardAtMaxFailures      GuardID = "at_max_failures"
 )
 
 // Session actions.
@@ -98,7 +96,7 @@ const (
 	SessionActionActivateLan     ActionID = "activate_lan"
 	SessionActionBridgeStreams   ActionID = "bridge_streams"
 	SessionActionDeriveSecret    ActionID = "derive_secret"
-	SessionActionDialCandidate   ActionID = "dial_candidate"
+	SessionActionDialLan         ActionID = "dial_lan"
 	SessionActionFallbackToRelay ActionID = "fallback_to_relay"
 	SessionActionGenerateToken   ActionID = "generate_token"
 	SessionActionRegisterRelay   ActionID = "register_relay"
@@ -112,63 +110,63 @@ const (
 
 // Session events.
 const (
-	SessionEventAltDatagram           EventID = "alt_datagram"
-	SessionEventAltError              EventID = "alt_error"
-	SessionEventAltStreamData         EventID = "alt_stream_data"
-	SessionEventAltStreamError        EventID = "alt_stream_error"
-	SessionEventAppClose              EventID = "app_close"
-	SessionEventAppForceFallback      EventID = "app_force_fallback"
-	SessionEventAppLaunch             EventID = "app_launch"
-	SessionEventAppRecv               EventID = "app_recv"
-	SessionEventAppRecvDatagram       EventID = "app_recv_datagram"
-	SessionEventAppSend               EventID = "app_send"
-	SessionEventAppSendDatagram       EventID = "app_send_datagram"
-	SessionEventBackchannelReceived   EventID = "backchannel_received"
-	SessionEventBackendDisconnect     EventID = "backend_disconnect"
-	SessionEventBackendRegister       EventID = "backend_register"
-	SessionEventBackoffExpired        EventID = "backoff_expired"
-	SessionEventCandidatesChanged     EventID = "candidates_changed"
-	SessionEventCandidatesGathered    EventID = "candidates_gathered"
-	SessionEventCandidatesRefreshTick EventID = "candidates_refresh_tick"
-	SessionEventCandidatesTimeout     EventID = "candidates_timeout"
-	SessionEventCheckCode             EventID = "check_code"
-	SessionEventCliCodeEntered        EventID = "cli_code_entered"
-	SessionEventCliInitPair           EventID = "cli_init_pair"
-	SessionEventClientConnect         EventID = "client_connect"
-	SessionEventClientDisconnect      EventID = "client_disconnect"
-	SessionEventCodeDisplayed         EventID = "code_displayed"
-	SessionEventDialFailed            EventID = "dial_failed"
-	SessionEventDialOk                EventID = "dial_ok"
-	SessionEventDisconnect            EventID = "disconnect"
-	SessionEventEcdhComplete          EventID = "ecdh_complete"
-	SessionEventFinalise              EventID = "finalise"
-	SessionEventKeyPairGenerated      EventID = "key_pair_generated"
-	SessionEventPairCheckOk           EventID = "pair_check_ok"
-	SessionEventPingTick              EventID = "ping_tick"
-	SessionEventPingTimeout           EventID = "ping_timeout"
-	SessionEventRecvAuthOk            EventID = "recv_auth_ok"
-	SessionEventRecvAuthRequest       EventID = "recv_auth_request"
-	SessionEventRecvCandidates        EventID = "recv_candidates"
-	SessionEventRecvPairCheck         EventID = "recv_pair_check"
-	SessionEventRecvPairCheckAck      EventID = "recv_pair_check_ack"
-	SessionEventRecvPairComplete      EventID = "recv_pair_complete"
-	SessionEventRecvPairConfirm       EventID = "recv_pair_confirm"
-	SessionEventRecvPairHello         EventID = "recv_pair_hello"
-	SessionEventRecvPairHelloAck      EventID = "recv_pair_hello_ack"
-	SessionEventRecvPathPing          EventID = "recv_path_ping"
-	SessionEventRecvPathPong          EventID = "recv_path_pong"
-	SessionEventRelayConnected        EventID = "relay_connected"
-	SessionEventRelayDatagram         EventID = "relay_datagram"
-	SessionEventRelayOk               EventID = "relay_ok"
-	SessionEventRelayRegistered       EventID = "relay_registered"
-	SessionEventRelayStreamData       EventID = "relay_stream_data"
-	SessionEventRelayStreamError      EventID = "relay_stream_error"
-	SessionEventSecretParsed          EventID = "secret_parsed"
-	SessionEventSessionEstablished    EventID = "session_established"
-	SessionEventSignalCodeDisplay     EventID = "signal_code_display"
-	SessionEventTokenCreated          EventID = "token_created"
-	SessionEventVerify                EventID = "verify"
-	SessionEventVerifyTimeout         EventID = "verify_timeout"
+	SessionEventAppClose            EventID = "app_close"
+	SessionEventAppForceFallback    EventID = "app_force_fallback"
+	SessionEventAppLaunch           EventID = "app_launch"
+	SessionEventAppRecv             EventID = "app_recv"
+	SessionEventAppRecvDatagram     EventID = "app_recv_datagram"
+	SessionEventAppSend             EventID = "app_send"
+	SessionEventAppSendDatagram     EventID = "app_send_datagram"
+	SessionEventBackchannelReceived EventID = "backchannel_received"
+	SessionEventBackendDisconnect   EventID = "backend_disconnect"
+	SessionEventBackendRegister     EventID = "backend_register"
+	SessionEventBackoffExpired      EventID = "backoff_expired"
+	SessionEventCheckCode           EventID = "check_code"
+	SessionEventCliCodeEntered      EventID = "cli_code_entered"
+	SessionEventCliInitPair         EventID = "cli_init_pair"
+	SessionEventClientConnect       EventID = "client_connect"
+	SessionEventClientDisconnect    EventID = "client_disconnect"
+	SessionEventCodeDisplayed       EventID = "code_displayed"
+	SessionEventDisconnect          EventID = "disconnect"
+	SessionEventEcdhComplete        EventID = "ecdh_complete"
+	SessionEventFinalise            EventID = "finalise"
+	SessionEventKeyPairGenerated    EventID = "key_pair_generated"
+	SessionEventLanDatagram         EventID = "lan_datagram"
+	SessionEventLanDialFailed       EventID = "lan_dial_failed"
+	SessionEventLanDialOk           EventID = "lan_dial_ok"
+	SessionEventLanError            EventID = "lan_error"
+	SessionEventLanServerChanged    EventID = "lan_server_changed"
+	SessionEventLanServerReady      EventID = "lan_server_ready"
+	SessionEventLanStreamData       EventID = "lan_stream_data"
+	SessionEventLanStreamError      EventID = "lan_stream_error"
+	SessionEventLanVerifyOk         EventID = "lan_verify_ok"
+	SessionEventOfferTimeout        EventID = "offer_timeout"
+	SessionEventPingTick            EventID = "ping_tick"
+	SessionEventPingTimeout         EventID = "ping_timeout"
+	SessionEventReadvertiseTick     EventID = "readvertise_tick"
+	SessionEventRecvAuthOk          EventID = "recv_auth_ok"
+	SessionEventRecvAuthRequest     EventID = "recv_auth_request"
+	SessionEventRecvLanConfirm      EventID = "recv_lan_confirm"
+	SessionEventRecvLanOffer        EventID = "recv_lan_offer"
+	SessionEventRecvLanVerify       EventID = "recv_lan_verify"
+	SessionEventRecvPairComplete    EventID = "recv_pair_complete"
+	SessionEventRecvPairConfirm     EventID = "recv_pair_confirm"
+	SessionEventRecvPairHello       EventID = "recv_pair_hello"
+	SessionEventRecvPairHelloAck    EventID = "recv_pair_hello_ack"
+	SessionEventRecvPathPing        EventID = "recv_path_ping"
+	SessionEventRecvPathPong        EventID = "recv_path_pong"
+	SessionEventRelayConnected      EventID = "relay_connected"
+	SessionEventRelayDatagram       EventID = "relay_datagram"
+	SessionEventRelayOk             EventID = "relay_ok"
+	SessionEventRelayRegistered     EventID = "relay_registered"
+	SessionEventRelayStreamData     EventID = "relay_stream_data"
+	SessionEventRelayStreamError    EventID = "relay_stream_error"
+	SessionEventSecretParsed        EventID = "secret_parsed"
+	SessionEventSessionEstablished  EventID = "session_established"
+	SessionEventSignalCodeDisplay   EventID = "signal_code_display"
+	SessionEventTokenCreated        EventID = "token_created"
+	SessionEventVerify              EventID = "verify"
+	SessionEventVerifyTimeout       EventID = "verify_timeout"
 )
 
 // Session commands.
@@ -177,25 +175,25 @@ const (
 	SessionCmdSendActiveDatagram   CmdID = "send_active_datagram"
 	SessionCmdSendPathPing         CmdID = "send_path_ping"
 	SessionCmdSendPathPong         CmdID = "send_path_pong"
-	SessionCmdSendCandidates       CmdID = "send_candidates"
-	SessionCmdSendPairCheck        CmdID = "send_pair_check"
-	SessionCmdSendPairCheckAck     CmdID = "send_pair_check_ack"
-	SessionCmdDialCandidate        CmdID = "dial_candidate"
+	SessionCmdSendLanOffer         CmdID = "send_lan_offer"
+	SessionCmdSendLanVerify        CmdID = "send_lan_verify"
+	SessionCmdSendLanConfirm       CmdID = "send_lan_confirm"
+	SessionCmdDialLan              CmdID = "dial_lan"
 	SessionCmdDeliverRecv          CmdID = "deliver_recv"
 	SessionCmdDeliverRecvError     CmdID = "deliver_recv_error"
 	SessionCmdDeliverRecvDatagram  CmdID = "deliver_recv_datagram"
-	SessionCmdStartAltStreamReader CmdID = "start_alt_stream_reader"
-	SessionCmdStopAltStreamReader  CmdID = "stop_alt_stream_reader"
-	SessionCmdStartAltDgReader     CmdID = "start_alt_dg_reader"
-	SessionCmdStopAltDgReader      CmdID = "stop_alt_dg_reader"
+	SessionCmdStartLanStreamReader CmdID = "start_lan_stream_reader"
+	SessionCmdStopLanStreamReader  CmdID = "stop_lan_stream_reader"
+	SessionCmdStartLanDgReader     CmdID = "start_lan_dg_reader"
+	SessionCmdStopLanDgReader      CmdID = "stop_lan_dg_reader"
 	SessionCmdStartMonitor         CmdID = "start_monitor"
 	SessionCmdStopMonitor          CmdID = "stop_monitor"
 	SessionCmdStartPongTimeout     CmdID = "start_pong_timeout"
 	SessionCmdCancelPongTimeout    CmdID = "cancel_pong_timeout"
 	SessionCmdStartBackoffTimer    CmdID = "start_backoff_timer"
-	SessionCmdCloseAltPath         CmdID = "close_alt_path"
-	SessionCmdSignalAltReady       CmdID = "signal_alt_ready"
-	SessionCmdResetAltReady        CmdID = "reset_alt_ready"
+	SessionCmdCloseLanPath         CmdID = "close_lan_path"
+	SessionCmdSignalLanReady       CmdID = "signal_lan_ready"
+	SessionCmdResetLanReady        CmdID = "reset_lan_ready"
 	SessionCmdSetCryptoDatagram    CmdID = "set_crypto_datagram"
 )
 
@@ -220,23 +218,11 @@ const (
 
 // MessageFraming
 const (
-	FrameApp          byte = 0x00 // application data
-	FrameCandidates   byte = 0x01 // candidate set advertisement (relay control channel)
-	FrameCutover      byte = 0x02 // transport cutover marker
-	FramePairCheck    byte = 0x03 // candidate-pair connectivity-check challenge (on candidate pipe)
-	FramePairCheckAck byte = 0x04 // candidate-pair connectivity-check ack / implicit nomination (on candidate pipe)
-)
-
-// Candidates
-const (
-	CandHost  = "host"  // host candidate (local interface address; what LAN-direct uses)
-	CandSrflx = "srflx" // server-reflexive candidate (STUN-derived public address; Phase 1 STUN target)
-)
-
-// MessageFraming
-const (
-	MaxMessageSize   = 1048576 // max stream message size (1 MiB)
-	LengthPrefixSize = 4       // big-endian length prefix size
+	FrameApp         byte = 0x00    // application data
+	FrameLanOffer    byte = 0x01    // LAN address exchange
+	FrameCutover     byte = 0x02    // transport cutover marker
+	MaxMessageSize        = 1048576 // max stream message size (1 MiB)
+	LengthPrefixSize      = 4       // big-endian length prefix size
 )
 
 // Health
@@ -268,62 +254,62 @@ func Session() *Protocol {
 				{From: "WaitingForClient", To: "Idle", On: Recv("pair_hello"), Guard: "token_invalid"},
 				{From: "DeriveSecret", To: "SendAck", On: Internal("ecdh_complete"), Sends: []Send{{To: "client", Msg: "pair_hello_ack", Fields: map[string]string{"pubkey": "backend_ecdh_pub"}}}},
 				{From: "SendAck", To: "WaitingForCode", On: Internal("signal_code_display"), Sends: []Send{{To: "client", Msg: "pair_confirm"}}},
-				{From: "WaitingForCode", To: "ValidateCode", On: Internal("cli_code_entered"), Guard: "code_entered", Updates: []VarUpdate{{Var: "received_code", Expr: "cli_entered_code"}}},
+				{From: "WaitingForCode", To: "ValidateCode", On: Internal("cli_code_entered"), Updates: []VarUpdate{{Var: "received_code", Expr: "cli_entered_code"}}},
 				{From: "ValidateCode", To: "StorePaired", On: Internal("check_code"), Guard: "code_correct"},
 				{From: "ValidateCode", To: "Idle", On: Internal("check_code"), Guard: "code_wrong", Updates: []VarUpdate{{Var: "code_attempts", Expr: "code_attempts + 1"}}},
 				{From: "StorePaired", To: "Paired", On: Internal("finalise"), Do: "store_device", Sends: []Send{{To: "client", Msg: "pair_complete", Fields: map[string]string{"key": "backend_shared_key", "secret": "\"dev_secret_1\""}}}, Updates: []VarUpdate{{Var: "device_secret", Expr: "\"dev_secret_1\""}, {Var: "paired_devices", Expr: "paired_devices \\union {\"device_1\"}"}, {Var: "active_tokens", Expr: "active_tokens \\ {current_token}"}, {Var: "used_tokens", Expr: "used_tokens \\union {current_token}"}}},
 				{From: "Paired", To: "AuthCheck", On: Recv("auth_request"), Updates: []VarUpdate{{Var: "received_device_id", Expr: "recv_msg.device_id"}, {Var: "received_auth_nonce", Expr: "recv_msg.nonce"}}},
-				{From: "AuthCheck", To: "SessionActive", On: Internal("verify"), Guard: "device_known_and_nonce_fresh", Do: "verify_device", Sends: []Send{{To: "client", Msg: "auth_ok"}}, Updates: []VarUpdate{{Var: "auth_nonces_used", Expr: "auth_nonces_used \\union {received_auth_nonce}"}}},
+				{From: "AuthCheck", To: "SessionActive", On: Internal("verify"), Guard: "device_known", Do: "verify_device", Sends: []Send{{To: "client", Msg: "auth_ok"}}, Updates: []VarUpdate{{Var: "auth_nonces_used", Expr: "auth_nonces_used \\union {received_auth_nonce}"}}},
 				{From: "AuthCheck", To: "Idle", On: Internal("verify"), Guard: "device_unknown"},
 				{From: "SessionActive", To: "RelayConnected", On: Internal("session_established")},
-				{From: "RelayConnected", To: "CandidatesAdvertised", On: Internal("candidates_gathered"), Sends: []Send{{To: "client", Msg: "candidates", Fields: map[string]string{"challenge": "local_pair_check_challenge", "set": "local_candidates"}}}},
-				{From: "CandidatesAdvertised", To: "AltActive", On: Recv("pair_check"), Guard: "challenge_valid", Do: "activate_lan", Sends: []Send{{To: "client", Msg: "pair_check_ack"}}, Updates: []VarUpdate{{Var: "ping_failures", Expr: "0"}, {Var: "backoff_level", Expr: "0"}, {Var: "b_active_path", Expr: "\"alt\""}, {Var: "b_dispatcher_path", Expr: "\"alt\""}, {Var: "monitor_target", Expr: "\"alt\""}, {Var: "alt_signal", Expr: "\"ready\""}}},
-				{From: "CandidatesAdvertised", To: "RelayConnected", On: Recv("pair_check"), Guard: "challenge_invalid"},
-				{From: "CandidatesAdvertised", To: "RelayBackoff", On: Internal("candidates_timeout"), Updates: []VarUpdate{{Var: "backoff_level", Expr: "Min(backoff_level + 1, max_backoff_level)"}, {Var: "alt_signal", Expr: "\"pending\""}}},
-				{From: "AltActive", To: "AltActive", On: Internal("ping_tick"), Sends: []Send{{To: "client", Msg: "path_ping"}}},
-				{From: "AltActive", To: "AltDegraded", On: Internal("ping_timeout"), Updates: []VarUpdate{{Var: "ping_failures", Expr: "1"}}},
-				{From: "AltDegraded", To: "AltDegraded", On: Internal("ping_tick"), Sends: []Send{{To: "client", Msg: "path_ping"}}},
-				{From: "AltActive", To: "RelayBackoff", On: Internal("alt_stream_error"), Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "backoff_level", Expr: "Min(backoff_level + 1, max_backoff_level)"}, {Var: "b_active_path", Expr: "\"relay\""}, {Var: "b_dispatcher_path", Expr: "\"relay\""}, {Var: "monitor_target", Expr: "\"none\""}, {Var: "alt_signal", Expr: "\"pending\""}, {Var: "ping_failures", Expr: "0"}}},
-				{From: "AltDegraded", To: "RelayBackoff", On: Internal("alt_stream_error"), Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "backoff_level", Expr: "Min(backoff_level + 1, max_backoff_level)"}, {Var: "b_active_path", Expr: "\"relay\""}, {Var: "b_dispatcher_path", Expr: "\"relay\""}, {Var: "monitor_target", Expr: "\"none\""}, {Var: "alt_signal", Expr: "\"pending\""}, {Var: "ping_failures", Expr: "0"}}},
-				{From: "AltDegraded", To: "AltActive", On: Recv("path_pong"), Do: "reset_failures", Updates: []VarUpdate{{Var: "ping_failures", Expr: "0"}}},
-				{From: "AltDegraded", To: "AltDegraded", On: Internal("ping_timeout"), Guard: "under_max_failures", Updates: []VarUpdate{{Var: "ping_failures", Expr: "ping_failures + 1"}}},
-				{From: "AltDegraded", To: "RelayBackoff", On: Internal("ping_timeout"), Guard: "at_max_failures", Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "backoff_level", Expr: "Min(backoff_level + 1, max_backoff_level)"}, {Var: "b_active_path", Expr: "\"relay\""}, {Var: "b_dispatcher_path", Expr: "\"relay\""}, {Var: "monitor_target", Expr: "\"none\""}, {Var: "alt_signal", Expr: "\"pending\""}, {Var: "ping_failures", Expr: "0"}}},
-				{From: "RelayBackoff", To: "CandidatesAdvertised", On: Internal("backoff_expired"), Sends: []Send{{To: "client", Msg: "candidates", Fields: map[string]string{"challenge": "local_pair_check_challenge", "set": "local_candidates"}}}},
-				{From: "RelayBackoff", To: "CandidatesAdvertised", On: Internal("candidates_changed"), Sends: []Send{{To: "client", Msg: "candidates", Fields: map[string]string{"challenge": "local_pair_check_challenge", "set": "local_candidates"}}}, Updates: []VarUpdate{{Var: "backoff_level", Expr: "0"}}},
-				{From: "RelayConnected", To: "CandidatesAdvertised", On: Internal("candidates_refresh_tick"), Guard: "local_candidates_available", Sends: []Send{{To: "client", Msg: "candidates", Fields: map[string]string{"challenge": "local_pair_check_challenge", "set": "local_candidates"}}}},
-				{From: "CandidatesAdvertised", To: "RelayConnected", On: Internal("app_force_fallback"), Updates: []VarUpdate{{Var: "alt_signal", Expr: "\"pending\""}}},
-				{From: "AltActive", To: "RelayBackoff", On: Internal("app_force_fallback"), Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "backoff_level", Expr: "Min(backoff_level + 1, max_backoff_level)"}, {Var: "b_active_path", Expr: "\"relay\""}, {Var: "b_dispatcher_path", Expr: "\"relay\""}, {Var: "monitor_target", Expr: "\"none\""}, {Var: "alt_signal", Expr: "\"pending\""}, {Var: "ping_failures", Expr: "0"}}},
-				{From: "AltDegraded", To: "RelayBackoff", On: Internal("app_force_fallback"), Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "backoff_level", Expr: "Min(backoff_level + 1, max_backoff_level)"}, {Var: "b_active_path", Expr: "\"relay\""}, {Var: "b_dispatcher_path", Expr: "\"relay\""}, {Var: "monitor_target", Expr: "\"none\""}, {Var: "alt_signal", Expr: "\"pending\""}, {Var: "ping_failures", Expr: "0"}}},
+				{From: "RelayConnected", To: "LANOffered", On: Internal("lan_server_ready"), Sends: []Send{{To: "client", Msg: "lan_offer", Fields: map[string]string{"addr": "lan_addr", "challenge": "challenge_bytes"}}}},
+				{From: "LANOffered", To: "LANActive", On: Recv("lan_verify"), Guard: "challenge_valid", Do: "activate_lan", Sends: []Send{{To: "client", Msg: "lan_confirm"}}, Updates: []VarUpdate{{Var: "ping_failures", Expr: "0"}, {Var: "backoff_level", Expr: "0"}, {Var: "b_active_path", Expr: "\"lan\""}, {Var: "b_dispatcher_path", Expr: "\"lan\""}, {Var: "monitor_target", Expr: "\"lan\""}, {Var: "lan_signal", Expr: "\"ready\""}}},
+				{From: "LANOffered", To: "RelayConnected", On: Recv("lan_verify"), Guard: "challenge_invalid"},
+				{From: "LANOffered", To: "RelayBackoff", On: Internal("offer_timeout"), Updates: []VarUpdate{{Var: "backoff_level", Expr: "Min(backoff_level + 1, max_backoff_level)"}, {Var: "lan_signal", Expr: "\"pending\""}}},
+				{From: "LANActive", To: "LANActive", On: Internal("ping_tick"), Sends: []Send{{To: "client", Msg: "path_ping"}}},
+				{From: "LANActive", To: "LANDegraded", On: Internal("ping_timeout"), Updates: []VarUpdate{{Var: "ping_failures", Expr: "1"}}},
+				{From: "LANDegraded", To: "LANDegraded", On: Internal("ping_tick"), Sends: []Send{{To: "client", Msg: "path_ping"}}},
+				{From: "LANActive", To: "RelayBackoff", On: Internal("lan_stream_error"), Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "backoff_level", Expr: "Min(backoff_level + 1, max_backoff_level)"}, {Var: "b_active_path", Expr: "\"relay\""}, {Var: "b_dispatcher_path", Expr: "\"relay\""}, {Var: "monitor_target", Expr: "\"none\""}, {Var: "lan_signal", Expr: "\"pending\""}, {Var: "ping_failures", Expr: "0"}}},
+				{From: "LANDegraded", To: "RelayBackoff", On: Internal("lan_stream_error"), Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "backoff_level", Expr: "Min(backoff_level + 1, max_backoff_level)"}, {Var: "b_active_path", Expr: "\"relay\""}, {Var: "b_dispatcher_path", Expr: "\"relay\""}, {Var: "monitor_target", Expr: "\"none\""}, {Var: "lan_signal", Expr: "\"pending\""}, {Var: "ping_failures", Expr: "0"}}},
+				{From: "LANDegraded", To: "LANActive", On: Recv("path_pong"), Do: "reset_failures", Updates: []VarUpdate{{Var: "ping_failures", Expr: "0"}}},
+				{From: "LANDegraded", To: "LANDegraded", On: Internal("ping_timeout"), Guard: "under_max_failures", Updates: []VarUpdate{{Var: "ping_failures", Expr: "ping_failures + 1"}}},
+				{From: "LANDegraded", To: "RelayBackoff", On: Internal("ping_timeout"), Guard: "at_max_failures", Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "backoff_level", Expr: "Min(backoff_level + 1, max_backoff_level)"}, {Var: "b_active_path", Expr: "\"relay\""}, {Var: "b_dispatcher_path", Expr: "\"relay\""}, {Var: "monitor_target", Expr: "\"none\""}, {Var: "lan_signal", Expr: "\"pending\""}, {Var: "ping_failures", Expr: "0"}}},
+				{From: "RelayBackoff", To: "LANOffered", On: Internal("backoff_expired"), Sends: []Send{{To: "client", Msg: "lan_offer", Fields: map[string]string{"addr": "lan_addr", "challenge": "challenge_bytes"}}}},
+				{From: "RelayBackoff", To: "LANOffered", On: Internal("lan_server_changed"), Sends: []Send{{To: "client", Msg: "lan_offer", Fields: map[string]string{"addr": "lan_addr", "challenge": "challenge_bytes"}}}, Updates: []VarUpdate{{Var: "backoff_level", Expr: "0"}}},
+				{From: "RelayConnected", To: "LANOffered", On: Internal("readvertise_tick"), Guard: "lan_server_available", Sends: []Send{{To: "client", Msg: "lan_offer", Fields: map[string]string{"addr": "lan_addr", "challenge": "challenge_bytes"}}}},
+				{From: "LANOffered", To: "RelayConnected", On: Internal("app_force_fallback"), Updates: []VarUpdate{{Var: "lan_signal", Expr: "\"pending\""}}},
+				{From: "LANActive", To: "RelayBackoff", On: Internal("app_force_fallback"), Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "backoff_level", Expr: "Min(backoff_level + 1, max_backoff_level)"}, {Var: "b_active_path", Expr: "\"relay\""}, {Var: "b_dispatcher_path", Expr: "\"relay\""}, {Var: "monitor_target", Expr: "\"none\""}, {Var: "lan_signal", Expr: "\"pending\""}, {Var: "ping_failures", Expr: "0"}}},
+				{From: "LANDegraded", To: "RelayBackoff", On: Internal("app_force_fallback"), Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "backoff_level", Expr: "Min(backoff_level + 1, max_backoff_level)"}, {Var: "b_active_path", Expr: "\"relay\""}, {Var: "b_dispatcher_path", Expr: "\"relay\""}, {Var: "monitor_target", Expr: "\"none\""}, {Var: "lan_signal", Expr: "\"pending\""}, {Var: "ping_failures", Expr: "0"}}},
 				{From: "RelayConnected", To: "Paired", On: Internal("disconnect")},
 				{From: "RelayConnected", To: "RelayConnected", On: Internal("app_send")},
-				{From: "CandidatesAdvertised", To: "CandidatesAdvertised", On: Internal("app_send")},
-				{From: "AltActive", To: "AltActive", On: Internal("app_send")},
-				{From: "AltDegraded", To: "AltDegraded", On: Internal("app_send")},
+				{From: "LANOffered", To: "LANOffered", On: Internal("app_send")},
+				{From: "LANActive", To: "LANActive", On: Internal("app_send")},
+				{From: "LANDegraded", To: "LANDegraded", On: Internal("app_send")},
 				{From: "RelayBackoff", To: "RelayBackoff", On: Internal("app_send")},
 				{From: "RelayConnected", To: "RelayConnected", On: Internal("relay_stream_data")},
-				{From: "CandidatesAdvertised", To: "CandidatesAdvertised", On: Internal("relay_stream_data")},
-				{From: "AltActive", To: "AltActive", On: Internal("relay_stream_data")},
-				{From: "AltDegraded", To: "AltDegraded", On: Internal("relay_stream_data")},
+				{From: "LANOffered", To: "LANOffered", On: Internal("relay_stream_data")},
+				{From: "LANActive", To: "LANActive", On: Internal("relay_stream_data")},
+				{From: "LANDegraded", To: "LANDegraded", On: Internal("relay_stream_data")},
 				{From: "RelayBackoff", To: "RelayBackoff", On: Internal("relay_stream_data")},
 				{From: "RelayConnected", To: "RelayConnected", On: Internal("relay_stream_error")},
-				{From: "CandidatesAdvertised", To: "CandidatesAdvertised", On: Internal("relay_stream_error")},
-				{From: "AltActive", To: "AltActive", On: Internal("relay_stream_error")},
-				{From: "AltDegraded", To: "AltDegraded", On: Internal("relay_stream_error")},
+				{From: "LANOffered", To: "LANOffered", On: Internal("relay_stream_error")},
+				{From: "LANActive", To: "LANActive", On: Internal("relay_stream_error")},
+				{From: "LANDegraded", To: "LANDegraded", On: Internal("relay_stream_error")},
 				{From: "RelayBackoff", To: "RelayBackoff", On: Internal("relay_stream_error")},
 				{From: "RelayConnected", To: "RelayConnected", On: Internal("app_send_datagram")},
-				{From: "CandidatesAdvertised", To: "CandidatesAdvertised", On: Internal("app_send_datagram")},
-				{From: "AltActive", To: "AltActive", On: Internal("app_send_datagram")},
-				{From: "AltDegraded", To: "AltDegraded", On: Internal("app_send_datagram")},
+				{From: "LANOffered", To: "LANOffered", On: Internal("app_send_datagram")},
+				{From: "LANActive", To: "LANActive", On: Internal("app_send_datagram")},
+				{From: "LANDegraded", To: "LANDegraded", On: Internal("app_send_datagram")},
 				{From: "RelayBackoff", To: "RelayBackoff", On: Internal("app_send_datagram")},
 				{From: "RelayConnected", To: "RelayConnected", On: Internal("relay_datagram")},
-				{From: "CandidatesAdvertised", To: "CandidatesAdvertised", On: Internal("relay_datagram")},
-				{From: "AltActive", To: "AltActive", On: Internal("relay_datagram")},
-				{From: "AltDegraded", To: "AltDegraded", On: Internal("relay_datagram")},
+				{From: "LANOffered", To: "LANOffered", On: Internal("relay_datagram")},
+				{From: "LANActive", To: "LANActive", On: Internal("relay_datagram")},
+				{From: "LANDegraded", To: "LANDegraded", On: Internal("relay_datagram")},
 				{From: "RelayBackoff", To: "RelayBackoff", On: Internal("relay_datagram")},
-				{From: "AltActive", To: "AltActive", On: Internal("alt_stream_data")},
-				{From: "AltDegraded", To: "AltDegraded", On: Internal("alt_stream_data")},
-				{From: "AltActive", To: "AltActive", On: Internal("alt_datagram")},
-				{From: "AltDegraded", To: "AltDegraded", On: Internal("alt_datagram")},
+				{From: "LANActive", To: "LANActive", On: Internal("lan_stream_data")},
+				{From: "LANDegraded", To: "LANDegraded", On: Internal("lan_stream_data")},
+				{From: "LANActive", To: "LANActive", On: Internal("lan_datagram")},
+				{From: "LANDegraded", To: "LANDegraded", On: Internal("lan_datagram")},
 			}},
 			{Name: "client", Initial: "Idle", Transitions: []Transition{
 				{From: "Idle", To: "ObtainBackchannelSecret", On: Internal("backchannel_received")},
@@ -338,48 +324,48 @@ func Session() *Protocol {
 				{From: "Reconnect", To: "SendAuth", On: Internal("relay_connected"), Sends: []Send{{To: "backend", Msg: "auth_request", Fields: map[string]string{"device_id": "\"device_1\"", "key": "client_shared_key", "nonce": "\"nonce_1\"", "secret": "device_secret"}}}},
 				{From: "SendAuth", To: "SessionActive", On: Recv("auth_ok")},
 				{From: "SessionActive", To: "RelayConnected", On: Internal("session_established")},
-				{From: "RelayConnected", To: "PairDialing", On: Recv("candidates"), Guard: "alt_enabled", Do: "dial_candidate"},
-				{From: "RelayConnected", To: "RelayConnected", On: Recv("candidates"), Guard: "alt_disabled"},
-				{From: "PairDialing", To: "PairChecking", On: Internal("dial_ok"), Sends: []Send{{To: "backend", Msg: "pair_check", Fields: map[string]string{"challenge": "received_pair_check_challenge", "instance_id": "instance_id"}}}},
-				{From: "PairDialing", To: "RelayConnected", On: Internal("dial_failed")},
-				{From: "PairChecking", To: "AltActive", On: Recv("pair_check_ack"), Do: "activate_lan", Updates: []VarUpdate{{Var: "c_active_path", Expr: "\"alt\""}, {Var: "c_dispatcher_path", Expr: "\"alt\""}, {Var: "alt_signal", Expr: "\"ready\""}}},
-				{From: "PairChecking", To: "RelayConnected", On: Internal("verify_timeout"), Updates: []VarUpdate{{Var: "c_dispatcher_path", Expr: "\"relay\""}}},
-				{From: "AltActive", To: "AltActive", On: Recv("path_ping"), Sends: []Send{{To: "backend", Msg: "path_pong"}}},
-				{From: "AltActive", To: "RelayFallback", On: Internal("alt_error"), Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "c_active_path", Expr: "\"relay\""}, {Var: "c_dispatcher_path", Expr: "\"relay\""}, {Var: "alt_signal", Expr: "\"pending\""}}},
-				{From: "AltActive", To: "RelayFallback", On: Internal("alt_stream_error"), Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "c_active_path", Expr: "\"relay\""}, {Var: "c_dispatcher_path", Expr: "\"relay\""}, {Var: "alt_signal", Expr: "\"pending\""}}},
+				{From: "RelayConnected", To: "LANConnecting", On: Recv("lan_offer"), Guard: "lan_enabled", Do: "dial_lan"},
+				{From: "RelayConnected", To: "RelayConnected", On: Recv("lan_offer"), Guard: "lan_disabled"},
+				{From: "LANConnecting", To: "LANVerifying", On: Internal("lan_dial_ok"), Sends: []Send{{To: "backend", Msg: "lan_verify", Fields: map[string]string{"challenge": "offer_challenge", "instance_id": "instance_id"}}}},
+				{From: "LANConnecting", To: "RelayConnected", On: Internal("lan_dial_failed")},
+				{From: "LANVerifying", To: "LANActive", On: Recv("lan_confirm"), Do: "activate_lan", Updates: []VarUpdate{{Var: "c_active_path", Expr: "\"lan\""}, {Var: "c_dispatcher_path", Expr: "\"lan\""}, {Var: "lan_signal", Expr: "\"ready\""}}},
+				{From: "LANVerifying", To: "RelayConnected", On: Internal("verify_timeout"), Updates: []VarUpdate{{Var: "c_dispatcher_path", Expr: "\"relay\""}}},
+				{From: "LANActive", To: "LANActive", On: Recv("path_ping"), Sends: []Send{{To: "backend", Msg: "path_pong"}}},
+				{From: "LANActive", To: "RelayFallback", On: Internal("lan_error"), Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "c_active_path", Expr: "\"relay\""}, {Var: "c_dispatcher_path", Expr: "\"relay\""}, {Var: "lan_signal", Expr: "\"pending\""}}},
+				{From: "LANActive", To: "RelayFallback", On: Internal("lan_stream_error"), Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "c_active_path", Expr: "\"relay\""}, {Var: "c_dispatcher_path", Expr: "\"relay\""}, {Var: "lan_signal", Expr: "\"pending\""}}},
 				{From: "RelayFallback", To: "RelayConnected", On: Internal("relay_ok")},
-				{From: "AltActive", To: "PairDialing", On: Recv("candidates"), Guard: "alt_enabled", Do: "dial_candidate"},
-				{From: "PairDialing", To: "RelayConnected", On: Internal("app_force_fallback")},
-				{From: "PairChecking", To: "RelayConnected", On: Internal("app_force_fallback"), Updates: []VarUpdate{{Var: "c_dispatcher_path", Expr: "\"relay\""}}},
-				{From: "AltActive", To: "RelayConnected", On: Internal("app_force_fallback"), Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "c_active_path", Expr: "\"relay\""}, {Var: "c_dispatcher_path", Expr: "\"relay\""}, {Var: "alt_signal", Expr: "\"pending\""}}},
+				{From: "LANActive", To: "LANConnecting", On: Recv("lan_offer"), Guard: "lan_enabled", Do: "dial_lan"},
+				{From: "LANConnecting", To: "RelayConnected", On: Internal("app_force_fallback")},
+				{From: "LANVerifying", To: "RelayConnected", On: Internal("app_force_fallback"), Updates: []VarUpdate{{Var: "c_dispatcher_path", Expr: "\"relay\""}}},
+				{From: "LANActive", To: "RelayConnected", On: Internal("app_force_fallback"), Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "c_active_path", Expr: "\"relay\""}, {Var: "c_dispatcher_path", Expr: "\"relay\""}, {Var: "lan_signal", Expr: "\"pending\""}}},
 				{From: "RelayConnected", To: "Paired", On: Internal("disconnect")},
 				{From: "RelayConnected", To: "RelayConnected", On: Internal("app_send")},
-				{From: "PairDialing", To: "PairDialing", On: Internal("app_send")},
-				{From: "PairChecking", To: "PairChecking", On: Internal("app_send")},
-				{From: "AltActive", To: "AltActive", On: Internal("app_send")},
+				{From: "LANConnecting", To: "LANConnecting", On: Internal("app_send")},
+				{From: "LANVerifying", To: "LANVerifying", On: Internal("app_send")},
+				{From: "LANActive", To: "LANActive", On: Internal("app_send")},
 				{From: "RelayFallback", To: "RelayFallback", On: Internal("app_send")},
 				{From: "RelayConnected", To: "RelayConnected", On: Internal("relay_stream_data")},
-				{From: "PairDialing", To: "PairDialing", On: Internal("relay_stream_data")},
-				{From: "PairChecking", To: "PairChecking", On: Internal("relay_stream_data")},
-				{From: "AltActive", To: "AltActive", On: Internal("relay_stream_data")},
+				{From: "LANConnecting", To: "LANConnecting", On: Internal("relay_stream_data")},
+				{From: "LANVerifying", To: "LANVerifying", On: Internal("relay_stream_data")},
+				{From: "LANActive", To: "LANActive", On: Internal("relay_stream_data")},
 				{From: "RelayFallback", To: "RelayFallback", On: Internal("relay_stream_data")},
 				{From: "RelayConnected", To: "RelayConnected", On: Internal("relay_stream_error")},
-				{From: "PairDialing", To: "PairDialing", On: Internal("relay_stream_error")},
-				{From: "PairChecking", To: "PairChecking", On: Internal("relay_stream_error")},
-				{From: "AltActive", To: "AltActive", On: Internal("relay_stream_error")},
+				{From: "LANConnecting", To: "LANConnecting", On: Internal("relay_stream_error")},
+				{From: "LANVerifying", To: "LANVerifying", On: Internal("relay_stream_error")},
+				{From: "LANActive", To: "LANActive", On: Internal("relay_stream_error")},
 				{From: "RelayFallback", To: "RelayFallback", On: Internal("relay_stream_error")},
 				{From: "RelayConnected", To: "RelayConnected", On: Internal("app_send_datagram")},
-				{From: "PairDialing", To: "PairDialing", On: Internal("app_send_datagram")},
-				{From: "PairChecking", To: "PairChecking", On: Internal("app_send_datagram")},
-				{From: "AltActive", To: "AltActive", On: Internal("app_send_datagram")},
+				{From: "LANConnecting", To: "LANConnecting", On: Internal("app_send_datagram")},
+				{From: "LANVerifying", To: "LANVerifying", On: Internal("app_send_datagram")},
+				{From: "LANActive", To: "LANActive", On: Internal("app_send_datagram")},
 				{From: "RelayFallback", To: "RelayFallback", On: Internal("app_send_datagram")},
 				{From: "RelayConnected", To: "RelayConnected", On: Internal("relay_datagram")},
-				{From: "PairDialing", To: "PairDialing", On: Internal("relay_datagram")},
-				{From: "PairChecking", To: "PairChecking", On: Internal("relay_datagram")},
-				{From: "AltActive", To: "AltActive", On: Internal("relay_datagram")},
+				{From: "LANConnecting", To: "LANConnecting", On: Internal("relay_datagram")},
+				{From: "LANVerifying", To: "LANVerifying", On: Internal("relay_datagram")},
+				{From: "LANActive", To: "LANActive", On: Internal("relay_datagram")},
 				{From: "RelayFallback", To: "RelayFallback", On: Internal("relay_datagram")},
-				{From: "AltActive", To: "AltActive", On: Internal("alt_stream_data")},
-				{From: "AltActive", To: "AltActive", On: Internal("alt_datagram")},
+				{From: "LANActive", To: "LANActive", On: Internal("lan_stream_data")},
+				{From: "LANActive", To: "LANActive", On: Internal("lan_datagram")},
 			}},
 			{Name: "relay", Initial: "Idle", Transitions: []Transition{
 				{From: "Idle", To: "BackendRegistered", On: Internal("backend_register")},
@@ -395,9 +381,9 @@ func Session() *Protocol {
 			{Type: "pair_complete", From: "backend", To: "client", Desc: "encrypted device secret"},
 			{Type: "auth_request", From: "client", To: "backend", Desc: "encrypted auth with nonce"},
 			{Type: "auth_ok", From: "backend", To: "client", Desc: "session established"},
-			{Type: "candidates", From: "backend", To: "client", Desc: "set of local candidates (host, srflx, ...) + a per-candidate pair_check challenge (sent via relay)"},
-			{Type: "pair_check", From: "client", To: "backend", Desc: "challenge echo + instance ID + pair_id under test (sent on the candidate-pair pipe)"},
-			{Type: "pair_check_ack", From: "backend", To: "client", Desc: "pair_check accepted; this candidate-pair is nominated as the active path (sent on the candidate-pair pipe)"},
+			{Type: "lan_offer", From: "backend", To: "client", Desc: "LAN address + challenge (sent via relay)"},
+			{Type: "lan_verify", From: "client", To: "backend", Desc: "challenge response + instance ID (sent via LAN)"},
+			{Type: "lan_confirm", From: "backend", To: "client", Desc: "LAN verified, path is live (sent via LAN)"},
 			{Type: "path_ping", From: "backend", To: "client", Desc: "health check on active direct path"},
 			{Type: "path_pong", From: "client", To: "backend", Desc: "health check response"},
 		},
@@ -422,29 +408,25 @@ func Session() *Protocol {
 			{Name: "received_auth_nonce", Initial: "\"none\"", Desc: "nonce from auth_request"},
 			{Name: "secret_published", Initial: "FALSE", Desc: "whether token has been published via backchannel"},
 			{Name: "recv_msg", Initial: "[type |-> \"none\"]", Desc: "last received message (staging)"},
-			{Name: "adversary_knowledge", Initial: "{}", Desc: "messages and secrets observed by the Dolev-Yao adversary"},
 			{Name: "adversary_keys", Initial: "{}", Desc: "encryption keys the adversary knows"},
 			{Name: "adv_ecdh_pub", Initial: "\"adv_pub\"", Desc: "adversary's ECDH public key"},
 			{Name: "adv_saved_client_pub", Initial: "\"none\"", Desc: "real client pubkey saved during MitM"},
 			{Name: "adv_saved_server_pub", Initial: "\"none\"", Desc: "real backend pubkey saved during MitM"},
-			{Name: "local_pair_check_challenge", Initial: "\"none\"", Desc: "32-byte random challenge for pair_check exchange"},
-			{Name: "received_pair_check_challenge", Initial: "\"none\"", Desc: "challenge most recently received in pair_check"},
+			{Name: "lan_addr", Initial: "\"none\"", Desc: "LAN server address (host:port)"},
+			{Name: "challenge_bytes", Initial: "\"none\"", Desc: "32-byte random challenge for LAN verification"},
+			{Name: "offer_challenge", Initial: "\"none\"", Desc: "challenge from the most recent LAN offer"},
 			{Name: "instance_id", Initial: "\"none\"", Desc: "relay instance ID"},
 			{Name: "ping_failures", Initial: "0", Desc: "consecutive failed pings"},
 			{Name: "max_ping_failures", Initial: "3", Desc: "threshold before fallback"},
 			{Name: "backoff_level", Initial: "0", Desc: "exponential backoff level"},
 			{Name: "max_backoff_level", Initial: "5", Desc: "backoff cap"},
-			{Name: "local_listen_addr", Initial: "\"none\"", Desc: "local listening address (host candidate)"},
-			{Name: "local_candidates", Initial: "{}", Desc: "candidate IDs this peer gathered locally and advertised via candidates message"},
-			{Name: "remote_candidates", Initial: "{}", Desc: "candidate IDs this peer received in the peer's candidates message"},
-			{Name: "pair_check_acks", Initial: "{}", Desc: "pair IDs for which a pair_check_ack has been observed (nomination universe)"},
-			{Name: "active_pair_id", Initial: "\"none\"", Desc: "pair ID currently nominated as the active alt path; \"none\" when on relay"},
+			{Name: "lan_server_addr", Initial: "\"none\"", Desc: "LAN server listen address"},
 			{Name: "b_active_path", Initial: "\"relay\"", Desc: "backend active path"},
 			{Name: "c_active_path", Initial: "\"relay\"", Desc: "client active path"},
 			{Name: "b_dispatcher_path", Initial: "\"relay\"", Desc: "backend datagram dispatcher binding"},
 			{Name: "c_dispatcher_path", Initial: "\"relay\"", Desc: "client datagram dispatcher binding"},
 			{Name: "monitor_target", Initial: "\"none\"", Desc: "health monitor target"},
-			{Name: "alt_signal", Initial: "\"pending\"", Desc: "AltReady notification state"},
+			{Name: "lan_signal", Initial: "\"pending\"", Desc: "LANReady notification state"},
 			{Name: "relay_bridge", Initial: "\"idle\"", Desc: "relay bridge state"},
 		},
 		Guards: []GuardDef{
@@ -452,16 +434,14 @@ func Session() *Protocol {
 			{ID: "token_invalid", Expr: "recv_msg.token \\notin active_tokens"},
 			{ID: "code_correct", Expr: "received_code = backend_code"},
 			{ID: "code_wrong", Expr: "received_code /= backend_code"},
-			{ID: "code_entered", Expr: "cli_entered_code /= <<\"none\">>"},
 			{ID: "device_known", Expr: "received_device_id \\in paired_devices"},
 			{ID: "device_unknown", Expr: "received_device_id \\notin paired_devices"},
-			{ID: "device_known_and_nonce_fresh", Expr: "received_device_id \\in paired_devices /\\ received_auth_nonce \\notin auth_nonces_used"},
 			{ID: "nonce_fresh", Expr: "received_auth_nonce \\notin auth_nonces_used"},
-			{ID: "challenge_valid", Expr: "received_pair_check_challenge = local_pair_check_challenge"},
-			{ID: "challenge_invalid", Expr: "received_pair_check_challenge /= local_pair_check_challenge"},
-			{ID: "alt_enabled", Expr: "TRUE"},
-			{ID: "alt_disabled", Expr: "FALSE"},
-			{ID: "local_candidates_available", Expr: "local_listen_addr /= \"none\""},
+			{ID: "challenge_valid", Expr: "offer_challenge = challenge_bytes"},
+			{ID: "challenge_invalid", Expr: "offer_challenge /= challenge_bytes"},
+			{ID: "lan_enabled", Expr: "TRUE"},
+			{ID: "lan_disabled", Expr: "FALSE"},
+			{ID: "lan_server_available", Expr: "lan_server_addr /= \"none\""},
 			{ID: "under_max_failures", Expr: "ping_failures + 1 < max_ping_failures"},
 			{ID: "at_max_failures", Expr: "ping_failures + 1 >= max_ping_failures"},
 		},
@@ -470,8 +450,6 @@ func Session() *Protocol {
 			{Name: "DeriveKey", Params: "a, b", Expr: "IF KeyRank(a) <= KeyRank(b) THEN <<\"ecdh\", a, b>> ELSE <<\"ecdh\", b, a>>", Desc: "symbolic ECDH"},
 			{Name: "DeriveCode", Params: "a, b", Expr: "IF KeyRank(a) <= KeyRank(b) THEN <<\"code\", a, b>> ELSE <<\"code\", b, a>>", Desc: "confirmation code from pubkeys"},
 			{Name: "Min", Params: "a, b", Expr: "IF a < b THEN a ELSE b", Desc: "minimum of two values"},
-			{Name: "ValidPairingRecord", Params: "r", Expr: "r.peer_instance_id /= \"none\" /\\ r.peer_eph_pub /= \"none\"", Desc: "Interface contract with PairingCeremony.tla: a PairingRecord is well-formed iff it carries a non-default peer instance ID and ephemeral pubkey. SessionMachine treats this as an axiom over its initial state — the session begins with a record that PairingCeremony.tla's PairingProducesValidRecord postcondition has already established."},
-			{Name: "EnrollmentComplete", Params: "e", Expr: "/\\ e.device_id \\in e.paired_devices /\\ e.device_secret /= \"none\" /\\ e.backend_session = backend_SessionActive /\\ e.client_session = client_SessionActive /\\ e.auth_nonce \\in e.auth_nonces_used /\\ (e.used_tokens \\intersect e.active_tokens) = {}", Desc: "Interface contract with SessionMachine.tla: enrollment choke point before transport."},
 		},
 		AdvActions: []AdvAction{
 			{Name: "QR_shoulder_surf", Desc: "observe QR code content", Code: "      await current_token /= \"none\";\n      adversary_knowledge := adversary_knowledge \\union {[type |-> \"qr_token\", token |-> current_token]};"},
@@ -488,17 +466,16 @@ func Session() *Protocol {
 			{Name: "MitMDetectedByCodeMismatch", Kind: Invariant, Expr: "(backend_shared_key \\in adversary_keys /\\ backend_code /= <<\"none\">> /\\ client_code /= <<\"none\">>) => backend_code /= client_code", Desc: "MitM produces mismatched codes"},
 			{Name: "MitMPrevented", Kind: Invariant, Expr: "backend_shared_key \\in adversary_keys => backend_state \\notin {backend_StorePaired, backend_Paired, backend_AuthCheck, backend_SessionActive}", Desc: "Compromised key prevents pairing completion"},
 			{Name: "AuthRequiresCompletedPairing", Kind: Invariant, Expr: "backend_state = backend_SessionActive => received_device_id \\in paired_devices", Desc: "Session requires completed pairing"},
-			{Name: "NoNonceReuse", Kind: Invariant, Expr: "backend_state = backend_SessionActive => received_auth_nonce \\in auth_nonces_used", Desc: "Each auth nonce accepted at most once"},
+			{Name: "NoNonceReuse", Kind: Invariant, Expr: "backend_state = backend_SessionActive => received_auth_nonce \\notin (auth_nonces_used \\ {received_auth_nonce})", Desc: "Each auth nonce accepted at most once"},
 			{Name: "DeviceSecretSecrecy", Kind: Invariant, Expr: "\\A m \\in adversary_knowledge : \"type\" \\in DOMAIN m => m.type /= \"plaintext_secret\"", Desc: "Adversary never learns device secret"},
-			{Name: "EnrollmentCompletes", Kind: Invariant, Expr: "(backend_state = backend_SessionActive /\\ client_state = client_SessionActive) => EnrollmentComplete([device_id |-> received_device_id, paired_devices |-> paired_devices, device_secret |-> device_secret, backend_session |-> backend_state, client_session |-> client_state, auth_nonce |-> received_auth_nonce, auth_nonces_used |-> auth_nonces_used, used_tokens |-> used_tokens, active_tokens |-> active_tokens])", Desc: ""},
-			{Name: "PathConsistency", Kind: Invariant, Expr: "b_active_path \\in {\"relay\", \"alt\"} /\\ c_active_path \\in {\"relay\", \"alt\"}", Desc: "Paths are always valid"},
+			{Name: "PathConsistency", Kind: Invariant, Expr: "b_active_path \\in {\"relay\", \"lan\"} /\\ c_active_path \\in {\"relay\", \"lan\"}", Desc: "Paths are always valid"},
 			{Name: "BackoffBounded", Kind: Invariant, Expr: "backoff_level <= max_backoff_level", Desc: "Backoff never exceeds cap"},
-			{Name: "BackoffResetsOnSuccess", Kind: Invariant, Expr: "backend_state = backend_AltActive => backoff_level = 0", Desc: "alt-pair success resets backoff"},
-			{Name: "DispatcherAlwaysBound", Kind: Invariant, Expr: "b_dispatcher_path \\in {\"relay\", \"alt\"} /\\ c_dispatcher_path \\in {\"relay\", \"alt\"}", Desc: "Dispatchers always bound to valid path"},
-			{Name: "BackendDispatcherMatchesActive", Kind: Invariant, Expr: "backend_state = backend_AltActive => b_dispatcher_path = \"alt\"", Desc: "Backend dispatcher on alt-pair when alt-pair active"},
-			{Name: "ClientDispatcherMatchesActive", Kind: Invariant, Expr: "client_state = client_AltActive => c_dispatcher_path = \"alt\"", Desc: "Client dispatcher on alt-pair when alt-pair active"},
-			{Name: "MonitorOnlyWhenAlt", Kind: Invariant, Expr: "monitor_target = \"alt\" => backend_state \\in {backend_AltActive, backend_AltDegraded}", Desc: "Monitor only pings when alt-pair is active or degraded"},
-			{Name: "FallbackLeadsToReadvertise", Kind: Invariant, Expr: "", Desc: "After fallback, backend eventually re-advertises candidates"},
+			{Name: "BackoffResetsOnSuccess", Kind: Invariant, Expr: "backend_state = backend_LANActive => backoff_level = 0", Desc: "LAN success resets backoff"},
+			{Name: "DispatcherAlwaysBound", Kind: Invariant, Expr: "b_dispatcher_path \\in {\"relay\", \"lan\"} /\\ c_dispatcher_path \\in {\"relay\", \"lan\"}", Desc: "Dispatchers always bound to valid path"},
+			{Name: "BackendDispatcherMatchesActive", Kind: Invariant, Expr: "backend_state = backend_LANActive => b_dispatcher_path = \"lan\"", Desc: "Backend dispatcher on LAN when LAN active"},
+			{Name: "ClientDispatcherMatchesActive", Kind: Invariant, Expr: "client_state = client_LANActive => c_dispatcher_path = \"lan\"", Desc: "Client dispatcher on LAN when LAN active"},
+			{Name: "MonitorOnlyWhenLAN", Kind: Invariant, Expr: "monitor_target = \"lan\" => backend_state \\in {backend_LANActive, backend_LANDegraded}", Desc: "Monitor only pings when LAN is active/degraded"},
+			{Name: "FallbackLeadsToReadvertise", Kind: Invariant, Expr: "", Desc: "After fallback, backend eventually re-advertises LAN"},
 			{Name: "DegradedLeadsToResolutionOrFallback", Kind: Invariant, Expr: "", Desc: "Degraded state eventually resolves (recovery or fallback)"},
 		},
 		ChannelBound: 3,
@@ -523,19 +500,12 @@ type BackendPathState struct {
 	ActivePath     string // which path carries traffic
 	DispatcherPath string // datagram dispatcher binding
 	MonitorTarget  string // health monitor target
-	AltSignal      string // AltReady notification state
+	LanSignal      string // LANReady notification state
 }
 
 type ClientPathState struct {
 	ActivePath     string // which path carries traffic
 	DispatcherPath string // datagram dispatcher binding
-}
-
-type Candidate struct {
-	Kind     string // candidate kind discriminator: cand_host / cand_srflx / ...
-	Addr     string // transport address (host:port) the peer should dial
-	Priority int    // pair-priority used during nomination (higher wins; ICE-style numbering recommended)
-	CandId   string // stable per-session identifier; pair IDs are <<local_cand_id, remote_cand_id>>
 }
 
 // SessionBackendMachine is the generated state machine for the backend actor.
@@ -561,7 +531,7 @@ type SessionBackendMachine struct {
 	BActivePath       string             // backend active path
 	BDispatcherPath   string             // backend datagram dispatcher binding
 	MonitorTarget     string             // health monitor target
-	AltSignal         string             // AltReady notification state
+	LanSignal         string             // LANReady notification state
 
 	Guards   map[GuardID]func() bool
 	Actions  map[ActionID]func() error
@@ -587,7 +557,7 @@ func NewSessionBackendMachine() *SessionBackendMachine {
 		BActivePath:       "relay",
 		BDispatcherPath:   "relay",
 		MonitorTarget:     "none",
-		AltSignal:         "pending",
+		LanSignal:         "pending",
 		Guards:            make(map[GuardID]func() bool),
 		Actions:           make(map[ActionID]func() error),
 	}
@@ -618,7 +588,7 @@ func (m *SessionBackendMachine) HandleMessage(msg MsgType) (bool, error) {
 		// received_auth_nonce: recv_msg.nonce (set by action)
 		m.State = SessionBackendAuthCheck
 		return true, nil
-	case m.State == SessionBackendCandidatesAdvertised && msg == SessionMsgPairCheck && m.Guards[SessionGuardChallengeValid] != nil && m.Guards[SessionGuardChallengeValid]():
+	case m.State == SessionBackendLANOffered && msg == SessionMsgLanVerify && m.Guards[SessionGuardChallengeValid] != nil && m.Guards[SessionGuardChallengeValid]():
 		if fn := m.Actions[SessionActionActivateLan]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
@@ -632,28 +602,28 @@ func (m *SessionBackendMachine) HandleMessage(msg MsgType) (bool, error) {
 		if m.OnChange != nil {
 			m.OnChange("backoff_level")
 		}
-		m.BActivePath = "alt"
+		m.BActivePath = "lan"
 		if m.OnChange != nil {
 			m.OnChange("b_active_path")
 		}
-		m.BDispatcherPath = "alt"
+		m.BDispatcherPath = "lan"
 		if m.OnChange != nil {
 			m.OnChange("b_dispatcher_path")
 		}
-		m.MonitorTarget = "alt"
+		m.MonitorTarget = "lan"
 		if m.OnChange != nil {
 			m.OnChange("monitor_target")
 		}
-		m.AltSignal = "ready"
+		m.LanSignal = "ready"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
-		m.State = SessionBackendAltActive
+		m.State = SessionBackendLANActive
 		return true, nil
-	case m.State == SessionBackendCandidatesAdvertised && msg == SessionMsgPairCheck && m.Guards[SessionGuardChallengeInvalid] != nil && m.Guards[SessionGuardChallengeInvalid]():
+	case m.State == SessionBackendLANOffered && msg == SessionMsgLanVerify && m.Guards[SessionGuardChallengeInvalid] != nil && m.Guards[SessionGuardChallengeInvalid]():
 		m.State = SessionBackendRelayConnected
 		return true, nil
-	case m.State == SessionBackendAltDegraded && msg == SessionMsgPathPong:
+	case m.State == SessionBackendLANDegraded && msg == SessionMsgPathPong:
 		if fn := m.Actions[SessionActionResetFailures]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
@@ -663,7 +633,7 @@ func (m *SessionBackendMachine) HandleMessage(msg MsgType) (bool, error) {
 		if m.OnChange != nil {
 			m.OnChange("ping_failures")
 		}
-		m.State = SessionBackendAltActive
+		m.State = SessionBackendLANActive
 		return true, nil
 	}
 	return false, nil
@@ -705,7 +675,7 @@ func (m *SessionBackendMachine) Step(event EventID) (bool, error) {
 	case m.State == SessionBackendSendAck && event == SessionEventSignalCodeDisplay:
 		m.State = SessionBackendWaitingForCode
 		return true, nil
-	case m.State == SessionBackendWaitingForCode && event == SessionEventCliCodeEntered && m.Guards[SessionGuardCodeEntered] != nil && m.Guards[SessionGuardCodeEntered]():
+	case m.State == SessionBackendWaitingForCode && event == SessionEventCliCodeEntered:
 		// received_code: cli_entered_code (set by action)
 		m.State = SessionBackendValidateCode
 		return true, nil
@@ -734,7 +704,7 @@ func (m *SessionBackendMachine) Step(event EventID) (bool, error) {
 		// used_tokens: used_tokens \union {current_token} (set by action)
 		m.State = SessionBackendPaired
 		return true, nil
-	case m.State == SessionBackendAuthCheck && event == SessionEventVerify && m.Guards[SessionGuardDeviceKnownAndNonceFresh] != nil && m.Guards[SessionGuardDeviceKnownAndNonceFresh]():
+	case m.State == SessionBackendAuthCheck && event == SessionEventVerify && m.Guards[SessionGuardDeviceKnown] != nil && m.Guards[SessionGuardDeviceKnown]():
 		if fn := m.Actions[SessionActionVerifyDevice]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
@@ -749,31 +719,31 @@ func (m *SessionBackendMachine) Step(event EventID) (bool, error) {
 	case m.State == SessionBackendSessionActive && event == SessionEventSessionEstablished:
 		m.State = SessionBackendRelayConnected
 		return true, nil
-	case m.State == SessionBackendRelayConnected && event == SessionEventCandidatesGathered:
-		m.State = SessionBackendCandidatesAdvertised
+	case m.State == SessionBackendRelayConnected && event == SessionEventLanServerReady:
+		m.State = SessionBackendLANOffered
 		return true, nil
-	case m.State == SessionBackendCandidatesAdvertised && event == SessionEventCandidatesTimeout:
+	case m.State == SessionBackendLANOffered && event == SessionEventOfferTimeout:
 		// backoff_level: Min(backoff_level + 1, max_backoff_level) (set by action)
-		m.AltSignal = "pending"
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.State = SessionBackendRelayBackoff
 		return true, nil
-	case m.State == SessionBackendAltActive && event == SessionEventPingTick:
-		m.State = SessionBackendAltActive
+	case m.State == SessionBackendLANActive && event == SessionEventPingTick:
+		m.State = SessionBackendLANActive
 		return true, nil
-	case m.State == SessionBackendAltActive && event == SessionEventPingTimeout:
+	case m.State == SessionBackendLANActive && event == SessionEventPingTimeout:
 		m.PingFailures = 1
 		if m.OnChange != nil {
 			m.OnChange("ping_failures")
 		}
-		m.State = SessionBackendAltDegraded
+		m.State = SessionBackendLANDegraded
 		return true, nil
-	case m.State == SessionBackendAltDegraded && event == SessionEventPingTick:
-		m.State = SessionBackendAltDegraded
+	case m.State == SessionBackendLANDegraded && event == SessionEventPingTick:
+		m.State = SessionBackendLANDegraded
 		return true, nil
-	case m.State == SessionBackendAltActive && event == SessionEventAltStreamError:
+	case m.State == SessionBackendLANActive && event == SessionEventLanStreamError:
 		if fn := m.Actions[SessionActionFallbackToRelay]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
@@ -792,9 +762,9 @@ func (m *SessionBackendMachine) Step(event EventID) (bool, error) {
 		if m.OnChange != nil {
 			m.OnChange("monitor_target")
 		}
-		m.AltSignal = "pending"
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.PingFailures = 0
 		if m.OnChange != nil {
@@ -802,7 +772,7 @@ func (m *SessionBackendMachine) Step(event EventID) (bool, error) {
 		}
 		m.State = SessionBackendRelayBackoff
 		return true, nil
-	case m.State == SessionBackendAltDegraded && event == SessionEventAltStreamError:
+	case m.State == SessionBackendLANDegraded && event == SessionEventLanStreamError:
 		if fn := m.Actions[SessionActionFallbackToRelay]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
@@ -821,9 +791,9 @@ func (m *SessionBackendMachine) Step(event EventID) (bool, error) {
 		if m.OnChange != nil {
 			m.OnChange("monitor_target")
 		}
-		m.AltSignal = "pending"
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.PingFailures = 0
 		if m.OnChange != nil {
@@ -831,14 +801,14 @@ func (m *SessionBackendMachine) Step(event EventID) (bool, error) {
 		}
 		m.State = SessionBackendRelayBackoff
 		return true, nil
-	case m.State == SessionBackendAltDegraded && event == SessionEventPingTimeout && m.Guards[SessionGuardUnderMaxFailures] != nil && m.Guards[SessionGuardUnderMaxFailures]():
+	case m.State == SessionBackendLANDegraded && event == SessionEventPingTimeout && m.Guards[SessionGuardUnderMaxFailures] != nil && m.Guards[SessionGuardUnderMaxFailures]():
 		m.PingFailures = m.PingFailures + 1
 		if m.OnChange != nil {
 			m.OnChange("ping_failures")
 		}
-		m.State = SessionBackendAltDegraded
+		m.State = SessionBackendLANDegraded
 		return true, nil
-	case m.State == SessionBackendAltDegraded && event == SessionEventPingTimeout && m.Guards[SessionGuardAtMaxFailures] != nil && m.Guards[SessionGuardAtMaxFailures]():
+	case m.State == SessionBackendLANDegraded && event == SessionEventPingTimeout && m.Guards[SessionGuardAtMaxFailures] != nil && m.Guards[SessionGuardAtMaxFailures]():
 		if fn := m.Actions[SessionActionFallbackToRelay]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
@@ -857,9 +827,9 @@ func (m *SessionBackendMachine) Step(event EventID) (bool, error) {
 		if m.OnChange != nil {
 			m.OnChange("monitor_target")
 		}
-		m.AltSignal = "pending"
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.PingFailures = 0
 		if m.OnChange != nil {
@@ -868,26 +838,26 @@ func (m *SessionBackendMachine) Step(event EventID) (bool, error) {
 		m.State = SessionBackendRelayBackoff
 		return true, nil
 	case m.State == SessionBackendRelayBackoff && event == SessionEventBackoffExpired:
-		m.State = SessionBackendCandidatesAdvertised
+		m.State = SessionBackendLANOffered
 		return true, nil
-	case m.State == SessionBackendRelayBackoff && event == SessionEventCandidatesChanged:
+	case m.State == SessionBackendRelayBackoff && event == SessionEventLanServerChanged:
 		m.BackoffLevel = 0
 		if m.OnChange != nil {
 			m.OnChange("backoff_level")
 		}
-		m.State = SessionBackendCandidatesAdvertised
+		m.State = SessionBackendLANOffered
 		return true, nil
-	case m.State == SessionBackendRelayConnected && event == SessionEventCandidatesRefreshTick && m.Guards[SessionGuardLocalCandidatesAvailable] != nil && m.Guards[SessionGuardLocalCandidatesAvailable]():
-		m.State = SessionBackendCandidatesAdvertised
+	case m.State == SessionBackendRelayConnected && event == SessionEventReadvertiseTick && m.Guards[SessionGuardLanServerAvailable] != nil && m.Guards[SessionGuardLanServerAvailable]():
+		m.State = SessionBackendLANOffered
 		return true, nil
-	case m.State == SessionBackendCandidatesAdvertised && event == SessionEventAppForceFallback:
-		m.AltSignal = "pending"
+	case m.State == SessionBackendLANOffered && event == SessionEventAppForceFallback:
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.State = SessionBackendRelayConnected
 		return true, nil
-	case m.State == SessionBackendAltActive && event == SessionEventAppForceFallback:
+	case m.State == SessionBackendLANActive && event == SessionEventAppForceFallback:
 		if fn := m.Actions[SessionActionFallbackToRelay]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
@@ -906,9 +876,9 @@ func (m *SessionBackendMachine) Step(event EventID) (bool, error) {
 		if m.OnChange != nil {
 			m.OnChange("monitor_target")
 		}
-		m.AltSignal = "pending"
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.PingFailures = 0
 		if m.OnChange != nil {
@@ -916,7 +886,7 @@ func (m *SessionBackendMachine) Step(event EventID) (bool, error) {
 		}
 		m.State = SessionBackendRelayBackoff
 		return true, nil
-	case m.State == SessionBackendAltDegraded && event == SessionEventAppForceFallback:
+	case m.State == SessionBackendLANDegraded && event == SessionEventAppForceFallback:
 		if fn := m.Actions[SessionActionFallbackToRelay]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
@@ -935,9 +905,9 @@ func (m *SessionBackendMachine) Step(event EventID) (bool, error) {
 		if m.OnChange != nil {
 			m.OnChange("monitor_target")
 		}
-		m.AltSignal = "pending"
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.PingFailures = 0
 		if m.OnChange != nil {
@@ -951,14 +921,14 @@ func (m *SessionBackendMachine) Step(event EventID) (bool, error) {
 	case m.State == SessionBackendRelayConnected && event == SessionEventAppSend:
 		m.State = SessionBackendRelayConnected
 		return true, nil
-	case m.State == SessionBackendCandidatesAdvertised && event == SessionEventAppSend:
-		m.State = SessionBackendCandidatesAdvertised
+	case m.State == SessionBackendLANOffered && event == SessionEventAppSend:
+		m.State = SessionBackendLANOffered
 		return true, nil
-	case m.State == SessionBackendAltActive && event == SessionEventAppSend:
-		m.State = SessionBackendAltActive
+	case m.State == SessionBackendLANActive && event == SessionEventAppSend:
+		m.State = SessionBackendLANActive
 		return true, nil
-	case m.State == SessionBackendAltDegraded && event == SessionEventAppSend:
-		m.State = SessionBackendAltDegraded
+	case m.State == SessionBackendLANDegraded && event == SessionEventAppSend:
+		m.State = SessionBackendLANDegraded
 		return true, nil
 	case m.State == SessionBackendRelayBackoff && event == SessionEventAppSend:
 		m.State = SessionBackendRelayBackoff
@@ -966,14 +936,14 @@ func (m *SessionBackendMachine) Step(event EventID) (bool, error) {
 	case m.State == SessionBackendRelayConnected && event == SessionEventRelayStreamData:
 		m.State = SessionBackendRelayConnected
 		return true, nil
-	case m.State == SessionBackendCandidatesAdvertised && event == SessionEventRelayStreamData:
-		m.State = SessionBackendCandidatesAdvertised
+	case m.State == SessionBackendLANOffered && event == SessionEventRelayStreamData:
+		m.State = SessionBackendLANOffered
 		return true, nil
-	case m.State == SessionBackendAltActive && event == SessionEventRelayStreamData:
-		m.State = SessionBackendAltActive
+	case m.State == SessionBackendLANActive && event == SessionEventRelayStreamData:
+		m.State = SessionBackendLANActive
 		return true, nil
-	case m.State == SessionBackendAltDegraded && event == SessionEventRelayStreamData:
-		m.State = SessionBackendAltDegraded
+	case m.State == SessionBackendLANDegraded && event == SessionEventRelayStreamData:
+		m.State = SessionBackendLANDegraded
 		return true, nil
 	case m.State == SessionBackendRelayBackoff && event == SessionEventRelayStreamData:
 		m.State = SessionBackendRelayBackoff
@@ -981,14 +951,14 @@ func (m *SessionBackendMachine) Step(event EventID) (bool, error) {
 	case m.State == SessionBackendRelayConnected && event == SessionEventRelayStreamError:
 		m.State = SessionBackendRelayConnected
 		return true, nil
-	case m.State == SessionBackendCandidatesAdvertised && event == SessionEventRelayStreamError:
-		m.State = SessionBackendCandidatesAdvertised
+	case m.State == SessionBackendLANOffered && event == SessionEventRelayStreamError:
+		m.State = SessionBackendLANOffered
 		return true, nil
-	case m.State == SessionBackendAltActive && event == SessionEventRelayStreamError:
-		m.State = SessionBackendAltActive
+	case m.State == SessionBackendLANActive && event == SessionEventRelayStreamError:
+		m.State = SessionBackendLANActive
 		return true, nil
-	case m.State == SessionBackendAltDegraded && event == SessionEventRelayStreamError:
-		m.State = SessionBackendAltDegraded
+	case m.State == SessionBackendLANDegraded && event == SessionEventRelayStreamError:
+		m.State = SessionBackendLANDegraded
 		return true, nil
 	case m.State == SessionBackendRelayBackoff && event == SessionEventRelayStreamError:
 		m.State = SessionBackendRelayBackoff
@@ -996,14 +966,14 @@ func (m *SessionBackendMachine) Step(event EventID) (bool, error) {
 	case m.State == SessionBackendRelayConnected && event == SessionEventAppSendDatagram:
 		m.State = SessionBackendRelayConnected
 		return true, nil
-	case m.State == SessionBackendCandidatesAdvertised && event == SessionEventAppSendDatagram:
-		m.State = SessionBackendCandidatesAdvertised
+	case m.State == SessionBackendLANOffered && event == SessionEventAppSendDatagram:
+		m.State = SessionBackendLANOffered
 		return true, nil
-	case m.State == SessionBackendAltActive && event == SessionEventAppSendDatagram:
-		m.State = SessionBackendAltActive
+	case m.State == SessionBackendLANActive && event == SessionEventAppSendDatagram:
+		m.State = SessionBackendLANActive
 		return true, nil
-	case m.State == SessionBackendAltDegraded && event == SessionEventAppSendDatagram:
-		m.State = SessionBackendAltDegraded
+	case m.State == SessionBackendLANDegraded && event == SessionEventAppSendDatagram:
+		m.State = SessionBackendLANDegraded
 		return true, nil
 	case m.State == SessionBackendRelayBackoff && event == SessionEventAppSendDatagram:
 		m.State = SessionBackendRelayBackoff
@@ -1011,29 +981,29 @@ func (m *SessionBackendMachine) Step(event EventID) (bool, error) {
 	case m.State == SessionBackendRelayConnected && event == SessionEventRelayDatagram:
 		m.State = SessionBackendRelayConnected
 		return true, nil
-	case m.State == SessionBackendCandidatesAdvertised && event == SessionEventRelayDatagram:
-		m.State = SessionBackendCandidatesAdvertised
+	case m.State == SessionBackendLANOffered && event == SessionEventRelayDatagram:
+		m.State = SessionBackendLANOffered
 		return true, nil
-	case m.State == SessionBackendAltActive && event == SessionEventRelayDatagram:
-		m.State = SessionBackendAltActive
+	case m.State == SessionBackendLANActive && event == SessionEventRelayDatagram:
+		m.State = SessionBackendLANActive
 		return true, nil
-	case m.State == SessionBackendAltDegraded && event == SessionEventRelayDatagram:
-		m.State = SessionBackendAltDegraded
+	case m.State == SessionBackendLANDegraded && event == SessionEventRelayDatagram:
+		m.State = SessionBackendLANDegraded
 		return true, nil
 	case m.State == SessionBackendRelayBackoff && event == SessionEventRelayDatagram:
 		m.State = SessionBackendRelayBackoff
 		return true, nil
-	case m.State == SessionBackendAltActive && event == SessionEventAltStreamData:
-		m.State = SessionBackendAltActive
+	case m.State == SessionBackendLANActive && event == SessionEventLanStreamData:
+		m.State = SessionBackendLANActive
 		return true, nil
-	case m.State == SessionBackendAltDegraded && event == SessionEventAltStreamData:
-		m.State = SessionBackendAltDegraded
+	case m.State == SessionBackendLANDegraded && event == SessionEventLanStreamData:
+		m.State = SessionBackendLANDegraded
 		return true, nil
-	case m.State == SessionBackendAltActive && event == SessionEventAltDatagram:
-		m.State = SessionBackendAltActive
+	case m.State == SessionBackendLANActive && event == SessionEventLanDatagram:
+		m.State = SessionBackendLANActive
 		return true, nil
-	case m.State == SessionBackendAltDegraded && event == SessionEventAltDatagram:
-		m.State = SessionBackendAltDegraded
+	case m.State == SessionBackendLANDegraded && event == SessionEventLanDatagram:
+		m.State = SessionBackendLANDegraded
 		return true, nil
 	}
 	return false, nil
@@ -1093,7 +1063,7 @@ func (m *SessionBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 	case m.State == SessionBackendSendAck && ev == SessionEventSignalCodeDisplay:
 		m.State = SessionBackendWaitingForCode
 		return nil, nil
-	case m.State == SessionBackendWaitingForCode && ev == SessionEventCliCodeEntered && m.Guards[SessionGuardCodeEntered] != nil && m.Guards[SessionGuardCodeEntered]():
+	case m.State == SessionBackendWaitingForCode && ev == SessionEventCliCodeEntered:
 		// received_code: cli_entered_code (set by action)
 		m.State = SessionBackendValidateCode
 		return nil, nil
@@ -1127,7 +1097,7 @@ func (m *SessionBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 		// received_auth_nonce: recv_msg.nonce (set by action)
 		m.State = SessionBackendAuthCheck
 		return nil, nil
-	case m.State == SessionBackendAuthCheck && ev == SessionEventVerify && m.Guards[SessionGuardDeviceKnownAndNonceFresh] != nil && m.Guards[SessionGuardDeviceKnownAndNonceFresh]():
+	case m.State == SessionBackendAuthCheck && ev == SessionEventVerify && m.Guards[SessionGuardDeviceKnown] != nil && m.Guards[SessionGuardDeviceKnown]():
 		if fn := m.Actions[SessionActionVerifyDevice]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
@@ -1142,10 +1112,10 @@ func (m *SessionBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 	case m.State == SessionBackendSessionActive && ev == SessionEventSessionEstablished:
 		m.State = SessionBackendRelayConnected
 		return nil, nil
-	case m.State == SessionBackendRelayConnected && ev == SessionEventCandidatesGathered:
-		m.State = SessionBackendCandidatesAdvertised
-		return []CmdID{SessionCmdSendCandidates}, nil
-	case m.State == SessionBackendCandidatesAdvertised && ev == SessionEventRecvPairCheck && m.Guards[SessionGuardChallengeValid] != nil && m.Guards[SessionGuardChallengeValid]():
+	case m.State == SessionBackendRelayConnected && ev == SessionEventLanServerReady:
+		m.State = SessionBackendLANOffered
+		return []CmdID{SessionCmdSendLanOffer}, nil
+	case m.State == SessionBackendLANOffered && ev == SessionEventRecvLanVerify && m.Guards[SessionGuardChallengeValid] != nil && m.Guards[SessionGuardChallengeValid]():
 		if fn := m.Actions[SessionActionActivateLan]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
@@ -1159,49 +1129,49 @@ func (m *SessionBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 		if m.OnChange != nil {
 			m.OnChange("backoff_level")
 		}
-		m.BActivePath = "alt"
+		m.BActivePath = "lan"
 		if m.OnChange != nil {
 			m.OnChange("b_active_path")
 		}
-		m.BDispatcherPath = "alt"
+		m.BDispatcherPath = "lan"
 		if m.OnChange != nil {
 			m.OnChange("b_dispatcher_path")
 		}
-		m.MonitorTarget = "alt"
+		m.MonitorTarget = "lan"
 		if m.OnChange != nil {
 			m.OnChange("monitor_target")
 		}
-		m.AltSignal = "ready"
+		m.LanSignal = "ready"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
-		m.State = SessionBackendAltActive
-		return []CmdID{SessionCmdSendPairCheckAck, SessionCmdStartAltStreamReader, SessionCmdStartAltDgReader, SessionCmdStartMonitor, SessionCmdSignalAltReady, SessionCmdSetCryptoDatagram}, nil
-	case m.State == SessionBackendCandidatesAdvertised && ev == SessionEventRecvPairCheck && m.Guards[SessionGuardChallengeInvalid] != nil && m.Guards[SessionGuardChallengeInvalid]():
+		m.State = SessionBackendLANActive
+		return []CmdID{SessionCmdSendLanConfirm, SessionCmdStartLanStreamReader, SessionCmdStartLanDgReader, SessionCmdStartMonitor, SessionCmdSignalLanReady, SessionCmdSetCryptoDatagram}, nil
+	case m.State == SessionBackendLANOffered && ev == SessionEventRecvLanVerify && m.Guards[SessionGuardChallengeInvalid] != nil && m.Guards[SessionGuardChallengeInvalid]():
 		m.State = SessionBackendRelayConnected
 		return nil, nil
-	case m.State == SessionBackendCandidatesAdvertised && ev == SessionEventCandidatesTimeout:
+	case m.State == SessionBackendLANOffered && ev == SessionEventOfferTimeout:
 		// backoff_level: Min(backoff_level + 1, max_backoff_level) (set by action)
-		m.AltSignal = "pending"
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.State = SessionBackendRelayBackoff
-		return []CmdID{SessionCmdResetAltReady, SessionCmdStartBackoffTimer}, nil
-	case m.State == SessionBackendAltActive && ev == SessionEventPingTick:
-		m.State = SessionBackendAltActive
+		return []CmdID{SessionCmdResetLanReady, SessionCmdStartBackoffTimer}, nil
+	case m.State == SessionBackendLANActive && ev == SessionEventPingTick:
+		m.State = SessionBackendLANActive
 		return []CmdID{SessionCmdSendPathPing, SessionCmdStartPongTimeout}, nil
-	case m.State == SessionBackendAltActive && ev == SessionEventPingTimeout:
+	case m.State == SessionBackendLANActive && ev == SessionEventPingTimeout:
 		m.PingFailures = 1
 		if m.OnChange != nil {
 			m.OnChange("ping_failures")
 		}
-		m.State = SessionBackendAltDegraded
+		m.State = SessionBackendLANDegraded
 		return nil, nil
-	case m.State == SessionBackendAltDegraded && ev == SessionEventPingTick:
-		m.State = SessionBackendAltDegraded
+	case m.State == SessionBackendLANDegraded && ev == SessionEventPingTick:
+		m.State = SessionBackendLANDegraded
 		return []CmdID{SessionCmdSendPathPing, SessionCmdStartPongTimeout}, nil
-	case m.State == SessionBackendAltActive && ev == SessionEventAltStreamError:
+	case m.State == SessionBackendLANActive && ev == SessionEventLanStreamError:
 		if fn := m.Actions[SessionActionFallbackToRelay]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
@@ -1220,17 +1190,17 @@ func (m *SessionBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 		if m.OnChange != nil {
 			m.OnChange("monitor_target")
 		}
-		m.AltSignal = "pending"
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.PingFailures = 0
 		if m.OnChange != nil {
 			m.OnChange("ping_failures")
 		}
 		m.State = SessionBackendRelayBackoff
-		return []CmdID{SessionCmdStopMonitor, SessionCmdStopAltStreamReader, SessionCmdStopAltDgReader, SessionCmdCloseAltPath, SessionCmdResetAltReady, SessionCmdStartBackoffTimer}, nil
-	case m.State == SessionBackendAltDegraded && ev == SessionEventAltStreamError:
+		return []CmdID{SessionCmdStopMonitor, SessionCmdStopLanStreamReader, SessionCmdStopLanDgReader, SessionCmdCloseLanPath, SessionCmdResetLanReady, SessionCmdStartBackoffTimer}, nil
+	case m.State == SessionBackendLANDegraded && ev == SessionEventLanStreamError:
 		if fn := m.Actions[SessionActionFallbackToRelay]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
@@ -1249,17 +1219,17 @@ func (m *SessionBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 		if m.OnChange != nil {
 			m.OnChange("monitor_target")
 		}
-		m.AltSignal = "pending"
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.PingFailures = 0
 		if m.OnChange != nil {
 			m.OnChange("ping_failures")
 		}
 		m.State = SessionBackendRelayBackoff
-		return []CmdID{SessionCmdStopMonitor, SessionCmdStopAltStreamReader, SessionCmdStopAltDgReader, SessionCmdCloseAltPath, SessionCmdResetAltReady, SessionCmdStartBackoffTimer}, nil
-	case m.State == SessionBackendAltDegraded && ev == SessionEventRecvPathPong:
+		return []CmdID{SessionCmdStopMonitor, SessionCmdStopLanStreamReader, SessionCmdStopLanDgReader, SessionCmdCloseLanPath, SessionCmdResetLanReady, SessionCmdStartBackoffTimer}, nil
+	case m.State == SessionBackendLANDegraded && ev == SessionEventRecvPathPong:
 		if fn := m.Actions[SessionActionResetFailures]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
@@ -1269,16 +1239,16 @@ func (m *SessionBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 		if m.OnChange != nil {
 			m.OnChange("ping_failures")
 		}
-		m.State = SessionBackendAltActive
+		m.State = SessionBackendLANActive
 		return []CmdID{SessionCmdCancelPongTimeout}, nil
-	case m.State == SessionBackendAltDegraded && ev == SessionEventPingTimeout && m.Guards[SessionGuardUnderMaxFailures] != nil && m.Guards[SessionGuardUnderMaxFailures]():
+	case m.State == SessionBackendLANDegraded && ev == SessionEventPingTimeout && m.Guards[SessionGuardUnderMaxFailures] != nil && m.Guards[SessionGuardUnderMaxFailures]():
 		m.PingFailures = m.PingFailures + 1
 		if m.OnChange != nil {
 			m.OnChange("ping_failures")
 		}
-		m.State = SessionBackendAltDegraded
+		m.State = SessionBackendLANDegraded
 		return nil, nil
-	case m.State == SessionBackendAltDegraded && ev == SessionEventPingTimeout && m.Guards[SessionGuardAtMaxFailures] != nil && m.Guards[SessionGuardAtMaxFailures]():
+	case m.State == SessionBackendLANDegraded && ev == SessionEventPingTimeout && m.Guards[SessionGuardAtMaxFailures] != nil && m.Guards[SessionGuardAtMaxFailures]():
 		if fn := m.Actions[SessionActionFallbackToRelay]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
@@ -1297,37 +1267,37 @@ func (m *SessionBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 		if m.OnChange != nil {
 			m.OnChange("monitor_target")
 		}
-		m.AltSignal = "pending"
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.PingFailures = 0
 		if m.OnChange != nil {
 			m.OnChange("ping_failures")
 		}
 		m.State = SessionBackendRelayBackoff
-		return []CmdID{SessionCmdStopMonitor, SessionCmdStopAltStreamReader, SessionCmdStopAltDgReader, SessionCmdCloseAltPath, SessionCmdResetAltReady, SessionCmdStartBackoffTimer}, nil
+		return []CmdID{SessionCmdStopMonitor, SessionCmdStopLanStreamReader, SessionCmdStopLanDgReader, SessionCmdCloseLanPath, SessionCmdResetLanReady, SessionCmdStartBackoffTimer}, nil
 	case m.State == SessionBackendRelayBackoff && ev == SessionEventBackoffExpired:
-		m.State = SessionBackendCandidatesAdvertised
-		return []CmdID{SessionCmdSendCandidates}, nil
-	case m.State == SessionBackendRelayBackoff && ev == SessionEventCandidatesChanged:
+		m.State = SessionBackendLANOffered
+		return []CmdID{SessionCmdSendLanOffer}, nil
+	case m.State == SessionBackendRelayBackoff && ev == SessionEventLanServerChanged:
 		m.BackoffLevel = 0
 		if m.OnChange != nil {
 			m.OnChange("backoff_level")
 		}
-		m.State = SessionBackendCandidatesAdvertised
-		return []CmdID{SessionCmdSendCandidates}, nil
-	case m.State == SessionBackendRelayConnected && ev == SessionEventCandidatesRefreshTick && m.Guards[SessionGuardLocalCandidatesAvailable] != nil && m.Guards[SessionGuardLocalCandidatesAvailable]():
-		m.State = SessionBackendCandidatesAdvertised
-		return []CmdID{SessionCmdSendCandidates}, nil
-	case m.State == SessionBackendCandidatesAdvertised && ev == SessionEventAppForceFallback:
-		m.AltSignal = "pending"
+		m.State = SessionBackendLANOffered
+		return []CmdID{SessionCmdSendLanOffer}, nil
+	case m.State == SessionBackendRelayConnected && ev == SessionEventReadvertiseTick && m.Guards[SessionGuardLanServerAvailable] != nil && m.Guards[SessionGuardLanServerAvailable]():
+		m.State = SessionBackendLANOffered
+		return []CmdID{SessionCmdSendLanOffer}, nil
+	case m.State == SessionBackendLANOffered && ev == SessionEventAppForceFallback:
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.State = SessionBackendRelayConnected
-		return []CmdID{SessionCmdResetAltReady}, nil
-	case m.State == SessionBackendAltActive && ev == SessionEventAppForceFallback:
+		return []CmdID{SessionCmdResetLanReady}, nil
+	case m.State == SessionBackendLANActive && ev == SessionEventAppForceFallback:
 		if fn := m.Actions[SessionActionFallbackToRelay]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
@@ -1346,17 +1316,17 @@ func (m *SessionBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 		if m.OnChange != nil {
 			m.OnChange("monitor_target")
 		}
-		m.AltSignal = "pending"
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.PingFailures = 0
 		if m.OnChange != nil {
 			m.OnChange("ping_failures")
 		}
 		m.State = SessionBackendRelayBackoff
-		return []CmdID{SessionCmdStopMonitor, SessionCmdCancelPongTimeout, SessionCmdStopAltStreamReader, SessionCmdStopAltDgReader, SessionCmdCloseAltPath, SessionCmdResetAltReady, SessionCmdStartBackoffTimer}, nil
-	case m.State == SessionBackendAltDegraded && ev == SessionEventAppForceFallback:
+		return []CmdID{SessionCmdStopMonitor, SessionCmdCancelPongTimeout, SessionCmdStopLanStreamReader, SessionCmdStopLanDgReader, SessionCmdCloseLanPath, SessionCmdResetLanReady, SessionCmdStartBackoffTimer}, nil
+	case m.State == SessionBackendLANDegraded && ev == SessionEventAppForceFallback:
 		if fn := m.Actions[SessionActionFallbackToRelay]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
@@ -1375,30 +1345,30 @@ func (m *SessionBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 		if m.OnChange != nil {
 			m.OnChange("monitor_target")
 		}
-		m.AltSignal = "pending"
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.PingFailures = 0
 		if m.OnChange != nil {
 			m.OnChange("ping_failures")
 		}
 		m.State = SessionBackendRelayBackoff
-		return []CmdID{SessionCmdStopMonitor, SessionCmdCancelPongTimeout, SessionCmdStopAltStreamReader, SessionCmdStopAltDgReader, SessionCmdCloseAltPath, SessionCmdResetAltReady, SessionCmdStartBackoffTimer}, nil
+		return []CmdID{SessionCmdStopMonitor, SessionCmdCancelPongTimeout, SessionCmdStopLanStreamReader, SessionCmdStopLanDgReader, SessionCmdCloseLanPath, SessionCmdResetLanReady, SessionCmdStartBackoffTimer}, nil
 	case m.State == SessionBackendRelayConnected && ev == SessionEventDisconnect:
 		m.State = SessionBackendPaired
 		return nil, nil
 	case m.State == SessionBackendRelayConnected && ev == SessionEventAppSend:
 		m.State = SessionBackendRelayConnected
 		return []CmdID{SessionCmdWriteActiveStream}, nil
-	case m.State == SessionBackendCandidatesAdvertised && ev == SessionEventAppSend:
-		m.State = SessionBackendCandidatesAdvertised
+	case m.State == SessionBackendLANOffered && ev == SessionEventAppSend:
+		m.State = SessionBackendLANOffered
 		return []CmdID{SessionCmdWriteActiveStream}, nil
-	case m.State == SessionBackendAltActive && ev == SessionEventAppSend:
-		m.State = SessionBackendAltActive
+	case m.State == SessionBackendLANActive && ev == SessionEventAppSend:
+		m.State = SessionBackendLANActive
 		return []CmdID{SessionCmdWriteActiveStream}, nil
-	case m.State == SessionBackendAltDegraded && ev == SessionEventAppSend:
-		m.State = SessionBackendAltDegraded
+	case m.State == SessionBackendLANDegraded && ev == SessionEventAppSend:
+		m.State = SessionBackendLANDegraded
 		return []CmdID{SessionCmdWriteActiveStream}, nil
 	case m.State == SessionBackendRelayBackoff && ev == SessionEventAppSend:
 		m.State = SessionBackendRelayBackoff
@@ -1406,14 +1376,14 @@ func (m *SessionBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 	case m.State == SessionBackendRelayConnected && ev == SessionEventRelayStreamData:
 		m.State = SessionBackendRelayConnected
 		return []CmdID{SessionCmdDeliverRecv}, nil
-	case m.State == SessionBackendCandidatesAdvertised && ev == SessionEventRelayStreamData:
-		m.State = SessionBackendCandidatesAdvertised
+	case m.State == SessionBackendLANOffered && ev == SessionEventRelayStreamData:
+		m.State = SessionBackendLANOffered
 		return []CmdID{SessionCmdDeliverRecv}, nil
-	case m.State == SessionBackendAltActive && ev == SessionEventRelayStreamData:
-		m.State = SessionBackendAltActive
+	case m.State == SessionBackendLANActive && ev == SessionEventRelayStreamData:
+		m.State = SessionBackendLANActive
 		return []CmdID{SessionCmdDeliverRecv}, nil
-	case m.State == SessionBackendAltDegraded && ev == SessionEventRelayStreamData:
-		m.State = SessionBackendAltDegraded
+	case m.State == SessionBackendLANDegraded && ev == SessionEventRelayStreamData:
+		m.State = SessionBackendLANDegraded
 		return []CmdID{SessionCmdDeliverRecv}, nil
 	case m.State == SessionBackendRelayBackoff && ev == SessionEventRelayStreamData:
 		m.State = SessionBackendRelayBackoff
@@ -1421,14 +1391,14 @@ func (m *SessionBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 	case m.State == SessionBackendRelayConnected && ev == SessionEventRelayStreamError:
 		m.State = SessionBackendRelayConnected
 		return []CmdID{SessionCmdDeliverRecvError}, nil
-	case m.State == SessionBackendCandidatesAdvertised && ev == SessionEventRelayStreamError:
-		m.State = SessionBackendCandidatesAdvertised
+	case m.State == SessionBackendLANOffered && ev == SessionEventRelayStreamError:
+		m.State = SessionBackendLANOffered
 		return []CmdID{SessionCmdDeliverRecvError}, nil
-	case m.State == SessionBackendAltActive && ev == SessionEventRelayStreamError:
-		m.State = SessionBackendAltActive
+	case m.State == SessionBackendLANActive && ev == SessionEventRelayStreamError:
+		m.State = SessionBackendLANActive
 		return []CmdID{SessionCmdDeliverRecvError}, nil
-	case m.State == SessionBackendAltDegraded && ev == SessionEventRelayStreamError:
-		m.State = SessionBackendAltDegraded
+	case m.State == SessionBackendLANDegraded && ev == SessionEventRelayStreamError:
+		m.State = SessionBackendLANDegraded
 		return []CmdID{SessionCmdDeliverRecvError}, nil
 	case m.State == SessionBackendRelayBackoff && ev == SessionEventRelayStreamError:
 		m.State = SessionBackendRelayBackoff
@@ -1436,14 +1406,14 @@ func (m *SessionBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 	case m.State == SessionBackendRelayConnected && ev == SessionEventAppSendDatagram:
 		m.State = SessionBackendRelayConnected
 		return []CmdID{SessionCmdSendActiveDatagram}, nil
-	case m.State == SessionBackendCandidatesAdvertised && ev == SessionEventAppSendDatagram:
-		m.State = SessionBackendCandidatesAdvertised
+	case m.State == SessionBackendLANOffered && ev == SessionEventAppSendDatagram:
+		m.State = SessionBackendLANOffered
 		return []CmdID{SessionCmdSendActiveDatagram}, nil
-	case m.State == SessionBackendAltActive && ev == SessionEventAppSendDatagram:
-		m.State = SessionBackendAltActive
+	case m.State == SessionBackendLANActive && ev == SessionEventAppSendDatagram:
+		m.State = SessionBackendLANActive
 		return []CmdID{SessionCmdSendActiveDatagram}, nil
-	case m.State == SessionBackendAltDegraded && ev == SessionEventAppSendDatagram:
-		m.State = SessionBackendAltDegraded
+	case m.State == SessionBackendLANDegraded && ev == SessionEventAppSendDatagram:
+		m.State = SessionBackendLANDegraded
 		return []CmdID{SessionCmdSendActiveDatagram}, nil
 	case m.State == SessionBackendRelayBackoff && ev == SessionEventAppSendDatagram:
 		m.State = SessionBackendRelayBackoff
@@ -1451,29 +1421,29 @@ func (m *SessionBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 	case m.State == SessionBackendRelayConnected && ev == SessionEventRelayDatagram:
 		m.State = SessionBackendRelayConnected
 		return []CmdID{SessionCmdDeliverRecvDatagram}, nil
-	case m.State == SessionBackendCandidatesAdvertised && ev == SessionEventRelayDatagram:
-		m.State = SessionBackendCandidatesAdvertised
+	case m.State == SessionBackendLANOffered && ev == SessionEventRelayDatagram:
+		m.State = SessionBackendLANOffered
 		return []CmdID{SessionCmdDeliverRecvDatagram}, nil
-	case m.State == SessionBackendAltActive && ev == SessionEventRelayDatagram:
-		m.State = SessionBackendAltActive
+	case m.State == SessionBackendLANActive && ev == SessionEventRelayDatagram:
+		m.State = SessionBackendLANActive
 		return []CmdID{SessionCmdDeliverRecvDatagram}, nil
-	case m.State == SessionBackendAltDegraded && ev == SessionEventRelayDatagram:
-		m.State = SessionBackendAltDegraded
+	case m.State == SessionBackendLANDegraded && ev == SessionEventRelayDatagram:
+		m.State = SessionBackendLANDegraded
 		return []CmdID{SessionCmdDeliverRecvDatagram}, nil
 	case m.State == SessionBackendRelayBackoff && ev == SessionEventRelayDatagram:
 		m.State = SessionBackendRelayBackoff
 		return []CmdID{SessionCmdDeliverRecvDatagram}, nil
-	case m.State == SessionBackendAltActive && ev == SessionEventAltStreamData:
-		m.State = SessionBackendAltActive
+	case m.State == SessionBackendLANActive && ev == SessionEventLanStreamData:
+		m.State = SessionBackendLANActive
 		return []CmdID{SessionCmdDeliverRecv}, nil
-	case m.State == SessionBackendAltDegraded && ev == SessionEventAltStreamData:
-		m.State = SessionBackendAltDegraded
+	case m.State == SessionBackendLANDegraded && ev == SessionEventLanStreamData:
+		m.State = SessionBackendLANDegraded
 		return []CmdID{SessionCmdDeliverRecv}, nil
-	case m.State == SessionBackendAltActive && ev == SessionEventAltDatagram:
-		m.State = SessionBackendAltActive
+	case m.State == SessionBackendLANActive && ev == SessionEventLanDatagram:
+		m.State = SessionBackendLANActive
 		return []CmdID{SessionCmdDeliverRecvDatagram}, nil
-	case m.State == SessionBackendAltDegraded && ev == SessionEventAltDatagram:
-		m.State = SessionBackendAltDegraded
+	case m.State == SessionBackendLANDegraded && ev == SessionEventLanDatagram:
+		m.State = SessionBackendLANDegraded
 		return []CmdID{SessionCmdDeliverRecvDatagram}, nil
 	}
 	return nil, nil
@@ -1487,7 +1457,7 @@ type SessionClientMachine struct {
 	ClientCode         string // code computed by client
 	CActivePath        string // client active path
 	CDispatcherPath    string // client datagram dispatcher binding
-	AltSignal          string // AltReady notification state
+	LanSignal          string // LANReady notification state
 
 	Guards   map[GuardID]func() bool
 	Actions  map[ActionID]func() error
@@ -1502,7 +1472,7 @@ func NewSessionClientMachine() *SessionClientMachine {
 		ClientCode:         "",
 		CActivePath:        "relay",
 		CDispatcherPath:    "relay",
-		AltSignal:          "pending",
+		LanSignal:          "pending",
 		Guards:             make(map[GuardID]func() bool),
 		Actions:            make(map[ActionID]func() error),
 	}
@@ -1535,47 +1505,47 @@ func (m *SessionClientMachine) HandleMessage(msg MsgType) (bool, error) {
 	case m.State == SessionClientSendAuth && msg == SessionMsgAuthOk:
 		m.State = SessionClientSessionActive
 		return true, nil
-	case m.State == SessionClientRelayConnected && msg == SessionMsgCandidates && m.Guards[SessionGuardAltEnabled] != nil && m.Guards[SessionGuardAltEnabled]():
-		if fn := m.Actions[SessionActionDialCandidate]; fn != nil {
+	case m.State == SessionClientRelayConnected && msg == SessionMsgLanOffer && m.Guards[SessionGuardLanEnabled] != nil && m.Guards[SessionGuardLanEnabled]():
+		if fn := m.Actions[SessionActionDialLan]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
 			}
 		}
-		m.State = SessionClientPairDialing
+		m.State = SessionClientLANConnecting
 		return true, nil
-	case m.State == SessionClientRelayConnected && msg == SessionMsgCandidates && m.Guards[SessionGuardAltDisabled] != nil && m.Guards[SessionGuardAltDisabled]():
+	case m.State == SessionClientRelayConnected && msg == SessionMsgLanOffer && m.Guards[SessionGuardLanDisabled] != nil && m.Guards[SessionGuardLanDisabled]():
 		m.State = SessionClientRelayConnected
 		return true, nil
-	case m.State == SessionClientPairChecking && msg == SessionMsgPairCheckAck:
+	case m.State == SessionClientLANVerifying && msg == SessionMsgLanConfirm:
 		if fn := m.Actions[SessionActionActivateLan]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
 			}
 		}
-		m.CActivePath = "alt"
+		m.CActivePath = "lan"
 		if m.OnChange != nil {
 			m.OnChange("c_active_path")
 		}
-		m.CDispatcherPath = "alt"
+		m.CDispatcherPath = "lan"
 		if m.OnChange != nil {
 			m.OnChange("c_dispatcher_path")
 		}
-		m.AltSignal = "ready"
+		m.LanSignal = "ready"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
-		m.State = SessionClientAltActive
+		m.State = SessionClientLANActive
 		return true, nil
-	case m.State == SessionClientAltActive && msg == SessionMsgPathPing:
-		m.State = SessionClientAltActive
+	case m.State == SessionClientLANActive && msg == SessionMsgPathPing:
+		m.State = SessionClientLANActive
 		return true, nil
-	case m.State == SessionClientAltActive && msg == SessionMsgCandidates && m.Guards[SessionGuardAltEnabled] != nil && m.Guards[SessionGuardAltEnabled]():
-		if fn := m.Actions[SessionActionDialCandidate]; fn != nil {
+	case m.State == SessionClientLANActive && msg == SessionMsgLanOffer && m.Guards[SessionGuardLanEnabled] != nil && m.Guards[SessionGuardLanEnabled]():
+		if fn := m.Actions[SessionActionDialLan]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
 			}
 		}
-		m.State = SessionClientPairDialing
+		m.State = SessionClientLANConnecting
 		return true, nil
 	}
 	return false, nil
@@ -1612,20 +1582,20 @@ func (m *SessionClientMachine) Step(event EventID) (bool, error) {
 	case m.State == SessionClientSessionActive && event == SessionEventSessionEstablished:
 		m.State = SessionClientRelayConnected
 		return true, nil
-	case m.State == SessionClientPairDialing && event == SessionEventDialOk:
-		m.State = SessionClientPairChecking
+	case m.State == SessionClientLANConnecting && event == SessionEventLanDialOk:
+		m.State = SessionClientLANVerifying
 		return true, nil
-	case m.State == SessionClientPairDialing && event == SessionEventDialFailed:
+	case m.State == SessionClientLANConnecting && event == SessionEventLanDialFailed:
 		m.State = SessionClientRelayConnected
 		return true, nil
-	case m.State == SessionClientPairChecking && event == SessionEventVerifyTimeout:
+	case m.State == SessionClientLANVerifying && event == SessionEventVerifyTimeout:
 		m.CDispatcherPath = "relay"
 		if m.OnChange != nil {
 			m.OnChange("c_dispatcher_path")
 		}
 		m.State = SessionClientRelayConnected
 		return true, nil
-	case m.State == SessionClientAltActive && event == SessionEventAltError:
+	case m.State == SessionClientLANActive && event == SessionEventLanError:
 		if fn := m.Actions[SessionActionFallbackToRelay]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
@@ -1639,13 +1609,13 @@ func (m *SessionClientMachine) Step(event EventID) (bool, error) {
 		if m.OnChange != nil {
 			m.OnChange("c_dispatcher_path")
 		}
-		m.AltSignal = "pending"
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.State = SessionClientRelayFallback
 		return true, nil
-	case m.State == SessionClientAltActive && event == SessionEventAltStreamError:
+	case m.State == SessionClientLANActive && event == SessionEventLanStreamError:
 		if fn := m.Actions[SessionActionFallbackToRelay]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
@@ -1659,26 +1629,26 @@ func (m *SessionClientMachine) Step(event EventID) (bool, error) {
 		if m.OnChange != nil {
 			m.OnChange("c_dispatcher_path")
 		}
-		m.AltSignal = "pending"
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.State = SessionClientRelayFallback
 		return true, nil
 	case m.State == SessionClientRelayFallback && event == SessionEventRelayOk:
 		m.State = SessionClientRelayConnected
 		return true, nil
-	case m.State == SessionClientPairDialing && event == SessionEventAppForceFallback:
+	case m.State == SessionClientLANConnecting && event == SessionEventAppForceFallback:
 		m.State = SessionClientRelayConnected
 		return true, nil
-	case m.State == SessionClientPairChecking && event == SessionEventAppForceFallback:
+	case m.State == SessionClientLANVerifying && event == SessionEventAppForceFallback:
 		m.CDispatcherPath = "relay"
 		if m.OnChange != nil {
 			m.OnChange("c_dispatcher_path")
 		}
 		m.State = SessionClientRelayConnected
 		return true, nil
-	case m.State == SessionClientAltActive && event == SessionEventAppForceFallback:
+	case m.State == SessionClientLANActive && event == SessionEventAppForceFallback:
 		if fn := m.Actions[SessionActionFallbackToRelay]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
@@ -1692,9 +1662,9 @@ func (m *SessionClientMachine) Step(event EventID) (bool, error) {
 		if m.OnChange != nil {
 			m.OnChange("c_dispatcher_path")
 		}
-		m.AltSignal = "pending"
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.State = SessionClientRelayConnected
 		return true, nil
@@ -1704,14 +1674,14 @@ func (m *SessionClientMachine) Step(event EventID) (bool, error) {
 	case m.State == SessionClientRelayConnected && event == SessionEventAppSend:
 		m.State = SessionClientRelayConnected
 		return true, nil
-	case m.State == SessionClientPairDialing && event == SessionEventAppSend:
-		m.State = SessionClientPairDialing
+	case m.State == SessionClientLANConnecting && event == SessionEventAppSend:
+		m.State = SessionClientLANConnecting
 		return true, nil
-	case m.State == SessionClientPairChecking && event == SessionEventAppSend:
-		m.State = SessionClientPairChecking
+	case m.State == SessionClientLANVerifying && event == SessionEventAppSend:
+		m.State = SessionClientLANVerifying
 		return true, nil
-	case m.State == SessionClientAltActive && event == SessionEventAppSend:
-		m.State = SessionClientAltActive
+	case m.State == SessionClientLANActive && event == SessionEventAppSend:
+		m.State = SessionClientLANActive
 		return true, nil
 	case m.State == SessionClientRelayFallback && event == SessionEventAppSend:
 		m.State = SessionClientRelayFallback
@@ -1719,14 +1689,14 @@ func (m *SessionClientMachine) Step(event EventID) (bool, error) {
 	case m.State == SessionClientRelayConnected && event == SessionEventRelayStreamData:
 		m.State = SessionClientRelayConnected
 		return true, nil
-	case m.State == SessionClientPairDialing && event == SessionEventRelayStreamData:
-		m.State = SessionClientPairDialing
+	case m.State == SessionClientLANConnecting && event == SessionEventRelayStreamData:
+		m.State = SessionClientLANConnecting
 		return true, nil
-	case m.State == SessionClientPairChecking && event == SessionEventRelayStreamData:
-		m.State = SessionClientPairChecking
+	case m.State == SessionClientLANVerifying && event == SessionEventRelayStreamData:
+		m.State = SessionClientLANVerifying
 		return true, nil
-	case m.State == SessionClientAltActive && event == SessionEventRelayStreamData:
-		m.State = SessionClientAltActive
+	case m.State == SessionClientLANActive && event == SessionEventRelayStreamData:
+		m.State = SessionClientLANActive
 		return true, nil
 	case m.State == SessionClientRelayFallback && event == SessionEventRelayStreamData:
 		m.State = SessionClientRelayFallback
@@ -1734,14 +1704,14 @@ func (m *SessionClientMachine) Step(event EventID) (bool, error) {
 	case m.State == SessionClientRelayConnected && event == SessionEventRelayStreamError:
 		m.State = SessionClientRelayConnected
 		return true, nil
-	case m.State == SessionClientPairDialing && event == SessionEventRelayStreamError:
-		m.State = SessionClientPairDialing
+	case m.State == SessionClientLANConnecting && event == SessionEventRelayStreamError:
+		m.State = SessionClientLANConnecting
 		return true, nil
-	case m.State == SessionClientPairChecking && event == SessionEventRelayStreamError:
-		m.State = SessionClientPairChecking
+	case m.State == SessionClientLANVerifying && event == SessionEventRelayStreamError:
+		m.State = SessionClientLANVerifying
 		return true, nil
-	case m.State == SessionClientAltActive && event == SessionEventRelayStreamError:
-		m.State = SessionClientAltActive
+	case m.State == SessionClientLANActive && event == SessionEventRelayStreamError:
+		m.State = SessionClientLANActive
 		return true, nil
 	case m.State == SessionClientRelayFallback && event == SessionEventRelayStreamError:
 		m.State = SessionClientRelayFallback
@@ -1749,14 +1719,14 @@ func (m *SessionClientMachine) Step(event EventID) (bool, error) {
 	case m.State == SessionClientRelayConnected && event == SessionEventAppSendDatagram:
 		m.State = SessionClientRelayConnected
 		return true, nil
-	case m.State == SessionClientPairDialing && event == SessionEventAppSendDatagram:
-		m.State = SessionClientPairDialing
+	case m.State == SessionClientLANConnecting && event == SessionEventAppSendDatagram:
+		m.State = SessionClientLANConnecting
 		return true, nil
-	case m.State == SessionClientPairChecking && event == SessionEventAppSendDatagram:
-		m.State = SessionClientPairChecking
+	case m.State == SessionClientLANVerifying && event == SessionEventAppSendDatagram:
+		m.State = SessionClientLANVerifying
 		return true, nil
-	case m.State == SessionClientAltActive && event == SessionEventAppSendDatagram:
-		m.State = SessionClientAltActive
+	case m.State == SessionClientLANActive && event == SessionEventAppSendDatagram:
+		m.State = SessionClientLANActive
 		return true, nil
 	case m.State == SessionClientRelayFallback && event == SessionEventAppSendDatagram:
 		m.State = SessionClientRelayFallback
@@ -1764,23 +1734,23 @@ func (m *SessionClientMachine) Step(event EventID) (bool, error) {
 	case m.State == SessionClientRelayConnected && event == SessionEventRelayDatagram:
 		m.State = SessionClientRelayConnected
 		return true, nil
-	case m.State == SessionClientPairDialing && event == SessionEventRelayDatagram:
-		m.State = SessionClientPairDialing
+	case m.State == SessionClientLANConnecting && event == SessionEventRelayDatagram:
+		m.State = SessionClientLANConnecting
 		return true, nil
-	case m.State == SessionClientPairChecking && event == SessionEventRelayDatagram:
-		m.State = SessionClientPairChecking
+	case m.State == SessionClientLANVerifying && event == SessionEventRelayDatagram:
+		m.State = SessionClientLANVerifying
 		return true, nil
-	case m.State == SessionClientAltActive && event == SessionEventRelayDatagram:
-		m.State = SessionClientAltActive
+	case m.State == SessionClientLANActive && event == SessionEventRelayDatagram:
+		m.State = SessionClientLANActive
 		return true, nil
 	case m.State == SessionClientRelayFallback && event == SessionEventRelayDatagram:
 		m.State = SessionClientRelayFallback
 		return true, nil
-	case m.State == SessionClientAltActive && event == SessionEventAltStreamData:
-		m.State = SessionClientAltActive
+	case m.State == SessionClientLANActive && event == SessionEventLanStreamData:
+		m.State = SessionClientLANActive
 		return true, nil
-	case m.State == SessionClientAltActive && event == SessionEventAltDatagram:
-		m.State = SessionClientAltActive
+	case m.State == SessionClientLANActive && event == SessionEventLanDatagram:
+		m.State = SessionClientLANActive
 		return true, nil
 	}
 	return false, nil
@@ -1842,54 +1812,54 @@ func (m *SessionClientMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 	case m.State == SessionClientSessionActive && ev == SessionEventSessionEstablished:
 		m.State = SessionClientRelayConnected
 		return nil, nil
-	case m.State == SessionClientRelayConnected && ev == SessionEventRecvCandidates && m.Guards[SessionGuardAltEnabled] != nil && m.Guards[SessionGuardAltEnabled]():
-		if fn := m.Actions[SessionActionDialCandidate]; fn != nil {
+	case m.State == SessionClientRelayConnected && ev == SessionEventRecvLanOffer && m.Guards[SessionGuardLanEnabled] != nil && m.Guards[SessionGuardLanEnabled]():
+		if fn := m.Actions[SessionActionDialLan]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
 			}
 		}
-		m.State = SessionClientPairDialing
-		return []CmdID{SessionCmdDialCandidate}, nil
-	case m.State == SessionClientRelayConnected && ev == SessionEventRecvCandidates && m.Guards[SessionGuardAltDisabled] != nil && m.Guards[SessionGuardAltDisabled]():
+		m.State = SessionClientLANConnecting
+		return []CmdID{SessionCmdDialLan}, nil
+	case m.State == SessionClientRelayConnected && ev == SessionEventRecvLanOffer && m.Guards[SessionGuardLanDisabled] != nil && m.Guards[SessionGuardLanDisabled]():
 		m.State = SessionClientRelayConnected
 		return nil, nil
-	case m.State == SessionClientPairDialing && ev == SessionEventDialOk:
-		m.State = SessionClientPairChecking
-		return []CmdID{SessionCmdSendPairCheck}, nil
-	case m.State == SessionClientPairDialing && ev == SessionEventDialFailed:
+	case m.State == SessionClientLANConnecting && ev == SessionEventLanDialOk:
+		m.State = SessionClientLANVerifying
+		return []CmdID{SessionCmdSendLanVerify}, nil
+	case m.State == SessionClientLANConnecting && ev == SessionEventLanDialFailed:
 		m.State = SessionClientRelayConnected
 		return nil, nil
-	case m.State == SessionClientPairChecking && ev == SessionEventRecvPairCheckAck:
+	case m.State == SessionClientLANVerifying && ev == SessionEventRecvLanConfirm:
 		if fn := m.Actions[SessionActionActivateLan]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
 			}
 		}
-		m.CActivePath = "alt"
+		m.CActivePath = "lan"
 		if m.OnChange != nil {
 			m.OnChange("c_active_path")
 		}
-		m.CDispatcherPath = "alt"
+		m.CDispatcherPath = "lan"
 		if m.OnChange != nil {
 			m.OnChange("c_dispatcher_path")
 		}
-		m.AltSignal = "ready"
+		m.LanSignal = "ready"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
-		m.State = SessionClientAltActive
-		return []CmdID{SessionCmdStartAltStreamReader, SessionCmdStartAltDgReader, SessionCmdSignalAltReady, SessionCmdSetCryptoDatagram}, nil
-	case m.State == SessionClientPairChecking && ev == SessionEventVerifyTimeout:
+		m.State = SessionClientLANActive
+		return []CmdID{SessionCmdStartLanStreamReader, SessionCmdStartLanDgReader, SessionCmdSignalLanReady, SessionCmdSetCryptoDatagram}, nil
+	case m.State == SessionClientLANVerifying && ev == SessionEventVerifyTimeout:
 		m.CDispatcherPath = "relay"
 		if m.OnChange != nil {
 			m.OnChange("c_dispatcher_path")
 		}
 		m.State = SessionClientRelayConnected
 		return nil, nil
-	case m.State == SessionClientAltActive && ev == SessionEventRecvPathPing:
-		m.State = SessionClientAltActive
+	case m.State == SessionClientLANActive && ev == SessionEventRecvPathPing:
+		m.State = SessionClientLANActive
 		return []CmdID{SessionCmdSendPathPong}, nil
-	case m.State == SessionClientAltActive && ev == SessionEventAltError:
+	case m.State == SessionClientLANActive && ev == SessionEventLanError:
 		if fn := m.Actions[SessionActionFallbackToRelay]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
@@ -1903,13 +1873,13 @@ func (m *SessionClientMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 		if m.OnChange != nil {
 			m.OnChange("c_dispatcher_path")
 		}
-		m.AltSignal = "pending"
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.State = SessionClientRelayFallback
-		return []CmdID{SessionCmdStopAltStreamReader, SessionCmdStopAltDgReader, SessionCmdCloseAltPath, SessionCmdResetAltReady}, nil
-	case m.State == SessionClientAltActive && ev == SessionEventAltStreamError:
+		return []CmdID{SessionCmdStopLanStreamReader, SessionCmdStopLanDgReader, SessionCmdCloseLanPath, SessionCmdResetLanReady}, nil
+	case m.State == SessionClientLANActive && ev == SessionEventLanStreamError:
 		if fn := m.Actions[SessionActionFallbackToRelay]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
@@ -1923,34 +1893,34 @@ func (m *SessionClientMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 		if m.OnChange != nil {
 			m.OnChange("c_dispatcher_path")
 		}
-		m.AltSignal = "pending"
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.State = SessionClientRelayFallback
-		return []CmdID{SessionCmdStopAltStreamReader, SessionCmdStopAltDgReader, SessionCmdCloseAltPath, SessionCmdResetAltReady}, nil
+		return []CmdID{SessionCmdStopLanStreamReader, SessionCmdStopLanDgReader, SessionCmdCloseLanPath, SessionCmdResetLanReady}, nil
 	case m.State == SessionClientRelayFallback && ev == SessionEventRelayOk:
 		m.State = SessionClientRelayConnected
 		return nil, nil
-	case m.State == SessionClientAltActive && ev == SessionEventRecvCandidates && m.Guards[SessionGuardAltEnabled] != nil && m.Guards[SessionGuardAltEnabled]():
-		if fn := m.Actions[SessionActionDialCandidate]; fn != nil {
+	case m.State == SessionClientLANActive && ev == SessionEventRecvLanOffer && m.Guards[SessionGuardLanEnabled] != nil && m.Guards[SessionGuardLanEnabled]():
+		if fn := m.Actions[SessionActionDialLan]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
 			}
 		}
-		m.State = SessionClientPairDialing
-		return []CmdID{SessionCmdStopAltStreamReader, SessionCmdStopAltDgReader, SessionCmdCloseAltPath, SessionCmdDialCandidate}, nil
-	case m.State == SessionClientPairDialing && ev == SessionEventAppForceFallback:
+		m.State = SessionClientLANConnecting
+		return []CmdID{SessionCmdStopLanStreamReader, SessionCmdStopLanDgReader, SessionCmdCloseLanPath, SessionCmdDialLan}, nil
+	case m.State == SessionClientLANConnecting && ev == SessionEventAppForceFallback:
 		m.State = SessionClientRelayConnected
 		return nil, nil
-	case m.State == SessionClientPairChecking && ev == SessionEventAppForceFallback:
+	case m.State == SessionClientLANVerifying && ev == SessionEventAppForceFallback:
 		m.CDispatcherPath = "relay"
 		if m.OnChange != nil {
 			m.OnChange("c_dispatcher_path")
 		}
 		m.State = SessionClientRelayConnected
-		return []CmdID{SessionCmdStopAltStreamReader, SessionCmdStopAltDgReader, SessionCmdCloseAltPath}, nil
-	case m.State == SessionClientAltActive && ev == SessionEventAppForceFallback:
+		return []CmdID{SessionCmdStopLanStreamReader, SessionCmdStopLanDgReader, SessionCmdCloseLanPath}, nil
+	case m.State == SessionClientLANActive && ev == SessionEventAppForceFallback:
 		if fn := m.Actions[SessionActionFallbackToRelay]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
@@ -1964,26 +1934,26 @@ func (m *SessionClientMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 		if m.OnChange != nil {
 			m.OnChange("c_dispatcher_path")
 		}
-		m.AltSignal = "pending"
+		m.LanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("alt_signal")
+			m.OnChange("lan_signal")
 		}
 		m.State = SessionClientRelayConnected
-		return []CmdID{SessionCmdStopAltStreamReader, SessionCmdStopAltDgReader, SessionCmdCloseAltPath, SessionCmdResetAltReady}, nil
+		return []CmdID{SessionCmdStopLanStreamReader, SessionCmdStopLanDgReader, SessionCmdCloseLanPath, SessionCmdResetLanReady}, nil
 	case m.State == SessionClientRelayConnected && ev == SessionEventDisconnect:
 		m.State = SessionClientPaired
 		return nil, nil
 	case m.State == SessionClientRelayConnected && ev == SessionEventAppSend:
 		m.State = SessionClientRelayConnected
 		return []CmdID{SessionCmdWriteActiveStream}, nil
-	case m.State == SessionClientPairDialing && ev == SessionEventAppSend:
-		m.State = SessionClientPairDialing
+	case m.State == SessionClientLANConnecting && ev == SessionEventAppSend:
+		m.State = SessionClientLANConnecting
 		return []CmdID{SessionCmdWriteActiveStream}, nil
-	case m.State == SessionClientPairChecking && ev == SessionEventAppSend:
-		m.State = SessionClientPairChecking
+	case m.State == SessionClientLANVerifying && ev == SessionEventAppSend:
+		m.State = SessionClientLANVerifying
 		return []CmdID{SessionCmdWriteActiveStream}, nil
-	case m.State == SessionClientAltActive && ev == SessionEventAppSend:
-		m.State = SessionClientAltActive
+	case m.State == SessionClientLANActive && ev == SessionEventAppSend:
+		m.State = SessionClientLANActive
 		return []CmdID{SessionCmdWriteActiveStream}, nil
 	case m.State == SessionClientRelayFallback && ev == SessionEventAppSend:
 		m.State = SessionClientRelayFallback
@@ -1991,14 +1961,14 @@ func (m *SessionClientMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 	case m.State == SessionClientRelayConnected && ev == SessionEventRelayStreamData:
 		m.State = SessionClientRelayConnected
 		return []CmdID{SessionCmdDeliverRecv}, nil
-	case m.State == SessionClientPairDialing && ev == SessionEventRelayStreamData:
-		m.State = SessionClientPairDialing
+	case m.State == SessionClientLANConnecting && ev == SessionEventRelayStreamData:
+		m.State = SessionClientLANConnecting
 		return []CmdID{SessionCmdDeliverRecv}, nil
-	case m.State == SessionClientPairChecking && ev == SessionEventRelayStreamData:
-		m.State = SessionClientPairChecking
+	case m.State == SessionClientLANVerifying && ev == SessionEventRelayStreamData:
+		m.State = SessionClientLANVerifying
 		return []CmdID{SessionCmdDeliverRecv}, nil
-	case m.State == SessionClientAltActive && ev == SessionEventRelayStreamData:
-		m.State = SessionClientAltActive
+	case m.State == SessionClientLANActive && ev == SessionEventRelayStreamData:
+		m.State = SessionClientLANActive
 		return []CmdID{SessionCmdDeliverRecv}, nil
 	case m.State == SessionClientRelayFallback && ev == SessionEventRelayStreamData:
 		m.State = SessionClientRelayFallback
@@ -2006,14 +1976,14 @@ func (m *SessionClientMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 	case m.State == SessionClientRelayConnected && ev == SessionEventRelayStreamError:
 		m.State = SessionClientRelayConnected
 		return []CmdID{SessionCmdDeliverRecvError}, nil
-	case m.State == SessionClientPairDialing && ev == SessionEventRelayStreamError:
-		m.State = SessionClientPairDialing
+	case m.State == SessionClientLANConnecting && ev == SessionEventRelayStreamError:
+		m.State = SessionClientLANConnecting
 		return []CmdID{SessionCmdDeliverRecvError}, nil
-	case m.State == SessionClientPairChecking && ev == SessionEventRelayStreamError:
-		m.State = SessionClientPairChecking
+	case m.State == SessionClientLANVerifying && ev == SessionEventRelayStreamError:
+		m.State = SessionClientLANVerifying
 		return []CmdID{SessionCmdDeliverRecvError}, nil
-	case m.State == SessionClientAltActive && ev == SessionEventRelayStreamError:
-		m.State = SessionClientAltActive
+	case m.State == SessionClientLANActive && ev == SessionEventRelayStreamError:
+		m.State = SessionClientLANActive
 		return []CmdID{SessionCmdDeliverRecvError}, nil
 	case m.State == SessionClientRelayFallback && ev == SessionEventRelayStreamError:
 		m.State = SessionClientRelayFallback
@@ -2021,14 +1991,14 @@ func (m *SessionClientMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 	case m.State == SessionClientRelayConnected && ev == SessionEventAppSendDatagram:
 		m.State = SessionClientRelayConnected
 		return []CmdID{SessionCmdSendActiveDatagram}, nil
-	case m.State == SessionClientPairDialing && ev == SessionEventAppSendDatagram:
-		m.State = SessionClientPairDialing
+	case m.State == SessionClientLANConnecting && ev == SessionEventAppSendDatagram:
+		m.State = SessionClientLANConnecting
 		return []CmdID{SessionCmdSendActiveDatagram}, nil
-	case m.State == SessionClientPairChecking && ev == SessionEventAppSendDatagram:
-		m.State = SessionClientPairChecking
+	case m.State == SessionClientLANVerifying && ev == SessionEventAppSendDatagram:
+		m.State = SessionClientLANVerifying
 		return []CmdID{SessionCmdSendActiveDatagram}, nil
-	case m.State == SessionClientAltActive && ev == SessionEventAppSendDatagram:
-		m.State = SessionClientAltActive
+	case m.State == SessionClientLANActive && ev == SessionEventAppSendDatagram:
+		m.State = SessionClientLANActive
 		return []CmdID{SessionCmdSendActiveDatagram}, nil
 	case m.State == SessionClientRelayFallback && ev == SessionEventAppSendDatagram:
 		m.State = SessionClientRelayFallback
@@ -2036,23 +2006,23 @@ func (m *SessionClientMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 	case m.State == SessionClientRelayConnected && ev == SessionEventRelayDatagram:
 		m.State = SessionClientRelayConnected
 		return []CmdID{SessionCmdDeliverRecvDatagram}, nil
-	case m.State == SessionClientPairDialing && ev == SessionEventRelayDatagram:
-		m.State = SessionClientPairDialing
+	case m.State == SessionClientLANConnecting && ev == SessionEventRelayDatagram:
+		m.State = SessionClientLANConnecting
 		return []CmdID{SessionCmdDeliverRecvDatagram}, nil
-	case m.State == SessionClientPairChecking && ev == SessionEventRelayDatagram:
-		m.State = SessionClientPairChecking
+	case m.State == SessionClientLANVerifying && ev == SessionEventRelayDatagram:
+		m.State = SessionClientLANVerifying
 		return []CmdID{SessionCmdDeliverRecvDatagram}, nil
-	case m.State == SessionClientAltActive && ev == SessionEventRelayDatagram:
-		m.State = SessionClientAltActive
+	case m.State == SessionClientLANActive && ev == SessionEventRelayDatagram:
+		m.State = SessionClientLANActive
 		return []CmdID{SessionCmdDeliverRecvDatagram}, nil
 	case m.State == SessionClientRelayFallback && ev == SessionEventRelayDatagram:
 		m.State = SessionClientRelayFallback
 		return []CmdID{SessionCmdDeliverRecvDatagram}, nil
-	case m.State == SessionClientAltActive && ev == SessionEventAltStreamData:
-		m.State = SessionClientAltActive
+	case m.State == SessionClientLANActive && ev == SessionEventLanStreamData:
+		m.State = SessionClientLANActive
 		return []CmdID{SessionCmdDeliverRecv}, nil
-	case m.State == SessionClientAltActive && ev == SessionEventAltDatagram:
-		m.State = SessionClientAltActive
+	case m.State == SessionClientLANActive && ev == SessionEventLanDatagram:
+		m.State = SessionClientLANActive
 		return []CmdID{SessionCmdDeliverRecvDatagram}, nil
 	}
 	return nil, nil

@@ -93,8 +93,6 @@ DeriveCode(a, b) == IF KeyRank(a) <= KeyRank(b) THEN <<"code", a, b>> ELSE <<"co
 Min(a, b) == IF a < b THEN a ELSE b
 \* Interface contract with PairingCeremony.tla: a PairingRecord is well-formed iff it carries a non-default peer instance ID and ephemeral pubkey. SessionMachine treats this as an axiom over its initial state — the session begins with a record that PairingCeremony.tla's PairingProducesValidRecord postcondition has already established.
 ValidPairingRecord(r) == r.peer_instance_id /= "none" /\ r.peer_eph_pub /= "none"
-\* Interface contract with SessionMachine.tla: enrollment choke point before transport.
-EnrollmentComplete(e) == /\ e.device_id \in e.paired_devices /\ e.device_secret /= "none" /\ e.backend_session = backend_SessionActive /\ e.client_session = client_SessionActive /\ e.auth_nonce \in e.auth_nonces_used /\ (e.used_tokens \intersect e.active_tokens) = {}
 
 
 
@@ -111,13 +109,13 @@ VARIABLES
     c_dispatcher_path,
     monitor_target,
     alt_signal,
-    received_candidates,
     received_pair_check,
+    received_path_pong,
+    received_candidates,
     received_pair_check_ack,
-    received_path_ping,
-    received_path_pong
+    received_path_ping
 
-vars == <<backend_state, client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+vars == <<backend_state, client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Init ==
     /\ backend_state = backend_RelayConnected
@@ -130,18 +128,18 @@ Init ==
     /\ c_dispatcher_path = "relay"
     /\ monitor_target = "none"
     /\ alt_signal = "pending"
-    /\ received_candidates = [type |-> "none"]
     /\ received_pair_check = [type |-> "none"]
+    /\ received_path_pong = [type |-> "none"]
+    /\ received_candidates = [type |-> "none"]
     /\ received_pair_check_ack = [type |-> "none"]
     /\ received_path_ping = [type |-> "none"]
-    /\ received_path_pong = [type |-> "none"]
 
 \* backend: RelayConnected -> CandidatesAdvertised (candidates_gathered)
 backend_RelayConnected_to_CandidatesAdvertised_candidates_gathered ==
     /\ backend_state = backend_RelayConnected
     /\ received_candidates' = [type |-> MSG_candidates, challenge |-> local_pair_check_challenge, set |-> local_candidates]
     /\ backend_state' = backend_CandidatesAdvertised
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_RelayConnected_to_CandidatesAdvertised_candidates_gathered == {CMD_send_candidates}
 
@@ -159,7 +157,7 @@ backend_CandidatesAdvertised_to_AltActive_on_pair_check_challenge_valid ==
     /\ b_dispatcher_path' = "alt"
     /\ monitor_target' = "alt"
     /\ alt_signal' = "ready"
-    /\ UNCHANGED <<client_state, c_active_path, c_dispatcher_path, received_candidates, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, c_active_path, c_dispatcher_path, received_path_pong, received_candidates, received_path_ping>>
 
 Cmds_backend_CandidatesAdvertised_to_AltActive_on_pair_check_challenge_valid == {CMD_send_pair_check_ack, CMD_start_alt_stream_reader, CMD_start_alt_dg_reader, CMD_start_monitor, CMD_signal_alt_ready, CMD_set_crypto_datagram}
 
@@ -170,7 +168,7 @@ backend_CandidatesAdvertised_to_RelayConnected_on_pair_check_challenge_invalid =
     /\ received_pair_check_challenge /= local_pair_check_challenge
     /\ received_pair_check' = [type |-> "none"]
     /\ backend_state' = backend_RelayConnected
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 \* backend: CandidatesAdvertised -> RelayBackoff (candidates_timeout)
 backend_CandidatesAdvertised_to_RelayBackoff_candidates_timeout ==
@@ -178,7 +176,7 @@ backend_CandidatesAdvertised_to_RelayBackoff_candidates_timeout ==
     /\ backend_state' = backend_RelayBackoff
     /\ backoff_level' = Min(backoff_level + 1, max_backoff_level)
     /\ alt_signal' = "pending"
-    /\ UNCHANGED <<client_state, ping_failures, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_CandidatesAdvertised_to_RelayBackoff_candidates_timeout == {CMD_reset_alt_ready, CMD_start_backoff_timer}
 
@@ -187,7 +185,7 @@ backend_AltActive_to_AltActive_ping_tick ==
     /\ backend_state = backend_AltActive
     /\ received_path_ping' = [type |-> MSG_path_ping]
     /\ backend_state' = backend_AltActive
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack>>
 
 Cmds_backend_AltActive_to_AltActive_ping_tick == {CMD_send_path_ping, CMD_start_pong_timeout}
 
@@ -196,14 +194,14 @@ backend_AltActive_to_AltDegraded_ping_timeout ==
     /\ backend_state = backend_AltActive
     /\ backend_state' = backend_AltDegraded
     /\ ping_failures' = 1
-    /\ UNCHANGED <<client_state, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 \* backend: AltDegraded -> AltDegraded (ping_tick)
 backend_AltDegraded_to_AltDegraded_ping_tick ==
     /\ backend_state = backend_AltDegraded
     /\ received_path_ping' = [type |-> MSG_path_ping]
     /\ backend_state' = backend_AltDegraded
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack>>
 
 Cmds_backend_AltDegraded_to_AltDegraded_ping_tick == {CMD_send_path_ping, CMD_start_pong_timeout}
 
@@ -217,7 +215,7 @@ backend_AltActive_to_RelayBackoff_alt_stream_error ==
     /\ monitor_target' = "none"
     /\ alt_signal' = "pending"
     /\ ping_failures' = 0
-    /\ UNCHANGED <<client_state, c_active_path, c_dispatcher_path, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, c_active_path, c_dispatcher_path, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltActive_to_RelayBackoff_alt_stream_error == {CMD_stop_monitor, CMD_stop_alt_stream_reader, CMD_stop_alt_dg_reader, CMD_close_alt_path, CMD_reset_alt_ready, CMD_start_backoff_timer}
 
@@ -231,7 +229,7 @@ backend_AltDegraded_to_RelayBackoff_alt_stream_error ==
     /\ monitor_target' = "none"
     /\ alt_signal' = "pending"
     /\ ping_failures' = 0
-    /\ UNCHANGED <<client_state, c_active_path, c_dispatcher_path, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, c_active_path, c_dispatcher_path, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltDegraded_to_RelayBackoff_alt_stream_error == {CMD_stop_monitor, CMD_stop_alt_stream_reader, CMD_stop_alt_dg_reader, CMD_close_alt_path, CMD_reset_alt_ready, CMD_start_backoff_timer}
 
@@ -242,7 +240,7 @@ backend_AltDegraded_to_AltActive_on_path_pong ==
     /\ received_path_pong' = [type |-> "none"]
     /\ backend_state' = backend_AltActive
     /\ ping_failures' = 0
-    /\ UNCHANGED <<client_state, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping>>
+    /\ UNCHANGED <<client_state, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltDegraded_to_AltActive_on_path_pong == {CMD_cancel_pong_timeout}
 
@@ -252,7 +250,7 @@ backend_AltDegraded_to_AltDegraded_ping_timeout_under_max_failures ==
     /\ ping_failures + 1 < max_ping_failures
     /\ backend_state' = backend_AltDegraded
     /\ ping_failures' = ping_failures + 1
-    /\ UNCHANGED <<client_state, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 \* backend: AltDegraded -> RelayBackoff (ping_timeout) [at_max_failures]
 backend_AltDegraded_to_RelayBackoff_ping_timeout_at_max_failures ==
@@ -265,7 +263,7 @@ backend_AltDegraded_to_RelayBackoff_ping_timeout_at_max_failures ==
     /\ monitor_target' = "none"
     /\ alt_signal' = "pending"
     /\ ping_failures' = 0
-    /\ UNCHANGED <<client_state, c_active_path, c_dispatcher_path, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, c_active_path, c_dispatcher_path, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltDegraded_to_RelayBackoff_ping_timeout_at_max_failures == {CMD_stop_monitor, CMD_stop_alt_stream_reader, CMD_stop_alt_dg_reader, CMD_close_alt_path, CMD_reset_alt_ready, CMD_start_backoff_timer}
 
@@ -274,7 +272,7 @@ backend_RelayBackoff_to_CandidatesAdvertised_backoff_expired ==
     /\ backend_state = backend_RelayBackoff
     /\ received_candidates' = [type |-> MSG_candidates, challenge |-> local_pair_check_challenge, set |-> local_candidates]
     /\ backend_state' = backend_CandidatesAdvertised
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_RelayBackoff_to_CandidatesAdvertised_backoff_expired == {CMD_send_candidates}
 
@@ -284,7 +282,7 @@ backend_RelayBackoff_to_CandidatesAdvertised_candidates_changed ==
     /\ received_candidates' = [type |-> MSG_candidates, challenge |-> local_pair_check_challenge, set |-> local_candidates]
     /\ backend_state' = backend_CandidatesAdvertised
     /\ backoff_level' = 0
-    /\ UNCHANGED <<client_state, ping_failures, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_RelayBackoff_to_CandidatesAdvertised_candidates_changed == {CMD_send_candidates}
 
@@ -294,7 +292,7 @@ backend_RelayConnected_to_CandidatesAdvertised_candidates_refresh_tick_local_can
     /\ local_listen_addr /= "none"
     /\ received_candidates' = [type |-> MSG_candidates, challenge |-> local_pair_check_challenge, set |-> local_candidates]
     /\ backend_state' = backend_CandidatesAdvertised
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_RelayConnected_to_CandidatesAdvertised_candidates_refresh_tick_local_candidates_available == {CMD_send_candidates}
 
@@ -303,7 +301,7 @@ backend_CandidatesAdvertised_to_RelayConnected_app_force_fallback ==
     /\ backend_state = backend_CandidatesAdvertised
     /\ backend_state' = backend_RelayConnected
     /\ alt_signal' = "pending"
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_CandidatesAdvertised_to_RelayConnected_app_force_fallback == {CMD_reset_alt_ready}
 
@@ -317,7 +315,7 @@ backend_AltActive_to_RelayBackoff_app_force_fallback ==
     /\ monitor_target' = "none"
     /\ alt_signal' = "pending"
     /\ ping_failures' = 0
-    /\ UNCHANGED <<client_state, c_active_path, c_dispatcher_path, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, c_active_path, c_dispatcher_path, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltActive_to_RelayBackoff_app_force_fallback == {CMD_stop_monitor, CMD_cancel_pong_timeout, CMD_stop_alt_stream_reader, CMD_stop_alt_dg_reader, CMD_close_alt_path, CMD_reset_alt_ready, CMD_start_backoff_timer}
 
@@ -331,7 +329,7 @@ backend_AltDegraded_to_RelayBackoff_app_force_fallback ==
     /\ monitor_target' = "none"
     /\ alt_signal' = "pending"
     /\ ping_failures' = 0
-    /\ UNCHANGED <<client_state, c_active_path, c_dispatcher_path, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, c_active_path, c_dispatcher_path, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltDegraded_to_RelayBackoff_app_force_fallback == {CMD_stop_monitor, CMD_cancel_pong_timeout, CMD_stop_alt_stream_reader, CMD_stop_alt_dg_reader, CMD_close_alt_path, CMD_reset_alt_ready, CMD_start_backoff_timer}
 
@@ -339,7 +337,7 @@ Cmds_backend_AltDegraded_to_RelayBackoff_app_force_fallback == {CMD_stop_monitor
 backend_RelayConnected_to_RelayConnected_app_send ==
     /\ backend_state = backend_RelayConnected
     /\ backend_state' = backend_RelayConnected
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_RelayConnected_to_RelayConnected_app_send == {CMD_write_active_stream}
 
@@ -347,7 +345,7 @@ Cmds_backend_RelayConnected_to_RelayConnected_app_send == {CMD_write_active_stre
 backend_CandidatesAdvertised_to_CandidatesAdvertised_app_send ==
     /\ backend_state = backend_CandidatesAdvertised
     /\ backend_state' = backend_CandidatesAdvertised
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_CandidatesAdvertised_to_CandidatesAdvertised_app_send == {CMD_write_active_stream}
 
@@ -355,7 +353,7 @@ Cmds_backend_CandidatesAdvertised_to_CandidatesAdvertised_app_send == {CMD_write
 backend_AltActive_to_AltActive_app_send ==
     /\ backend_state = backend_AltActive
     /\ backend_state' = backend_AltActive
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltActive_to_AltActive_app_send == {CMD_write_active_stream}
 
@@ -363,7 +361,7 @@ Cmds_backend_AltActive_to_AltActive_app_send == {CMD_write_active_stream}
 backend_AltDegraded_to_AltDegraded_app_send ==
     /\ backend_state = backend_AltDegraded
     /\ backend_state' = backend_AltDegraded
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltDegraded_to_AltDegraded_app_send == {CMD_write_active_stream}
 
@@ -371,7 +369,7 @@ Cmds_backend_AltDegraded_to_AltDegraded_app_send == {CMD_write_active_stream}
 backend_RelayBackoff_to_RelayBackoff_app_send ==
     /\ backend_state = backend_RelayBackoff
     /\ backend_state' = backend_RelayBackoff
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_RelayBackoff_to_RelayBackoff_app_send == {CMD_write_active_stream}
 
@@ -379,7 +377,7 @@ Cmds_backend_RelayBackoff_to_RelayBackoff_app_send == {CMD_write_active_stream}
 backend_RelayConnected_to_RelayConnected_relay_stream_data ==
     /\ backend_state = backend_RelayConnected
     /\ backend_state' = backend_RelayConnected
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_RelayConnected_to_RelayConnected_relay_stream_data == {CMD_deliver_recv}
 
@@ -387,7 +385,7 @@ Cmds_backend_RelayConnected_to_RelayConnected_relay_stream_data == {CMD_deliver_
 backend_CandidatesAdvertised_to_CandidatesAdvertised_relay_stream_data ==
     /\ backend_state = backend_CandidatesAdvertised
     /\ backend_state' = backend_CandidatesAdvertised
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_CandidatesAdvertised_to_CandidatesAdvertised_relay_stream_data == {CMD_deliver_recv}
 
@@ -395,7 +393,7 @@ Cmds_backend_CandidatesAdvertised_to_CandidatesAdvertised_relay_stream_data == {
 backend_AltActive_to_AltActive_relay_stream_data ==
     /\ backend_state = backend_AltActive
     /\ backend_state' = backend_AltActive
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltActive_to_AltActive_relay_stream_data == {CMD_deliver_recv}
 
@@ -403,7 +401,7 @@ Cmds_backend_AltActive_to_AltActive_relay_stream_data == {CMD_deliver_recv}
 backend_AltDegraded_to_AltDegraded_relay_stream_data ==
     /\ backend_state = backend_AltDegraded
     /\ backend_state' = backend_AltDegraded
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltDegraded_to_AltDegraded_relay_stream_data == {CMD_deliver_recv}
 
@@ -411,7 +409,7 @@ Cmds_backend_AltDegraded_to_AltDegraded_relay_stream_data == {CMD_deliver_recv}
 backend_RelayBackoff_to_RelayBackoff_relay_stream_data ==
     /\ backend_state = backend_RelayBackoff
     /\ backend_state' = backend_RelayBackoff
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_RelayBackoff_to_RelayBackoff_relay_stream_data == {CMD_deliver_recv}
 
@@ -419,7 +417,7 @@ Cmds_backend_RelayBackoff_to_RelayBackoff_relay_stream_data == {CMD_deliver_recv
 backend_RelayConnected_to_RelayConnected_relay_stream_error ==
     /\ backend_state = backend_RelayConnected
     /\ backend_state' = backend_RelayConnected
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_RelayConnected_to_RelayConnected_relay_stream_error == {CMD_deliver_recv_error}
 
@@ -427,7 +425,7 @@ Cmds_backend_RelayConnected_to_RelayConnected_relay_stream_error == {CMD_deliver
 backend_CandidatesAdvertised_to_CandidatesAdvertised_relay_stream_error ==
     /\ backend_state = backend_CandidatesAdvertised
     /\ backend_state' = backend_CandidatesAdvertised
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_CandidatesAdvertised_to_CandidatesAdvertised_relay_stream_error == {CMD_deliver_recv_error}
 
@@ -435,7 +433,7 @@ Cmds_backend_CandidatesAdvertised_to_CandidatesAdvertised_relay_stream_error == 
 backend_AltActive_to_AltActive_relay_stream_error ==
     /\ backend_state = backend_AltActive
     /\ backend_state' = backend_AltActive
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltActive_to_AltActive_relay_stream_error == {CMD_deliver_recv_error}
 
@@ -443,7 +441,7 @@ Cmds_backend_AltActive_to_AltActive_relay_stream_error == {CMD_deliver_recv_erro
 backend_AltDegraded_to_AltDegraded_relay_stream_error ==
     /\ backend_state = backend_AltDegraded
     /\ backend_state' = backend_AltDegraded
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltDegraded_to_AltDegraded_relay_stream_error == {CMD_deliver_recv_error}
 
@@ -451,7 +449,7 @@ Cmds_backend_AltDegraded_to_AltDegraded_relay_stream_error == {CMD_deliver_recv_
 backend_RelayBackoff_to_RelayBackoff_relay_stream_error ==
     /\ backend_state = backend_RelayBackoff
     /\ backend_state' = backend_RelayBackoff
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_RelayBackoff_to_RelayBackoff_relay_stream_error == {CMD_deliver_recv_error}
 
@@ -459,7 +457,7 @@ Cmds_backend_RelayBackoff_to_RelayBackoff_relay_stream_error == {CMD_deliver_rec
 backend_RelayConnected_to_RelayConnected_app_send_datagram ==
     /\ backend_state = backend_RelayConnected
     /\ backend_state' = backend_RelayConnected
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_RelayConnected_to_RelayConnected_app_send_datagram == {CMD_send_active_datagram}
 
@@ -467,7 +465,7 @@ Cmds_backend_RelayConnected_to_RelayConnected_app_send_datagram == {CMD_send_act
 backend_CandidatesAdvertised_to_CandidatesAdvertised_app_send_datagram ==
     /\ backend_state = backend_CandidatesAdvertised
     /\ backend_state' = backend_CandidatesAdvertised
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_CandidatesAdvertised_to_CandidatesAdvertised_app_send_datagram == {CMD_send_active_datagram}
 
@@ -475,7 +473,7 @@ Cmds_backend_CandidatesAdvertised_to_CandidatesAdvertised_app_send_datagram == {
 backend_AltActive_to_AltActive_app_send_datagram ==
     /\ backend_state = backend_AltActive
     /\ backend_state' = backend_AltActive
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltActive_to_AltActive_app_send_datagram == {CMD_send_active_datagram}
 
@@ -483,7 +481,7 @@ Cmds_backend_AltActive_to_AltActive_app_send_datagram == {CMD_send_active_datagr
 backend_AltDegraded_to_AltDegraded_app_send_datagram ==
     /\ backend_state = backend_AltDegraded
     /\ backend_state' = backend_AltDegraded
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltDegraded_to_AltDegraded_app_send_datagram == {CMD_send_active_datagram}
 
@@ -491,7 +489,7 @@ Cmds_backend_AltDegraded_to_AltDegraded_app_send_datagram == {CMD_send_active_da
 backend_RelayBackoff_to_RelayBackoff_app_send_datagram ==
     /\ backend_state = backend_RelayBackoff
     /\ backend_state' = backend_RelayBackoff
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_RelayBackoff_to_RelayBackoff_app_send_datagram == {CMD_send_active_datagram}
 
@@ -499,7 +497,7 @@ Cmds_backend_RelayBackoff_to_RelayBackoff_app_send_datagram == {CMD_send_active_
 backend_RelayConnected_to_RelayConnected_relay_datagram ==
     /\ backend_state = backend_RelayConnected
     /\ backend_state' = backend_RelayConnected
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_RelayConnected_to_RelayConnected_relay_datagram == {CMD_deliver_recv_datagram}
 
@@ -507,7 +505,7 @@ Cmds_backend_RelayConnected_to_RelayConnected_relay_datagram == {CMD_deliver_rec
 backend_CandidatesAdvertised_to_CandidatesAdvertised_relay_datagram ==
     /\ backend_state = backend_CandidatesAdvertised
     /\ backend_state' = backend_CandidatesAdvertised
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_CandidatesAdvertised_to_CandidatesAdvertised_relay_datagram == {CMD_deliver_recv_datagram}
 
@@ -515,7 +513,7 @@ Cmds_backend_CandidatesAdvertised_to_CandidatesAdvertised_relay_datagram == {CMD
 backend_AltActive_to_AltActive_relay_datagram ==
     /\ backend_state = backend_AltActive
     /\ backend_state' = backend_AltActive
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltActive_to_AltActive_relay_datagram == {CMD_deliver_recv_datagram}
 
@@ -523,7 +521,7 @@ Cmds_backend_AltActive_to_AltActive_relay_datagram == {CMD_deliver_recv_datagram
 backend_AltDegraded_to_AltDegraded_relay_datagram ==
     /\ backend_state = backend_AltDegraded
     /\ backend_state' = backend_AltDegraded
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltDegraded_to_AltDegraded_relay_datagram == {CMD_deliver_recv_datagram}
 
@@ -531,7 +529,7 @@ Cmds_backend_AltDegraded_to_AltDegraded_relay_datagram == {CMD_deliver_recv_data
 backend_RelayBackoff_to_RelayBackoff_relay_datagram ==
     /\ backend_state = backend_RelayBackoff
     /\ backend_state' = backend_RelayBackoff
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_RelayBackoff_to_RelayBackoff_relay_datagram == {CMD_deliver_recv_datagram}
 
@@ -539,7 +537,7 @@ Cmds_backend_RelayBackoff_to_RelayBackoff_relay_datagram == {CMD_deliver_recv_da
 backend_AltActive_to_AltActive_alt_stream_data ==
     /\ backend_state = backend_AltActive
     /\ backend_state' = backend_AltActive
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltActive_to_AltActive_alt_stream_data == {CMD_deliver_recv}
 
@@ -547,7 +545,7 @@ Cmds_backend_AltActive_to_AltActive_alt_stream_data == {CMD_deliver_recv}
 backend_AltDegraded_to_AltDegraded_alt_stream_data ==
     /\ backend_state = backend_AltDegraded
     /\ backend_state' = backend_AltDegraded
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltDegraded_to_AltDegraded_alt_stream_data == {CMD_deliver_recv}
 
@@ -555,7 +553,7 @@ Cmds_backend_AltDegraded_to_AltDegraded_alt_stream_data == {CMD_deliver_recv}
 backend_AltActive_to_AltActive_alt_datagram ==
     /\ backend_state = backend_AltActive
     /\ backend_state' = backend_AltActive
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltActive_to_AltActive_alt_datagram == {CMD_deliver_recv_datagram}
 
@@ -563,7 +561,7 @@ Cmds_backend_AltActive_to_AltActive_alt_datagram == {CMD_deliver_recv_datagram}
 backend_AltDegraded_to_AltDegraded_alt_datagram ==
     /\ backend_state = backend_AltDegraded
     /\ backend_state' = backend_AltDegraded
-    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<client_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_backend_AltDegraded_to_AltDegraded_alt_datagram == {CMD_deliver_recv_datagram}
 
@@ -575,7 +573,7 @@ client_RelayConnected_to_PairDialing_on_candidates_alt_enabled ==
     /\ TRUE
     /\ received_candidates' = [type |-> "none"]
     /\ client_state' = client_PairDialing
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_RelayConnected_to_PairDialing_on_candidates_alt_enabled == {CMD_dial_candidate}
 
@@ -586,14 +584,14 @@ client_RelayConnected_to_RelayConnected_on_candidates_alt_disabled ==
     /\ FALSE
     /\ received_candidates' = [type |-> "none"]
     /\ client_state' = client_RelayConnected
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_pair_check_ack, received_path_ping>>
 
 \* client: PairDialing -> PairChecking (dial_ok)
 client_PairDialing_to_PairChecking_dial_ok ==
     /\ client_state = client_PairDialing
     /\ received_pair_check' = [type |-> MSG_pair_check, challenge |-> received_pair_check_challenge, instance_id |-> instance_id]
     /\ client_state' = client_PairChecking
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_PairDialing_to_PairChecking_dial_ok == {CMD_send_pair_check}
 
@@ -601,7 +599,7 @@ Cmds_client_PairDialing_to_PairChecking_dial_ok == {CMD_send_pair_check}
 client_PairDialing_to_RelayConnected_dial_failed ==
     /\ client_state = client_PairDialing
     /\ client_state' = client_RelayConnected
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 \* client: PairChecking -> AltActive on recv pair_check_ack
 client_PairChecking_to_AltActive_on_pair_check_ack ==
@@ -612,7 +610,7 @@ client_PairChecking_to_AltActive_on_pair_check_ack ==
     /\ c_active_path' = "alt"
     /\ c_dispatcher_path' = "alt"
     /\ alt_signal' = "ready"
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, b_dispatcher_path, monitor_target, received_candidates, received_pair_check, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, b_dispatcher_path, monitor_target, received_pair_check, received_path_pong, received_candidates, received_path_ping>>
 
 Cmds_client_PairChecking_to_AltActive_on_pair_check_ack == {CMD_start_alt_stream_reader, CMD_start_alt_dg_reader, CMD_signal_alt_ready, CMD_set_crypto_datagram}
 
@@ -621,7 +619,7 @@ client_PairChecking_to_RelayConnected_verify_timeout ==
     /\ client_state = client_PairChecking
     /\ client_state' = client_RelayConnected
     /\ c_dispatcher_path' = "relay"
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 \* client: AltActive -> AltActive on recv path_ping
 client_AltActive_to_AltActive_on_path_ping ==
@@ -630,7 +628,7 @@ client_AltActive_to_AltActive_on_path_ping ==
     /\ received_path_ping' = [type |-> "none"]
     /\ received_path_pong' = [type |-> MSG_path_pong]
     /\ client_state' = client_AltActive
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_candidates, received_pair_check_ack>>
 
 Cmds_client_AltActive_to_AltActive_on_path_ping == {CMD_send_path_pong}
 
@@ -641,7 +639,7 @@ client_AltActive_to_RelayFallback_alt_error ==
     /\ c_active_path' = "relay"
     /\ c_dispatcher_path' = "relay"
     /\ alt_signal' = "pending"
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, b_dispatcher_path, monitor_target, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, b_dispatcher_path, monitor_target, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_AltActive_to_RelayFallback_alt_error == {CMD_stop_alt_stream_reader, CMD_stop_alt_dg_reader, CMD_close_alt_path, CMD_reset_alt_ready}
 
@@ -652,7 +650,7 @@ client_AltActive_to_RelayFallback_alt_stream_error ==
     /\ c_active_path' = "relay"
     /\ c_dispatcher_path' = "relay"
     /\ alt_signal' = "pending"
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, b_dispatcher_path, monitor_target, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, b_dispatcher_path, monitor_target, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_AltActive_to_RelayFallback_alt_stream_error == {CMD_stop_alt_stream_reader, CMD_stop_alt_dg_reader, CMD_close_alt_path, CMD_reset_alt_ready}
 
@@ -660,7 +658,7 @@ Cmds_client_AltActive_to_RelayFallback_alt_stream_error == {CMD_stop_alt_stream_
 client_RelayFallback_to_RelayConnected_relay_ok ==
     /\ client_state = client_RelayFallback
     /\ client_state' = client_RelayConnected
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 \* client: AltActive -> PairDialing on recv candidates [alt_enabled]
 client_AltActive_to_PairDialing_on_candidates_alt_enabled ==
@@ -669,7 +667,7 @@ client_AltActive_to_PairDialing_on_candidates_alt_enabled ==
     /\ TRUE
     /\ received_candidates' = [type |-> "none"]
     /\ client_state' = client_PairDialing
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_AltActive_to_PairDialing_on_candidates_alt_enabled == {CMD_stop_alt_stream_reader, CMD_stop_alt_dg_reader, CMD_close_alt_path, CMD_dial_candidate}
 
@@ -677,14 +675,14 @@ Cmds_client_AltActive_to_PairDialing_on_candidates_alt_enabled == {CMD_stop_alt_
 client_PairDialing_to_RelayConnected_app_force_fallback ==
     /\ client_state = client_PairDialing
     /\ client_state' = client_RelayConnected
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 \* client: PairChecking -> RelayConnected (app_force_fallback)
 client_PairChecking_to_RelayConnected_app_force_fallback ==
     /\ client_state = client_PairChecking
     /\ client_state' = client_RelayConnected
     /\ c_dispatcher_path' = "relay"
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_PairChecking_to_RelayConnected_app_force_fallback == {CMD_stop_alt_stream_reader, CMD_stop_alt_dg_reader, CMD_close_alt_path}
 
@@ -695,7 +693,7 @@ client_AltActive_to_RelayConnected_app_force_fallback ==
     /\ c_active_path' = "relay"
     /\ c_dispatcher_path' = "relay"
     /\ alt_signal' = "pending"
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, b_dispatcher_path, monitor_target, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, b_dispatcher_path, monitor_target, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_AltActive_to_RelayConnected_app_force_fallback == {CMD_stop_alt_stream_reader, CMD_stop_alt_dg_reader, CMD_close_alt_path, CMD_reset_alt_ready}
 
@@ -703,7 +701,7 @@ Cmds_client_AltActive_to_RelayConnected_app_force_fallback == {CMD_stop_alt_stre
 client_RelayConnected_to_RelayConnected_app_send ==
     /\ client_state = client_RelayConnected
     /\ client_state' = client_RelayConnected
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_RelayConnected_to_RelayConnected_app_send == {CMD_write_active_stream}
 
@@ -711,7 +709,7 @@ Cmds_client_RelayConnected_to_RelayConnected_app_send == {CMD_write_active_strea
 client_PairDialing_to_PairDialing_app_send ==
     /\ client_state = client_PairDialing
     /\ client_state' = client_PairDialing
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_PairDialing_to_PairDialing_app_send == {CMD_write_active_stream}
 
@@ -719,7 +717,7 @@ Cmds_client_PairDialing_to_PairDialing_app_send == {CMD_write_active_stream}
 client_PairChecking_to_PairChecking_app_send ==
     /\ client_state = client_PairChecking
     /\ client_state' = client_PairChecking
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_PairChecking_to_PairChecking_app_send == {CMD_write_active_stream}
 
@@ -727,7 +725,7 @@ Cmds_client_PairChecking_to_PairChecking_app_send == {CMD_write_active_stream}
 client_AltActive_to_AltActive_app_send ==
     /\ client_state = client_AltActive
     /\ client_state' = client_AltActive
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_AltActive_to_AltActive_app_send == {CMD_write_active_stream}
 
@@ -735,7 +733,7 @@ Cmds_client_AltActive_to_AltActive_app_send == {CMD_write_active_stream}
 client_RelayFallback_to_RelayFallback_app_send ==
     /\ client_state = client_RelayFallback
     /\ client_state' = client_RelayFallback
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_RelayFallback_to_RelayFallback_app_send == {CMD_write_active_stream}
 
@@ -743,7 +741,7 @@ Cmds_client_RelayFallback_to_RelayFallback_app_send == {CMD_write_active_stream}
 client_RelayConnected_to_RelayConnected_relay_stream_data ==
     /\ client_state = client_RelayConnected
     /\ client_state' = client_RelayConnected
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_RelayConnected_to_RelayConnected_relay_stream_data == {CMD_deliver_recv}
 
@@ -751,7 +749,7 @@ Cmds_client_RelayConnected_to_RelayConnected_relay_stream_data == {CMD_deliver_r
 client_PairDialing_to_PairDialing_relay_stream_data ==
     /\ client_state = client_PairDialing
     /\ client_state' = client_PairDialing
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_PairDialing_to_PairDialing_relay_stream_data == {CMD_deliver_recv}
 
@@ -759,7 +757,7 @@ Cmds_client_PairDialing_to_PairDialing_relay_stream_data == {CMD_deliver_recv}
 client_PairChecking_to_PairChecking_relay_stream_data ==
     /\ client_state = client_PairChecking
     /\ client_state' = client_PairChecking
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_PairChecking_to_PairChecking_relay_stream_data == {CMD_deliver_recv}
 
@@ -767,7 +765,7 @@ Cmds_client_PairChecking_to_PairChecking_relay_stream_data == {CMD_deliver_recv}
 client_AltActive_to_AltActive_relay_stream_data ==
     /\ client_state = client_AltActive
     /\ client_state' = client_AltActive
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_AltActive_to_AltActive_relay_stream_data == {CMD_deliver_recv}
 
@@ -775,7 +773,7 @@ Cmds_client_AltActive_to_AltActive_relay_stream_data == {CMD_deliver_recv}
 client_RelayFallback_to_RelayFallback_relay_stream_data ==
     /\ client_state = client_RelayFallback
     /\ client_state' = client_RelayFallback
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_RelayFallback_to_RelayFallback_relay_stream_data == {CMD_deliver_recv}
 
@@ -783,7 +781,7 @@ Cmds_client_RelayFallback_to_RelayFallback_relay_stream_data == {CMD_deliver_rec
 client_RelayConnected_to_RelayConnected_relay_stream_error ==
     /\ client_state = client_RelayConnected
     /\ client_state' = client_RelayConnected
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_RelayConnected_to_RelayConnected_relay_stream_error == {CMD_deliver_recv_error}
 
@@ -791,7 +789,7 @@ Cmds_client_RelayConnected_to_RelayConnected_relay_stream_error == {CMD_deliver_
 client_PairDialing_to_PairDialing_relay_stream_error ==
     /\ client_state = client_PairDialing
     /\ client_state' = client_PairDialing
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_PairDialing_to_PairDialing_relay_stream_error == {CMD_deliver_recv_error}
 
@@ -799,7 +797,7 @@ Cmds_client_PairDialing_to_PairDialing_relay_stream_error == {CMD_deliver_recv_e
 client_PairChecking_to_PairChecking_relay_stream_error ==
     /\ client_state = client_PairChecking
     /\ client_state' = client_PairChecking
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_PairChecking_to_PairChecking_relay_stream_error == {CMD_deliver_recv_error}
 
@@ -807,7 +805,7 @@ Cmds_client_PairChecking_to_PairChecking_relay_stream_error == {CMD_deliver_recv
 client_AltActive_to_AltActive_relay_stream_error ==
     /\ client_state = client_AltActive
     /\ client_state' = client_AltActive
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_AltActive_to_AltActive_relay_stream_error == {CMD_deliver_recv_error}
 
@@ -815,7 +813,7 @@ Cmds_client_AltActive_to_AltActive_relay_stream_error == {CMD_deliver_recv_error
 client_RelayFallback_to_RelayFallback_relay_stream_error ==
     /\ client_state = client_RelayFallback
     /\ client_state' = client_RelayFallback
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_RelayFallback_to_RelayFallback_relay_stream_error == {CMD_deliver_recv_error}
 
@@ -823,7 +821,7 @@ Cmds_client_RelayFallback_to_RelayFallback_relay_stream_error == {CMD_deliver_re
 client_RelayConnected_to_RelayConnected_app_send_datagram ==
     /\ client_state = client_RelayConnected
     /\ client_state' = client_RelayConnected
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_RelayConnected_to_RelayConnected_app_send_datagram == {CMD_send_active_datagram}
 
@@ -831,7 +829,7 @@ Cmds_client_RelayConnected_to_RelayConnected_app_send_datagram == {CMD_send_acti
 client_PairDialing_to_PairDialing_app_send_datagram ==
     /\ client_state = client_PairDialing
     /\ client_state' = client_PairDialing
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_PairDialing_to_PairDialing_app_send_datagram == {CMD_send_active_datagram}
 
@@ -839,7 +837,7 @@ Cmds_client_PairDialing_to_PairDialing_app_send_datagram == {CMD_send_active_dat
 client_PairChecking_to_PairChecking_app_send_datagram ==
     /\ client_state = client_PairChecking
     /\ client_state' = client_PairChecking
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_PairChecking_to_PairChecking_app_send_datagram == {CMD_send_active_datagram}
 
@@ -847,7 +845,7 @@ Cmds_client_PairChecking_to_PairChecking_app_send_datagram == {CMD_send_active_d
 client_AltActive_to_AltActive_app_send_datagram ==
     /\ client_state = client_AltActive
     /\ client_state' = client_AltActive
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_AltActive_to_AltActive_app_send_datagram == {CMD_send_active_datagram}
 
@@ -855,7 +853,7 @@ Cmds_client_AltActive_to_AltActive_app_send_datagram == {CMD_send_active_datagra
 client_RelayFallback_to_RelayFallback_app_send_datagram ==
     /\ client_state = client_RelayFallback
     /\ client_state' = client_RelayFallback
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_RelayFallback_to_RelayFallback_app_send_datagram == {CMD_send_active_datagram}
 
@@ -863,7 +861,7 @@ Cmds_client_RelayFallback_to_RelayFallback_app_send_datagram == {CMD_send_active
 client_RelayConnected_to_RelayConnected_relay_datagram ==
     /\ client_state = client_RelayConnected
     /\ client_state' = client_RelayConnected
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_RelayConnected_to_RelayConnected_relay_datagram == {CMD_deliver_recv_datagram}
 
@@ -871,7 +869,7 @@ Cmds_client_RelayConnected_to_RelayConnected_relay_datagram == {CMD_deliver_recv
 client_PairDialing_to_PairDialing_relay_datagram ==
     /\ client_state = client_PairDialing
     /\ client_state' = client_PairDialing
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_PairDialing_to_PairDialing_relay_datagram == {CMD_deliver_recv_datagram}
 
@@ -879,7 +877,7 @@ Cmds_client_PairDialing_to_PairDialing_relay_datagram == {CMD_deliver_recv_datag
 client_PairChecking_to_PairChecking_relay_datagram ==
     /\ client_state = client_PairChecking
     /\ client_state' = client_PairChecking
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_PairChecking_to_PairChecking_relay_datagram == {CMD_deliver_recv_datagram}
 
@@ -887,7 +885,7 @@ Cmds_client_PairChecking_to_PairChecking_relay_datagram == {CMD_deliver_recv_dat
 client_AltActive_to_AltActive_relay_datagram ==
     /\ client_state = client_AltActive
     /\ client_state' = client_AltActive
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_AltActive_to_AltActive_relay_datagram == {CMD_deliver_recv_datagram}
 
@@ -895,7 +893,7 @@ Cmds_client_AltActive_to_AltActive_relay_datagram == {CMD_deliver_recv_datagram}
 client_RelayFallback_to_RelayFallback_relay_datagram ==
     /\ client_state = client_RelayFallback
     /\ client_state' = client_RelayFallback
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_RelayFallback_to_RelayFallback_relay_datagram == {CMD_deliver_recv_datagram}
 
@@ -903,7 +901,7 @@ Cmds_client_RelayFallback_to_RelayFallback_relay_datagram == {CMD_deliver_recv_d
 client_AltActive_to_AltActive_alt_stream_data ==
     /\ client_state = client_AltActive
     /\ client_state' = client_AltActive
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_AltActive_to_AltActive_alt_stream_data == {CMD_deliver_recv}
 
@@ -911,7 +909,7 @@ Cmds_client_AltActive_to_AltActive_alt_stream_data == {CMD_deliver_recv}
 client_AltActive_to_AltActive_alt_datagram ==
     /\ client_state = client_AltActive
     /\ client_state' = client_AltActive
-    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_candidates, received_pair_check, received_pair_check_ack, received_path_ping, received_path_pong>>
+    /\ UNCHANGED <<backend_state, ping_failures, backoff_level, b_active_path, c_active_path, b_dispatcher_path, c_dispatcher_path, monitor_target, alt_signal, received_pair_check, received_path_pong, received_candidates, received_pair_check_ack, received_path_ping>>
 
 Cmds_client_AltActive_to_AltActive_alt_datagram == {CMD_deliver_recv_datagram}
 

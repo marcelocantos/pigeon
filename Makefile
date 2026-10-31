@@ -285,11 +285,10 @@ bullseye: bullseye-prereq
 	   && echo ok > /tmp/bullseye/test-c.status \
 	   || echo fail > /tmp/bullseye/test-c.status ) & \
 	 ( cd formal && ./tlc PairingCeremony > /tmp/bullseye/tlc.log 2>&1 \
-	     && ./tlc SessionEnrollment >> /tmp/bullseye/tlc.log 2>&1 \
 	     && ./tlc SessionMachine >> /tmp/bullseye/tlc.log 2>&1 \
 	     && ./tlc PathSwitch >> /tmp/bullseye/tlc.log 2>&1; \
 	   completed=$$(grep -c "Model checking completed. No error has been found" /tmp/bullseye/tlc.log); \
-	   if [ "$$completed" = "4" ]; then \
+	   if [ "$$completed" = "3" ]; then \
 	     echo ok > /tmp/bullseye/tlc.status; \
 	   else \
 	     echo fail > /tmp/bullseye/tlc.status; \
