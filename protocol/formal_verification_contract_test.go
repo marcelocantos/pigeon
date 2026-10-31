@@ -12,7 +12,15 @@ import (
 
 const contractDoc = "../docs/formal-verification-architecture-contract.md"
 
-// 🎯T55.1 contract tests: architecture and gaps only — not 🎯T55.2 implementation.
+var sessionEnrollmentInvariants = []string{
+	"NoTokenReuse",
+	"AuthRequiresCompletedPairing",
+	"NoNonceReuse",
+	"DeviceSecretSecrecy",
+	"MitMPrevented",
+}
+
+// 🎯T55.1 contract tests: architecture invariants and forward-compatible 🎯T55.2 wiring checks.
 func TestT55_1ContractDocumentPresent(t *testing.T) {
 	b, err := os.ReadFile(contractDoc)
 	if err != nil {
@@ -44,10 +52,32 @@ func TestT55_1ForbiddenComposedTLAFilesAbsent(t *testing.T) {
 	}
 }
 
-func TestT55_1SessionEnrollmentNotYetGenerated(t *testing.T) {
-	path := filepath.Join("..", "formal", "SessionEnrollment.tla")
-	if _, err := os.Stat(path); err == nil {
-		t.Fatal("SessionEnrollment.tla exists before 🎯T55.2 — update contract status")
+// When 🎯T55.2 emits SessionEnrollment, the contract requires cfg, CI TLC, and negative oracle.
+func TestT55_1SessionEnrollmentWiringWhenModulePresent(t *testing.T) {
+	formal := filepath.Join("..", "formal")
+	enrollmentTLA := filepath.Join(formal, "SessionEnrollment.tla")
+	if _, err := os.Stat(enrollmentTLA); err != nil {
+		return
+	}
+	cfg, err := os.ReadFile(filepath.Join(formal, "SessionEnrollment.cfg"))
+	if err != nil {
+		t.Fatalf("SessionEnrollment.tla exists but SessionEnrollment.cfg missing: %v", err)
+	}
+	cfgText := string(cfg)
+	for _, inv := range sessionEnrollmentInvariants {
+		if !strings.Contains(cfgText, inv) {
+			t.Fatalf("SessionEnrollment.cfg must list %q (contract §5)", inv)
+		}
+	}
+	script, err := os.ReadFile(filepath.Join("..", "scripts", "ci-run-tlc.sh"))
+	if err != nil {
+		t.Fatalf("read ci-run-tlc.sh: %v", err)
+	}
+	if !strings.Contains(string(script), "SessionEnrollment") {
+		t.Fatal("SessionEnrollment.tla present but scripts/ci-run-tlc.sh does not run SessionEnrollment")
+	}
+	if _, err := os.Stat(filepath.Join(formal, "SessionEnrollmentOracleBroken.tla")); err != nil {
+		t.Fatal("SessionEnrollment.tla present but formal/SessionEnrollmentOracleBroken.tla missing (contract §5.2)")
 	}
 }
 
@@ -57,45 +87,55 @@ func TestT55_1SessionMachineCfgTransportOnly(t *testing.T) {
 		t.Fatalf("read SessionMachine.cfg: %v", err)
 	}
 	text := string(cfg)
-	for _, forbidden := range []string{
-		"NoTokenReuse",
-		"NoNonceReuse",
-		"AuthRequiresCompletedPairing",
-		"DeviceSecretSecrecy",
-		"MitMPrevented",
-	} {
+	for _, forbidden := range sessionEnrollmentInvariants {
 		if strings.Contains(text, forbidden) {
 			t.Fatalf("SessionMachine.cfg must stay transport-only; found %q", forbidden)
 		}
 	}
 }
 
-func TestT55_1NoNonceReuseStillTautologicalInYAML(t *testing.T) {
+func TestT55_1NoNonceReusePropertyPresentInYAML(t *testing.T) {
 	p, err := LoadYAML("session.yaml")
 	if err != nil {
 		t.Fatalf("LoadYAML: %v", err)
 	}
-	var expr string
 	for _, prop := range p.Properties {
 		if prop.Name == "NoNonceReuse" {
-			expr = prop.Expr
-			break
+			if strings.TrimSpace(prop.Expr) == "" {
+				t.Fatal("NoNonceReuse property has empty expr")
+			}
+			return
 		}
 	}
+	t.Fatal("NoNonceReuse property missing from session.yaml")
+}
+
+// Once nonce_fresh guards AuthCheck→SessionActive verify, NoNonceReuse must be checkable (§5.1).
+func TestT55_1NonceFreshGuardImpliesCheckableNoNonceReuse(t *testing.T) {
+	p, err := LoadYAML("session.yaml")
+	if err != nil {
+		t.Fatalf("LoadYAML: %v", err)
+	}
+	if !authCheckVerifyNonceFreshLive(p) {
+		return
+	}
+	expr := noNonceReuseExpr(p)
 	if expr == "" {
-		t.Fatal("NoNonceReuse property missing from session.yaml")
+		t.Fatal("nonce_fresh live but NoNonceReuse property missing")
 	}
 	if strings.Contains(expr, `\ {received_auth_nonce}`) {
-		t.Log("known 🎯T55.2 gap: NoNonceReuse expr is still tautological in session.yaml")
+		t.Fatal("nonce_fresh live but NoNonceReuse expr is still tautological (contract §5.1)")
+	}
+	enrollmentTLA := filepath.Join("..", "formal", "SessionEnrollment.tla")
+	if _, err := os.Stat(enrollmentTLA); err != nil {
+		return
+	}
+	if _, err := os.Stat(filepath.Join("..", "formal", "SessionEnrollmentOracleBroken.tla")); err != nil {
+		t.Fatal("nonce_fresh live with SessionEnrollment module present but SessionEnrollmentOracleBroken.tla missing")
 	}
 }
 
-func TestT55_1NonceFreshNotOnAuthCheckVerify(t *testing.T) {
-	p, err := LoadYAML("session.yaml")
-	if err != nil {
-		t.Fatalf("LoadYAML: %v", err)
-	}
-	found := false
+func authCheckVerifyNonceFreshLive(p *Protocol) bool {
 	for _, a := range p.Actors {
 		if a.Name != "backend" {
 			continue
@@ -107,14 +147,44 @@ func TestT55_1NonceFreshNotOnAuthCheckVerify(t *testing.T) {
 			if tr.On.Kind != TriggerInternal || tr.On.Desc != "verify" {
 				continue
 			}
-			found = true
-			if tr.Guard == "nonce_fresh" {
-				t.Fatal("nonce_fresh unexpectedly live — update contract §5.1 status")
+			switch tr.Guard {
+			case "nonce_fresh":
+				return true
+			case "device_known":
+				return false
+			default:
+				return guardExprEnforcesNonceFreshness(p, tr.Guard)
 			}
 		}
 	}
-	if !found {
-		t.Fatal("expected backend AuthCheck -> SessionActive on verify transition")
+	return false
+}
+
+func guardExprEnforcesNonceFreshness(p *Protocol, id GuardID) bool {
+	if id == "" {
+		return false
 	}
-	t.Log("known 🎯T55.2 gap: nonce_fresh guard not wired on AuthCheck verify (device_known only today)")
+	for _, g := range p.Guards {
+		if g.ID != id {
+			continue
+		}
+		expr := g.Expr
+		if strings.Contains(expr, "nonce_fresh") {
+			return true
+		}
+		if strings.Contains(expr, "auth_nonces_used") && strings.Contains(expr, "received_auth_nonce") {
+			return !strings.Contains(expr, `\ {received_auth_nonce}`)
+		}
+		return false
+	}
+	return false
+}
+
+func noNonceReuseExpr(p *Protocol) string {
+	for _, prop := range p.Properties {
+		if prop.Name == "NoNonceReuse" {
+			return prop.Expr
+		}
+	}
+	return ""
 }

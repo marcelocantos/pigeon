@@ -222,7 +222,9 @@ report an invariant violation. Wired into CI negative-control script (same class
 as existing pairing oracle broken test).
 
 **At 🎯T55.1:** only the **pattern** is specified; the broken module is **not**
-required to exist yet.
+required to exist yet. **`protocol/formal_verification_contract_test.go`**
+enforces wiring **when** `SessionEnrollment.tla` exists (and when `nonce_fresh`
+is live alongside that module) — it does not fail merely because 🎯T55.2 landed.
 
 ---
 
