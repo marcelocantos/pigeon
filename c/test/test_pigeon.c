@@ -1754,6 +1754,85 @@ static void test_activation_unknown_device(void)
 }
 
 
+
+static void test_activation_auth_nonce_store_exhaustion_fail_closed(void)
+{
+    TEST("activation: nonce store exhaustion fails closed (T55.2 cap=32)");
+    activation_resolve_ctx rctx = { .match = true, .want_id = "device-cap-32" };
+
+    pigeon_auth_nonce_store store;
+    pigeon_auth_nonce_store_init(&store);
+
+    for (int i = 1; i <= 32; i++) {
+        loopback_endpoint eb, ec;
+        pigeon_transport tb, tc;
+        pigeon_stream_handle *bs = NULL, *cs = NULL;
+        activation_pair_setup(&eb, &ec, &tb, &tc, &bs, &cs);
+        if (cs == NULL || bs == NULL) {
+            pigeon_auth_nonce_store_destroy(&store);
+            loopback_endpoint_drain(&eb);
+            loopback_endpoint_drain(&ec);
+            FAIL("pair setup"); return;
+        }
+        uint8_t nonce[PIGEON_AUTH_NONCE_LEN];
+        memset(nonce, (uint8_t)i, sizeof(nonce));
+        uint8_t req[512];
+        int req_len = pigeon_encode_auth_request("device-cap-32", nonce, "",
+                                                 req, sizeof(req));
+        if (req_len <= 0) { FAIL("encode"); return; }
+        if (tc.send_on_stream(tc.userdata, cs, req, (size_t)req_len) != 0) {
+            FAIL("send"); return;
+        }
+        pigeon_backend_machine bm;
+        char did[PIGEON_AUTH_MAX_DEVICE_ID + 1];
+        pigeon_pairing_record record;
+        uint8_t bout[PIGEON_AUTH_NONCE_LEN];
+        int rc = pigeon_run_backend_activation(&tb, bs, activation_resolve, &rctx,
+                                               &bm, did, sizeof(did),
+                                               &record, bout,
+                                               NULL, 0, &store);
+        if (rc != 0) {
+            FAIL("activation before cap"); return;
+        }
+        loopback_endpoint_drain(&eb);
+        loopback_endpoint_drain(&ec);
+    }
+
+    loopback_endpoint eb, ec;
+    pigeon_transport tb, tc;
+    pigeon_stream_handle *bs = NULL, *cs = NULL;
+    activation_pair_setup(&eb, &ec, &tb, &tc, &bs, &cs);
+    if (cs == NULL || bs == NULL) {
+        pigeon_auth_nonce_store_destroy(&store);
+        FAIL("pair setup overflow"); return;
+    }
+    uint8_t nonce[PIGEON_AUTH_NONCE_LEN];
+    memset(nonce, 0xFF, sizeof(nonce));
+    uint8_t req[512];
+    int req_len = pigeon_encode_auth_request("device-cap-32", nonce, "",
+                                             req, sizeof(req));
+    if (req_len <= 0) { FAIL("encode overflow"); return; }
+    if (tc.send_on_stream(tc.userdata, cs, req, (size_t)req_len) != 0) {
+        FAIL("send overflow"); return;
+    }
+    pigeon_backend_machine bm;
+    char did[PIGEON_AUTH_MAX_DEVICE_ID + 1];
+    pigeon_pairing_record record;
+    uint8_t bout[PIGEON_AUTH_NONCE_LEN];
+    int rc = pigeon_run_backend_activation(&tb, bs, activation_resolve, &rctx,
+                                           &bm, did, sizeof(did),
+                                           &record, bout,
+                                           NULL, 0, &store);
+    pigeon_auth_nonce_store_destroy(&store);
+    loopback_endpoint_drain(&eb);
+    loopback_endpoint_drain(&ec);
+    if (rc != -1) {
+        FAIL("33rd fresh nonce must fail when store is full"); return;
+    }
+    PASS();
+}
+
+
 static void test_activation_auth_nonce_replay_rejected(void)
 {
     TEST("activation: replayed wire nonce rejected when store persists");
@@ -2554,6 +2633,7 @@ int main(void)
     test_activation_wire_roundtrip();
     test_activation_known_device();
     test_activation_unknown_device();
+    test_activation_auth_nonce_store_exhaustion_fail_closed();
     test_activation_auth_nonce_replay_rejected();
     test_listener_auth_nonce_replay_rejected();
     test_listener_two_clients();

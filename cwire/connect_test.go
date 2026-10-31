@@ -348,3 +348,164 @@ func TestConnectPairingMode(t *testing.T) {
 	defer sess.Close()
 	// Session should be valid; channel is unestablished until ceremony.
 }
+
+// runBackendActivationWithAuthRequest posts req on a fresh bpipe primary and
+// runs RunBackendActivation on the backend side (activation-mode topology).
+func runBackendActivationWithAuthRequest(t *testing.T, req []byte, store *cwire.BackendAuthNonceStore, resolve cwire.PairingResolver) error {
+	t.Helper()
+	ta, tb := newBpipeTransportPair()
+	refB := cwire.NewGoTransportRef(tb)
+	defer refB.Close()
+
+	type acceptResult struct {
+		h   unsafe.Pointer
+		err error
+	}
+	ch := make(chan acceptResult, 1)
+	go func() {
+		h, err := tb.AcceptStream()
+		ch <- acceptResult{h, err}
+	}()
+	h, err := ta.OpenStream()
+	if err != nil {
+		return err
+	}
+	ar := <-ch
+	if ar.err != nil {
+		return ar.err
+	}
+	if ar.h != h {
+		t.Fatalf("stream handle mismatch")
+	}
+	if err := ta.SendOnStream(h, req); err != nil {
+		return err
+	}
+	res, err := cwire.RunBackendActivation(&cwire.RunBackendActivationArgs{
+		Ref:        refB,
+		Stream:     h,
+		NonceStore: store,
+		ResolveFn:  resolve,
+	})
+	if err != nil {
+		return err
+	}
+	if !res.Accepted {
+		return errors.New("activation rejected")
+	}
+	_ = ta
+	return nil
+}
+
+// TestRunBackendActivationNonceStoreRejectsReplay ensures the same wire
+// auth_request nonce is rejected on a second activation when NonceStore
+// persists (mirrors pigeon.Listener authNonces wiring).
+func TestRunBackendActivationNonceStoreRejectsReplay(t *testing.T) {
+	backendKP, err := cwire.GenerateKeypair()
+	if err != nil {
+		t.Fatalf("GenerateKeypair: %v", err)
+	}
+	clientKP, err := cwire.GenerateKeypair()
+	if err != nil {
+		t.Fatalf("GenerateKeypair client: %v", err)
+	}
+	backendRec := &cwire.PairingRecord{
+		LocalPrivKey: backendKP.PrivKey,
+		LocalPubKey:  backendKP.PubKey,
+		PeerPubKey:   clientKP.PubKey,
+	}
+	store := cwire.NewBackendAuthNonceStore()
+	defer store.Close()
+
+	fixedNonce := bytes.Repeat([]byte{0x7e}, 16)
+	req, err := encodeAuthRequestForTest("device-replay-go", fixedNonce, "")
+	if err != nil {
+		t.Fatalf("encode auth_request: %v", err)
+	}
+	resolve := func(id string) (*cwire.PairingRecord, bool) {
+		if id == "device-replay-go" {
+			return backendRec, true
+		}
+		return nil, false
+	}
+	if err := runBackendActivationWithAuthRequest(t, req, store, resolve); err != nil {
+		t.Fatalf("first activation: %v", err)
+	}
+	if err := runBackendActivationWithAuthRequest(t, req, store, resolve); err == nil {
+		t.Fatal("replayed wire nonce must fail backend activation")
+	}
+}
+
+// TestRunBackendActivationNonceStoreExhaustionFailClosed fills the store to
+// PIGEON_AUTH_USED_NONCE_MAX (32) distinct wire nonces, then rejects a 33rd
+// fresh nonce — no eviction, fail-closed (T55.2 operational bound).
+func TestRunBackendActivationNonceStoreExhaustionFailClosed(t *testing.T) {
+	const cap = 32 // matches PIGEON_AUTH_USED_NONCE_MAX in activation.h
+	backendKP, err := cwire.GenerateKeypair()
+	if err != nil {
+		t.Fatalf("GenerateKeypair: %v", err)
+	}
+	clientKP, err := cwire.GenerateKeypair()
+	if err != nil {
+		t.Fatalf("GenerateKeypair client: %v", err)
+	}
+	backendRec := &cwire.PairingRecord{
+		LocalPrivKey: backendKP.PrivKey,
+		LocalPubKey:  backendKP.PubKey,
+		PeerPubKey:   clientKP.PubKey,
+	}
+	store := cwire.NewBackendAuthNonceStore()
+	defer store.Close()
+	resolve := func(id string) (*cwire.PairingRecord, bool) {
+		if id == "device-cap" {
+			return backendRec, true
+		}
+		return nil, false
+	}
+	for i := 0; i < cap; i++ {
+		fixed := bytes.Repeat([]byte{byte(i + 1)}, 16)
+		req, err := encodeAuthRequestForTest("device-cap", fixed, "")
+		if err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		if err := runBackendActivationWithAuthRequest(t, req, store, resolve); err != nil {
+			t.Fatalf("activation %d: %v", i+1, err)
+		}
+	}
+	req, err := encodeAuthRequestForTest("device-cap", bytes.Repeat([]byte{0xff}, 16), "")
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if err := runBackendActivationWithAuthRequest(t, req, store, resolve); err == nil {
+		t.Fatalf("33rd distinct nonce must fail when store holds %d entries", cap)
+	}
+}
+
+// encodeAuthRequestForTest builds auth_request bytes matching pigeon wire format.
+func encodeAuthRequestForTest(deviceID string, nonce []byte, route string) ([]byte, error) {
+	if len(nonce) != 16 {
+		return nil, errors.New("nonce must be 16 bytes")
+	}
+	var buf []byte
+	buf = append(buf, 0x01) // PIGEON_AUTH_MSG_TAG_AUTH_REQUEST
+	did := []byte(deviceID)
+	buf = append(buf, encodeUvarint(uint64(len(did)))...)
+	buf = append(buf, did...)
+	buf = append(buf, nonce...)
+	r := []byte(route)
+	buf = append(buf, encodeUvarint(uint64(len(r)))...)
+	buf = append(buf, r...)
+	return buf, nil
+}
+
+func encodeUvarint(v uint64) []byte {
+	var buf [10]byte
+	n := 0
+	for v >= 0x80 {
+		buf[n] = byte(v) | 0x80
+		v >>= 7
+		n++
+	}
+	buf[n] = byte(v)
+	n++
+	return buf[:n]
+}

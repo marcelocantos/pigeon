@@ -6,9 +6,10 @@ package cwire
 // #include "pigeon.h"
 import "C"
 
-// BackendAuthNonceStore tracks consumed auth nonces for a backend
-// listener instance. Pass to RunBackendActivation so replayed wire
-// nonces are rejected across distinct client connections.
+// BackendAuthNonceStore tracks consumed auth nonces for a backend listener
+// instance. The set is bounded (see PIGEON_AUTH_USED_NONCE_MAX in activation.h);
+// when full, further activations fail closed until the store is replaced
+// (e.g. new Register after Close). No automatic eviction.
 type BackendAuthNonceStore struct {
 	c C.pigeon_auth_nonce_store
 }

@@ -1389,11 +1389,19 @@ int pigeon_decode_auth_ok(const uint8_t *payload, size_t payload_len,
 // --- Auth nonce lifetime (backend used-set) ---
 
 // PIGEON_AUTH_USED_NONCE_MAX is the maximum consumed auth nonces tracked
-// per pigeon_auth_nonce_store (matches bounded TLC slice magnitude).
+// per pigeon_auth_nonce_store (matches bounded TLC SessionEnrollment slice;
+// intentionally small — not a sustained-traffic window size).
 //
-// When used_count reaches this cap, further verify_device attempts fail
-// closed (activation rejects). Used entries are never evicted automatically,
-// so replay protection is not silently weakened by dropping old nonces.
+// Semantics (fail-closed, no eviction):
+//   - Each successful verify_device atomically records one wire nonce.
+//   - When used_count == PIGEON_AUTH_USED_NONCE_MAX, further activations
+//     on this store fail (recv may succeed for a fresh nonce, verify rejects).
+//   - Used entries are never evicted, so replay protection is not silently
+//     weakened by dropping old nonces.
+//   - A long-lived backend instance therefore needs a fresh store when the
+//     cap is reached (e.g. pigeon_listener_close + re-register, or a new
+//     listener). Raising this constant without an eviction/TTL policy would
+//     only postpone the same permanent denial once the table fills.
 #define PIGEON_AUTH_USED_NONCE_MAX 32
 
 typedef struct pigeon_auth_nonce_store pigeon_auth_nonce_store;
