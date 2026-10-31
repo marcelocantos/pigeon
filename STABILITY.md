@@ -23,8 +23,8 @@ not assume one number everywhere.
 | Android AAR (JitPack) | `com.github.marcelocantos:pigeon:<tag>` | Maven coordinate uses the **git tag**; JitPack sets `pigeon.jitpackVersion` from that tag | POM/report `v0.35.0` at the tag build | Tag-driven; differs from `0.6.0` checkout fallback |
 
 **Ahead of latest tag:** when `master` is ahead of the newest tag, `git describe --tags`
-reads `v0.35.0-N-g<sha>`. SDK fields above stay at their checkout literals until a
-release retargets them; the relay / Go release line advances on the next annotated
+reads `v0.35.0-N-g<sha>`. SDK fields above stay at their checkout literals until
+explicitly changed; the relay / Go release line advances on the next annotated
 `vX.Y.Z` tag only.
 
 **Consumer resolution:** use the git tag (or Go pseudo-version from it) for the relay
