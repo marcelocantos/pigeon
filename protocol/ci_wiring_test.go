@@ -85,6 +85,18 @@ func TestCIWorkflowFailClosedDeployNeedsGoTestOnly(t *testing.T) {
 	}
 }
 
+func TestCIOOracleNegativeScriptPresent(t *testing.T) {
+	root := repoRoot(t)
+	script := filepath.Join(root, "scripts", "ci-oracle-negative-test.sh")
+	st, err := os.Stat(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode()&0111 == 0 {
+		t.Fatal("ci-oracle-negative-test.sh must be executable")
+	}
+}
+
 func TestPathSwitchTLADeclaresSendRecvVar(t *testing.T) {
 	root := repoRoot(t)
 	b, err := os.ReadFile(filepath.Join(root, "formal", "PathSwitch.tla"))

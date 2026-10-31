@@ -25,18 +25,26 @@ done
 # GNU release tarballs pinned by version + sha256; mirrors serve the exact
 # same immutable bytes as ftp.gnu.org, so a fixed checksum is safe to pin.
 # Order matters: autoconf/automake/libtool's own ./configure needs m4.
-declare -A GNU_PKG_DIR=(
-    [m4]=m4-1.4.19
-    [autoconf]=autoconf-2.71
-    [automake]=automake-1.16.5
-    [libtool]=libtool-2.4.7
-)
-declare -A GNU_PKG_SHA256=(
-    [m4]=3be4a26d825ffdfda52a56fc43246456989a3630093cced3fbddf4771ee58a70
-    [autoconf]=431075ad0bf529ef13cb41e9042c542381103e80015686222b8a9d4abef42a1c
-    [automake]=07bd24ad08a64bc17250ce09ec56e921d6343903943e99ccf63bbf0705e34605
-    [libtool]=04e96c2404ea70c590c546eba4202a4e12722c640016c12b9b2f1ce3d481e9a8
-)
+# Case lookups (not bash 4 associative arrays): macOS /bin/bash 3.2 treats
+# [m4]=… as $m4 expansion under set -u and fails with "m4: unbound variable".
+gnu_pkg_dir() {
+    case "$1" in
+        m4) echo m4-1.4.19 ;;
+        autoconf) echo autoconf-2.71 ;;
+        automake) echo automake-1.16.5 ;;
+        libtool) echo libtool-2.4.7 ;;
+        *) return 1 ;;
+    esac
+}
+gnu_pkg_sha256() {
+    case "$1" in
+        m4) echo 3be4a26d825ffdfda52a56fc43246456989a3630093cced3fbddf4771ee58a70 ;;
+        autoconf) echo 431075ad0bf529ef13cb41e9042c542381103e80015686222b8a9d4abef42a1c ;;
+        automake) echo 07bd24ad08a64bc17250ce09ec56e921d6343903943e99ccf63bbf0705e34605 ;;
+        libtool) echo 04e96c2404ea70c590c546eba4202a4e12722c640016c12b9b2f1ce3d481e9a8 ;;
+        *) return 1 ;;
+    esac
+}
 GNU_MIRRORS=(
     "https://ftpmirror.gnu.org"
     "https://ftp.gnu.org/gnu"
@@ -49,7 +57,9 @@ sha256_of() {
 }
 
 bootstrap_gnu_package() {
-    local pkg="$1" dirname="${GNU_PKG_DIR[$1]}" want_sha="${GNU_PKG_SHA256[$1]}"
+    local pkg="$1" dirname want_sha
+    dirname="$(gnu_pkg_dir "$pkg")" || { echo "error: unknown GNU bootstrap package $pkg" >&2; return 1; }
+    want_sha="$(gnu_pkg_sha256 "$pkg")" || return 1
     local cache="$BUILD_TOOLS_PREFIX/src"
     local tarball="$cache/$dirname.tar.gz"
     mkdir -p "$cache"
@@ -202,7 +212,19 @@ trap 'rm -f "$licenses"' EXIT
 for ((i=0; i<100; i++)); do echo y >> "$licenses"; done
 "$manager" --sdk_root="$sdk" --licenses < "$licenses"
 "$manager" --sdk_root="$sdk" --install 'platforms;android-34' 'build-tools;34.0.0' 'cmake;3.22.1' 'ndk;29.0.14206865'
-test -x "$sdk/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang"
+ndk_prebuilt="$sdk/ndk/29.0.14206865/toolchains/llvm/prebuilt"
+ndk_clang=""
+for host in linux-x86_64 darwin-x86_64 darwin-aarch64; do
+    candidate="$ndk_prebuilt/$host/bin/aarch64-linux-android33-clang"
+    if [ -x "$candidate" ]; then
+        ndk_clang="$candidate"
+        break
+    fi
+done
+if [ -z "$ndk_clang" ]; then
+    echo "error: NDK 29.0.14206865 missing aarch64-linux-android33-clang under $ndk_prebuilt" >&2
+    exit 1
+fi
 # sdkmanager's CMake package does not put cmake on PATH; both the native
 # archive build and AGP need the pinned SDK binary, not an apt fallback.
 test -x "$sdk/cmake/3.22.1/bin/cmake" || { echo "SDK CMake 3.22.1 missing" >&2; exit 1; }
