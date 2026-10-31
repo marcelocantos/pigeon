@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
+bash "$root/scripts/formal-fetch-tla2tools.sh"
 cd "$root/formal"
 log="$(mktemp)"
 : >"$log"
