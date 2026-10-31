@@ -1642,6 +1642,7 @@ typedef struct {
     size_t                  device_id_cap;
     pigeon_pairing_record  *record;
     uint8_t                 nonce[PIGEON_AUTH_NONCE_LEN];
+    pigeon_auth_nonce_store *nonce_store;
     int                     rc;
 } backend_thread_args;
 
@@ -1653,7 +1654,8 @@ static void *run_backend_thread(void *p)
                                           a->machine,
                                           a->device_id_seen, a->device_id_cap,
                                           a->record, a->nonce,
-                                          /*out_route=*/NULL, 0);
+                                          /*out_route=*/NULL, 0,
+                                          NULL);
     return NULL;
 }
 
@@ -1748,6 +1750,83 @@ static void test_activation_unknown_device(void)
     }
     loopback_endpoint_drain(&eb);
     loopback_endpoint_drain(&ec);
+    PASS();
+}
+
+
+static void test_activation_auth_nonce_replay_rejected(void)
+{
+    TEST("activation: replayed wire nonce rejected when store persists");
+    loopback_endpoint eb, ec;
+    pigeon_transport tb, tc;
+    pigeon_stream_handle *bs = NULL, *cs = NULL;
+    activation_pair_setup(&eb, &ec, &tb, &tc, &bs, &cs);
+    if (cs == NULL || bs == NULL) {
+        loopback_endpoint_drain(&eb);
+        loopback_endpoint_drain(&ec);
+        return;
+    }
+
+    pigeon_auth_nonce_store store;
+    pigeon_auth_nonce_store_init(&store);
+    activation_resolve_ctx rctx = { .match = true, .want_id = "device-replay-1" };
+
+    uint8_t fixed_nonce[PIGEON_AUTH_NONCE_LEN];
+    memset(fixed_nonce, 0xA5, sizeof(fixed_nonce));
+
+    uint8_t req[512];
+    int req_len = pigeon_encode_auth_request("device-replay-1", fixed_nonce, "",
+                                             req, sizeof(req));
+    if (req_len <= 0) { FAIL("encode auth_request"); return; }
+
+    if (tc.send_on_stream(tc.userdata, cs, req, (size_t)req_len) != 0) {
+        FAIL("client send first auth"); return;
+    }
+
+    pigeon_backend_machine bm;
+    char device_id_seen[PIGEON_AUTH_MAX_DEVICE_ID + 1];
+    pigeon_pairing_record record;
+    uint8_t bout_nonce[PIGEON_AUTH_NONCE_LEN];
+    int rc = pigeon_run_backend_activation(&tb, bs, activation_resolve, &rctx,
+                                           &bm, device_id_seen, sizeof(device_id_seen),
+                                           &record, bout_nonce,
+                                           NULL, 0, &store);
+    if (rc != 0) { FAIL("first backend activation"); return; }
+
+    uint8_t ok_buf[512];
+    size_t ok_len = 0;
+    if (tc.recv_on_stream(tc.userdata, cs, ok_buf, sizeof(ok_buf), &ok_len) != 0) {
+        FAIL("client recv auth_ok"); return;
+    }
+
+    loopback_endpoint eb2, ec2;
+    pigeon_transport tb2, tc2;
+    pigeon_stream_handle *bs2 = NULL, *cs2 = NULL;
+    activation_pair_setup(&eb2, &ec2, &tb2, &tc2, &bs2, &cs2);
+    if (cs2 == NULL || bs2 == NULL) {
+        loopback_endpoint_drain(&eb);
+        loopback_endpoint_drain(&ec);
+        loopback_endpoint_drain(&eb2);
+        loopback_endpoint_drain(&ec2);
+        return;
+    }
+    if (tc2.send_on_stream(tc2.userdata, cs2, req, (size_t)req_len) != 0) {
+        FAIL("client send replay auth"); return;
+    }
+    pigeon_backend_machine bm2;
+    rc = pigeon_run_backend_activation(&tb2, bs2, activation_resolve, &rctx,
+                                       &bm2, device_id_seen, sizeof(device_id_seen),
+                                       &record, bout_nonce,
+                                       NULL, 0, &store);
+    if (rc != -1) { FAIL("replay auth must fail backend activation"); return; }
+    if (bm2.state != PIGEON_BACKEND_PAIRED) {
+        FAIL("replay must not enter AuthCheck"); return;
+    }
+
+    loopback_endpoint_drain(&eb);
+    loopback_endpoint_drain(&ec);
+    loopback_endpoint_drain(&eb2);
+    loopback_endpoint_drain(&ec2);
     PASS();
 }
 
@@ -2067,7 +2146,8 @@ static void *run_backend_connect_thread(void *p)
                                           a->machine,
                                           a->device_id_seen, a->device_id_cap,
                                           a->record, a->nonce,
-                                          /*out_route=*/NULL, 0);
+                                          /*out_route=*/NULL, 0,
+                                          NULL);
     return NULL;
 }
 
@@ -2378,6 +2458,7 @@ int main(void)
     test_activation_wire_roundtrip();
     test_activation_known_device();
     test_activation_unknown_device();
+    test_activation_auth_nonce_replay_rejected();
     test_listener_two_clients();
     test_listener_substream_demux();
     test_pigeon_connect_loopback();

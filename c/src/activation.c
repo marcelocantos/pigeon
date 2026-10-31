@@ -190,14 +190,58 @@ int pigeon_decode_auth_ok(const uint8_t *payload, size_t payload_len,
 
 // ---------- per-side drive helpers ----------
 
-// Guard predicates for the backend's device_known / device_unknown
-// branch in the AuthCheck → SessionActive transition. The callbacks
-// wrap a stack-allocated bool; passing it via the machine's
-// userdata field lets the spec drive the branch without us having
-// to type-pun the machine struct.
+// Guard predicates and nonce lifetime for backend auth (recv + verify guards).
 typedef struct {
     bool known;
+    pigeon_auth_nonce_store *store;
+    pigeon_auth_nonce_store local_store;
+    uint8_t wire_nonce[PIGEON_AUTH_NONCE_LEN];
+    bool have_wire_nonce;
+    char nonce_label[PIGEON_AUTH_NONCE_LEN * 2 + 1];
 } backend_auth_ctx;
+
+void pigeon_auth_nonce_store_init(pigeon_auth_nonce_store *store)
+{
+    if (store == NULL) return;
+    memset(store, 0, sizeof(*store));
+}
+
+static pigeon_auth_nonce_store *auth_nonce_store(backend_auth_ctx *a)
+{
+    return a->store != NULL ? a->store : &a->local_store;
+}
+
+static bool auth_nonce_already_used(const pigeon_auth_nonce_store *s,
+                                    const uint8_t *n)
+{
+    for (size_t i = 0; i < s->used_count; i++) {
+        if (memcmp(s->used[i], n, PIGEON_AUTH_NONCE_LEN) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void auth_nonce_hex_label(const uint8_t *n, char *out, size_t out_cap)
+{
+    static const char hx[] = "0123456789abcdef";
+    if (out_cap < PIGEON_AUTH_NONCE_LEN * 2 + 1) {
+        if (out_cap > 0) out[0] = '\0';
+        return;
+    }
+    for (int i = 0; i < PIGEON_AUTH_NONCE_LEN; i++) {
+        out[i * 2]     = hx[(n[i] >> 4) & 0xf];
+        out[i * 2 + 1] = hx[n[i] & 0xf];
+    }
+    out[PIGEON_AUTH_NONCE_LEN * 2] = '\0';
+}
+
+static bool backend_incoming_auth_nonce_fresh(void *ctx)
+{
+    backend_auth_ctx *a = (backend_auth_ctx *)ctx;
+    pigeon_auth_nonce_store *s = auth_nonce_store(a);
+    return a->have_wire_nonce && !auth_nonce_already_used(s, a->wire_nonce);
+}
 
 static bool backend_device_known(void *ctx)
 {
@@ -209,6 +253,42 @@ static bool backend_device_unknown(void *ctx)
     return !((backend_auth_ctx *)ctx)->known;
 }
 
+static bool backend_device_known_and_nonce_fresh(void *ctx)
+{
+    backend_auth_ctx *a = (backend_auth_ctx *)ctx;
+    pigeon_auth_nonce_store *s = auth_nonce_store(a);
+    return a->known && a->have_wire_nonce &&
+           !auth_nonce_already_used(s, a->wire_nonce);
+}
+
+static int backend_verify_device(void *ctx)
+{
+    backend_auth_ctx *a = (backend_auth_ctx *)ctx;
+    pigeon_auth_nonce_store *s = auth_nonce_store(a);
+    if (!a->have_wire_nonce || auth_nonce_already_used(s, a->wire_nonce)) {
+        return -1;
+    }
+    if (s->used_count >= PIGEON_AUTH_USED_NONCE_MAX) {
+        return -1;
+    }
+    memcpy(s->used[s->used_count], a->wire_nonce, PIGEON_AUTH_NONCE_LEN);
+    s->used_count++;
+    return 0;
+}
+
+static void backend_auth_bind_machine(pigeon_backend_machine *machine,
+                                      backend_auth_ctx *auth_ctx)
+{
+    machine->userdata = auth_ctx;
+    machine->guards[PIGEON_SESSION_GUARD_INCOMING_AUTH_NONCE_FRESH] =
+        backend_incoming_auth_nonce_fresh;
+    machine->guards[PIGEON_SESSION_GUARD_DEVICE_KNOWN] = backend_device_known;
+    machine->guards[PIGEON_SESSION_GUARD_DEVICE_UNKNOWN] = backend_device_unknown;
+    machine->guards[PIGEON_SESSION_GUARD_DEVICE_KNOWN_AND_NONCE_FRESH] =
+        backend_device_known_and_nonce_fresh;
+    machine->actions[PIGEON_SESSION_ACTION_VERIFY_DEVICE] = backend_verify_device;
+}
+
 int pigeon_run_backend_activation(const void *transport_v,
                                   void *stream_v,
                                   pigeon_resolve_device_fn resolve,
@@ -217,7 +297,8 @@ int pigeon_run_backend_activation(const void *transport_v,
                                   char *out_device_id, size_t out_device_id_cap,
                                   void *out_record,
                                   uint8_t *out_nonce,
-                                  char *out_route, size_t out_route_cap)
+                                  char *out_route, size_t out_route_cap,
+                                  pigeon_auth_nonce_store *nonce_store)
 {
     const pigeon_transport *transport = (const pigeon_transport *)transport_v;
     pigeon_stream_handle   *stream    = (pigeon_stream_handle *)stream_v;
@@ -267,11 +348,15 @@ int pigeon_run_backend_activation(const void *transport_v,
                                              // before this returns.
 
     backend_auth_ctx auth_ctx;
+    memset(&auth_ctx, 0, sizeof(auth_ctx));
     auth_ctx.known = (resolve(resolve_userdata, device_id, out_record) == 0);
+    auth_ctx.store = nonce_store;
+    memcpy(auth_ctx.wire_nonce, nonce_buf, PIGEON_AUTH_NONCE_LEN);
+    auth_ctx.have_wire_nonce = true;
+    auth_nonce_hex_label(nonce_buf, auth_ctx.nonce_label, sizeof(auth_ctx.nonce_label));
+    machine->received_auth_nonce = auth_ctx.nonce_label;
 
-    machine->guards[PIGEON_SESSION_GUARD_DEVICE_KNOWN]   = backend_device_known;
-    machine->guards[PIGEON_SESSION_GUARD_DEVICE_UNKNOWN] = backend_device_unknown;
-    machine->userdata = &auth_ctx;
+    backend_auth_bind_machine(machine, &auth_ctx);
 
     // Drive recv auth_request → AuthCheck. The C generator routes
     // `recv`-trigger transitions through handle_message (matched on

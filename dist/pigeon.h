@@ -1116,7 +1116,6 @@ typedef enum {
 	PIGEON_SESSION_EVENT_CHECK_CODE,
 	PIGEON_SESSION_EVENT_FINALISE,
 	PIGEON_SESSION_EVENT_VERIFY,
-	PIGEON_SESSION_EVENT_REAUTH_PROBE,
 	PIGEON_SESSION_EVENT_SESSION_ESTABLISHED,
 	PIGEON_SESSION_EVENT_CANDIDATES_GATHERED,
 	PIGEON_SESSION_EVENT_CANDIDATES_CHANGED,
@@ -1226,7 +1225,6 @@ typedef struct {
 	const char * device_secret; // persistent device secret
 	const char * received_device_id; // device_id from auth_request
 	int auth_accept_count; // successful verify transitions (bounded replay counterexample aid)
-	const char * pending_auth_nonce; // nonce wired on the next auth_request (nonce_a first auth, nonce_b after reauth_probe)
 	const char * received_auth_nonce; // nonce from auth_request
 	bool secret_published; // whether token has been published via backchannel
 	int ping_failures; // consecutive failed pings
@@ -1388,6 +1386,19 @@ int pigeon_decode_auth_ok(const uint8_t *payload, size_t payload_len,
                           bool *out_ok,
                           char *out_reason, size_t out_reason_cap);
 
+// --- Auth nonce lifetime (backend used-set) ---
+
+// PIGEON_AUTH_USED_NONCE_MAX is the maximum consumed auth nonces tracked
+// per pigeon_auth_nonce_store (matches bounded TLC slice magnitude).
+#define PIGEON_AUTH_USED_NONCE_MAX 32
+
+typedef struct {
+    uint8_t used[PIGEON_AUTH_USED_NONCE_MAX][PIGEON_AUTH_NONCE_LEN];
+    size_t  used_count;
+} pigeon_auth_nonce_store;
+
+void pigeon_auth_nonce_store_init(pigeon_auth_nonce_store *store);
+
 // --- Per-side drive helpers ---
 
 // pigeon_resolve_device_fn is invoked by pigeon_run_backend_activation
@@ -1434,6 +1445,12 @@ typedef int (*pigeon_resolve_device_fn)(void *userdata,
 // sub-address the client declared (🎯T44.2); it is "" for the default
 // service. Populated on the 0 and 1 paths (decoded before the auth
 // decision), emptied on wire-decode failure. Pass NULL/0 to ignore.
+//
+// nonce_store holds consumed auth nonces for replay rejection across
+// repeated auth_request handling on this backend instance. Pass NULL
+// to use an ephemeral store scoped to this call only (no cross-call replay
+// protection). Production backends should pass a persistent store per
+// device or per listener context.
 int pigeon_run_backend_activation(const void *transport,
                                   void *stream,
                                   pigeon_resolve_device_fn resolve,
@@ -1442,7 +1459,8 @@ int pigeon_run_backend_activation(const void *transport,
                                   char *out_device_id, size_t out_device_id_cap,
                                   void *out_record,
                                   uint8_t *out_nonce,
-                                  char *out_route, size_t out_route_cap);
+                                  char *out_route, size_t out_route_cap,
+                                  pigeon_auth_nonce_store *nonce_store);
 
 // pigeon_run_client_activation drives the client's per-client
 // SessionMachine through Reconnect -> SendAuth -> SessionActive.

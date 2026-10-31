@@ -40,7 +40,8 @@ package cwire
 //                                          out_device_id, out_device_id_cap,
 //                                          out_record,
 //                                          out_nonce,
-//                                          out_route, out_route_cap);
+//                                          out_route, out_route_cap,
+//                                          NULL);
 // }
 import "C"
 
