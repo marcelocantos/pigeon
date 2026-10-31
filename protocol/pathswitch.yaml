@@ -342,6 +342,12 @@ vars:
     initial: '"none"'
     desc: LAN server listen address (backend only)
 
+operators:
+  Min:
+    params: a, b
+    expr: IF a < b THEN a ELSE b
+    desc: minimum of two values
+
 guards:
   challenge_valid: 'offer_challenge = challenge_bytes'
   challenge_invalid: 'offer_challenge /= challenge_bytes'

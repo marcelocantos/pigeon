@@ -130,9 +130,33 @@ jobs:
           bash c/vendor/build.sh ngtcp2
       - run: swift test
 
+  tlc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Fetch pinned tla2tools.jar
+        run: bash scripts/formal-fetch-tla2tools.sh
+      - name: TLC model checking (PairingCeremony, SessionMachine, PathSwitch)
+        run: bash scripts/ci-run-tlc.sh
+
+  kotlin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Kotlin unit tests (:pigeon:test)
+        run: bash scripts/ci-kotlin-test.sh
+
   deploy:
     name: Deploy to Fly.io
-    needs: test
+    needs: [test, web-e2e, amalgamate, swift-test, tlc, kotlin]
     if: github.ref == 'refs/heads/master' && github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:

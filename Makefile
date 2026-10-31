@@ -253,6 +253,7 @@ bullseye-strict: bullseye test-c-asan test-go-race
 # Also build libsodium up front so the test-c branch doesn't race
 # against itself if multiple bullseye-style targets reach it.
 bullseye-prereq: $(SODIUM_SENTINEL)
+	@bash scripts/formal-fetch-tla2tools.sh
 	@$(MAKE) -s amalgamate >/dev/null
 
 bullseye: bullseye-prereq
@@ -284,9 +285,10 @@ bullseye: bullseye-prereq
 	   && echo ok > /tmp/bullseye/test-c.status \
 	   || echo fail > /tmp/bullseye/test-c.status ) & \
 	 ( cd formal && ./tlc PairingCeremony > /tmp/bullseye/tlc.log 2>&1 \
-	     && ./tlc SessionMachine >> /tmp/bullseye/tlc.log 2>&1; \
+	     && ./tlc SessionMachine >> /tmp/bullseye/tlc.log 2>&1 \
+	     && ./tlc PathSwitch >> /tmp/bullseye/tlc.log 2>&1; \
 	   completed=$$(grep -c "Model checking completed. No error has been found" /tmp/bullseye/tlc.log); \
-	   if [ "$$completed" = "2" ]; then \
+	   if [ "$$completed" = "3" ]; then \
 	     echo ok > /tmp/bullseye/tlc.status; \
 	   else \
 	     echo fail > /tmp/bullseye/tlc.status; \

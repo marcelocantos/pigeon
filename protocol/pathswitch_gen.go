@@ -163,7 +163,9 @@ func PathSwitch() *Protocol {
 			{ID: "under_max_failures", Expr: "ping_failures + 1 < max_ping_failures"},
 			{ID: "at_max_failures", Expr: "ping_failures + 1 >= max_ping_failures"},
 		},
-		Operators:  []Operator{},
+		Operators: []Operator{
+			{Name: "Min", Params: "a, b", Expr: "IF a < b THEN a ELSE b", Desc: "minimum of two values"},
+		},
 		AdvActions: []AdvAction{},
 		Properties: []Property{
 			{Name: "RelayAlwaysAvailable", Kind: Invariant, Expr: "relay_state \\in {relay_BackendRegistered, relay_Bridged}", Desc: "The relay registration is never lost while the session is active"},

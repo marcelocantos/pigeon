@@ -343,30 +343,32 @@ func (p *Protocol) ExportTLAPhase(w io.Writer, phaseName string) error {
 	}
 	var recvVars []recvInfo
 	recvVarSet := map[string]bool{}
+	noteRecvVar := func(actorName string, msg MsgType) {
+		varName := "received_" + sanitiseTLA(string(msg))
+		if recvVarSet[varName] {
+			return
+		}
+		recvVarSet[varName] = true
+		recvVars = append(recvVars, recvInfo{
+			actorName: actorName,
+			msgType:   msg,
+			varName:   varName,
+		})
+	}
 	for _, at := range phaseTransitions {
 		if at.transition.On.Kind == TriggerRecv {
-			varName := "received_" + sanitiseTLA(string(at.transition.On.Msg))
-			if !recvVarSet[varName] {
-				recvVarSet[varName] = true
-				recvVars = append(recvVars, recvInfo{
-					actorName: at.actor.Name,
-					msgType:   at.transition.On.Msg,
-					varName:   varName,
-				})
-			}
+			noteRecvVar(at.actor.Name, at.transition.On.Msg)
+		}
+		for _, s := range at.transition.Sends {
+			noteRecvVar(string(s.To), s.Msg)
 		}
 	}
 	for _, ct := range composedTransitions {
 		if ct.transition.On.Kind == TriggerRecv {
-			varName := "received_" + sanitiseTLA(string(ct.transition.On.Msg))
-			if !recvVarSet[varName] {
-				recvVarSet[varName] = true
-				recvVars = append(recvVars, recvInfo{
-					actorName: ct.actor.Name,
-					msgType:   ct.transition.On.Msg,
-					varName:   varName,
-				})
-			}
+			noteRecvVar(ct.actor.Name, ct.transition.On.Msg)
+		}
+		for _, s := range ct.transition.Sends {
+			noteRecvVar(string(s.To), s.Msg)
 		}
 	}
 

@@ -90,23 +90,24 @@ items:
 
   - id: correctness.formal-tla
     dim: correctness
-    desc: PairingCeremony + SessionMachine TLC runs as part of `make bullseye`
+    desc: PairingCeremony + SessionMachine + PathSwitch TLC runs as part of `make bullseye`
     state: present
     cadence: continuous
     enforce: warning
     tier: 3
-    evidence: {file: {path: Makefile, matches: './tlc PairingCeremony'}}
+    evidence: {file: {path: Makefile, matches: './tlc PathSwitch'}}
 
   - id: correctness.kotlin-ci
     dim: correctness
-    desc: Kotlin/Android unit tests run in GitHub Actions
-    state: planned
+    desc: Kotlin/Android unit tests run in GitHub Actions (ci.yml kotlin job)
+    state: present
     cadence: continuous
     enforce: warning
     tier: 3
     reason: >-
-      :pigeon:test runs in local make bullseye / make test-kotlin only; no CI job.
-    evidence: {absent: {ci_job: ci.yml#kotlin}}
+      Workflow is configured locally; a green run on GitHub is not claimed here
+      (see 🎯T60.2.2 remote CI proof). ENT-002 closure still requires observed CI.
+    evidence: {ci_job: ci.yml#kotlin}
 
   - id: correctness.c-ci
     dim: correctness
@@ -122,13 +123,15 @@ items:
 
   - id: correctness.tlc-ci
     dim: correctness
-    desc: TLC model checking runs in GitHub Actions
-    state: planned
+    desc: TLC model checking runs in GitHub Actions (ci.yml tlc job)
+    state: present
     cadence: continuous
     enforce: warning
     tier: 3
-    reason: PairingCeremony + SessionMachine run in local bullseye; PathSwitch is not in bullseye or CI.
-    evidence: {absent: {ci_job: ci.yml#tlc}}
+    reason: >-
+      PairingCeremony + SessionMachine + PathSwitch run in make bullseye and ci.yml
+      locally; GitHub green is 🎯T60.2.2, not this hygiene row.
+    evidence: {ci_job: ci.yml#tlc}
 
   - id: correctness.windows
     dim: correctness
@@ -335,7 +338,7 @@ items:
 
   - id: release.fly-deploy
     dim: release
-    desc: Master pushes deploy the relay to Fly.io after the Go test job
+    desc: Master pushes deploy the relay to Fly.io after correctness jobs (Go, web-e2e, amalgamate, swift, tlc, kotlin)
     state: present
     cadence: continuous
     enforce: warning
