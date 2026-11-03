@@ -10,6 +10,7 @@ import {
   deriveConfirmationCode,
   createPairingRecord,
   deriveChannelFromRecord,
+  deriveSessionKeyFromRaw,
   SESSION_SALT_LEN,
 } from "./crypto.js";
 
@@ -406,5 +407,81 @@ describe("full ECDH pairing flow", () => {
     const enc2 = await bobCh.encrypt(msg2);
     const dec2 = await aliceCh.decrypt(enc2);
     assert.deepEqual(dec2, msg2);
+  });
+});
+
+describe("cross-language vectors (c/test/vectors.json)", () => {
+  it("locks WebCrypto AEAD/HKDF to Go-generated canonical vectors", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { join, dirname } = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    const vectorsPath = join(
+      dirname(fileURLToPath(import.meta.url)),
+      "../../c/test/vectors.json",
+    );
+    const v = JSON.parse(readFileSync(vectorsPath, "utf8")) as Record<string, string>;
+
+    const hexDecode = (hex: string): Uint8Array => {
+      const out = new Uint8Array(hex.length / 2);
+      for (let i = 0; i < out.length; i++) {
+        out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+      }
+      return out;
+    };
+
+    const alicePrivate = hexDecode(v.alice_private);
+    const alicePublic = hexDecode(v.alice_public);
+    const bobPrivate = hexDecode(v.bob_private);
+    const bobPublic = hexDecode(v.bob_public);
+    const expectedSessionKey = hexDecode(v.session_key);
+    const ciphertext = hexDecode(v.ciphertext);
+    const symMaster = hexDecode(v.symmetric_master);
+    const symC2S = hexDecode(v.symmetric_ciphertext_c2s);
+    const symS2C = hexDecode(v.symmetric_ciphertext_s2c);
+
+    const enc = new TextEncoder();
+    const sessionKey = await deriveSessionKeyFromRaw(
+      alicePrivate,
+      bobPublic,
+      enc.encode("test-session"),
+    );
+    assert.deepEqual(sessionKey, expectedSessionKey);
+
+    const bobSessionKey = await deriveSessionKeyFromRaw(
+      bobPrivate,
+      alicePublic,
+      enc.encode("test-session"),
+    );
+    assert.deepEqual(bobSessionKey, expectedSessionKey);
+
+    assert.equal(
+      await deriveConfirmationCode(alicePublic, bobPublic),
+      v.confirmation_code,
+    );
+
+    const bobSendKey = await deriveSessionKeyFromRaw(
+      bobPrivate,
+      alicePublic,
+      enc.encode("bob-to-alice"),
+    );
+    const bobRecvKey = await deriveSessionKeyFromRaw(
+      bobPrivate,
+      alicePublic,
+      enc.encode("alice-to-bob"),
+    );
+    const bobCh = await E2EChannel.create(bobSendKey, bobRecvKey);
+    const pt = await bobCh.decrypt(ciphertext);
+    assert.equal(new TextDecoder().decode(pt), v.plaintext);
+
+    const serverSym = await E2EChannel.fromSharedKey(symMaster, true);
+    const clientSym = await E2EChannel.fromSharedKey(symMaster, false);
+    assert.equal(
+      new TextDecoder().decode(await serverSym.decrypt(symC2S)),
+      v.symmetric_plaintext,
+    );
+    assert.equal(
+      new TextDecoder().decode(await clientSym.decrypt(symS2C)),
+      v.symmetric_plaintext,
+    );
   });
 });

@@ -29,15 +29,26 @@ public struct E2EKeyPair {
 
     /// Derive a shared secret via ECDH, then derive a 256-bit key via HKDF.
     public func deriveSessionKey(peerPublicKey: Data, info: Data) throws -> SymmetricKey {
-        let peerKey = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerPublicKey)
-        let shared = try privateKey.sharedSecretFromKeyAgreement(with: peerKey)
-        return shared.hkdfDerivedSymmetricKey(
-            using: SHA256.self,
-            salt: Data(),
-            sharedInfo: info,
-            outputByteCount: 32
-        )
+        try deriveSessionKeyFromRaw(privateKey.rawRepresentation, peerPublicKey: peerPublicKey, info: info)
     }
+}
+
+/// Derive a session key from raw X25519 private key bytes (32) and peer public key (32).
+/// Used by cross-language vector tests locking `c/test/vectors.json`.
+public func deriveSessionKeyFromRaw(
+    _ privateKeyData: Data,
+    peerPublicKey: Data,
+    info: Data
+) throws -> SymmetricKey {
+    let privateKey = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: privateKeyData)
+    let peerKey = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerPublicKey)
+    let shared = try privateKey.sharedSecretFromKeyAgreement(with: peerKey)
+    return shared.hkdfDerivedSymmetricKey(
+        using: SHA256.self,
+        salt: Data(),
+        sharedInfo: info,
+        outputByteCount: 32
+    )
 }
 
 /// Generate 32 cryptographically random bytes suitable for use as a nonce.

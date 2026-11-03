@@ -116,21 +116,46 @@ export class E2EKeyPair {
     peerPublicKey: Uint8Array,
     info: Uint8Array,
   ): Promise<Uint8Array> {
-    const peerKey = await subtle.importKey(
-      "raw",
-      peerPublicKey,
-      "X25519",
-      false,
-      [],
-    );
-    const sharedBits = await subtle.deriveBits(
-      { name: "X25519", public: peerKey },
-      this.privateKey,
-      256,
-    );
-    const shared = new Uint8Array(sharedBits);
-    return deriveKeyFromSecret(shared, info);
+    const privateKeyBytes = await this.exportPrivateKey();
+    return deriveSessionKeyFromRaw(privateKeyBytes, peerPublicKey, info);
   }
+}
+
+/** PKCS#8 prefix for raw 32-byte X25519 private keys (matches Go/Swift/Kotlin). */
+const X25519_PKCS8_HEADER = new Uint8Array([
+  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e,
+  0x04, 0x22, 0x04, 0x20,
+]);
+
+async function importX25519PrivateKey(
+  privateKeyBytes: Uint8Array,
+): Promise<CryptoKey> {
+  const pkcs8 = new Uint8Array(X25519_PKCS8_HEADER.length + privateKeyBytes.length);
+  pkcs8.set(X25519_PKCS8_HEADER, 0);
+  pkcs8.set(privateKeyBytes, X25519_PKCS8_HEADER.length);
+  return subtle.importKey("pkcs8", pkcs8, "X25519", false, ["deriveBits"]);
+}
+
+/** Derive a session key from raw private/public X25519 bytes (cross-language vectors). */
+export async function deriveSessionKeyFromRaw(
+  privateKeyBytes: Uint8Array,
+  peerPublicKey: Uint8Array,
+  info: Uint8Array,
+): Promise<Uint8Array> {
+  const privateKey = await importX25519PrivateKey(privateKeyBytes);
+  const peerKey = await subtle.importKey(
+    "raw",
+    peerPublicKey,
+    "X25519",
+    false,
+    [],
+  );
+  const sharedBits = await subtle.deriveBits(
+    { name: "X25519", public: peerKey },
+    privateKey,
+    256,
+  );
+  return deriveKeyFromSecret(new Uint8Array(sharedBits), info);
 }
 
 /**
