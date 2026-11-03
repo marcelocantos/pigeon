@@ -122,6 +122,8 @@ demo:
 
 generate:
 	go run ./cmd/protogen protocol/pairing.yaml
+	go run ./cmd/protogen --root-pkg=pigeon protocol/session.yaml
+	go run ./cmd/protogen protocol/pathswitch.yaml
 	go run ./cmd/protogen --wireformats protocol/wireformats.yaml
 
 # --- C library ---

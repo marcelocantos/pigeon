@@ -91,13 +91,13 @@ VARIABLES
     initiator_code,
     initiator_user_confirmed,
     initiator_received_confirm,
+    received_confirm_to_acceptor,
+    received_confirm_to_initiator,
     received_hello,
     received_reveal,
-    received_confirm_to_acceptor,
-    received_welcome,
-    received_confirm_to_initiator
+    received_welcome
 
-vars == <<acceptor_state, initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_hello, received_reveal, received_confirm_to_acceptor, received_welcome, received_confirm_to_initiator>>
+vars == <<acceptor_state, initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_hello, received_reveal, received_welcome>>
 
 Init ==
     /\ acceptor_state = acceptor_Idle
@@ -122,30 +122,30 @@ Init ==
     /\ initiator_code = <<"none">>
     /\ initiator_user_confirmed = "false"
     /\ initiator_received_confirm = "false"
+    /\ received_confirm_to_acceptor = [type |-> "none"]
+    /\ received_confirm_to_initiator = [type |-> "none"]
     /\ received_hello = [type |-> "none"]
     /\ received_reveal = [type |-> "none"]
-    /\ received_confirm_to_acceptor = [type |-> "none"]
     /\ received_welcome = [type |-> "none"]
-    /\ received_confirm_to_initiator = [type |-> "none"]
 
 \* acceptor: Idle -> GeneratingEphemeral (pair_begin)
 acceptor_Idle_to_GeneratingEphemeral_pair_begin ==
     /\ acceptor_state = acceptor_Idle
     /\ acceptor_state' = acceptor_GeneratingEphemeral
     /\ acceptor_eph_pub' = "acceptor_eph"
-    /\ UNCHANGED <<initiator_state, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_hello, received_reveal, received_confirm_to_acceptor, received_welcome, received_confirm_to_initiator>>
+    /\ UNCHANGED <<initiator_state, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_hello, received_reveal, received_welcome>>
 
 \* acceptor: GeneratingEphemeral -> RegisteringRelay (ephemeral_ready)
 acceptor_GeneratingEphemeral_to_RegisteringRelay_ephemeral_ready ==
     /\ acceptor_state = acceptor_GeneratingEphemeral
     /\ acceptor_state' = acceptor_RegisteringRelay
-    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_hello, received_reveal, received_confirm_to_acceptor, received_welcome, received_confirm_to_initiator>>
+    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_hello, received_reveal, received_welcome>>
 
 \* acceptor: RegisteringRelay -> WaitingForHello (relay_registered)
 acceptor_RegisteringRelay_to_WaitingForHello_relay_registered ==
     /\ acceptor_state = acceptor_RegisteringRelay
     /\ acceptor_state' = acceptor_WaitingForHello
-    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_hello, received_reveal, received_confirm_to_acceptor, received_welcome, received_confirm_to_initiator>>
+    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_hello, received_reveal, received_welcome>>
 
 \* acceptor: WaitingForHello -> WaitingForReveal on recv hello
 acceptor_WaitingForHello_to_WaitingForReveal_on_hello ==
@@ -157,7 +157,7 @@ acceptor_WaitingForHello_to_WaitingForReveal_on_hello ==
     /\ acceptor_received_commit' = received_hello.commit
     /\ acceptor_received_identity' = received_hello.identity_pub
     /\ acceptor_received_instance' = received_hello.instance_id
-    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_eph_pub, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_reveal, received_confirm_to_acceptor, received_confirm_to_initiator>>
+    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_eph_pub, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_reveal>>
 
 \* acceptor: WaitingForReveal -> DerivingCode on recv reveal
 acceptor_WaitingForReveal_to_DerivingCode_on_reveal ==
@@ -168,13 +168,13 @@ acceptor_WaitingForReveal_to_DerivingCode_on_reveal ==
     /\ acceptor_received_eph_pub' = received_reveal.eph_pub
     /\ acceptor_commit_ok' = IF CommitMatches(acceptor_received_commit, received_reveal.eph_pub) THEN "true" ELSE "false"
     /\ acceptor_code' = IF CommitMatches(acceptor_received_commit, received_reveal.eph_pub) THEN DeriveCode(acceptor_eph_pub, received_reveal.eph_pub) ELSE <<"none">>
-    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_identity, acceptor_received_instance, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_hello, received_confirm_to_acceptor, received_welcome, received_confirm_to_initiator>>
+    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_identity, acceptor_received_instance, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_hello, received_welcome>>
 
 \* acceptor: DerivingCode -> AwaitingUserConfirm (code_ready)
 acceptor_DerivingCode_to_AwaitingUserConfirm_code_ready ==
     /\ acceptor_state = acceptor_DerivingCode
     /\ acceptor_state' = acceptor_AwaitingUserConfirm
-    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_hello, received_reveal, received_confirm_to_acceptor, received_welcome, received_confirm_to_initiator>>
+    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_hello, received_reveal, received_welcome>>
 
 \* acceptor: AwaitingUserConfirm -> AwaitingPeerConfirm (user_confirm)
 acceptor_AwaitingUserConfirm_to_AwaitingPeerConfirm_user_confirm ==
@@ -182,7 +182,7 @@ acceptor_AwaitingUserConfirm_to_AwaitingPeerConfirm_user_confirm ==
     /\ received_confirm_to_initiator' = [type |-> MSG_confirm_to_initiator]
     /\ acceptor_state' = acceptor_AwaitingPeerConfirm
     /\ acceptor_user_confirmed' = "true"
-    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_hello, received_reveal, received_confirm_to_acceptor, received_welcome>>
+    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_hello, received_reveal, received_welcome>>
 
 \* acceptor: AwaitingPeerConfirm -> Paired on recv confirm_to_acceptor
 acceptor_AwaitingPeerConfirm_to_Paired_on_confirm_to_acceptor ==
@@ -191,25 +191,25 @@ acceptor_AwaitingPeerConfirm_to_Paired_on_confirm_to_acceptor ==
     /\ received_confirm_to_acceptor' = [type |-> "none"]
     /\ acceptor_state' = acceptor_Paired
     /\ acceptor_received_confirm' = "true"
-    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_hello, received_reveal, received_welcome, received_confirm_to_initiator>>
+    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_initiator, received_hello, received_reveal, received_welcome>>
 
 \* acceptor: AwaitingUserConfirm -> Aborted (user_cancel)
 acceptor_AwaitingUserConfirm_to_Aborted_user_cancel ==
     /\ acceptor_state = acceptor_AwaitingUserConfirm
     /\ acceptor_state' = acceptor_Aborted
-    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_hello, received_reveal, received_confirm_to_acceptor, received_welcome, received_confirm_to_initiator>>
+    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_hello, received_reveal, received_welcome>>
 
 \* acceptor: AwaitingPeerConfirm -> Aborted (user_cancel)
 acceptor_AwaitingPeerConfirm_to_Aborted_user_cancel ==
     /\ acceptor_state = acceptor_AwaitingPeerConfirm
     /\ acceptor_state' = acceptor_Aborted
-    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_hello, received_reveal, received_confirm_to_acceptor, received_welcome, received_confirm_to_initiator>>
+    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_hello, received_reveal, received_welcome>>
 
 \* acceptor: WaitingForReveal -> Aborted (commit_fail)
 acceptor_WaitingForReveal_to_Aborted_commit_fail ==
     /\ acceptor_state = acceptor_WaitingForReveal
     /\ acceptor_state' = acceptor_Aborted
-    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_hello, received_reveal, received_confirm_to_acceptor, received_welcome, received_confirm_to_initiator>>
+    /\ UNCHANGED <<initiator_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_hello, received_reveal, received_welcome>>
 
 
 \* initiator: Idle -> DecodingToken (token_received)
@@ -219,7 +219,7 @@ initiator_Idle_to_DecodingToken_token_received ==
     /\ received_acceptor_eph_pub' = "acceptor_eph"
     /\ received_acceptor_identity' = "acceptor_id"
     /\ received_acceptor_instance' = "acceptor_instance"
-    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_hello, received_reveal, received_confirm_to_acceptor, received_welcome, received_confirm_to_initiator>>
+    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_hello, received_reveal, received_welcome>>
 
 \* initiator: DecodingToken -> GeneratingEphemeral (token_decoded)
 initiator_DecodingToken_to_GeneratingEphemeral_token_decoded ==
@@ -227,20 +227,20 @@ initiator_DecodingToken_to_GeneratingEphemeral_token_decoded ==
     /\ initiator_state' = initiator_GeneratingEphemeral
     /\ initiator_eph_pub' = "initiator_eph"
     /\ initiator_commit' = "initiator_commit"
-    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_hello, received_reveal, received_confirm_to_acceptor, received_welcome, received_confirm_to_initiator>>
+    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_hello, received_reveal, received_welcome>>
 
 \* initiator: GeneratingEphemeral -> ConnectingRelay (ephemeral_ready)
 initiator_GeneratingEphemeral_to_ConnectingRelay_ephemeral_ready ==
     /\ initiator_state = initiator_GeneratingEphemeral
     /\ initiator_state' = initiator_ConnectingRelay
-    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_hello, received_reveal, received_confirm_to_acceptor, received_welcome, received_confirm_to_initiator>>
+    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_hello, received_reveal, received_welcome>>
 
 \* initiator: ConnectingRelay -> AwaitingWelcome (relay_connected)
 initiator_ConnectingRelay_to_AwaitingWelcome_relay_connected ==
     /\ initiator_state = initiator_ConnectingRelay
     /\ received_hello' = [type |-> MSG_hello, commit |-> initiator_commit, identity_pub |-> initiator_identity_pub, instance_id |-> initiator_instance_id]
     /\ initiator_state' = initiator_AwaitingWelcome
-    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_reveal, received_confirm_to_acceptor, received_welcome, received_confirm_to_initiator>>
+    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_reveal, received_welcome>>
 
 \* initiator: AwaitingWelcome -> Revealing on recv welcome
 initiator_AwaitingWelcome_to_Revealing_on_welcome ==
@@ -252,20 +252,20 @@ initiator_AwaitingWelcome_to_Revealing_on_welcome ==
     /\ initiator_received_eph_pub' = received_welcome.eph_pub
     /\ initiator_received_identity' = received_welcome.identity_pub
     /\ initiator_received_instance' = received_welcome.instance_id
-    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_hello, received_confirm_to_acceptor, received_confirm_to_initiator>>
+    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_hello>>
 
 \* initiator: Revealing -> DerivingCode (reveal_sent)
 initiator_Revealing_to_DerivingCode_reveal_sent ==
     /\ initiator_state = initiator_Revealing
     /\ initiator_state' = initiator_DerivingCode
     /\ initiator_code' = DeriveCode(initiator_eph_pub, initiator_received_eph_pub)
-    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_user_confirmed, initiator_received_confirm, received_hello, received_reveal, received_confirm_to_acceptor, received_welcome, received_confirm_to_initiator>>
+    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_hello, received_reveal, received_welcome>>
 
 \* initiator: DerivingCode -> AwaitingUserConfirm (code_ready)
 initiator_DerivingCode_to_AwaitingUserConfirm_code_ready ==
     /\ initiator_state = initiator_DerivingCode
     /\ initiator_state' = initiator_AwaitingUserConfirm
-    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_hello, received_reveal, received_confirm_to_acceptor, received_welcome, received_confirm_to_initiator>>
+    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_hello, received_reveal, received_welcome>>
 
 \* initiator: AwaitingUserConfirm -> AwaitingPeerConfirm (user_confirm)
 initiator_AwaitingUserConfirm_to_AwaitingPeerConfirm_user_confirm ==
@@ -273,7 +273,7 @@ initiator_AwaitingUserConfirm_to_AwaitingPeerConfirm_user_confirm ==
     /\ received_confirm_to_acceptor' = [type |-> MSG_confirm_to_acceptor]
     /\ initiator_state' = initiator_AwaitingPeerConfirm
     /\ initiator_user_confirmed' = "true"
-    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_received_confirm, received_hello, received_reveal, received_welcome, received_confirm_to_initiator>>
+    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_received_confirm, received_confirm_to_initiator, received_hello, received_reveal, received_welcome>>
 
 \* initiator: AwaitingPeerConfirm -> Paired on recv confirm_to_initiator
 initiator_AwaitingPeerConfirm_to_Paired_on_confirm_to_initiator ==
@@ -282,19 +282,19 @@ initiator_AwaitingPeerConfirm_to_Paired_on_confirm_to_initiator ==
     /\ received_confirm_to_initiator' = [type |-> "none"]
     /\ initiator_state' = initiator_Paired
     /\ initiator_received_confirm' = "true"
-    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, received_hello, received_reveal, received_confirm_to_acceptor, received_welcome>>
+    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, received_confirm_to_acceptor, received_hello, received_reveal, received_welcome>>
 
 \* initiator: AwaitingUserConfirm -> Aborted (user_cancel)
 initiator_AwaitingUserConfirm_to_Aborted_user_cancel ==
     /\ initiator_state = initiator_AwaitingUserConfirm
     /\ initiator_state' = initiator_Aborted
-    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_hello, received_reveal, received_confirm_to_acceptor, received_welcome, received_confirm_to_initiator>>
+    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_hello, received_reveal, received_welcome>>
 
 \* initiator: AwaitingPeerConfirm -> Aborted (user_cancel)
 initiator_AwaitingPeerConfirm_to_Aborted_user_cancel ==
     /\ initiator_state = initiator_AwaitingPeerConfirm
     /\ initiator_state' = initiator_Aborted
-    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_hello, received_reveal, received_confirm_to_acceptor, received_welcome, received_confirm_to_initiator>>
+    /\ UNCHANGED <<acceptor_state, acceptor_eph_pub, acceptor_received_commit, acceptor_received_eph_pub, acceptor_received_identity, acceptor_received_instance, acceptor_commit_ok, acceptor_code, acceptor_user_confirmed, acceptor_received_confirm, initiator_eph_pub, initiator_commit, received_acceptor_eph_pub, received_acceptor_identity, received_acceptor_instance, initiator_received_eph_pub, initiator_received_identity, initiator_received_instance, initiator_code, initiator_user_confirmed, initiator_received_confirm, received_confirm_to_acceptor, received_confirm_to_initiator, received_hello, received_reveal, received_welcome>>
 
 
 Next ==

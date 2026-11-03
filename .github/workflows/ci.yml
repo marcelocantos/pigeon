@@ -85,15 +85,8 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - name: Regenerate and amalgamate
-        run: make amalgamate
-      - name: Check for stale dist files
-        run: |
-          if ! git diff --exit-code dist/; then
-            echo "::error::dist/ is out of date. Run 'make amalgamate' and commit the result."
-            git diff dist/
-            exit 1
-          fi
+      - name: Regenerate, amalgamate, and check drift
+        run: bash scripts/ci-check-generated-drift.sh
 
   swift-test:
     runs-on: macos-latest

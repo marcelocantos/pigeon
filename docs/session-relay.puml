@@ -1,4 +1,4 @@
-@startuml Session_Relay
+@startuml relay
 !theme plain
 skinparam backgroundColor white
 skinparam state {

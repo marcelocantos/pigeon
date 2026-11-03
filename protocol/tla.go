@@ -424,6 +424,10 @@ func (p *Protocol) ExportTLAPhase(w io.Writer, phaseName string) error {
 		fmt.Fprintf(&b, "    %s,\n", sanitiseTLA(v.Name))
 	}
 
+	sort.Slice(recvVars, func(i, j int) bool {
+		return recvVars[i].varName < recvVars[j].varName
+	})
+
 	// Received message struct variables.
 	for _, rv := range recvVars {
 		allVarNames = append(allVarNames, rv.varName)

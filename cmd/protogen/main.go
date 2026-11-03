@@ -13,7 +13,8 @@
 //
 //	protocol/<name>_gen.go  (skipped when --root-pkg is set)
 //	formal/<Name>.tla
-//	docs/<name>.puml
+//	docs/<name>-transport.puml
+//	docs/<name>-relay.puml
 //	Sources/PigeonCore/<Name>Machine.swift
 //	android/pigeon/src/main/kotlin/com.marcelocantos.pigeon/crypto/<Name>Machine.kt
 //	web/src/<Name>Machine.ts
@@ -128,10 +129,10 @@ func main() {
 			}(),
 		},
 		{
-			path: filepath.Join("docs", "transport.puml"),
+			path: filepath.Join("docs", lowerName+"-transport.puml"),
 			gen: func() error {
 				return writeFile(
-					filepath.Join("docs", "transport.puml"),
+					filepath.Join("docs", lowerName+"-transport.puml"),
 					func(f *os.File) error {
 						return p.ExportPlantUMLActors(f, "Transport", []string{"backend", "client"})
 					},
@@ -139,10 +140,10 @@ func main() {
 			},
 		},
 		{
-			path: filepath.Join("docs", "relay.puml"),
+			path: filepath.Join("docs", lowerName+"-relay.puml"),
 			gen: func() error {
 				return writeFile(
-					filepath.Join("docs", "relay.puml"),
+					filepath.Join("docs", lowerName+"-relay.puml"),
 					func(f *os.File) error {
 						return p.ExportPlantUMLActors(f, "Relay", []string{"relay"})
 					},

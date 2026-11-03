@@ -97,6 +97,43 @@ func TestCIOOracleNegativeScriptPresent(t *testing.T) {
 	}
 }
 
+func TestMakefileGenerateIncludesSessionAndPathSwitch(t *testing.T) {
+	root := repoRoot(t)
+	b, err := os.ReadFile(filepath.Join(root, "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	makefile := string(b)
+	for _, needle := range []string{
+		"protocol/session.yaml",
+		"protocol/pathswitch.yaml",
+		"--root-pkg=pigeon",
+	} {
+		if !strings.Contains(makefile, needle) {
+			t.Fatalf("Makefile generate missing %q", needle)
+		}
+	}
+}
+
+func TestCIGeneratedDriftScriptPresent(t *testing.T) {
+	root := repoRoot(t)
+	script := filepath.Join(root, "scripts", "ci-check-generated-drift.sh")
+	st, err := os.Stat(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode()&0111 == 0 {
+		t.Fatal("ci-check-generated-drift.sh must be executable")
+	}
+	body, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "git diff --exit-code") {
+		t.Fatal("drift script must fail closed on any dirty path")
+	}
+}
+
 func TestPathSwitchTLADeclaresSendRecvVar(t *testing.T) {
 	root := repoRoot(t)
 	b, err := os.ReadFile(filepath.Join(root, "formal", "PathSwitch.tla"))
