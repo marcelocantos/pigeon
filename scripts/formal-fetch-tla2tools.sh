@@ -5,7 +5,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 jar="$root/formal/tla2tools.jar"
 url="https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
-want_sha="011267fca25d0752cf18894dd585cd28b96960c112ea8a20b823ea770e7e10cd"
+want_sha="c57d4d7bbee3ed2c89c32cb9c60cac728f751e80e2570bc4b7368ae39291fc21"
 sha256_of() { if command -v sha256sum >/dev/null; then sha256sum "$1" | awk '{print $1}'; else shasum -a 256 "$1" | awk '{print $1}'; fi; }
 if [ -f "$jar" ] && [ "$(sha256_of "$jar")" = "$want_sha" ]; then exit 0; fi
 tmp="$(mktemp)"
