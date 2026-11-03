@@ -17,10 +17,8 @@ import (
 	"github.com/marcelocantos/pigeon/pairing"
 )
 
-// TestAcceptorFSMMatchesGo drives both the C-side acceptor FSM (via
-// cgo) and the Go-side acceptor FSM (pairing.NewPairingCeremonyProtocolAcceptorMachine)
-// through the same happy-path event sequence. After every step the
-// states must agree. Cross-language equivalence by construction.
+// TestAcceptorFSMMatchesGo drives the Go reference FSM and the C-side
+// production driver trace (pairing_driver_fsm.c) in lockstep (🎯T60.4).
 func TestAcceptorFSMMatchesGo(t *testing.T) {
 	cm := cwire.NewAcceptorMachine()
 	gm := pairing.NewPairingCeremonyProtocolAcceptorMachine()
@@ -29,69 +27,63 @@ func TestAcceptorFSMMatchesGo(t *testing.T) {
 		name string
 		fire func() error
 	}{
-		{"PairBegin", func() error {
-			ge := cm.Step(cwire.EvPairBegin)
+		{"Setup", func() error {
+			if err := cm.DriverSetup(); err != nil {
+				return err
+			}
 			_, err := gm.Step(pairing.PairingCeremonyProtocolEventPairBegin)
 			if err != nil {
 				return err
 			}
-			return ge
-		}},
-		{"EphemeralReady", func() error {
-			ge := cm.Step(cwire.EvEphemeralReady)
-			_, err := gm.Step(pairing.PairingCeremonyProtocolEventEphemeralReady)
+			_, err = gm.Step(pairing.PairingCeremonyProtocolEventEphemeralReady)
 			if err != nil {
 				return err
 			}
-			return ge
-		}},
-		{"RelayRegistered", func() error {
-			ge := cm.Step(cwire.EvRelayRegistered)
-			_, err := gm.Step(pairing.PairingCeremonyProtocolEventRelayRegistered)
+			_, err = gm.Step(pairing.PairingCeremonyProtocolEventRelayRegistered)
 			if err != nil {
 				return err
 			}
-			return ge
+			return nil
 		}},
 		{"recv Hello", func() error {
-			ge := cm.HandleMessage(cwire.MsgHello)
+			if err := cm.DriverOnHello(); err != nil { return err }
 			_, err := gm.HandleMessage(pairing.PairingCeremonyProtocolMsgHello)
 			if err != nil {
 				return err
 			}
-			return ge
+			return nil
 		}},
 		{"recv Reveal", func() error {
-			ge := cm.HandleMessage(cwire.MsgReveal)
+			if err := cm.DriverOnRevealOK(); err != nil { return err }
 			_, err := gm.HandleMessage(pairing.PairingCeremonyProtocolMsgReveal)
 			if err != nil {
 				return err
 			}
-			return ge
+			return nil
 		}},
 		{"CodeReady", func() error {
-			ge := cm.Step(cwire.EvCodeReady)
+			if err := cm.DriverAfterCodeDerived(); err != nil { return err }
 			_, err := gm.Step(pairing.PairingCeremonyProtocolEventCodeReady)
 			if err != nil {
 				return err
 			}
-			return ge
+			return nil
 		}},
 		{"UserConfirm", func() error {
-			ge := cm.Step(cwire.EvUserConfirm)
+			if err := cm.DriverAfterUserConfirm(); err != nil { return err }
 			_, err := gm.Step(pairing.PairingCeremonyProtocolEventUserConfirm)
 			if err != nil {
 				return err
 			}
-			return ge
+			return nil
 		}},
 		{"recv ConfirmToAcceptor", func() error {
-			ge := cm.HandleMessage(cwire.MsgConfirmToAcceptor)
+			if err := cm.DriverOnPeerConfirm(); err != nil { return err }
 			_, err := gm.HandleMessage(pairing.PairingCeremonyProtocolMsgConfirmToAcceptor)
 			if err != nil {
 				return err
 			}
-			return ge
+			return nil
 		}},
 	}
 
@@ -117,77 +109,77 @@ func TestInitiatorFSMMatchesGo(t *testing.T) {
 		name string
 		fire func() error
 	}{
-		{"TokenReceived", func() error {
-			ge := cm.Step(cwire.EvTokenReceived)
+		{"Setup", func() error {
+			if err := cm.DriverSetup(); err != nil {
+				return err
+			}
 			_, err := gm.Step(pairing.PairingCeremonyProtocolEventTokenReceived)
 			if err != nil {
 				return err
 			}
-			return ge
-		}},
-		{"TokenDecoded", func() error {
-			ge := cm.Step(cwire.EvTokenDecoded)
-			_, err := gm.Step(pairing.PairingCeremonyProtocolEventTokenDecoded)
+			_, err = gm.Step(pairing.PairingCeremonyProtocolEventTokenDecoded)
 			if err != nil {
 				return err
 			}
-			return ge
-		}},
-		{"EphemeralReady", func() error {
-			ge := cm.Step(cwire.EvEphemeralReady)
-			_, err := gm.Step(pairing.PairingCeremonyProtocolEventEphemeralReady)
+			_, err = gm.Step(pairing.PairingCeremonyProtocolEventEphemeralReady)
 			if err != nil {
 				return err
 			}
-			return ge
+			return nil
 		}},
 		{"RelayConnected", func() error {
-			ge := cm.Step(cwire.EvRelayConnected)
+			if err := cm.DriverBeforeHello(); err != nil {
+				return err
+			}
 			_, err := gm.Step(pairing.PairingCeremonyProtocolEventRelayConnected)
 			if err != nil {
 				return err
 			}
-			return ge
+			return nil
 		}},
 		{"recv Welcome", func() error {
-			ge := cm.HandleMessage(cwire.MsgWelcome)
+			if err := cm.DriverOnWelcome(); err != nil {
+				return err
+			}
 			_, err := gm.HandleMessage(pairing.PairingCeremonyProtocolMsgWelcome)
 			if err != nil {
 				return err
 			}
-			return ge
+			return nil
 		}},
-		{"RevealSent", func() error {
-			ge := cm.Step(cwire.EvRevealSent)
+		{"RevealSent+CodeReady", func() error {
+			if err := cm.DriverAfterRevealSent(); err != nil {
+				return err
+			}
 			_, err := gm.Step(pairing.PairingCeremonyProtocolEventRevealSent)
 			if err != nil {
 				return err
 			}
-			return ge
-		}},
-		{"CodeReady", func() error {
-			ge := cm.Step(cwire.EvCodeReady)
-			_, err := gm.Step(pairing.PairingCeremonyProtocolEventCodeReady)
+			_, err = gm.Step(pairing.PairingCeremonyProtocolEventCodeReady)
 			if err != nil {
 				return err
 			}
-			return ge
+			return nil
 		}},
 		{"UserConfirm", func() error {
-			ge := cm.Step(cwire.EvUserConfirm)
+			if err := cm.DriverAfterUserConfirm(); err != nil {
+				return err
+			}
 			_, err := gm.Step(pairing.PairingCeremonyProtocolEventUserConfirm)
 			if err != nil {
 				return err
 			}
-			return ge
+			return nil
 		}},
 		{"recv ConfirmToInitiator", func() error {
-			ge := cm.HandleMessage(cwire.MsgConfirmToInitiator)
+			if err := cm.DriverOnPeerConfirm(); err != nil {
+				return err
+			}
 			_, err := gm.HandleMessage(pairing.PairingCeremonyProtocolMsgConfirmToInitiator)
 			if err != nil {
 				return err
 			}
-			return ge
+			return nil
 		}},
 	}
 
@@ -201,6 +193,13 @@ func TestInitiatorFSMMatchesGo(t *testing.T) {
 	}
 	if cm.State() != cwire.InitiatorPaired {
 		t.Fatalf("expected InitiatorPaired, got %v", cm.State())
+	}
+}
+
+
+func TestPairingDriverReplayHappyPath(t *testing.T) {
+	if err := cwire.PairingDriverReplayHappyPath(); err != nil {
+		t.Fatal(err)
 	}
 }
 

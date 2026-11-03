@@ -10,6 +10,7 @@
 
 // Include the generated protocol header.
 #include "pairingceremony_gen.h"
+#include "pairing_driver_fsm.h"
 
 // Include the protogen-generated wire-format helpers (stream_header,
 // datagram_plaintext, relay_greeting). Generated from
@@ -550,6 +551,10 @@ int pigeon_datagram_recv(pigeon_datagram *d,
                          pigeon_datagram_part *part);
 
 // --- Pairing ceremony wire driver ---
+//
+// 🎯T60.4: protocol/pairing.yaml → pairingceremony_gen.c is the transition
+// SSoT. pigeon_pair_* below is wire I/O; FSM stepping lives in
+// pairing_driver_fsm.c (conformance-replayed in c/test + cwire tests).
 //
 // These two functions implement the acceptor/initiator sides of the
 // hello/welcome/confirm wire exchange. They are wire-compatible with Go's

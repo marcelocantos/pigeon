@@ -134,6 +134,7 @@ void pigeon_initiator_machine_init(pigeon_initiator_machine *m);
 int  pigeon_initiator_handle_message(pigeon_initiator_machine *m, pairing_ceremony_msg_type msg);
 int  pigeon_initiator_step(pigeon_initiator_machine *m, pairing_ceremony_event_id event);
 
+#include "pairing_driver_fsm.h"
 
 //
 
@@ -702,6 +703,10 @@ int pigeon_datagram_recv(pigeon_datagram *d,
                          pigeon_datagram_part *part);
 
 // --- Pairing ceremony wire driver ---
+//
+// 🎯T60.4: protocol/pairing.yaml → pairingceremony_gen.c is the transition
+// SSoT. pigeon_pair_* below is wire I/O; FSM stepping lives in
+// pairing_driver_fsm.c (conformance-replayed in c/test + cwire tests).
 //
 // These two functions implement the acceptor/initiator sides of the
 // hello/welcome/confirm wire exchange. They are wire-compatible with Go's

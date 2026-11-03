@@ -114,6 +114,8 @@ sed -e '/^\/\/ Copyright/d' \
     "$SRCDIR/include/pigeon/loopback.h" \
     > "$OUTDIR/loopback.h"
 
+cp "$SRCDIR/include/pigeon/pairing_driver_fsm.h" "$OUTDIR/pairing_driver_fsm.h"
+
 rm -f "$OUTDIR/.gen_fragment.h"
 
 # --- pigeon.c ---
@@ -185,6 +187,16 @@ HEADER
         -e '/^\/\/ Copyright/d' \
         -e '/^\/\/ SPDX/d' \
         "$SRCDIR/src/pigeon.c"
+
+    # Pairing driver FSM stepping (🎯T60.4) before wire driver.
+    echo ""
+    echo "// --- Pairing driver FSM (generated-machine stepping) ---"
+    echo ""
+    sed -e '/^#include/d' \
+        -e '/^\/\/ Copyright/d' \
+        -e '/^\/\/ SPDX/d' \
+        "$SRCDIR/src/pairing_driver_fsm.c"
+
 
     # Pairing ceremony wire driver (strip includes + copyright).
     echo ""

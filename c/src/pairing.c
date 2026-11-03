@@ -3,6 +3,10 @@
 
 // Wire-level pairing ceremony driver (C side).
 //
+// 🎯T60.4: transition SSoT is protocol/pairing.yaml → pairingceremony_gen.c.
+// pigeon_pair_* performs JSON wire I/O; FSM stepping is only via
+// pairing_driver_fsm.c (also replayed by conformance tests).
+//
 // pigeon_pair_acceptor and pigeon_pair_initiator implement the same
 // hello/welcome/reveal/confirm exchange that Go's pairing.runAcceptor /
 // runInitiator drive over a pigeon.Conn. Messages are JSON with
@@ -21,6 +25,7 @@
 // pigeon_sas_commit / pigeon_sas_commit_verify from crypto.c.
 
 #include "pigeon/pigeon.h"
+#include "pigeon/pairing_driver_fsm.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -274,11 +279,7 @@ int pigeon_pair_acceptor(
     // --- Drive FSM through setup phases (no wire I/O yet) ---
     pigeon_acceptor_machine m;
     pigeon_acceptor_machine_init(&m);
-    // All actions are no-ops: key generation and relay registration happened
-    // before this function was called. We just walk the state machine.
-    if (pigeon_acceptor_step(&m, PIGEON_PAIRINGCEREMONY_EVENT_PAIR_BEGIN) != 1)        { free(buf); return -1; }
-    if (pigeon_acceptor_step(&m, PIGEON_PAIRINGCEREMONY_EVENT_EPHEMERAL_READY) != 1)   { free(buf); return -1; }
-    if (pigeon_acceptor_step(&m, PIGEON_PAIRINGCEREMONY_EVENT_RELAY_REGISTERED) != 1)  { free(buf); return -1; }
+    if (pigeon_pair_driver_acceptor_setup(&m) != 0) { free(buf); return -1; }
 
     // --- Read hello (commit only; eph revealed later) ---
     size_t got = 0;
@@ -304,7 +305,7 @@ int pigeon_pair_acceptor(
     char peer_instance[64] = "";
     json_find_string_field((char *)buf, got, "instance_id", peer_instance, sizeof(peer_instance));
 
-    if (pigeon_acceptor_handle_message(&m, PIGEON_PAIRINGCEREMONY_MSG_HELLO) != 1) { free(buf); return -1; }
+    if (pigeon_pair_driver_acceptor_on_hello(&m) != 0) { free(buf); return -1; }
 
     // --- Send welcome (reveal acceptor eph; already bound by OOB token) ---
     int wlen = build_welcome(local_eph_pub, identity_pub, instance_id, buf, PIGEON_MAX_MSG);
@@ -330,13 +331,13 @@ int pigeon_pair_acceptor(
         { free(buf); return -1; }
 
     if (pigeon_sas_commit_verify(peer_eph_pub, peer_blind, peer_commit) != 0) {
-        (void)pigeon_acceptor_step(&m, PIGEON_PAIRINGCEREMONY_EVENT_COMMIT_FAIL);
+        (void)pigeon_pair_driver_acceptor_on_commit_fail(&m);
         free(buf);
         return -1;
     }
 
-    if (pigeon_acceptor_handle_message(&m, PIGEON_PAIRINGCEREMONY_MSG_REVEAL) != 1) { free(buf); return -1; }
-    if (pigeon_acceptor_step(&m, PIGEON_PAIRINGCEREMONY_EVENT_CODE_READY) != 1)    { free(buf); return -1; }
+    if (pigeon_pair_driver_acceptor_on_reveal_ok(&m) != 0) { free(buf); return -1; }
+    if (pigeon_pair_driver_acceptor_after_code_derived(&m) != 0) { free(buf); return -1; }
 
     // --- Derive confirmation code (only after commit verified) ---
     if (pigeon_derive_confirmation_code(local_eph_pub, peer_eph_pub, out_code) != 0)
@@ -345,7 +346,7 @@ int pigeon_pair_acceptor(
     // --- Ask local user to confirm ---
     if (confirm_fn(userdata, out_code) != 1) { free(buf); return -1; }
 
-    if (pigeon_acceptor_step(&m, PIGEON_PAIRINGCEREMONY_EVENT_USER_CONFIRM) != 1) { free(buf); return -1; }
+    if (pigeon_pair_driver_acceptor_after_user_confirm(&m) != 0) { free(buf); return -1; }
 
     // --- Send confirm ---
     int clen = build_confirm(buf, PIGEON_MAX_MSG);
@@ -359,8 +360,7 @@ int pigeon_pair_acceptor(
     if (json_find_string_field((char *)buf, got, "kind", kind, sizeof(kind)) < 0
         || strcmp(kind, "confirm") != 0) { free(buf); return -1; }
 
-    if (pigeon_acceptor_handle_message(&m, PIGEON_PAIRINGCEREMONY_MSG_CONFIRM_TO_ACCEPTOR) != 1)
-        { free(buf); return -1; }
+    if (pigeon_pair_driver_acceptor_on_peer_confirm(&m) != 0) { free(buf); return -1; }
 
     // --- Build output record ---
     memset(out_record, 0, sizeof(*out_record));
@@ -407,16 +407,14 @@ int pigeon_pair_initiator(
     // --- Drive FSM through setup phases ---
     pigeon_initiator_machine m;
     pigeon_initiator_machine_init(&m);
-    if (pigeon_initiator_step(&m, PIGEON_PAIRINGCEREMONY_EVENT_TOKEN_RECEIVED) != 1)  { free(buf); return -1; }
-    if (pigeon_initiator_step(&m, PIGEON_PAIRINGCEREMONY_EVENT_TOKEN_DECODED) != 1)   { free(buf); return -1; }
-    if (pigeon_initiator_step(&m, PIGEON_PAIRINGCEREMONY_EVENT_EPHEMERAL_READY) != 1) { free(buf); return -1; }
+    if (pigeon_pair_driver_initiator_setup(&m) != 0) { free(buf); return -1; }
 
     // --- Mint SAS blind + commit before revealing eph (🎯T52) ---
     uint8_t blind[32], commit[32];
     pigeon_random_bytes(blind, 32);
     if (pigeon_sas_commit(local_eph_pub, blind, commit) != 0) { free(buf); return -1; }
 
-    if (pigeon_initiator_step(&m, PIGEON_PAIRINGCEREMONY_EVENT_RELAY_CONNECTED) != 1) { free(buf); return -1; }
+    if (pigeon_pair_driver_initiator_before_hello(&m) != 0) { free(buf); return -1; }
 
     // --- Send hello (commitment only) ---
     int hlen = build_hello(commit, identity_pub, instance_id, buf, PIGEON_MAX_MSG);
@@ -446,15 +444,14 @@ int pigeon_pair_initiator(
     char peer_instance[64] = "";
     json_find_string_field((char *)buf, got, "instance_id", peer_instance, sizeof(peer_instance));
 
-    if (pigeon_initiator_handle_message(&m, PIGEON_PAIRINGCEREMONY_MSG_WELCOME) != 1) { free(buf); return -1; }
+    if (pigeon_pair_driver_initiator_on_welcome(&m) != 0) { free(buf); return -1; }
 
     // --- Reveal eph under the prior commit ---
     int rlen = build_reveal(local_eph_pub, blind, buf, PIGEON_MAX_MSG);
     if (rlen < 0) { free(buf); return -1; }
     if (pair_send(transport, stream, buf, (size_t)rlen) != 0) { free(buf); return -1; }
 
-    if (pigeon_initiator_step(&m, PIGEON_PAIRINGCEREMONY_EVENT_REVEAL_SENT) != 1) { free(buf); return -1; }
-    if (pigeon_initiator_step(&m, PIGEON_PAIRINGCEREMONY_EVENT_CODE_READY) != 1)  { free(buf); return -1; }
+    if (pigeon_pair_driver_initiator_after_reveal_sent(&m) != 0) { free(buf); return -1; }
 
     // --- Derive confirmation code from token-bound acceptor eph + local eph ---
     if (pigeon_derive_confirmation_code(acc_eph_pub, local_eph_pub, out_code) != 0)
@@ -463,7 +460,7 @@ int pigeon_pair_initiator(
     // --- Ask local user to confirm ---
     if (confirm_fn(userdata, out_code) != 1) { free(buf); return -1; }
 
-    if (pigeon_initiator_step(&m, PIGEON_PAIRINGCEREMONY_EVENT_USER_CONFIRM) != 1) { free(buf); return -1; }
+    if (pigeon_pair_driver_initiator_after_user_confirm(&m) != 0) { free(buf); return -1; }
 
     // --- Send confirm ---
     int clen = build_confirm(buf, PIGEON_MAX_MSG);
@@ -477,8 +474,7 @@ int pigeon_pair_initiator(
     if (json_find_string_field((char *)buf, got, "kind", kind, sizeof(kind)) < 0
         || strcmp(kind, "confirm") != 0) { free(buf); return -1; }
 
-    if (pigeon_initiator_handle_message(&m, PIGEON_PAIRINGCEREMONY_MSG_CONFIRM_TO_INITIATOR) != 1)
-        { free(buf); return -1; }
+    if (pigeon_pair_driver_initiator_on_peer_confirm(&m) != 0) { free(buf); return -1; }
 
     // --- Build output record ---
     memset(out_record, 0, sizeof(*out_record));

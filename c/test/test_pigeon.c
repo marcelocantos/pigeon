@@ -2339,6 +2339,16 @@ static void test_activation_wire_roundtrip(void)
     PASS();
 }
 
+
+static void test_pairing_driver_fsm_conformance(void)
+{
+    TEST("pairing driver FSM happy-path conformance (T60.4)");
+    if (pigeon_pair_driver_replay_happy_path() != 0) {
+        FAIL("driver trace rejected by generated pairing machines");
+        return;
+    }
+    PASS();
+}
 int main(void)
 {
     if (sodium_init() < 0) {
@@ -2382,6 +2392,7 @@ int main(void)
     test_listener_substream_demux();
     test_pigeon_connect_loopback();
     test_pigeon_connect_pairing_mode();
+    test_pairing_driver_fsm_conformance();
 
     printf("\n%d/%d tests passed\n", tests_passed, tests_run);
     return tests_passed == tests_run ? 0 : 1;
