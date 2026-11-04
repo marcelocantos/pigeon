@@ -156,9 +156,9 @@ func readMessage(stream io.Reader) ([]byte, error) {
 	return buf, nil
 }
 
-// WebTransportServer provides a WebTransport relay. Backends register via
-// /register; clients connect via /ws/{id}. Traffic is bridged
-// bidirectionally, including datagrams.
+// WebTransportServer provides a WebTransport relay on GET /pigeon. The
+// greeting on the primary stream selects register, listen, or connect.
+// Traffic is bridged bidirectionally, including datagrams.
 type WebTransportServer struct {
 	wtServer *webtransport.Server
 	hub      *hub

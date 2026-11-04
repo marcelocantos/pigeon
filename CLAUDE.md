@@ -41,17 +41,23 @@ at startup for development; use --cert/--key for production certificates.
 
 **Endpoints (HTTP/3 + HTTPS):** `GET /health`, `GET /status`, `GET /pigeon`
 
-### Root Package (`pigeon.go`, `conn.go`, `webtransport.go`)
+### Root Package (`api.go`, `pigeon.go`, `transport.go`, `webtransport.go`, `quicserver.go`)
 
 Client-side connectivity and server library. Backends call
-`pigeon.Register()` to get an instance ID; clients call
-`pigeon.Connect()` with the ID. Both return a `*Conn` wrapping a
-WebTransport session with `Send`/`Recv` (reliable stream) and
-`SendDatagram`/`RecvDatagram` (unreliable). Supports bearer token
-auth via `pigeon.WithToken()` and custom TLS via `pigeon.WithTLS()`.
+`pigeon.Register(ctx, &pigeon.RegisterArgs{...})` and receive a
+`*Listener` plus instance ID; clients call
+`pigeon.Connect(ctx, &pigeon.ConnectArgs{...})` and receive a
+`*Session` with named `Stream` and `Datagram` channels (AEAD
+encrypted). Bearer token, relay URL, and TLS live on the struct args
+(`Token`, `Relay`, `TLS`), not functional options.
 
-The `WebTransportServer` type provides the relay server library used
-by `cmd/pigeon`.
+Legacy single-stream relay use (`DialRelayAcceptor` / `DialRelayInitiator`
+→ `*Conn`) remains for pairing ceremony and similar paths; see
+`STABILITY.md`.
+
+`WebTransportServer` and `QUICServer` are the relay server libraries
+used by `cmd/pigeon` (WebTransport for browsers, raw QUIC for native
+clients).
 
 ### E2E Crypto (`crypto/`)
 
@@ -87,11 +93,11 @@ auth requires completed pairing, no nonce reuse.
 
 Run with `./formal/tlc PairingCeremony`.
 
-### Swift Package (`Package.swift`, `Sources/Pigeon/`)
+### Swift Package (`Package.swift`, `Sources/PigeonCore/`, `Sources/Pigeon/`)
 
-SPM library (`Pigeon`) containing E2ECrypto.swift, PigeonRelay.swift, and the
-generated PairingCeremonyMachine.swift. iOS apps add the GitHub repo as a
-package dependency.
+SPM targets **`PigeonCore`** (pure Swift: pairing artifacts, generated
+machines) and **`Pigeon`** (full stack: PigeonCore + CPigeon + ngtcp2).
+iOS apps can depend on PigeonCore alone; macOS host tools link Pigeon.
 
 ### Android/Kotlin Library (`android/pigeon/`)
 

@@ -35,7 +35,7 @@ inside those trees. Do not infer SDK semver from the release tag without this ta
 
 ## Interaction Surface Catalogue
 
-*Snapshot as of v0.33.0.*
+*Snapshot as of v0.35.0.*
 
 ### Relay API (the binary's external interface)
 
@@ -43,8 +43,7 @@ inside those trees. Do not infer SDK semver from the release tag without this ta
 |-------|----------|----------|
 | `GET /health` | HTTP/3 + HTTPS | `{"status":"ok"}` (liveness only) |
 | `GET /status` | HTTP/3 + HTTPS | JSON process info: `service`, `status`, `version`, `commit?`, `started_at`, `uptime_sec` |
-| `GET /register` | WebTransport (QUIC) | First stream message is the assigned instance ID |
-| `GET /ws/{id}` | WebTransport (QUIC) | Bridged bidirectionally (streams + datagrams) to registered backend |
+| `GET /pigeon` | WebTransport (QUIC) | Single entry point; role (register / listen / connect) is set by the greeting on the primary stream |
 
 Supports both reliable streams (via `Send`/`Recv`) and unreliable datagrams (via `SendDatagram`/`RecvDatagram`).
 Relay bridges additional streams opened by either side (for channel API).

@@ -403,6 +403,16 @@ No scalar. Change-from-baseline is “n/a — first report under this contract�
   unless behind a “removed in v0.xx” heading.
 - **Ratchet candidate:** CI grep or bullseye acceptance on those strings.
 
+**Resolution (2026-11-04): closed by 🎯T60.5.** The observed evidence above
+remains the 2026-08-22 snapshot. Remediation: retitled STABILITY interaction
+catalogue to `v0.35.0`, replaced legacy `/register` + `/ws/{id}` relay routes
+with `GET /pigeon`, rewrote `CLAUDE.md` root-package map to
+`RegisterArgs`/`ConnectArgs`/`Session` (no `conn.go`, `WithToken`, or
+`WithTLS` options), aligned Swift package layout with `PigeonCore`/`Pigeon`,
+and fixed the stale route comment on `WebTransportServer`. Verification:
+`go test -run 'TestInteractionSurfaceDocs' ./` (including
+`TestInteractionSurfaceDocsStaleAPIFailsClosed`).
+
 ### ENT-006: Session/PathSwitch YAML is generated and model-checked, then unused by the Go executor; PathSwitch TLC is not in bullseye
 
 - **Priority:** P2
