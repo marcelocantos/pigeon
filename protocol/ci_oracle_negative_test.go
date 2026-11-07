@@ -105,6 +105,8 @@ func TestCIOOracleNegativeScriptRejectsParserOnlyFailures(t *testing.T) {
 		"tlc_log_parser_or_cli_failure",
 		"tlc_log_semantic_invariant_violation",
 		"PairingCeremonyOracleBroken",
+		"PathSwitchOracleBroken",
+		"assert_pathswitch_negative_semantic_failure",
 		"CLI typo must not count",
 		"undefined invariant cfg must not count",
 	} {

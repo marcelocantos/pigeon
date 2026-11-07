@@ -12,6 +12,10 @@ pairing_negative_module=PairingCeremonyOracleBroken
 pairing_negative_cfg=testdata/PairingCeremonyBroken.cfg
 pairing_negative_invariant=HonestPairingMatchesCodes
 
+pathswitch_negative_module=PathSwitchOracleBroken
+pathswitch_negative_cfg=testdata/PathSwitchBroken.cfg
+pathswitch_negative_invariant=BackoffResetsOnSuccess
+
 tlc_log_semantic_invariant_violation() {
     grep -qE 'Error: Invariant .+ is violated\.' "$1"
 }
@@ -46,6 +50,28 @@ assert_pairing_negative_semantic_failure() {
     fi
 }
 
+assert_pathswitch_negative_semantic_failure() {
+    local log="$1"
+    if tlc_log_model_check_success "$log"; then
+        echo "error: PathSwitch broken-invariant oracle did not fail TLC (model check succeeded)" >&2
+        exit 1
+    fi
+    if tlc_log_parser_or_cli_failure "$log"; then
+        echo "error: PathSwitch negative oracle must be invariant violation, not parser/CLI failure" >&2
+        cat "$log" >&2
+        exit 1
+    fi
+    if ! tlc_log_semantic_invariant_violation "$log"; then
+        echo "error: PathSwitch negative oracle missing TLC invariant violation signature" >&2
+        cat "$log" >&2
+        exit 1
+    fi
+    if ! grep -q "Error: Invariant ${pathswitch_negative_invariant} is violated." "$log"; then
+        echo "error: expected invariant ${pathswitch_negative_invariant} violation in negative oracle log" >&2
+        exit 1
+    fi
+}
+
 cd "$root/formal"
 
 neg_log="$(mktemp)"
@@ -53,6 +79,12 @@ trap 'rm -f "$neg_log"' EXIT
 : >"$neg_log"
 ./tlc "$pairing_negative_module" -config "$pairing_negative_cfg" >>"$neg_log" 2>&1 || true
 assert_pairing_negative_semantic_failure "$neg_log"
+
+pathswitch_neg_log="$(mktemp)"
+: >"$pathswitch_neg_log"
+./tlc "$pathswitch_negative_module" -config "$pathswitch_negative_cfg" >>"$pathswitch_neg_log" 2>&1 || true
+assert_pathswitch_negative_semantic_failure "$pathswitch_neg_log"
+rm -f "$pathswitch_neg_log"
 
 cli_typo_log="$(mktemp)"
 : >"$cli_typo_log"

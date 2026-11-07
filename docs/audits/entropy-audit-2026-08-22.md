@@ -445,6 +445,20 @@ and fixed the stale route comment on `WebTransportServer`. Verification:
 - **Ratchet candidate:** Makefile TLC completed-count 2 → 3, or an
   explicit PathSwitch step.
 
+**Resolution (2026-11-07): closed by 🎯T60.6 for CI/bullseye ratchet.** The
+2026-08-22 evidence that `make bullseye` ran only PairingCeremony + SessionMachine
+no longer reproduces: `Makefile` runs three TLC modules (including `PathSwitch`)
+and fails unless three completions are logged; `formal/PathSwitch.cfg` checks a
+non-tautological invariant subset (`BackoffBounded`, `BackoffResetsOnSuccess`,
+`MonitorOffOnFallback`); `PathSwitchOracleBroken.tla` + semantic negative
+control in `scripts/ci-oracle-negative-test.sh`; verification via
+`go test -run 'TestT60_6|TestENT006' ./...` and `scripts/ci-run-tlc.sh`.
+**Residual (still ENT-006 topology, not falsified by TLC):** YAML-generated
+PathSwitch machines are not dispatched by `api.go` / `executor.go`
+(`TestENT006GoExecutorDoesNotDispatchPathSwitchYAMLMachine` documents the gap on
+`session.go` / `api.go`). Do not claim session path security from TLC alone until
+FSM dispatch lands.
+
 ### ENT-007: Pairing cannot present a verified TLS identity to the relay
 
 - **Priority:** P2
