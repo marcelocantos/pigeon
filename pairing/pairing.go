@@ -56,12 +56,21 @@ import (
 type Args struct {
 	Relay    string
 	Identity crypto.Identity
+
+	// TLS overrides the default TLS configuration for relay dials during
+	// the ceremony. nil ⇒ insecure-skip-verify (development default;
+	// production should pin or trust a CA), matching pigeon.Register.
+	TLS *tls.Config
 }
 
 // InitiateArgs configures the initiator side of pairing.
 type InitiateArgs struct {
 	Rendezvous string
 	Identity   crypto.Identity
+
+	// TLS overrides the default TLS configuration for the rendezvous relay
+	// dial. nil ⇒ insecure-skip-verify, matching pigeon.Connect.
+	TLS *tls.Config
 }
 
 // Pairer is the long-lived acceptor. Each Accept opens a fresh relay
@@ -121,7 +130,7 @@ func (p *Pairer) Accept(ctx context.Context) (*Ceremony, error) {
 
 	listener, instanceID, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Relay: p.args.Relay,
-		TLS:   &tls.Config{InsecureSkipVerify: true},
+		TLS:   p.args.TLS,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("relay register: %w", err)
@@ -180,7 +189,7 @@ func Initiate(ctx context.Context, args *InitiateArgs) (*Ceremony, error) {
 	sess, err := pigeon.Connect(ctx, &pigeon.ConnectArgs{
 		InstanceID: payload.SessionID,
 		Relay:      payload.Relay,
-		TLS:        &tls.Config{InsecureSkipVerify: true},
+		TLS:        args.TLS,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("relay connect: %w", err)
