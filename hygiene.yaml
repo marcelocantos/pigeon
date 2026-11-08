@@ -1,6 +1,7 @@
 # hygiene.yaml — declared, drift-validated hygiene posture for pigeon.
 # Schema reference: the `hygiene` skill (~/.claude/skills/hygiene/SKILL.md).
-# Validate with `/hygiene`; aggregate the fleet with `/hygiene fleet`. Tracks
+# Validate with `make hygiene` or `./hygiene_check.py`; fleet aggregate via
+# `/hygiene fleet`. Tracks
 # steady-state ("we maintain X"), the complement to bullseye's aspirational
 # targets ("achieve X").
 #
@@ -206,22 +207,20 @@ items:
   - id: security.vuln-scan
     dim: security
     desc: govulncheck (or equivalent) runs in CI over the module
-    state: planned
+    state: present
     cadence: periodic:30d
     enforce: warning
     tier: 3
-    reason: go.sum is pinned but no govulncheck (or OSV) job runs against it yet.
-    evidence: {absent: {scanner: {tool: govulncheck}}}
+    evidence: {scanner: {tool: govulncheck}}
 
   - id: security.dependabot
     dim: security
     desc: Dependabot (or equivalent) watches gomod / npm / gradle for advisories
-    state: planned
+    state: present
     cadence: periodic:30d
     enforce: warning
     tier: 3
-    reason: No .github/dependabot.yml; GitHub Dependabot security updates are disabled.
-    evidence: {absent: {file: {path: .github/dependabot.yml}}}
+    evidence: {file: {path: .github/dependabot.yml}}
 
   - id: security.sast-codeql
     dim: security
@@ -310,12 +309,11 @@ items:
   - id: deps.dependabot
     dim: deps
     desc: Automated dependency-update PRs (Dependabot or Renovate)
-    state: planned
+    state: present
     cadence: periodic:30d
     enforce: informational
     tier: 3
-    reason: No .github/dependabot.yml; GitHub Dependabot security updates are disabled.
-    evidence: {absent: {file: {path: .github/dependabot.yml}}}
+    evidence: {file: {path: .github/dependabot.yml}}
 
   # ========================== RELEASE & VERSIONING =======================
   - id: release.ci-built

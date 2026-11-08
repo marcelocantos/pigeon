@@ -147,9 +147,22 @@ jobs:
       - name: Kotlin unit tests (:pigeon:test)
         run: bash scripts/ci-kotlin-test.sh
 
+  sdlc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v6
+      - name: Hygiene posture (declared floors)
+        run: uv run ./hygiene_check.py
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: govulncheck module
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
   deploy:
     name: Deploy to Fly.io
-    needs: [test, web-e2e, amalgamate, swift-test, tlc, kotlin]
+    needs: [test, web-e2e, amalgamate, swift-test, tlc, kotlin, sdlc]
     if: github.ref == 'refs/heads/master' && github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:

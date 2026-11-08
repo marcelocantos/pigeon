@@ -18,7 +18,7 @@ export ANDROID_HOME
 
 .PHONY: all build test test-go test-swift test-kotlin test-web \
         e2e e2e-go e2e-swift e2e-kotlin \
-        test-live bench clean \
+        test-live bench clean hygiene \
         build-vendor-deps test-c test-c-only test-c-asan test-c-ngtcp2 \
         test-go-race \
         bullseye bullseye-prereq bullseye-strict demo server
@@ -103,6 +103,13 @@ ifndef PIGEON_TOKEN
 	$(error PIGEON_TOKEN is required for live benchmarks)
 endif
 	PIGEON_TOKEN=$(PIGEON_TOKEN) go test -bench=. -benchtime=2s -count=1 -timeout=120s -run=^$$ .
+
+# --- Hygiene posture (🎯T60.10 / ENT-010) ---
+
+UV ?= uv
+
+hygiene:
+	$(UV) run ./hygiene_check.py
 
 # --- Server ---
 

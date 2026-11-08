@@ -608,6 +608,15 @@ lists independent SDK literals (`web/package.json` `0.2.0`, Gradle fallback
 - **Verification:** `hygiene_check.py` exit 0 against declared floors.
 - **Ratchet candidate:** `hygiene.yaml` itself, once authored.
 
+**Resolution (2026-11-08): closed by 🎯T60.10.** The observed evidence above
+remains the 2026-08-22 snapshot, not a claim about the current tree.
+`hygiene.yaml` declares per-dimension floors; `hygiene_check.py` at the repo
+root validates them (`make hygiene`); `.github/dependabot.yml` watches gomod,
+npm, and GitHub Actions; CI job `sdlc` runs `hygiene_check.py` and
+`govulncheck` on every push/PR. Fleet-visible GitHub secret scanning remains
+declared in hygiene (not a duplicate gitleaks workflow). Verification:
+`./hygiene_check.py` exit 0 and `go test -run TestENT010 ./`.
+
 ### ENT-011: Web package scripts diverge from Makefile and point at a missing file
 
 - **Priority:** P3
