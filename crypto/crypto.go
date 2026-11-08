@@ -4,6 +4,11 @@
 // Package crypto provides end-to-end encryption for traffic relayed
 // through pigeon. The relay sees only ciphertext.
 //
+// The exported Channel type is a pure-Go AES-GCM reference used by pairing
+// tests, cross-language vectors, and examples. Production pigeon.Session
+// stream/datagram AEAD uses cwire.Channel (C-backed, 🎯T53 per-path keys)
+// — not crypto.Channel. Wire formats match so tests can compare bytes.
+//
 // Key exchange uses ECDH (X25519). Symmetric encryption uses AES-256-GCM
 // with a monotonic counter nonce. Session keys are derived via HKDF-SHA256.
 package crypto
@@ -153,9 +158,10 @@ const (
 	ModeDatagrams
 )
 
-// Channel provides symmetric encryption/decryption for a transport
-// connection. Uses AES-256-GCM with a monotonic counter nonce to
-// prevent nonce reuse.
+// Channel is the pure-Go AES-GCM reference (see package doc). Production
+// relay sessions encrypt via cwire.Channel on the data path.
+//
+// Uses AES-256-GCM with a monotonic counter nonce to prevent nonce reuse.
 type Channel struct {
 	sendGCM cipher.AEAD
 	recvGCM cipher.AEAD

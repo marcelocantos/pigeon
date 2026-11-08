@@ -10,12 +10,13 @@ import (
 )
 
 // TestChannelConcurrentEncryptDistinctNonces reproduces Fable-5 F1 (🎯T49):
-// a single *cwire.Channel is shared across every stream pump and the
-// datagram pump of a production Session, but pigeon_channel_encrypt advances
-// ch->send_seq with a non-atomic C read-modify-write. Concurrent Encrypt
-// callers therefore race the counter and can be handed the SAME 8-byte LE
-// sequence prefix — which becomes the AES-GCM nonce. Two distinct
-// plaintexts sealed under one (key, nonce) is a catastrophic AEAD break.
+// pigeon_channel_encrypt advances ch->send_seq with a non-atomic C
+// read-modify-write. Concurrent Encrypt callers on one *cwire.Channel race
+// the counter and can be handed the SAME 8-byte LE sequence prefix — which
+// becomes the AES-GCM nonce. (🎯T53 isolates keys per stream/datagram, but
+// each Channel still needs this mutex when multiple goroutines encrypt on
+// the same path.) Two distinct plaintexts under one (key, nonce) is
+// catastrophic.
 //
 // Oracle: the 8-byte seq prefix of every produced ciphertext must be unique
 // across all messages. The Go race detector cannot see the racing write

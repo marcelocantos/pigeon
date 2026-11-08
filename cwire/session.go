@@ -50,21 +50,20 @@ func (l *Loopback) Close() {
 	runtime.SetFinalizer(l, nil)
 }
 
-// Channel is a thin wrapper around pigeon_channel. It backs the AEAD of
-// every production pigeon.Session (api.go stores it as Session.channel,
-// built by DeriveSessionChannel), and is also used directly by the
-// cgo-bridge loopback tests.
+// Channel is a thin wrapper around pigeon_channel (C-backed AEAD). It backs
+// every production pigeon.Session data path: 🎯T53 gives each named stream
+// its own ModeStrict Channel via streamChans, plus one ModeDatagrams
+// dgChannel — see api.go streamChannel and newSession (not a single
+// Session-level field). Loopback/cgo tests also construct Channels directly.
 //
 // The C struct is heap-allocated via C.calloc so it can be passed
 // across cgo without tripping Go's "Go pointer to Go pointer" rule.
 //
-// A single Channel is shared across every stream pump and the datagram
-// pump of a Session (see the pigeon root package). pigeon_channel_encrypt
-// / _decrypt advance ch->send_seq / ch->recv_seq with a non-atomic C
-// read-modify-write, so concurrent Encrypt/Decrypt would race the counter
-// and hand two messages the same (key, nonce) — a catastrophic AES-GCM
-// break. mu serialises those C mutations so every message gets a distinct
-// nonce.
+// Concurrent Encrypt/Decrypt on the *same* Channel races pigeon_channel's
+// non-atomic send_seq/recv_seq updates in C. mu serialises those mutations
+// per Channel so every message on that AEAD context gets a distinct nonce.
+// Distinct stream/datagram paths use distinct Channel instances with
+// independent keys and counters (cwire/t53_channel_isolation_test.go).
 type Channel struct {
 	mu sync.Mutex
 	c  *C.pigeon_channel

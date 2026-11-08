@@ -528,6 +528,21 @@ FSM dispatch lands.
 - **Ratchet candidate:** file-rule or test that PigeonRelayE2ETests
   import Session, not PigeonConn (when ready).
 
+**Resolution (2026-11-08): closed by 🎯T60.8 for commentary and CI ratchet.**
+The 2026-08-22 evidence that `cwire/session.go` still described a single
+`Session.channel` field no longer reproduces: Channel comments and
+`crypto` package docs describe 🎯T53 per-stream/datagram `*cwire.Channel`
+instances; `crypto.Channel` is documented as the pure-Go pairing/vector
+reference only. Swift/Kotlin `PigeonConn` remain behind explicit
+`@Deprecated` / `@available(*, deprecated)` for backwards-compat unit tests
+and artifact reconnect until those callers port — not undocumented dual live
+APIs. Cross-language relay E2E (`Tests/PigeonRelayE2ETests/RelayE2ETests.swift`)
+uses `PigeonSession`, not `PigeonConn`. Verification:
+`go test -run 'TestENT008' ./`.
+**Residual:** delete or `//go:build legacy` PigeonConn sources once
+artifact-reconnect and Kotlin local relay tests port to peer `Session`; until
+then the dual wire still exists but is deprecation-quarantined, not silent.
+
 ### ENT-009: Published SDK version fields are unrelated to git tags
 
 - **Priority:** P2
