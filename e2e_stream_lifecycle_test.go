@@ -15,19 +15,62 @@ import (
 	"github.com/marcelocantos/pigeon/crypto"
 )
 
+const (
+	e2ePairSetupTimeout = 45 * time.Second
+	e2eSessionTimeout   = 30 * time.Second
+)
+
+// waitRelayQUIC polls until the in-process relay accepts a QUIC handshake,
+// replacing a fixed sleep that can lose under parallel e2e load.
+func waitRelayQUIC(t *testing.T, relayURL string, tlsCfg *tls.Config) {
+	t.Helper()
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := pigeon.ProbeRelayQUIC(probeCtx, relayURL, tlsCfg)
+		probeCancel()
+		if err == nil {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("relay did not accept QUIC dials")
+}
+
+// waitListenerParked blocks until at least one backend listen dial has parked
+// at the relay so Connect cannot race an empty listen pool.
+func waitListenerParked(t *testing.T, l *pigeon.Listener, ctx context.Context) {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if l.ParkedListenCount() > 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("listener park wait: %v", ctx.Err())
+		case <-deadline:
+			t.Fatal("listener never parked a listen slot")
+		case <-tick.C:
+		}
+	}
+}
+
 func pairedSession(t *testing.T, streams []string) (backend, client *pigeon.Session, ctx context.Context, cancel context.CancelFunc) {
 	t.Helper()
 	relayURL, teardown := startRelay(t)
 	t.Cleanup(teardown)
-	time.Sleep(200 * time.Millisecond)
+	tlsCfg := &tls.Config{InsecureSkipVerify: true}
+	waitRelayQUIC(t, relayURL, tlsCfg)
 
 	bid, cid, brec, crec := pairingPair(t, relayURL)
 	pairings := map[string]*crypto.PairingRecord{cid.InstanceID(): brec}
-	ctx, cancel = context.WithTimeout(context.Background(), 20*time.Second)
-	t.Cleanup(cancel)
-	tlsCfg := &tls.Config{InsecureSkipVerify: true}
+	setupCtx, setupCancel := context.WithTimeout(context.Background(), e2ePairSetupTimeout)
+	t.Cleanup(setupCancel)
 
-	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
+	listener, _, err := pigeon.Register(setupCtx, &pigeon.RegisterArgs{
 		Identity: bid,
 		Pairing: func(id string) (*crypto.PairingRecord, error) {
 			rec, ok := pairings[id]
@@ -48,7 +91,7 @@ func pairedSession(t *testing.T, streams []string) (backend, client *pigeon.Sess
 	got := make(chan *pigeon.Session, 1)
 	errCh := make(chan error, 1)
 	go func() {
-		sess, err := listener.Accept(ctx)
+		sess, err := listener.Accept(setupCtx)
 		if err != nil {
 			errCh <- err
 			return
@@ -56,7 +99,9 @@ func pairedSession(t *testing.T, streams []string) (backend, client *pigeon.Sess
 		got <- sess
 	}()
 
-	cs, err := pigeon.Connect(ctx, &pigeon.ConnectArgs{
+	waitListenerParked(t, listener, setupCtx)
+
+	cs, err := pigeon.Connect(setupCtx, &pigeon.ConnectArgs{
 		InstanceID: bid.InstanceID(),
 		Record:     crec,
 		Identity:   cid,
@@ -72,9 +117,11 @@ func pairedSession(t *testing.T, streams []string) (backend, client *pigeon.Sess
 	case backend = <-got:
 	case err := <-errCh:
 		t.Fatalf("accept: %v", err)
-	case <-ctx.Done():
+	case <-setupCtx.Done():
 		t.Fatal("accept timeout")
 	}
+	ctx, cancel = context.WithTimeout(context.Background(), e2eSessionTimeout)
+	t.Cleanup(cancel)
 	t.Cleanup(func() { _ = backend.Close(); _ = cs.Close() })
 	return backend, cs, ctx, cancel
 }

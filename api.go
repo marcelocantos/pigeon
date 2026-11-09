@@ -331,6 +331,15 @@ func (l *Listener) untrackListen(tr *transport) {
 	l.mu.Unlock()
 }
 
+// ParkedListenCount reports how many listen dials have reached the relay
+// and are awaiting (or queued for) a client match. E2E harnesses poll this
+// before Connect so a client dial cannot race an empty listen pool.
+func (l *Listener) ParkedListenCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.parked)
+}
+
 // activate runs the L2 handshake on a freshly-bridged listen connection
 // and builds the resulting Session. In activation mode (l.args.Pairing
 // != nil) it drives the auth_request / auth_ok exchange in libpigeon via

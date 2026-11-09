@@ -113,7 +113,9 @@ func newInstance(id string, control relaySession) *instance {
 		control: control,
 		ctx:     ctx,
 		cancel:  cancel,
-		listens: make(chan relaySession),
+		// Capacity matches listenPoolSize so every pool worker can
+		// complete parkListen without blocking on an unmatched client.
+		listens: make(chan relaySession, listenPoolSize),
 	}
 }
 

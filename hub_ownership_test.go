@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 )
 
 // fakeRelaySession is a minimal relaySession whose only meaningful
@@ -35,6 +36,45 @@ func (f *fakeRelaySession) OpenStream() (readWriteCloserPair, error) {
 }
 func (f *fakeRelaySession) ReceiveDatagram(context.Context) ([]byte, error) {
 	return nil, errors.New("unused")
+}
+
+// TestListenPoolCapacity allows every listenPoolSize park without a client.
+func TestListenPoolCapacity(t *testing.T) {
+	ctrl := newFakeRelaySession()
+	inst := newInstance("backend", ctrl)
+	if cap(inst.listens) != listenPoolSize {
+		t.Fatalf("listens capacity = %d, want listenPoolSize=%d", cap(inst.listens), listenPoolSize)
+	}
+
+	type slot int
+	done := make(chan slot, listenPoolSize)
+	for i := range listenPoolSize {
+		i := i
+		go func() {
+			sess := newFakeRelaySession()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			err := inst.parkListen(ctx, sess)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			done <- slot(i)
+		}()
+	}
+
+	got := 0
+	for range listenPoolSize {
+		select {
+		case <-done:
+			got++
+		case <-time.After(2 * time.Second):
+			t.Fatalf("only %d/%d listens parked before timeout", got, listenPoolSize)
+		}
+	}
+	if len(inst.listens) != listenPoolSize {
+		t.Fatalf("queued listens = %d, want %d", len(inst.listens), listenPoolSize)
+	}
 }
 
 // TestHubRegisterRejectsLiveIDHijack reproduces Fable-5 F8 (🎯T56): on the
