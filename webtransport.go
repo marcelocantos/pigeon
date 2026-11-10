@@ -53,7 +53,11 @@ func (w *wtStreamWrapper) Close() error {
 	return w.stream.Close()
 }
 
-func (w *wtStreamWrapper) CloseWrite() error { return w.Close() }
+func (w *wtStreamWrapper) CloseWrite() error {
+	// Write-side STREAM FIN only. Do not SetReadDeadline: that would
+	// abort the return path and break RPC-shaped CloseWrite.
+	return w.stream.Close()
+}
 
 func (w *wtStreamWrapper) Reset() error {
 	_ = w.stream.SetReadDeadline(time.Unix(0, 1))

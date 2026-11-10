@@ -37,6 +37,21 @@ func waitRelayQUIC(t *testing.T, relayURL string, tlsCfg *tls.Config) {
 	t.Fatal("relay did not accept QUIC dials")
 }
 
+func waitRelayWebTransport(t *testing.T, relayURL string, tlsCfg *tls.Config) {
+	t.Helper()
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := pigeon.ProbeRelayWebTransport(probeCtx, relayURL, tlsCfg)
+		probeCancel()
+		if err == nil {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("relay did not accept WebTransport dials")
+}
+
 // waitListenerParked blocks until at least one backend listen dial has parked
 // at the relay so Connect cannot race an empty listen pool.
 func waitListenerParked(t *testing.T, l *pigeon.Listener, ctx context.Context) {
@@ -60,10 +75,30 @@ func waitListenerParked(t *testing.T, l *pigeon.Listener, ctx context.Context) {
 
 func pairedSession(t *testing.T, streams []string) (backend, client *pigeon.Session, ctx context.Context, cancel context.CancelFunc) {
 	t.Helper()
-	relayURL, teardown := startRelay(t)
+	return pairedSessionCarrier(t, streams, false)
+}
+
+func pairedWebTransportSession(t *testing.T, streams []string) (backend, client *pigeon.Session, ctx context.Context, cancel context.CancelFunc) {
+	t.Helper()
+	return pairedSessionCarrier(t, streams, true)
+}
+
+func pairedSessionCarrier(t *testing.T, streams []string, webTransport bool) (backend, client *pigeon.Session, ctx context.Context, cancel context.CancelFunc) {
+	t.Helper()
+	var relayURL string
+	var teardown func()
+	if webTransport {
+		relayURL, teardown = startWebTransportRelay(t)
+	} else {
+		relayURL, teardown = startRelay(t)
+	}
 	t.Cleanup(teardown)
 	tlsCfg := &tls.Config{InsecureSkipVerify: true}
-	waitRelayQUIC(t, relayURL, tlsCfg)
+	if webTransport {
+		waitRelayWebTransport(t, relayURL, tlsCfg)
+	} else {
+		waitRelayQUIC(t, relayURL, tlsCfg)
+	}
 
 	bid, cid, brec, crec := pairingPair(t, relayURL)
 	pairings := map[string]*crypto.PairingRecord{cid.InstanceID(): brec}
@@ -79,9 +114,10 @@ func pairedSession(t *testing.T, streams []string) (backend, client *pigeon.Sess
 			}
 			return rec, nil
 		},
-		Relay:   relayURL,
-		TLS:     tlsCfg,
-		Streams: streams,
+		Relay:        relayURL,
+		TLS:          tlsCfg,
+		Streams:      streams,
+		WebTransport: webTransport,
 	})
 	if err != nil {
 		t.Fatalf("register: %v", err)
@@ -102,12 +138,13 @@ func pairedSession(t *testing.T, streams []string) (backend, client *pigeon.Sess
 	waitListenerParked(t, listener, setupCtx)
 
 	cs, err := pigeon.Connect(setupCtx, &pigeon.ConnectArgs{
-		InstanceID: bid.InstanceID(),
-		Record:     crec,
-		Identity:   cid,
-		Relay:      relayURL,
-		TLS:        tlsCfg,
-		Streams:    streams,
+		InstanceID:   bid.InstanceID(),
+		Record:       crec,
+		Identity:     cid,
+		Relay:        relayURL,
+		TLS:          tlsCfg,
+		Streams:      streams,
+		WebTransport: webTransport,
 	})
 	if err != nil {
 		t.Fatalf("connect: %v", err)
@@ -326,5 +363,104 @@ func TestE2EGoAwayDrainsThenRefuses(t *testing.T) {
 	}
 	if err := backend.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestE2EWebTransportStreamCloseWriteRPC(t *testing.T) {
+	t.Parallel()
+	backend, client, ctx, _ := pairedWebTransportSession(t, nil)
+
+	errCh := make(chan error, 1)
+	go func() {
+		st, err := backend.AcceptStream(ctx, "rpc")
+		if err != nil {
+			errCh <- err
+			return
+		}
+		req, err := st.Recv(ctx)
+		if err != nil {
+			errCh <- fmt.Errorf("backend recv: %w", err)
+			return
+		}
+		if string(req) != "ping" {
+			errCh <- fmt.Errorf("got %q", req)
+			return
+		}
+		if err := st.Send([]byte("pong")); err != nil {
+			errCh <- err
+			return
+		}
+		_, err = st.Recv(ctx)
+		if err == nil {
+			errCh <- errors.New("Recv succeeded after CloseWrite; want FIN/EOF")
+			return
+		}
+		if pigeon.IsStreamReset(err) {
+			errCh <- fmt.Errorf("CloseWrite surfaced as RESET_STREAM: %v", err)
+			return
+		}
+		errCh <- nil
+	}()
+
+	st, err := client.OpenStream(ctx, "rpc")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := st.Send([]byte("ping")); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if err := st.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	got, err := st.Recv(ctx)
+	if err != nil {
+		t.Fatalf("recv reply: %v", err)
+	}
+	if string(got) != "pong" {
+		t.Fatalf("reply %q", got)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestE2EWebTransportStreamResetAbortsPeerRecv(t *testing.T) {
+	t.Parallel()
+	backend, client, ctx, _ := pairedWebTransportSession(t, nil)
+
+	errCh := make(chan error, 1)
+	go func() {
+		st, err := backend.AcceptStream(ctx, "abort")
+		if err != nil {
+			errCh <- err
+			return
+		}
+		_, err = st.Recv(ctx)
+		if err == nil {
+			errCh <- errors.New("Recv succeeded after Reset")
+			return
+		}
+		if !pigeon.IsStreamReset(err) {
+			errCh <- fmt.Errorf("Recv error is not a stream reset: %v", err)
+			return
+		}
+		errCh <- nil
+	}()
+
+	st, err := client.OpenStream(ctx, "abort")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if err := st.Reset(); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("peer Recv did not return after Reset")
 	}
 }

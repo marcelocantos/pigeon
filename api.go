@@ -84,6 +84,11 @@ type RegisterArgs struct {
 	// transparently swaps its carrier from the relay to the LAN connection.
 	// nil disables LAN advertisement (relay-only).
 	LAN *LANServer
+
+	// WebTransport forces WebTransport (HTTP/3) instead of raw QUIC
+	// for the register/listen dials. The peer must use the same carrier
+	// (ConnectArgs.WebTransport) against a WebTransportServer.
+	WebTransport bool
 }
 
 // ConnectArgs configures a client-side connection to a paired backend.
@@ -133,6 +138,10 @@ type ConnectArgs struct {
 	// true. nil ⇒ InsecureSkipVerify (typical for self-signed NewLANServer
 	// certs in development).
 	LANTLS *tls.Config
+
+	// WebTransport forces WebTransport (HTTP/3) instead of raw QUIC
+	// for the connect dial. Must match the backend's RegisterArgs.WebTransport.
+	WebTransport bool
 }
 
 // Listener is the backend-side acceptor for paired clients. Under the
@@ -200,8 +209,9 @@ func Register(ctx context.Context, args *RegisterArgs) (*Listener, string, error
 		tlsCfg = &tls.Config{InsecureSkipVerify: true}
 	}
 	cfg := Config{
-		TLS:   tlsCfg,
-		Token: args.Token,
+		TLS:          tlsCfg,
+		Token:        args.Token,
+		WebTransport: args.WebTransport,
 	}
 	// In activation mode, the backend's stable instance ID identifies
 	// the long-lived listener. In pairing mode, each ceremony wants a
@@ -469,7 +479,7 @@ func Connect(ctx context.Context, args *ConnectArgs) (*Session, error) {
 	if tlsCfg == nil {
 		tlsCfg = &tls.Config{InsecureSkipVerify: true}
 	}
-	cfg := Config{TLS: tlsCfg, Token: args.Token}
+	cfg := Config{TLS: tlsCfg, Token: args.Token, WebTransport: args.WebTransport}
 	tr, err := dialInitiator(ctx, args.Relay, args.InstanceID, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("relay connect: %w", err)

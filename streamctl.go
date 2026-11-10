@@ -58,7 +58,9 @@ func resetStream(rwc io.ReadWriteCloser) error {
 	}
 }
 
-func isStreamReset(err error) bool {
+// IsStreamReset reports whether err is a QUIC/WebTransport stream reset
+// (RESET_STREAM), as opposed to a clean FIN/EOF.
+func IsStreamReset(err error) bool {
 	if err == nil {
 		return false
 	}

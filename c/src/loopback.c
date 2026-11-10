@@ -16,6 +16,8 @@ typedef struct loop_stream {
     int      msg_head, msg_tail, msg_count;
     bool     in_use;
     bool     accepted;
+    bool     write_closed; // peer saw STREAM FIN
+    bool     reset;        // peer saw RESET_STREAM
 } loop_stream;
 
 struct pigeon_loopback_endpoint {
@@ -97,6 +99,7 @@ static int lb_send_on_stream(void *ud, pigeon_stream_handle *h,
     if (!e->peer) return -1;
     loop_stream *peer = &e->peer->streams[me->id];
     if (!peer->in_use) return -1;
+    if (me->write_closed || me->reset || peer->reset) return -1;
     if (peer->msg_count >= LOOP_MAX_PENDING) return -1;
     if (len > PIGEON_MAX_MSG) return -1;
     if (!peer->msgs[peer->msg_tail]) {
@@ -116,6 +119,7 @@ static int lb_recv_on_stream(void *ud, pigeon_stream_handle *h,
     (void)ud;
     loop_stream *me = (loop_stream *)h;
     if (!me || !me->in_use) return -1;
+    if (me->reset) return -1;
     if (me->msg_count == 0) return -1;
     size_t n = me->msg_lens[me->msg_head];
     if (n > buf_len) return -1;
@@ -128,11 +132,27 @@ static int lb_recv_on_stream(void *ud, pigeon_stream_handle *h,
 
 static int lb_close_stream(void *ud, pigeon_stream_handle *h)
 {
-    (void)ud;
+    pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
     loop_stream *me = (loop_stream *)h;
-    if (me) {
-        free_stream(me);
-        me->in_use = false;
+    if (!me || !me->in_use) return -1;
+    me->write_closed = true;
+    if (e && e->peer && me->id >= 0 && me->id < LOOP_MAX_STREAMS) {
+        e->peer->streams[me->id].write_closed = true;
+    }
+    return 0;
+}
+
+static int lb_reset_stream(void *ud, pigeon_stream_handle *h)
+{
+    pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
+    loop_stream *me = (loop_stream *)h;
+    if (!me || !me->in_use) return -1;
+    me->reset = true;
+    if (e && e->peer && me->id >= 0 && me->id < LOOP_MAX_STREAMS) {
+        loop_stream *peer = &e->peer->streams[me->id];
+        peer->reset = true;
+        free_stream(peer);
+        peer->msg_head = peer->msg_tail = peer->msg_count = 0;
     }
     return 0;
 }
@@ -190,7 +210,7 @@ void pigeon_loopback_fill_transport(pigeon_transport *t,
     t->send_on_stream  = lb_send_on_stream;
     t->recv_on_stream  = lb_recv_on_stream;
     t->close_stream    = lb_close_stream;
-    t->reset_stream    = lb_close_stream;
+    t->reset_stream    = lb_reset_stream;
     t->send_datagram   = lb_send_datagram;
     t->recv_datagram   = lb_recv_datagram;
 }

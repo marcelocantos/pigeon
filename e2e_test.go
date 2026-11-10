@@ -56,6 +56,36 @@ func startRelay(t *testing.T) (relayURL string, teardown func()) {
 	return fmt.Sprintf("https://127.0.0.1:%d", port), teardown
 }
 
+// startWebTransportRelay brings up a WebTransport (HTTP/3) pigeon relay
+// on a random UDP port. Clients must dial with RegisterArgs/ConnectArgs
+// WebTransport=true. Distinct from startRelay, which serves raw QUIC.
+func startWebTransportRelay(t *testing.T) (relayURL string, teardown func()) {
+	t.Helper()
+	cert := selfSignedCert(t)
+	tlsCfg := &tls.Config{Certificates: []tls.Certificate{cert}}
+
+	wtSrv, err := pigeon.NewWebTransportServer("127.0.0.1:0", tlsCfg, pigeon.Auth{})
+	if err != nil {
+		t.Fatalf("new wt server: %v", err)
+	}
+
+	udpAddr, err := net.ResolveUDPAddr("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	udpConn, err := net.ListenUDP("udp", udpAddr)
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	port := udpConn.LocalAddr().(*net.UDPAddr).Port
+	go func() { _ = wtSrv.Serve(udpConn) }()
+
+	teardown = func() {
+		_ = wtSrv.Close()
+	}
+	return fmt.Sprintf("https://127.0.0.1:%d", port), teardown
+}
+
 // selfSignedCert creates a fresh self-signed TLS certificate.
 func selfSignedCert(t *testing.T) tls.Certificate {
 	t.Helper()

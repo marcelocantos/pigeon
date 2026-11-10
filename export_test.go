@@ -19,12 +19,19 @@ func ProbeRelayQUIC(ctx context.Context, relayURL string, tlsCfg *tls.Config) er
 	return conn.CloseWithError(0, "")
 }
 
+// ProbeRelayWebTransport checks that the relay is accepting WebTransport
+// dials on relayURL/pigeon.
+func ProbeRelayWebTransport(ctx context.Context, relayURL string, tlsCfg *tls.Config) error {
+	session, stream, err := dialRelayWebTransport(ctx, relayURL, Config{TLS: tlsCfg})
+	if err != nil {
+		return err
+	}
+	_ = stream.Close()
+	return session.CloseWithError(0, "")
+}
+
 // Test hooks for 🎯T63 stream-lifecycle oracles.
 
 // BufferedStreamCount is the number of unmatched incoming streams
 // currently parked for AcceptStream.
 func (s *Session) BufferedStreamCount() int { return s.bufferedStreamCount() }
-
-// IsStreamReset reports whether err is a QUIC/WebTransport stream reset
-// (RESET_STREAM), as opposed to a clean FIN/EOF.
-func IsStreamReset(err error) bool { return isStreamReset(err) }

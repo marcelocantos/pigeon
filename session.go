@@ -322,7 +322,7 @@ func bridgeStream(src, dst readWriteCloserPair) {
 	for {
 		msg, err := src.ReadMessage()
 		if err != nil {
-			if isStreamReset(err) {
+			if IsStreamReset(err) {
 				resetPair(dst)
 			} else {
 				// Clean EOF / FIN: half-close dst only. Closing src here

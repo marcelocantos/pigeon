@@ -146,23 +146,25 @@ func NewFileIdentity(path string) (Identity, error)        // file-backed refere
 
 // RegisterArgs / ConnectArgs — structured config replacing the old Config+relayURL pair
 type RegisterArgs struct {
-    Identity  crypto.Identity
-    Pairing   func(clientID string) (*crypto.PairingRecord, error)
-    Relay     string
-    TLS       *tls.Config
-    Token     string
-    Datagrams map[string]uint64  // name → pre-agreed channel ID; 0 reserved
-    Streams   []string           // AcceptStream allowlist; empty = any name
+    Identity      crypto.Identity
+    Pairing       func(clientID string) (*crypto.PairingRecord, error)
+    Relay         string
+    TLS           *tls.Config
+    Token         string
+    Datagrams     map[string]uint64  // name → pre-agreed channel ID; 0 reserved
+    Streams       []string           // AcceptStream allowlist; empty = any name
+    WebTransport  bool               // HTTP/3 instead of raw QUIC
 }
 type ConnectArgs struct {
-    InstanceID string
-    Record     *crypto.PairingRecord
-    Identity   crypto.Identity
-    Relay      string
-    TLS        *tls.Config
-    Token      string
-    Datagrams  map[string]uint64
-    Streams    []string
+    InstanceID    string
+    Record        *crypto.PairingRecord
+    Identity      crypto.Identity
+    Relay         string
+    TLS           *tls.Config
+    Token         string
+    Datagrams     map[string]uint64
+    Streams       []string
+    WebTransport  bool               // HTTP/3 instead of raw QUIC
 }
 
 // Listener — backend-side acceptor; yields one Session per paired client

@@ -6,6 +6,7 @@
 package csdke2e
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -899,5 +900,183 @@ func TestCSDKTransportCloseWakesBlockedRecv(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// 🎯T64: C ngtcp2 CloseWrite is STREAM FIN and Reset is RESET_STREAM,
+// distinguished on a Go peer Recv via IsStreamReset. Fail-closed: the
+// wrong signal fails the test.
+
+func TestCSDKCloseWriteIsStreamFIN(t *testing.T) {
+	relay := startRelay(t)
+	defer relay.stop()
+	p := mintInteropBond(t, t.TempDir(), relay.url, "c-fin")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	tlsCfg := &tls.Config{InsecureSkipVerify: true}
+
+	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
+		Identity: p.backendID,
+		Pairing: func(id string) (*crypto.PairingRecord, error) {
+			if id != p.clientID.InstanceID() {
+				return nil, fmt.Errorf("unknown client %q", id)
+			}
+			return p.backendGo, nil
+		},
+		Relay: relay.url,
+		TLS:   tlsCfg,
+	})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	defer listener.Close()
+
+	errCh := make(chan error, 1)
+	keepOpen := make(chan struct{})
+	defer close(keepOpen)
+	go func() {
+		sess, err := listener.Accept(ctx)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		defer func() { <-keepOpen; _ = sess.Close() }()
+		st, err := sess.AcceptStream(ctx, "rpc")
+		if err != nil {
+			errCh <- err
+			return
+		}
+		req, err := st.Recv(ctx)
+		if err != nil {
+			errCh <- fmt.Errorf("backend recv: %w", err)
+			return
+		}
+		if string(req) != "ping" {
+			errCh <- fmt.Errorf("got %q", req)
+			return
+		}
+		if err := st.Send([]byte("pong")); err != nil {
+			errCh <- err
+			return
+		}
+		_, err = st.Recv(ctx)
+		if err == nil {
+			errCh <- fmt.Errorf("Recv succeeded after CloseWrite; want FIN/EOF")
+			return
+		}
+		if pigeon.IsStreamReset(err) {
+			errCh <- fmt.Errorf("CloseWrite surfaced as RESET_STREAM: %v", err)
+			return
+		}
+		errCh <- nil
+	}()
+
+	conn, err := connectClient(relay.host, relay.port,
+		p.backendID.InstanceID(), p.clientID.InstanceID(),
+		p.clientCView, nil)
+	if err != nil {
+		t.Fatalf("connectClient: %v", err)
+	}
+	defer conn.Close()
+	st, err := conn.Session().openStream("rpc")
+	if err != nil {
+		t.Fatalf("openStream: %v", err)
+	}
+	if err := st.Send([]byte("ping")); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if err := st.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	got, err := st.Recv()
+	if err != nil {
+		t.Fatalf("Recv reply: %v", err)
+	}
+	if string(got) != "pong" {
+		t.Fatalf("reply %q", got)
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("backend did not observe FIN")
+	}
+}
+
+func TestCSDKResetIsRESETSTREAM(t *testing.T) {
+	relay := startRelay(t)
+	defer relay.stop()
+	p := mintInteropBond(t, t.TempDir(), relay.url, "c-rst")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	tlsCfg := &tls.Config{InsecureSkipVerify: true}
+
+	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
+		Identity: p.backendID,
+		Pairing: func(id string) (*crypto.PairingRecord, error) {
+			if id != p.clientID.InstanceID() {
+				return nil, fmt.Errorf("unknown client %q", id)
+			}
+			return p.backendGo, nil
+		},
+		Relay: relay.url,
+		TLS:   tlsCfg,
+	})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	defer listener.Close()
+
+	errCh := make(chan error, 1)
+	go func() {
+		sess, err := listener.Accept(ctx)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		defer sess.Close()
+		st, err := sess.AcceptStream(ctx, "abort")
+		if err != nil {
+			errCh <- err
+			return
+		}
+		_, err = st.Recv(ctx)
+		if err == nil {
+			errCh <- fmt.Errorf("Recv succeeded after Reset")
+			return
+		}
+		if !pigeon.IsStreamReset(err) {
+			errCh <- fmt.Errorf("Recv error is not a stream reset: %v", err)
+			return
+		}
+		errCh <- nil
+	}()
+
+	conn, err := connectClient(relay.host, relay.port,
+		p.backendID.InstanceID(), p.clientID.InstanceID(),
+		p.clientCView, nil)
+	if err != nil {
+		t.Fatalf("connectClient: %v", err)
+	}
+	defer conn.Close()
+	st, err := conn.Session().openStream("abort")
+	if err != nil {
+		t.Fatalf("openStream: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if err := st.Reset(); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("backend did not observe RESET_STREAM")
 	}
 }

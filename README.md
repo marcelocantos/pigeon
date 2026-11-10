@@ -293,9 +293,11 @@ head-of-line blocking between streams). Each datagram carries the AEAD
 ciphertext of `[varint channel-id][payload]` on the session's own
 end-to-end connection, which the relay forwards opaquely.
 
-Stream lifecycle (Go Session, v0.33): `CloseWrite()` is QUIC STREAM FIN
+Stream lifecycle (Go Session): `CloseWrite()` is QUIC STREAM FIN
 (write half-close); `Reset()` is RESET_STREAM + STOP_SENDING; `Close()`
-is FIN, not abort. `Session.GoAway()` refuses new streams and leaves
+is FIN, not abort. WebTransport Sessions and the C ngtcp2 transport emit
+the same signals on a live carrier (`RegisterArgs.WebTransport`,
+`pigeon_stream_close_write` / `pigeon_stream_reset`). `Session.GoAway()` refuses new streams and leaves
 in-flight ones up; `Session.Close()` still aborts the connection.
 Unmatched incoming names park for 2s (at most one per name) then reset.
 `RegisterArgs.Streams` / `ConnectArgs.Streams`, if non-empty, allowlists

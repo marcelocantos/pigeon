@@ -243,11 +243,11 @@ static int stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
     int slot = find_extra_slot(t, stream_id);
     if (slot >= 0) {
         pigeon_ngtcp2_stream_slot *s = &t->extra_streams[slot];
-        // ngtcp2 closes the stream after both halves complete. The receive
-        // callback may have queued a framed reply in the SAME packet as FIN;
-        // closing the application handle here would discard that reply.
-        // RESET_STREAM, unlike FIN, invalidates even previously queued bytes.
-        if ((flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) || !s->fin_received) {
+        // RESET_STREAM (app error) aborts even previously queued bytes.
+        // A clean STREAM FIN — including a local write-half close that
+        // fires stream_close before the peer FINs — must keep recv_buf
+        // so an RPC-shaped CloseWrite can still Recv the reply.
+        if (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) {
             s->closing = true;
             s->recv_buf.used = 0;
         } else {

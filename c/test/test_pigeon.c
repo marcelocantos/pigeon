@@ -1211,6 +1211,8 @@ typedef struct loopback_stream {
     int  id;                          // stream identifier (slot index)
     bool in_use;
     bool accepted;                    // matched by accept_stream on the peer
+    bool write_closed;                // peer saw STREAM FIN
+    bool reset;                       // peer saw RESET_STREAM
     loopback_msg *msg_head, *msg_tail;
 } loopback_stream;
 
@@ -1336,9 +1338,10 @@ static int loop_send_on_stream(void *ud, pigeon_stream_handle *h,
     loopback_endpoint *e = (loopback_endpoint *)ud;
     loopback_stream *me = (loopback_stream *)h;
     if (!me->in_use) return -1;
+    if (me->write_closed || me->reset) return -1;
     // Route to the peer's mirror slot.
     loopback_stream *peer = &e->peer->streams[me->id];
-    if (!peer->in_use) return -1;
+    if (!peer->in_use || peer->reset) return -1;
     loopback_msg *m = loopback_msg_new(data, len);
     if (!m) return -1;
     loopback_queue_push(&peer->msg_head, &peer->msg_tail, m);
@@ -1351,11 +1354,14 @@ static int loop_recv_on_stream(void *ud, pigeon_stream_handle *h,
     (void)ud;
     loopback_stream *me = (loopback_stream *)h;
     if (!me->in_use) return -1;
+    if (me->reset) return -1;
     // Blocking spin-wait so multi-threaded tests (activation, etc.)
     // can drive backend and client concurrently. Caps at ~5s. Single-
     // threaded tests are unaffected — they always send before recv.
+    // write_closed with an empty queue is STREAM FIN (EOF), not a wait.
     for (int waited_us = 0; me->msg_head == NULL && waited_us < 5000000; waited_us += 1000) {
-        if (!me->in_use) return -1;
+        if (!me->in_use || me->reset) return -1;
+        if (me->write_closed) return -1;
         usleep(1000);
     }
     if (!me->msg_head) return -1;
@@ -1369,10 +1375,27 @@ static int loop_recv_on_stream(void *ud, pigeon_stream_handle *h,
 
 static int loop_close_stream(void *ud, pigeon_stream_handle *h)
 {
-    (void)ud;
+    loopback_endpoint *e = (loopback_endpoint *)ud;
     loopback_stream *me = (loopback_stream *)h;
-    loopback_queue_drain(&me->msg_head, &me->msg_tail);
-    me->in_use = false;
+    if (!me || !me->in_use) return -1;
+    me->write_closed = true;
+    if (e && e->peer) {
+        e->peer->streams[me->id].write_closed = true;
+    }
+    return 0;
+}
+
+static int loop_reset_stream(void *ud, pigeon_stream_handle *h)
+{
+    loopback_endpoint *e = (loopback_endpoint *)ud;
+    loopback_stream *me = (loopback_stream *)h;
+    if (!me || !me->in_use) return -1;
+    me->reset = true;
+    if (e && e->peer) {
+        loopback_stream *peer = &e->peer->streams[me->id];
+        peer->reset = true;
+        loopback_queue_drain(&peer->msg_head, &peer->msg_tail);
+    }
     return 0;
 }
 
@@ -1407,7 +1430,7 @@ static void loopback_make_transport(pigeon_transport *t, loopback_endpoint *e)
     t->send_on_stream  = loop_send_on_stream;
     t->recv_on_stream  = loop_recv_on_stream;
     t->close_stream    = loop_close_stream;
-    t->reset_stream    = loop_close_stream;
+    t->reset_stream    = loop_reset_stream;
     t->send_datagram   = loop_send_datagram;
     t->recv_datagram   = loop_recv_datagram;
 }
@@ -1485,10 +1508,52 @@ static void test_stream_fin_vs_reset_symbols(void)
         FAIL("close_write and reset are the same function");
         return;
     }
-    if (pigeon_stream_close == NULL || pigeon_stream_close_write == NULL
-        || pigeon_stream_reset == NULL) {
-        FAIL("missing stream close/reset symbols");
-        return;
+    PASS();
+}
+
+static int spy_close_n;
+static int spy_reset_n;
+static int spy_close_stream(void *ud, pigeon_stream_handle *h)
+{
+    (void)ud; (void)h;
+    spy_close_n++;
+    return 0;
+}
+static int spy_reset_stream(void *ud, pigeon_stream_handle *h)
+{
+    (void)ud; (void)h;
+    spy_reset_n++;
+    return 0;
+}
+
+static void test_stream_fin_vs_reset_vtable(void)
+{
+    TEST("close_write and reset bind distinct vtable callbacks");
+    if (spy_close_stream == spy_reset_stream) {
+        FAIL("spy callbacks aliased"); return;
+    }
+    pigeon_transport t;
+    memset(&t, 0, sizeof(t));
+    t.close_stream = spy_close_stream;
+    t.reset_stream = spy_reset_stream;
+    if (t.close_stream == t.reset_stream) {
+        FAIL("vtable callbacks are the same pointer"); return;
+    }
+    pigeon_session sess;
+    memset(&sess, 0, sizeof(sess));
+    sess.transport = t;
+    pigeon_stream st;
+    memset(&st, 0, sizeof(st));
+    st.session = &sess;
+    st.handle = (pigeon_stream_handle *)&st;
+    spy_close_n = spy_reset_n = 0;
+    if (pigeon_stream_close_write(&st) != 0) { FAIL("close_write"); return; }
+    if (spy_close_n != 1 || spy_reset_n != 0) {
+        FAIL("close_write did not hit only close_stream"); return;
+    }
+    if (pigeon_stream_reset(&st) != 0) { FAIL("reset"); return; }
+    if (spy_reset_n != 1 || spy_close_n != 1) {
+        FAIL("reset did not hit only reset_stream"); return;
     }
     PASS();
 }
@@ -2380,6 +2445,7 @@ int main(void)
     test_datagram_framing();
     test_session_stream_roundtrip();
     test_stream_fin_vs_reset_symbols();
+    test_stream_fin_vs_reset_vtable();
     test_session_datagram_roundtrip();
     test_send_recv_unencrypted();
     test_send_recv_encrypted();
