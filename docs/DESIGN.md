@@ -51,12 +51,11 @@ session is the stable thing the application holds onto.
 shipped today are pairing (full), relay-tunnelled session carrier (full,
 single-client and multi-client), named streams + named datagram
 channels (full), and the **generic candidate-pair sub-FSM** that
-underpins LAN-direct and future STUN-reflexive paths
+underpins LAN-direct and STUN-reflexive paths
 (`protocol/session.yaml` Phase 2, verified by `formal/SessionMachine.tla`
-under 🎯T39.7). LAN-direct *carrier code* on the executor side, path
-optimisation in the runtime, and `host`-candidate-only STUN gathering
-(🎯T43) remain follow-up work — the spec layer is no longer the
-bottleneck.
+under 🎯T39.7). LAN-direct carrier swap is wired (🎯T48). STUN-reflexive
+Phase 1 (`srflx` gathering + pair_check swap, 🎯T43) is wired in Go.
+Path-monitor demote/re-probe and Phase 2 ICE+TURN remain follow-up.
 
 ---
 
@@ -289,8 +288,9 @@ pipe, and the `register-mux` greeting + 4-byte `clientTag` prefix +
 per-client demux dispatcher are gone across every SDK. The legacy
 `Conn` type was already retired under T39.6, so `Session` is the sole
 session-shaped type. The remaining L1-adjacent gap is L3: the
-path-management *spec* is landed (🎯T39.7) but the runtime still ships
-relay-only — LAN/STUN promotion (🎯T43) is follow-up work.
+path-management *spec* is landed (🎯T39.7). Runtime LAN promotion is
+wired (🎯T48) and STUN-reflexive Phase 1 (`srflx`) is wired (🎯T43).
+Phase 2 ICE+TURN (symmetric NAT / CGNAT) remains follow-up.
 
 ---
 
@@ -609,25 +609,21 @@ swaps the active pipe:
 foot-gun unless absolutely required by an application class. The
 decision point is deferred until L3 is implemented in code.
 
-**ICE-related future work.** STUN-reflexive candidate gathering for
-NAT traversal is a credible third tier between LAN-direct and relay.
-~70-80% Wi-Fi coverage with simple STUN; mobile cellular with symmetric
-NAT requires full ICE+TURN. See `docs/investigations/stun-hole-punching.md`
-for the analysis. STUN candidates fit the same upgrade model as LAN —
-the relay session is the signalling channel; the AEAD context
-authenticates the connectivity check.
+**ICE-related work.** Phase 1 STUN-reflexive gathering (🎯T43) is the
+third path-tier between LAN-direct and relay: RFC 8489 Binding against
+a configurable STUN server (or the relay's `--stun` endpoint), `srflx`
+candidates in the T39.7 set, and the same `pair_check` handshake as
+LAN-direct. ~70-80% Wi-Fi (cone NAT) coverage; mobile cellular with
+symmetric NAT / CGNAT is Phase 2 (full ICE+TURN), a separate target.
+See `docs/investigations/stun-hole-punching.md`.
 
 **Current state vs. target.** L3's *spec* layer is fully landed: the
 generic candidate-pair sub-FSM lives in `protocol/session.yaml`
 Phase 2 (🎯T39.7) and is verified by `formal/SessionMachine.tla`.
-LAN-direct is candidate kind `host`; STUN-reflexive (`srflx`) is the
-natural second kind and slots into the same `candidates` set / pair-
-check handshake without further FSM work (🎯T43). The remaining gap
-is *runtime*: the relay-only path is still the only one shipping;
-LAN-direct candidate gathering, dial, pair-check, and nomination all
-need to land on the executor side (`executor.go`, `lan.go`, the
-`pathRouter` inside `Conn`) consuming the generated machine rather
-than running ad-hoc Go code.
+LAN-direct (`host`, 🎯T48) and STUN-reflexive (`srflx`, 🎯T43 Phase 1)
+are both wired as Session carrier swaps in Go. Remaining: health-monitor
+demote/re-probe, folding `api.go` onto the generated executor, and
+Phase 2 ICE+TURN for symmetric NAT / CGNAT.
 
 ---
 
@@ -648,16 +644,11 @@ than running ad-hoc Go code.
    API and stays on `pigeon.Conn`. Making L2 skippable when no
    `PairingRecord` is supplied collapses the pairing-vs-session
    distinction and is a precondition for `Conn` deletion.
-3. **L3 unimplemented as a clean layer.** The path-management *spec*
-   is complete — the generic candidate-pair FSM (`Candidate` records,
-   `candidates` / `pair_check` / `pair_check_ack` exchange, nomination
-   over the pair set, AltActive/AltDegraded/RelayBackoff lifecycle)
-   landed in `protocol/session.yaml` under 🎯T39.7 and verifies under
-   `formal/SessionMachine.tla`. What remains is the *runtime* — folding
-   `executor.go`, `lan.go`, and `pathRouter` onto the generated machine
-   so that LAN-direct (candidate kind `host`) actually drives traffic
-   end-to-end. STUN-reflexive (`srflx`) plugs into the same machine
-   additively (🎯T43).
+3. **L3 runtime is partial.** The path-management *spec* is complete
+   (🎯T39.7). LAN-direct (`host`, 🎯T48) and STUN-reflexive Phase 1
+   (`srflx`, 🎯T43) drive Session carrier swaps in Go. Remaining:
+   health-monitor demote/re-probe, folding `api.go` onto the generated
+   executor, and Phase 2 ICE+TURN.
 4. **Pipe-swap semantics undecided.** §8 lists the three candidate
    strategies; v1 needs to commit to one before L3 ships.
 5. **Wire interactions not yet protogen specs.** ~~Stream-name binding

@@ -253,7 +253,18 @@ QUIC connection migration (RFC 9000 §9) allows an existing QUIC session to migr
 
 **Pursue, but in two phases.**
 
-**Phase 1 — Simple STUN (MVP):** Implement STUN-only hole-punching using pion/stun in Go and Network.framework UDP on iOS. No ICE, no TURN. This handles ~70–80% of Wi-Fi-to-Wi-Fi use cases and is relatively cheap to build (~1–2 weeks). The implementation is entirely additive — if hole-punching fails, the relay continues to work.
+**Phase 1 — Simple STUN (MVP, 🎯T43):** RFC 8489 Binding in pure Go
+(no pion/stun). `RegisterArgs.STUN` / `ConnectArgs.STUN` gather `srflx`
+on the same UDP socket later used for the QUIC path; connectivity
+checks reuse the T39.7 `pair_check` handshake. The relay may expose a
+STUN endpoint via `NewStunServer` / `--stun`. Covers cone-NAT Wi-Fi
+(~70–80%); if gathering or pair_check fails, the Session stays on the
+relay. iOS Network.framework gathering is not in this Go-only slice.
+
+**Phase 2 — ICE+TURN (deferred):** Full ICE with TURN relay candidates
+for symmetric NAT and cellular CGNAT. Not started; requires a TURN
+service (self-hosted coturn or Cloudflare) and ICE nomination beyond
+the two-candidate host+srflx set.
 
 **Phase 2 — Full ICE with TURN:** Add pion/ice and a coturn deployment (on Fly.io). This captures the mobile cellular use case. Significantly more complex, and adds operational costs for TURN. Only worth doing if Phase 1 traffic analysis shows significant relay usage on cellular paths.
 

@@ -81,7 +81,7 @@ The root package exposes `Register`, `Connect`, `Listener`, `Session`, `Stream`,
 - `Reset() error` — QUIC RESET_STREAM + STOP_SENDING (abort). Peer `Recv` fails; `pigeon.IsStreamReset(err)` is true.
 - `Close() error` — same as `CloseWrite` (FIN), not an abort.
 
-Unmatched incoming names park for `DefaultStreamRendezvous` (2s), at most `DefaultMaxBufferedStreams` (1) per name, then reset. `RegisterArgs.Streams` / `ConnectArgs.Streams`, if non-empty, is an allowlist: undeclared names reset immediately. Reserved control names (`\x00pigeon.enumerate`, `\x00pigeon.lan`, `\x00pigeon.goaway`) are always admitted. This lifecycle is the Go Session surface; Swift/Kotlin/TS follow existing parity targets.
+Unmatched incoming names park for `DefaultStreamRendezvous` (2s), at most `DefaultMaxBufferedStreams` (1) per name, then reset. `RegisterArgs.Streams` / `ConnectArgs.Streams`, if non-empty, is an allowlist: undeclared names reset immediately. Reserved control names (`\x00pigeon.enumerate`, `\x00pigeon.lan`, `\x00pigeon.candidates`, `\x00pigeon.goaway`) are always admitted. This lifecycle is the Go Session surface; Swift/Kotlin/TS follow existing parity targets.
 
 **`Datagram`** is an unreliable, unordered channel keyed by pre-agreed varint ID:
 - `Send(payload []byte) error` — may emit multiple QUIC datagrams for one logical message.
@@ -378,6 +378,7 @@ PORT=443 ./pigeon                           # run relay server (self-signed cert
 | `--key` | — | TLS private key file (PEM) |
 | `--cert-validity` | `365` | Self-signed certificate validity in days (use ≤14 for WebTransport `serverCertificateHashes`) |
 | `--lan` | — | Start a LAN QUIC listener at this address (dev convenience). App backends pass `NewLANServer` via `RegisterArgs.LAN`; clients set `ConnectArgs.PreferLAN` (🎯T48). |
+| `--stun` | — | Start a RFC 8489 STUN Binding server (dev convenience). Apps pass the advertised host:port via `RegisterArgs.STUN` / `ConnectArgs.STUN` (🎯T43). |
 | `--version` | — | Print version and exit |
 | `--help-agent` | — | Print this guide |
 | `PIGEON_TOKEN` | — | Bearer token for backend registration auth. Wires through the default `BearerTokenAuth` verifier; replace with any custom `pigeon.Auth` for more complex admission policies. |

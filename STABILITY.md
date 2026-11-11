@@ -67,6 +67,7 @@ CORS: `Access-Control-Allow-Origin: *` on `/health` and `/status` (browser Alt-S
 | `--domain` | string | `""` | Domain name for ACME (Let's Encrypt) certificate provisioning |
 | `--acme-email` | string | `""` | Contact email for ACME certificate registration |
 | `--lan` | string | `""` | LAN listener address for direct connections (e.g. `:0`, `localhost:44333`) |
+| `--stun` | string | `""` | STUN Binding server address (e.g. `:3478`, `127.0.0.1:0`); apps pass it via `RegisterArgs.STUN` / `ConnectArgs.STUN` |
 | `--cert-validity` | int | `365` | Self-signed certificate validity in days (use ≤14 for browser `serverCertificateHashes`) |
 | `--version` | bool | `false` | Print version and exit |
 | `--help-agent` | bool | `false` | Print usage + agents-guide.md and exit |
@@ -153,6 +154,9 @@ type RegisterArgs struct {
     Token         string
     Datagrams     map[string]uint64  // name → pre-agreed channel ID; 0 reserved
     Streams       []string           // AcceptStream allowlist; empty = any name
+    LAN           *LANServer         // optional LAN-direct advertisement (🎯T48)
+    STUN          string             // STUN server host:port for srflx (🎯T43)
+    StunConn      net.PacketConn     // optional PacketConn for STUN/srflx
     WebTransport  bool               // HTTP/3 instead of raw QUIC
 }
 type ConnectArgs struct {
@@ -164,6 +168,10 @@ type ConnectArgs struct {
     Token         string
     Datagrams     map[string]uint64
     Streams       []string
+    PreferLAN     bool               // opt into LAN-direct upgrade (🎯T48)
+    LANTLS        *tls.Config
+    STUN          string             // STUN server host:port for srflx (🎯T43)
+    StunConn      net.PacketConn     // optional PacketConn for STUN/srflx
     WebTransport  bool               // HTTP/3 instead of raw QUIC
 }
 
@@ -245,6 +253,14 @@ func NewLANServer(addr string, tlsConfig *tls.Config) (*LANServer, error)
 func (s *LANServer) Addr() string
 func (s *LANServer) CertHash() []byte
 func (s *LANServer) Close() error
+
+// StunServer — RFC 8489 Binding endpoint (🎯T43)
+type StunServer struct { /* unexported fields */ }
+func NewStunServer(addr string) (*StunServer, error)
+func (s *StunServer) Addr() string
+func (s *StunServer) Close() error
+func StunBinding(ctx context.Context, conn net.PacketConn, server string) (string, error)
+func GatherCandidates(ctx context.Context, conn net.PacketConn, stunServer string) ([]Candidate, error)
 
 // Server library — WebTransport (browsers)
 type WebTransportServer struct { /* unexported fields */ }

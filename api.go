@@ -10,12 +10,15 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"sync"
 	"time"
 	"unsafe"
 
 	"github.com/marcelocantos/pigeon/crypto"
 	"github.com/marcelocantos/pigeon/cwire"
+
+	"github.com/quic-go/quic-go"
 )
 
 const (
@@ -82,8 +85,20 @@ type RegisterArgs struct {
 	// offer after activation (🎯T48). Clients that set ConnectArgs.PreferLAN
 	// dial NewLANServer, verify via challenge/response, and the Session
 	// transparently swaps its carrier from the relay to the LAN connection.
-	// nil disables LAN advertisement (relay-only).
+	// nil disables LAN advertisement (relay-only). LAN takes precedence
+	// over STUN when both are set.
 	LAN *LANServer
+
+	// STUN is the STUN server address (host:port) used to gather
+	// server-reflexive candidates after activation (🎯T43). Empty
+	// disables STUN gathering. Ignored when LAN is set. The pigeon
+	// relay may offer a STUN endpoint via NewStunServer / --stun.
+	STUN string
+
+	// StunConn, if set, is the PacketConn used for STUN binding and the
+	// subsequent srflx QUIC path. nil binds an ephemeral UDP socket.
+	// Tests inject a NAT-wrapped conn to simulate cone NAT.
+	StunConn net.PacketConn
 
 	// WebTransport forces WebTransport (HTTP/3) instead of raw QUIC
 	// for the register/listen dials. The peer must use the same carrier
@@ -138,6 +153,15 @@ type ConnectArgs struct {
 	// true. nil ⇒ InsecureSkipVerify (typical for self-signed NewLANServer
 	// certs in development).
 	LANTLS *tls.Config
+
+	// STUN is the STUN server address used by the client to create a NAT
+	// mapping on the srflx socket before dialing advertised candidates
+	// (🎯T43). Empty disables STUN. PreferLAN takes precedence.
+	STUN string
+
+	// StunConn is the PacketConn for the client's STUN/srflx path; see
+	// RegisterArgs.StunConn.
+	StunConn net.PacketConn
 
 	// WebTransport forces WebTransport (HTTP/3) instead of raw QUIC
 	// for the connect dial. Must match the backend's RegisterArgs.WebTransport.
@@ -435,11 +459,18 @@ func (l *Listener) activate(tr *transport) (*Session, error) {
 	if l.args.LAN != nil {
 		sess.lanServer = l.args.LAN
 		sess.lanReady = make(chan struct{})
+	} else if l.args.STUN != "" {
+		sess.stunServer = l.args.STUN
+		sess.stunConn = l.args.StunConn
+		sess.stunGatherHost = true
+		sess.srflxReady = make(chan struct{})
 	}
 	go sess.acceptLoop()
 	go sess.datagramLoop()
 	if sess.lanServer != nil {
 		go sess.offerLAN()
+	} else if sess.stunServer != "" {
+		go sess.offerSTUN()
 	}
 	return sess, nil
 }
@@ -538,6 +569,11 @@ func Connect(ctx context.Context, args *ConnectArgs) (*Session, error) {
 		sess.lanTLS = args.LANTLS
 		sess.localID = args.Identity.InstanceID()
 		sess.lanReady = make(chan struct{})
+	} else if args.STUN != "" && !pairingMode && args.Identity != nil {
+		sess.stunServer = args.STUN
+		sess.stunConn = args.StunConn
+		sess.localID = args.Identity.InstanceID()
+		sess.srflxReady = make(chan struct{})
 	}
 	go sess.acceptLoop()
 	go sess.datagramLoop()
@@ -575,6 +611,7 @@ type Session struct {
 	transportMu sync.RWMutex
 	transport   *transport
 	onLAN       bool
+	onSrflx     bool
 
 	// material is the post-activation ECDH key material (nil in pairing
 	// mode). Stream and datagram AEAD channels are forked from it so
@@ -628,6 +665,16 @@ type Session struct {
 	lanTLS       *tls.Config
 	lanReady     chan struct{} // closed on successful upgrade; nil if not configured
 	lanReadyOnce sync.Once
+
+	// STUN-reflexive upgrade (🎯T43).
+	stunServer     string
+	stunConn       net.PacketConn
+	stunGatherHost bool
+	directPath     *directPath
+	stunTr         *quic.Transport
+	stunOwnsConn   bool
+	srflxReady     chan struct{}
+	srflxReadyOnce sync.Once
 
 	// maxDgPayload is the max QUIC datagram size used when deciding to
 	// split Send into parts (🎯T59). Tests may shrink it.
@@ -884,6 +931,16 @@ func (s *Session) acceptLoop() {
 			}
 			continue
 		}
+		if name == candidatesControlStreamName {
+			// 🎯T43: candidates advertisement. Only a STUN-configured
+			// client handles it; backend opens the offer.
+			if s.stunServer != "" && !s.isBackend {
+				go s.handleSTUNOffer(rwc)
+			} else {
+				_ = rwc.Close()
+			}
+			continue
+		}
 		if name == goAwayStreamName {
 			s.enterDrain()
 			_ = closeWrite(rwc)
@@ -1017,8 +1074,10 @@ func (s *Session) Close() error {
 		if owns && tr != nil {
 			_ = tr.Close()
 		}
-		// Unblock any LANReady waiters if upgrade never completed.
+		s.closeStunResources()
+		// Unblock any LANReady / SrflxReady waiters if upgrade never completed.
 		s.signalLANReady()
+		s.signalSrflxReady()
 	})
 	return nil
 }

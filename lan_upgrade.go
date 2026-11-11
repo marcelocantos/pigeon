@@ -72,7 +72,9 @@ func (s *Session) offerLAN() {
 
 	select {
 	case tr := <-verified:
-		s.swapTransport(tr)
+		if s.swapTransport(tr) {
+			s.markLAN()
+		}
 		slog.Info("session: backend upgraded to LAN", "peer", s.peerID, "addr", s.lanServer.Addr())
 	case <-ctx.Done():
 		slog.Debug("session: LAN upgrade timed out (backend)", "peer", s.peerID)
@@ -112,7 +114,9 @@ func (s *Session) handleLANOffer(rwc io.ReadWriteCloser) {
 		slog.Debug("session: LAN dial", "addr", offer.Addr, "err", err)
 		return
 	}
-	s.swapTransport(tr)
+	if s.swapTransport(tr) {
+		s.markLAN()
+	}
 	slog.Info("session: client upgraded to LAN", "addr", offer.Addr)
 }
 
@@ -191,29 +195,26 @@ func lanTransport(conn *quic.Conn, primary io.ReadWriteCloser, id string) *trans
 // datagram demux state. Existing sub-streams on the old carrier keep
 // their rwc handles until the old connection is closed; new
 // OpenStream/AcceptStream/Datagram traffic uses the LAN path.
-func (s *Session) swapTransport(tr *transport) {
+func (s *Session) swapTransport(tr *transport) bool {
 	if tr == nil {
-		return
+		return false
 	}
 
 	s.transportMu.Lock()
-	if s.onLAN {
+	if s.onLAN || s.onSrflx {
 		s.transportMu.Unlock()
 		_ = tr.Close()
-		return
+		return false
 	}
 	old := s.transport
 	s.transport = tr
 	s.ownsTransport = true
-	s.onLAN = true
 	s.transportMu.Unlock()
 
 	// Accept and datagram loops on the new carrier. The old loops exit
 	// when old.Close() returns AcceptStream/ReceiveDatagram errors.
 	go s.acceptLoop()
 	go s.datagramLoop()
-
-	s.signalLANReady()
 
 	if old != nil {
 		// Brief grace so any in-flight write on the old path can finish
@@ -223,6 +224,14 @@ func (s *Session) swapTransport(tr *transport) {
 			_ = old.Close()
 		}()
 	}
+	return true
+}
+
+func (s *Session) markLAN() {
+	s.transportMu.Lock()
+	s.onLAN = true
+	s.transportMu.Unlock()
+	s.signalLANReady()
 }
 
 func (s *Session) signalLANReady() {

@@ -38,7 +38,7 @@ type streamWaiter struct {
 }
 
 func reservedStreamName(name string) bool {
-	return name == discoveryStreamName || name == lanControlStreamName || name == goAwayStreamName
+	return name == discoveryStreamName || name == lanControlStreamName || name == candidatesControlStreamName || name == goAwayStreamName
 }
 
 func (s *Session) applyStreamPolicy(names []string) {

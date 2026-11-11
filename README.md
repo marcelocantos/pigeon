@@ -389,6 +389,39 @@ The relay's `--lan` flag only starts a standalone listener for local
 development (port / cert-hash probing). Application backends always create
 their own `NewLANServer` and pass it via `RegisterArgs.LAN`.
 
+## STUN-reflexive Upgrade (Phase 1)
+
+When both peers are behind cone NAT (typical home Wi-Fi), an established
+Session can swap its carrier from the relay to a STUN-reflexive path
+(🎯T43). Same Session identity and API as LAN upgrade; the third path-tier
+between LAN-direct and relay.
+
+```go
+stunAddr := "stun.example.com:3478" // or the relay's --stun bind
+
+listener, _, _ := pigeon.Register(ctx, &pigeon.RegisterArgs{
+    Identity: identity, Pairing: resolve, Relay: relayURL,
+    STUN: stunAddr, // gather host + srflx after activation
+})
+session, _ := listener.Accept(ctx)
+// session.SrflxReady() closes on upgrade; session.UsingSrflx() reports
+// whether the active carrier is the STUN-reflexive path.
+
+session, _ := pigeon.Connect(ctx, &pigeon.ConnectArgs{
+    InstanceID: instanceID, Record: rec, Identity: identity, Relay: relayURL,
+    STUN: stunAddr, // create a NAT mapping, then dial advertised candidates
+})
+select {
+case <-session.SrflxReady():
+case <-ctx.Done():
+}
+```
+
+The backend advertises `host` + `srflx` candidates over the reserved
+`\x00pigeon.candidates` stream. The client dials them in priority order
+and runs the same `pair_check` handshake as LAN-direct. Symmetric NAT /
+cellular CGNAT need Phase 2 ICE+TURN (not in this release).
+
 ## Fault Injection Testing
 
 The `faultproxy` package provides a transparent UDP proxy for testing
@@ -446,6 +479,7 @@ WebTransport; the same greeting selects the role.
 | `--key` | — | TLS private key file (PEM); used with `--cert` |
 | `--cert-validity` | `365` | Self-signed certificate validity in days (use ≤14 for WebTransport `serverCertificateHashes`) |
 | `--lan` | — | Start a LAN QUIC listener at this address (dev convenience). App backends pass `NewLANServer` via `RegisterArgs.LAN` for automatic upgrade (see [LAN Upgrade](#lan-upgrade)). |
+| `--stun` | — | Start a RFC 8489 STUN Binding server at this address (dev convenience). Apps pass the advertised host:port via `RegisterArgs.STUN` / `ConnectArgs.STUN` (see [STUN-reflexive Upgrade](#stun-reflexive-upgrade-phase-1)). |
 | `PIGEON_TOKEN` | — | Bearer token required for backend registration; open if unset. Wires through the default `BearerTokenAuth` verifier; replace with any custom `pigeon.Auth` for more complex admission policies. |
 | `--version` | — | Print version and exit |
 | `--help-agent` | — | Print usage + embedded [`agents-guide.md`](agents-guide.md) |

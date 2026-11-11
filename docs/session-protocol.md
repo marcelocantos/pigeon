@@ -315,10 +315,10 @@ emits:
   - set_crypto_datagram
 ```
 
-In the Phase 1 ship (host candidate only) the candidate set is a
-single entry and nomination is trivially "the one that works." Phase
-1 STUN (🎯T43) adds `srflx` candidates additively and exercises the
-multi-candidate paths of this same flow.
+LAN-direct is candidate kind `host` (🎯T48). Phase 1 STUN (🎯T43)
+adds `srflx` candidates additively and exercises the multi-candidate
+paths of this same flow (`pair_check` on the candidate pipe). Phase 2
+ICE+TURN (symmetric NAT / CGNAT) is a separate future target.
 
 ### Health Monitor
 

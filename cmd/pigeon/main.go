@@ -111,6 +111,7 @@ func main() {
 	domain := flag.String("domain", "", "domain for automatic Let's Encrypt TLS (e.g. carrier-pigeon.fly.dev)")
 	acmeEmail := flag.String("acme-email", "", "email for Let's Encrypt account (recommended)")
 	lanAddr := flag.String("lan", "", "start a LAN QUIC listener at this address (dev convenience; apps pass NewLANServer via RegisterArgs.LAN)")
+	stunAddr := flag.String("stun", "", "start a STUN Binding server at this address (dev convenience; apps pass RegisterArgs.STUN / ConnectArgs.STUN)")
 	certValidity := flag.Int("cert-validity", 365, "self-signed certificate validity in days (use ≤14 for WebTransport serverCertificateHashes)")
 	flag.Parse()
 
@@ -284,6 +285,19 @@ func main() {
 			attrs = append(attrs, "cert-hash", hex.EncodeToString(h))
 		}
 		slog.Info("LAN server listening (app backends should pass NewLANServer via RegisterArgs.LAN)", attrs...)
+	}
+
+	// --stun starts a RFC 8489 Binding endpoint next to the relay (🎯T43).
+	// Peers still pass the advertised host:port via RegisterArgs.STUN /
+	// ConnectArgs.STUN; the relay never terminates direct peer traffic.
+	if *stunAddr != "" {
+		stunSrv, err := pigeon.NewStunServer(*stunAddr)
+		if err != nil {
+			slog.Error("failed to start STUN server", "err", err)
+			os.Exit(1)
+		}
+		defer stunSrv.Close()
+		slog.Info("STUN Binding server listening (apps pass this address via RegisterArgs.STUN / ConnectArgs.STUN)", "addr", stunSrv.Addr())
 	}
 
 	slog.Info("pigeon starting",
