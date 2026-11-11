@@ -14,6 +14,13 @@ import "github.com/marcelocantos/pigeon/crypto"
 //
 // That is the entire migration step. Existing pairings keep working
 // after a one-time re-pair (see keychain_identity_darwin.go for why).
+//
+// Interactive Mac hosts that want Touch ID on unlock can opt in:
+//
+//	return newKeychainIdentityWithAccess("com.example.echo-backend", "default", accessUserPresence)
+//
+// Do not opt in on CI or headless hosts — user-presence items prompt.
+// Codesign / CDHash / Canticode notes: docs/mac-keychain.md.
 func loadIdentity(idPath string) (crypto.Identity, error) {
 	return crypto.NewFileIdentity(idPath)
 }

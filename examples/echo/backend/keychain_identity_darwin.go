@@ -12,12 +12,20 @@
 // the keypair, so the derived InstanceID — and any pairings already
 // recorded against it — survive daemon restarts and re-launches.
 //
-// Re-signing the binary (e.g. dev build → notarised distribution build)
-// changes the Keychain partition associated with the item: macOS will
-// refuse to return the data to the new binary, the daemon will treat
-// this as "no item yet", a fresh keypair is generated, and previously
-// paired clients have to re-pair once. This is a property of the OS,
-// not pigeon.
+// Opt-in user presence / biometry (🎯T65): newKeychainIdentityWithAccess
+// stores the item under SecAccessControlCreateWithFlags
+// (kSecAccessControlUserPresence or kSecAccessControlBiometryCurrentSet)
+// so an interactive Mac host can unlock with Touch ID. The default
+// newKeychainIdentity path stays silent (no ACL) so CI and headless
+// hosts keep working. See docs/mac-keychain.md.
+//
+// Re-signing the binary (e.g. ad-hoc dev build → Canticode / notarised
+// distribution build) changes the Keychain partition associated with
+// the item: macOS will refuse to return the data to the new binary, the
+// daemon will treat this as "no item yet", a fresh keypair is generated,
+// and previously paired clients have to re-pair once. Ad-hoc CDHash
+// churn on every rebuild re-triggers ACL approval until a stable
+// signing identity is used. This is a property of the OS, not pigeon.
 
 package main
 
@@ -59,10 +67,23 @@ type keychainIdentity struct {
 // service is the user-visible "Where" column in Keychain Access (use
 // reverse-DNS, e.g. "com.example.echo-backend"). account distinguishes
 // multiple identities under the same service (e.g. "default", "staging").
+//
+// The stored item has no SecAccessControl flag (silent After-unlock
+// access). For Touch ID on an interactive Mac host, use
+// newKeychainIdentityWithAccess.
 func newKeychainIdentity(service, account string) (crypto.Identity, error) {
+	return newKeychainIdentityWithAccess(service, account, accessNone)
+}
+
+// newKeychainIdentityWithAccess is newKeychainIdentity plus an optional
+// SecAccessControl policy applied when a *new* item is stored. accessNone
+// is the historical silent path. accessUserPresence /
+// accessBiometryCurrentSet prompt on first Keychain read in a process
+// that can show UI — do not use them on CI.
+func newKeychainIdentityWithAccess(service, account string, access keychainAccess) (crypto.Identity, error) {
 	blob, err := keychainLoad(service, account)
 	if errors.Is(err, errKeychainNotFound) {
-		blob, err = keychainGenerateAndStore(service, account)
+		blob, err = keychainGenerateAndStore(service, account, access)
 	}
 	if err != nil {
 		return nil, err
@@ -108,7 +129,7 @@ func keychainLoad(service, account string) (*keychainBlob, error) {
 	return &blob, nil
 }
 
-func keychainGenerateAndStore(service, account string) (*keychainBlob, error) {
+func keychainGenerateAndStore(service, account string, access keychainAccess) (*keychainBlob, error) {
 	xPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generate x25519: %w", err)
@@ -124,6 +145,13 @@ func keychainGenerateAndStore(service, account string) (*keychainBlob, error) {
 	data, err := json.Marshal(blob)
 	if err != nil {
 		return nil, fmt.Errorf("marshal keychain identity: %w", err)
+	}
+
+	if access != accessNone {
+		if err := keychainAddWithAccessControl(service, account, "pigeon backend identity", data, access); err != nil {
+			return nil, err
+		}
+		return blob, nil
 	}
 
 	item := keychain.NewItem()

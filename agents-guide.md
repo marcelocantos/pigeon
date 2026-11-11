@@ -332,7 +332,10 @@ re-pairing on expiry — pigeon ships a higher-level set of primitives:
   base64url text encoding interoperate across Go, Swift, and Kotlin.
 - **`CredentialStore`** is a uniform persistence interface with
   reference implementations: `FileCredentialStore` (Go/Swift/Kotlin)
-  and `KeychainCredentialStore` (Swift, iOS/macOS).
+  and `KeychainCredentialStore` (Swift, iOS/macOS). Keychain defaults
+  to AfterFirstUnlock with no user-presence prompt; Mac hosts that
+  prompt may opt into `accessControl: .userPresence`. See
+  [docs/mac-keychain.md](docs/mac-keychain.md).
 - **`PairingHost`** is the server-side artifact minter. Configurable
   TTL (default 30 days) and optional bearer-token issuer.
 - **`pigeon pair`** is a CLI subcommand for deploy scripts. Mints an

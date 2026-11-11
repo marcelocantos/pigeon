@@ -267,7 +267,9 @@ For the consumer-app integration path — pairing once, persisting via a
 and re-pairing on expiry — see the **[Pairing Artifact Lifecycle
 guide](docs/pairing-lifecycle.md)**. It walks through both delivery flows
 (QR scan and developer-deploy via `xcrun`) with side-by-side Go, Swift,
-and Kotlin samples.
+and Kotlin samples. Mac daemon Keychain identity, optional Touch ID
+(`SecAccessControl` user-presence / biometry), and codesign vs ad-hoc
+CDHash: **[macOS Keychain guidance](docs/mac-keychain.md)**.
 
 ## Channels
 

@@ -725,7 +725,7 @@ public protocol CredentialStore {
     func isExpired() throws -> Bool
 }
 
-public final class KeychainCredentialStore: CredentialStore { /* iOS/macOS Keychain */ }
+public final class KeychainCredentialStore: CredentialStore { /* iOS/macOS Keychain; accessControl defaults to .afterFirstUnlock, opt-in .userPresence / .biometryCurrentSet */ }
 public final class FileCredentialStore: CredentialStore    { /* file-backed fallback */ }
 
 // Deprecated: single-channel Network.framework client

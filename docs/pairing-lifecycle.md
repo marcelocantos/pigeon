@@ -322,6 +322,12 @@ error and steps out of the way.
   implementations apply the platform's strongest at-rest protection.
   Don't bypass the store and write the artifact to a normal file in a
   shared directory.
+- **Keychain user-presence is opt-in.** `KeychainCredentialStore`
+  defaults to AfterFirstUnlockThisDeviceOnly with no
+  `SecAccessControl` flag — iOS is not forced to Touch ID on every
+  launch. Mac hosts that prompt may pass `accessControl: .userPresence`
+  (or `.biometryCurrentSet`). See [`docs/mac-keychain.md`](mac-keychain.md)
+  for codesign, ad-hoc CDHash churn, and Canticode.
 - **Don't log the artifact.** The text encoding is short (~500 bytes
   base64url) and looks innocuous; treat it like a password.
 - **`pigeon pair` writes the server-side `PairingRecord` to stderr by
@@ -352,6 +358,8 @@ the artifact — the bytes are universal.
 
 ## Reference
 
+- [`mac-keychain.md`](mac-keychain.md) — optional Keychain user-presence
+  / biometry ACL, codesign vs ad-hoc CDHash, Canticode.
 - [`STABILITY.md`](../STABILITY.md) — full type signatures for all
   three SDKs.
 - [`agents-guide.md`](../agents-guide.md) — top-level pigeon

@@ -3,6 +3,7 @@
 
 import XCTest
 @testable import Pigeon
+@testable import PigeonCore
 
 final class PairingArtifactTests: XCTestCase {
 
@@ -140,5 +141,24 @@ final class PairingArtifactTests: XCTestCase {
 
         store.now = { issued.addingTimeInterval(48 * 60 * 60) }
         XCTAssertTrue(try store.isExpired())
+    }
+
+    func testKeychainAccessControlDefaultIsSilent() {
+        #if canImport(Security)
+        let store = KeychainCredentialStore(service: "MyApp")
+        XCTAssertEqual(store.accessControl, .afterFirstUnlock)
+        let prompted = KeychainCredentialStore(service: "MyApp", accessControl: .userPresence)
+        XCTAssertEqual(prompted.accessControl, .userPresence)
+        let bio = KeychainCredentialStore(service: "MyApp", accessControl: .biometryCurrentSet)
+        XCTAssertEqual(bio.accessControl, .biometryCurrentSet)
+        #endif
+    }
+
+    func testKeychainAccessControlCreatesACLWithoutWriting() throws {
+        #if canImport(Security)
+        _ = try makeAccessControl(.userPresence)
+        _ = try makeAccessControl(.biometryCurrentSet)
+        XCTAssertThrowsError(try makeAccessControl(.afterFirstUnlock))
+        #endif
     }
 }

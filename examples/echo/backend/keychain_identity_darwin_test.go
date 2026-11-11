@@ -173,6 +173,36 @@ func TestKeychainIdentity_GeneratesOnFirstUse(t *testing.T) {
 	}
 }
 
+// TestKeychainAccessControl_ProbeFlags asserts SecAccessControlCreateWithFlags
+// succeeds for the opt-in policies without writing a Keychain item (so it
+// never prompts — safe for CI and non-interactive hosts).
+func TestKeychainAccessControl_ProbeFlags(t *testing.T) {
+	for _, access := range []keychainAccess{accessUserPresence, accessBiometryCurrentSet} {
+		if err := probeAccessControl(access); err != nil {
+			t.Fatalf("probeAccessControl(%v): %v", access, err)
+		}
+	}
+	if err := probeAccessControl(accessNone); err == nil {
+		t.Fatal("probeAccessControl(accessNone) should refuse: it is not an ACL policy")
+	}
+}
+
+// TestNewKeychainIdentityWithAccess_NoneMatchesDefault keeps the historical
+// silent path: WithAccess(..., accessNone) is the same as newKeychainIdentity.
+func TestNewKeychainIdentityWithAccess_NoneMatchesDefault(t *testing.T) {
+	service := randomService(t)
+	const account = "default"
+	id, err := newKeychainIdentityWithAccess(service, account, accessNone)
+	skipIfKeychainUnavailable(t, err)
+	if err != nil {
+		t.Fatalf("newKeychainIdentityWithAccess(accessNone): %v", err)
+	}
+	t.Cleanup(func() { _ = deleteItem(service, account) })
+	if got := len(id.PublicKey()); got != 32 {
+		t.Fatalf("PublicKey length: want 32, got %d", got)
+	}
+}
+
 // TestMain ensures TMPDIR is set so any incidental os.TempDir() calls in
 // the keychain package don't interact with $HOME-less CI sandboxes.
 func TestMain(m *testing.M) {
