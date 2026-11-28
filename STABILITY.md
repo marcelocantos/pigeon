@@ -51,6 +51,11 @@ Relay bridges additional streams opened by either side (for channel API).
 Constraints: multiple clients may connect to the same instance ID; the relay
 maintains independent bridges for each. Stream/datagram traffic is fanned
 out per client.
+Teardown drains (🎯T73.13): when one side's primary stream ends, the relay
+FINs the other side's primary stream after the last forwarded frame and
+closes both connections only once both primary directions have ended and a
+peer has closed its connection, or 2 s after the first end. A graceful
+close record therefore reaches the peer.
 Max message frame size: 1 MiB.
 CORS: `Access-Control-Allow-Origin: *` on `/health` and `/status` (browser Alt-Svc priming / diagnostics).
 
@@ -180,6 +185,9 @@ const DefaultHandshakeDeadline = 10 * time.Second // backend: from message 1's f
 const MaxRouteLen, MaxStreamNameLen = 128, 64
 var ErrHandshake, ErrUnknownPeer, ErrStreamTruncated, ErrStreamReset,
     ErrSessionAborted, ErrStreamName error
+// How a session ended (Session.Err, 🎯T73.13): the peer's verified close
+// record, the connection ending without one, or this side's Close.
+var ErrPeerClosed, ErrSessionLost, ErrSessionClosed error
 
 // Listener — backend-side acceptor; yields one Session per paired client,
 // only after its confirm record verified. A failed handshake is returned
@@ -207,7 +215,12 @@ func (s *Session) Enumerate(ctx context.Context) ([]RouteEntry, error)
 func (s *Session) LANReady() <-chan struct{}
 func (s *Session) UsingLAN() bool
 func (s *Session) GoAway() error // drain; signalled as a sealed library stream
-func (s *Session) Close() error  // sealed close record, then close the QUIC connection
+func (s *Session) Done() <-chan struct{} // closed when the session ends
+func (s *Session) Err() error            // nil while live; then ErrPeerClosed / ErrSessionLost / ErrSessionAborted-wrapping / ErrSessionClosed
+func (s *Session) Close() error  // sealed close record; waits ≤ 1 s for the peer's; then closes the QUIC connection
+// On the peer's close record a Session answers with its own close record
+// (the connection stays up until Close), so the closing side's wait is
+// one round trip against a Go peer.
 // Removed (🎯T73.4): Session.Primary() and Stream.UnderlyingPairingRWC()
 // (the plaintext pairing-mode session).
 
@@ -493,10 +506,10 @@ handshake; `Accept` takes `Lookup func(peerStatic []byte) (*crypto.PairingRecord
 ceremony (`Pairing`). `Session` / `Stream` / `Datagram` are safe for concurrent
 use and expose `OpenStream`, `OpenLibraryStream`, `AcceptNextStream`,
 `AcceptIncomingStream`, `DeliverLibraryStreams`, `SendDatagram`,
-`RecvDatagram`, `SendClose`, `PeerStatic`, `PeerInstanceID`, `Route`. Errors:
+`RecvDatagram`, `SendClose`, `AwaitClose`, `PeerStatic`, `PeerInstanceID`, `Route`. Errors:
 `ErrHandshake`, `ErrUnknownPeer`, `ErrStreamTruncated`, `ErrStreamReset`,
 `ErrAuthentication`, `ErrProtocol`, `ErrSessionAborted`, `ErrExhausted`,
-`ErrStreamName`, `ErrTooLarge`, `ErrClosed`, `ErrWrongChannel`.
+`ErrStreamName`, `ErrTooLarge`, `ErrClosed`, `ErrWrongChannel`, `ErrSessionLost`.
 `GoTransport` gains `ResetStream`; `StreamReleaser` is optional.
 
 Removed: `Channel`, `NewChannel`, `SessionMaterial`, `ExpandKey`,

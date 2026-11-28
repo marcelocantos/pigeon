@@ -36,6 +36,13 @@ const (
 	// spin the pool.
 	listenRetryBackoff = 500 * time.Millisecond
 
+	// closeLinger bounds how long Session.Close waits, after sending its
+	// close record, for the peer's close record (or the end of the
+	// primary stream) before it closes the connection. Closing the QUIC
+	// connection at once would discard the close record if it had not
+	// left yet, and the peer would see a lost session.
+	closeLinger = time.Second
+
 	// DefaultHandshakeDeadline bounds the session handshake, including
 	// the confirm record (docs/protocol-v2.md section 14): on the
 	// backend from the first byte of message 1, on the client from the
@@ -74,6 +81,17 @@ var (
 	ErrSessionAborted = cwire.ErrSessionAborted
 	// ErrStreamName: the name is not 1..64 bytes of UTF-8 without 0x00.
 	ErrStreamName = cwire.ErrStreamName
+
+	// How a session ended, as Session.Err reports it (section 13).
+
+	// ErrPeerClosed: the peer ended the session with its verified close
+	// record. This is the clean end.
+	ErrPeerClosed = errors.New("pigeon: session closed by the peer")
+	// ErrSessionLost: the connection ended without the peer's close
+	// record. The peer may still be alive; reconnect to find out.
+	ErrSessionLost = cwire.ErrSessionLost
+	// ErrSessionClosed: this side called Session.Close first.
+	ErrSessionClosed = errors.New("pigeon: session closed locally")
 )
 
 // RegisterArgs configures a backend's listener.
@@ -703,7 +721,15 @@ type Session struct {
 	onLANMu      sync.Mutex
 	onLAN        bool
 
-	loops     sync.WaitGroup // acceptLoop and datagramLoop
+	// How the session ended (Done / Err): set once, by the primary
+	// watcher or by Close, whichever comes first.
+	endMu    sync.Mutex
+	endErr   error
+	done     chan struct{} // closed when endErr is set
+	watched  chan struct{} // closed when watchClose returns
+	watchErr error         // AwaitClose's result; read after watched
+
+	loops     sync.WaitGroup // acceptLoop, datagramLoop and watchClose
 	closeOnce sync.Once
 }
 
@@ -721,6 +747,8 @@ func newSession(ctx context.Context, cancel context.CancelFunc, tr *sessionTrans
 		rendezvousWindow:   DefaultStreamRendezvous,
 		maxBufferedPerName: DefaultMaxBufferedStreams,
 		datagrams:          make(map[uint64]*Datagram),
+		done:               make(chan struct{}),
+		watched:            make(chan struct{}),
 	}
 }
 
@@ -735,9 +763,62 @@ func (s *Session) start() {
 		}
 	}
 	s.core.DeliverLibraryStreams()
-	s.loops.Add(2)
+	s.loops.Add(3)
 	go s.acceptLoop()
 	go s.datagramLoop()
+	go s.watchClose()
+}
+
+// Done returns a channel that is closed when the session has ended: the
+// peer's close record arrived, the connection was lost, the session
+// aborted, or Close was called. Err then says which.
+func (s *Session) Done() <-chan struct{} { return s.done }
+
+// Err reports how the session ended: nil while it is live, then
+// ErrPeerClosed (the peer's verified close record: a clean end),
+// ErrSessionLost (the connection ended without one), an error wrapping
+// ErrSessionAborted (a primary record failed to verify or broke the
+// protocol), or ErrSessionClosed (this side closed first). The first
+// cause wins and never changes.
+func (s *Session) Err() error {
+	s.endMu.Lock()
+	defer s.endMu.Unlock()
+	return s.endErr
+}
+
+// end records why the session ended, once.
+func (s *Session) end(err error) {
+	s.endMu.Lock()
+	defer s.endMu.Unlock()
+	if s.endErr != nil {
+		return
+	}
+	s.endErr = err
+	close(s.done)
+}
+
+// watchClose reads the primary stream for the peer's close record
+// (section 13), the only record the primary stream may still carry. On
+// the peer's close it answers with this side's close record, so a peer
+// that waits for it (Session.Close) can close its connection knowing
+// nothing it sent was lost; the connection itself stays up until Close.
+func (s *Session) watchClose() {
+	defer s.loops.Done()
+	defer close(s.watched)
+	err := s.core.AwaitClose()
+	s.watchErr = err
+	switch {
+	case err == nil:
+		s.end(ErrPeerClosed)
+		_ = s.core.SendClose()
+	case s.ctx.Err() != nil:
+		s.end(ErrSessionClosed)
+	case errors.Is(err, cwire.ErrSessionLost):
+		s.end(ErrSessionLost)
+	default:
+		s.abortIfAborted(err)
+		s.end(fmt.Errorf("%w: %w", ErrSessionAborted, err))
+	}
 }
 
 // PeerID returns the InstanceID of the remote peer, computed from its
@@ -982,12 +1063,22 @@ func (s *Session) Datagram(name string) *Datagram {
 func (s *Session) SetMaxDatagramPayload(n int) error { return s.core.SetMaxDatagramPayload(n) }
 
 // Close ends the Session: it sends the session's close record (section
-// 13), closes the QUIC connection, waits for the receive loops and every
-// call in progress, then wipes the session's keys.
+// 13), waits up to a second for the peer's close record (or the end of
+// the primary stream) so its own is not lost in flight, closes the QUIC
+// connection, waits for the receive loops and every call in progress,
+// then wipes the session's keys. Err reports ErrSessionClosed afterwards
+// unless the session had already ended.
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
 		s.rejectParkedStreams()
-		_ = s.core.SendClose() // best effort: tells the peer it was a clean close
+		s.end(ErrSessionClosed)
+		// Best effort: tells the peer it was a clean close.
+		if err := s.core.SendClose(); err == nil {
+			select {
+			case <-s.watched:
+			case <-time.After(closeLinger):
+			}
+		}
 		s.cancel()
 		if c := s.tr.current(); c != nil {
 			_ = c.Close()

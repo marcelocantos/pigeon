@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 )
 
 // relaySession abstracts a relay peer's connection. Both WebTransport
@@ -18,6 +19,9 @@ type relaySession interface {
 	ReadMessage() ([]byte, error)
 	// WriteMessage writes a length-prefixed message to the primary stream.
 	WriteMessage(data []byte) error
+	// CloseWrite ends this side's direction of the primary stream (FIN).
+	// Frames already written are still delivered.
+	CloseWrite() error
 	// AcceptStream accepts an incoming bidirectional stream.
 	AcceptStream(ctx context.Context) (readWriteCloserPair, error)
 	// OpenStream opens a new bidirectional stream to the peer.
@@ -169,50 +173,48 @@ func (inst *instance) matchListen(ctx context.Context) (relaySession, error) {
 	}
 }
 
+// bridgeDrainTimeout bounds how long a bridge stays up after the first
+// of its primary streams or connections has ended. In that window the
+// bytes already on their way reach the other side, the session's close
+// record above all (docs/protocol-v2.md section 13); closing both
+// connections at once would discard them, and a clean close would reach
+// the peer as a lost session.
+const bridgeDrainTimeout = 2 * time.Second
+
 // bridge byte-shovels two QUIC-shaped relaySessions together. Each
 // pipe is opaque to the relay: streams, datagrams, and the post-
 // greeting traffic on the primary stream are forwarded both ways
-// without inspection. The bridge runs until either side disconnects.
+// without inspection.
+//
+// Teardown drains before it closes. When one side's primary stream ends
+// (its FIN, or its connection going away), the relay ends the other
+// side's primary stream with a FIN after the last forwarded frame and
+// keeps everything else flowing. Closing a connection discards what the
+// relay has written to it but the peer has not yet received, so the
+// relay leaves the closing to the peers: it closes both connections
+// once both primary directions have ended and a peer has closed its
+// connection (that peer has read everything it wanted, and the other
+// has answered), once both peers have closed theirs, or
+// bridgeDrainTimeout after the first end, whichever is soonest.
 func bridge(inst *instance, client, backend relaySession) {
 	ctx, cancel := context.WithCancel(client.Context())
 	defer cancel()
 
 	var wg sync.WaitGroup
-	errCh := make(chan error, 4)
 	tracker := &streamTracker{}
 
-	// backend primary → client primary
-	wg.Add(1)
+	// The two primary directions, each ended by a FIN forwarded to its
+	// destination.
+	toBackend := make(chan error, 1)
+	toClient := make(chan error, 1)
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		for {
-			msg, err := backend.ReadMessage()
-			if err != nil {
-				errCh <- fmt.Errorf("read backend primary: %w", err)
-				return
-			}
-			if err := client.WriteMessage(msg); err != nil {
-				errCh <- fmt.Errorf("write client primary: %w", err)
-				return
-			}
-		}
+		toClient <- pumpPrimary(backend, client)
 	}()
-
-	// client primary → backend primary
-	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for {
-			msg, err := client.ReadMessage()
-			if err != nil {
-				errCh <- fmt.Errorf("read client primary: %w", err)
-				return
-			}
-			if err := backend.WriteMessage(msg); err != nil {
-				errCh <- fmt.Errorf("write backend primary: %w", err)
-				return
-			}
-		}
+		toBackend <- pumpPrimary(client, backend)
 	}()
 
 	// backend datagrams → client datagrams
@@ -298,13 +300,42 @@ func bridge(inst *instance, client, backend relaySession) {
 		}
 	}()
 
+	// The first end.
+	upDone, downDone, clientGone, backendGone := false, false, false, false
+	clientCtx, backendCtx := client.Context().Done(), backend.Context().Done()
 	select {
-	case err := <-errCh:
-		slog.Info("bridge: peer disconnected", "instance", inst.id, "reason", err)
-	case <-ctx.Done():
+	case err := <-toBackend:
+		upDone = true
+		slog.Info("bridge: client primary ended", "instance", inst.id, "reason", err)
+	case err := <-toClient:
+		downDone = true
+		slog.Info("bridge: backend primary ended", "instance", inst.id, "reason", err)
+	case <-clientCtx:
+		clientGone, clientCtx = true, nil
 		slog.Info("bridge: client session ended", "instance", inst.id)
-	case <-backend.Context().Done():
+	case <-backendCtx:
+		backendGone, backendCtx = true, nil
 		slog.Info("bridge: backend session ended", "instance", inst.id)
+	}
+
+	// Drain: the ended direction's FIN is already on its way. (A nil
+	// channel is one already seen; it never fires again.)
+	drain := time.NewTimer(bridgeDrainTimeout)
+	defer drain.Stop()
+	for !(clientGone && backendGone) && !(upDone && downDone && (clientGone || backendGone)) {
+		select {
+		case <-toBackend:
+			upDone = true
+		case <-toClient:
+			downDone = true
+		case <-clientCtx:
+			clientGone, clientCtx = true, nil
+		case <-backendCtx:
+			backendGone, backendCtx = true, nil
+		case <-drain.C:
+			slog.Info("bridge: drain timed out", "instance", inst.id)
+			clientGone, backendGone = true, true
+		}
 	}
 
 	cancel()
@@ -312,6 +343,23 @@ func bridge(inst *instance, client, backend relaySession) {
 	_ = client.Close()
 	_ = backend.Close()
 	wg.Wait()
+}
+
+// pumpPrimary forwards primary-stream frames from src to dst. When src
+// ends, cleanly or because its connection went away, it ends dst's
+// primary stream with a FIN after the last forwarded frame, so the peer
+// reads everything src sent and then the end. It returns why it stopped.
+func pumpPrimary(src, dst relaySession) error {
+	for {
+		msg, err := src.ReadMessage()
+		if err != nil {
+			_ = dst.CloseWrite()
+			return fmt.Errorf("read primary: %w", err)
+		}
+		if err := dst.WriteMessage(msg); err != nil {
+			return fmt.Errorf("write primary: %w", err)
+		}
+	}
 }
 
 // streamTracker tracks active bridge streams so they can be closed

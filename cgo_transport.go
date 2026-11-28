@@ -191,6 +191,18 @@ func (t *sessionTransport) RecvOnStream(handle unsafe.Pointer) ([]byte, error) {
 		return nil, io.ErrClosedPipe
 	}
 	msg, err := readMessage(rwc)
+	// A LAN upgrade moves the primary stream's handle to the new
+	// carrier's control stream and then closes the old carrier, which
+	// ends a read blocked on it (the session's close watcher). The
+	// stream the handle names now is the one to read.
+	for err != nil {
+		next := t.lookup(handle)
+		if next == nil || next == rwc {
+			break
+		}
+		rwc = next
+		msg, err = readMessage(rwc)
+	}
 	if errors.Is(err, io.ErrUnexpectedEOF) {
 		// The stream ended inside a frame: a truncation, like a FIN
 		// without a close record (section 11.7), not a reset.

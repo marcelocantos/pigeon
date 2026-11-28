@@ -82,13 +82,25 @@ func (t *transport) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 // no abort.
 func (t *transport) abortConn() error {
 	if t.abort != nil {
+		t.unblockPrimaryReads()
 		return t.abort()
 	}
 	return t.Close()
 }
 
+// unblockPrimaryReads ends a read blocked on the primary stream (the
+// session's close watcher). Closing a WebTransport session does not
+// reliably end a pending stream read (webtransport-go waits in
+// handleSessionGoneError), so a past read deadline does it.
+func (t *transport) unblockPrimaryReads() {
+	if d, ok := t.primary.(deadliner); ok {
+		_ = d.SetReadDeadline(time.Unix(0, 1))
+	}
+}
+
 func (t *transport) Close() error {
 	if t.primary != nil {
+		t.unblockPrimaryReads()
 		_ = t.primary.Close()
 	}
 	if t.closer != nil {

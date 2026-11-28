@@ -264,10 +264,12 @@ final class RelayE2ETests: XCTestCase {
         let gotDown = try await client.datagram(named: "dg").recv()
         XCTAssertEqual(gotDown.map { String(decoding: $0.payload, as: UTF8.self) }, "d-down")
 
-        // The close record is sent; whether it reaches the server is up to
-        // the relay, which tears the bridge down when the primary stream
-        // ends and can drop the record in flight (session_lost).
+        // A graceful close reaches the server: the relay drains the
+        // primary stream (the close record, then the FIN) before it
+        // tears the bridge down, so the server reads a verified close,
+        // not a lost session.
         try await client.close()
+        try await server.awaitClose()
     }
 
     /// Datagrams are unreliable: send, and resend while no reply arrives.

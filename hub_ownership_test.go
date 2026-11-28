@@ -25,6 +25,7 @@ func newFakeRelaySession() *fakeRelaySession {
 
 func (f *fakeRelaySession) ReadMessage() ([]byte, error) { return nil, errors.New("unused") }
 func (f *fakeRelaySession) WriteMessage([]byte) error    { return nil }
+func (f *fakeRelaySession) CloseWrite() error            { return nil }
 func (f *fakeRelaySession) SendDatagram([]byte) error    { return nil }
 func (f *fakeRelaySession) Context() context.Context     { return f.ctx }
 func (f *fakeRelaySession) Close() error                 { f.cancel(); return nil }

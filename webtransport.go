@@ -76,6 +76,8 @@ func (s *wtSession) WriteMessage(data []byte) error {
 	return writeMessage(s.stream, data)
 }
 
+func (s *wtSession) CloseWrite() error { return s.stream.Close() }
+
 func (s *wtSession) SendDatagram(data []byte) error {
 	return s.session.SendDatagram(data)
 }

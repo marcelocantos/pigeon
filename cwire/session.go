@@ -48,6 +48,9 @@ var (
 	ErrTooLarge = errors.New("pigeon: message too large")
 	// ErrClosed: the session or stream was freed.
 	ErrClosed = errors.New("pigeon: session closed")
+	// ErrSessionLost: the primary stream ended without the peer's close
+	// record (docs/protocol-v2.md section 13).
+	ErrSessionLost = errors.New("pigeon: session lost (ended without a close record)")
 	// ErrWrongChannel: Datagram.Recv read a datagram of another declared
 	// channel (it is consumed).
 	ErrWrongChannel = errors.New("pigeon: datagram for another channel")
@@ -78,6 +81,8 @@ func recordError(op string, rv C.int) error {
 		base = ErrTooLarge
 	case C.PIGEON_ERR_WRONG_CHANNEL:
 		base = ErrWrongChannel
+	case C.PIGEON_ERR_SESSION_LOST:
+		base = ErrSessionLost
 	default:
 		return fmt.Errorf("cwire: %s failed (%d)", op, int(rv))
 	}
@@ -294,6 +299,23 @@ func (s *Session) SendClose() error {
 	defer s.leave()
 	if rv := C.pigeon_session_close(s.c); rv != 0 {
 		return recordError("session close", rv)
+	}
+	return nil
+}
+
+// AwaitClose reads the primary stream for the peer's close record
+// (docs/protocol-v2.md section 13). It returns nil once a verified close
+// record arrives, an error wrapping ErrSessionLost if the stream ends
+// without one, and an aborting error (the session aborts) for anything
+// else on the primary stream. It blocks until one of those happens; end
+// the transport to unblock it. At most one AwaitClose runs at a time.
+func (s *Session) AwaitClose() error {
+	if !s.enter() {
+		return ErrClosed
+	}
+	defer s.leave()
+	if rv := C.pigeon_session_await_close(s.c); rv != 0 {
+		return recordError("session await close", rv)
 	}
 	return nil
 }

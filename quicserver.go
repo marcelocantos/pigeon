@@ -57,6 +57,8 @@ func (s *quicSession) WriteMessage(data []byte) error {
 	return writeMessage(s.stream, data)
 }
 
+func (s *quicSession) CloseWrite() error { return s.stream.Close() }
+
 func (s *quicSession) SendDatagram(data []byte) error {
 	return s.conn.SendDatagram(data)
 }
