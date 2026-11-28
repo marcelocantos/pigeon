@@ -51,8 +51,37 @@ test-kotlin:
 	JAVA_HOME=$(JDK21) android/gradlew \
 		-p $(CURDIR)/android test --no-daemon --console=plain
 
+# The web SDK's node tests (npm test): the WASM core's drift check and
+# Noise vectors, and interop with the Go SDK through cmd/pigeon-web-fixture.
+# Needs Go and node, not emscripten: the WASM artifacts are committed.
 test-web:
-	cd web && npx tsx --test src/crypto.test.ts src/PairingCeremonyMachine.test.ts src/relay.test.ts
+	cd web && npm test
+
+# --- Web SDK: the C core as WebAssembly (🎯T73.9) ---
+#
+# `make wasm` rebuilds web/src/wasm/pigeon_core.{mjs,wasm} (shipped) and
+# pigeon_vectors.{mjs,wasm} (test only) from dist/pigeon.c, web/wasm/*.c
+# and the vendored libsodium (its committed tree at the submodule's
+# pinned commit) with exactly this emscripten release. emsdk and the
+# build tree live outside the repo, under scratch-root when it exists.
+# The build is reproducible: `make wasm-check` rebuilds into the build
+# tree and fails if any committed artifact differs.
+EMSCRIPTEN_VERSION = 7.0.1
+WASM_SCRATCH = $(shell command -v scratch-root >/dev/null 2>&1 && scratch-root || echo $(HOME)/.cache)
+EMSDK_DIR ?= $(WASM_SCRATCH)/emsdk
+WASM_BUILD_DIR ?= $(WASM_SCRATCH)/pigeon-wasm-build
+WASM_ENV = EMSCRIPTEN_VERSION=$(EMSCRIPTEN_VERSION) EMSDK_DIR=$(EMSDK_DIR) WASM_BUILD_DIR=$(WASM_BUILD_DIR)
+
+.PHONY: wasm wasm-check
+wasm:
+	$(WASM_ENV) web/wasm/build.sh web/src/wasm
+
+wasm-check:
+	$(WASM_ENV) web/wasm/build.sh $(WASM_BUILD_DIR)/check
+	@for f in pigeon_core.mjs pigeon_core.wasm pigeon_vectors.mjs pigeon_vectors.wasm manifest.json; do \
+		cmp $(WASM_BUILD_DIR)/check/$$f web/src/wasm/$$f || { echo "wasm-check: $$f differs; run make wasm"; exit 1; }; \
+	done
+	@echo "wasm-check: the committed artifacts match a fresh build"
 
 # --- E2E tests (standalone, against local relay) ---
 
@@ -370,8 +399,7 @@ bullseye: bullseye-prereq
 	     --no-daemon --console=plain > /tmp/bullseye/kotlin.log 2>&1 \
 	   && echo ok > /tmp/bullseye/kotlin.status \
 	   || echo fail > /tmp/bullseye/kotlin.status ) & \
-	 ( cd web && npx tsx --test src/crypto.test.ts src/PairingCeremonyMachine.test.ts src/relay.test.ts \
-	     > /tmp/bullseye/web.log 2>&1 \
+	 ( cd web && npm test > /tmp/bullseye/web.log 2>&1 \
 	   && echo ok > /tmp/bullseye/web.status \
 	   || echo fail > /tmp/bullseye/web.status ) & \
 	 ( $(MAKE) test-c-only > /tmp/bullseye/test-c.log 2>&1 \

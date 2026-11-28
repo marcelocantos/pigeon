@@ -1,670 +1,940 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-// Browser-only WebTransport client for the pigeon relay.
+// The pigeon v2 web client (docs/protocol-v2.md): pairing as the
+// initiator (section 8) and sessions to a paired backend (sections
+// 10-13), over WebTransport or any other PigeonTransport.
 //
-// Uses the global WebTransport API. The shape mirrors the Go side
-// (Session/Stream/Datagram) so callers can think of pigeon as one
-// protocol with several language bindings.
+// Every handshake, key, record and replay check is the C core's, run as
+// WebAssembly (core.ts). This file owns only the asynchronous half:
+// dialling the relay and its greeting, reading whole frames off each
+// stream before handing them to the core, writing what the core queued,
+// and the stream bookkeeping an application sees (named rendezvous,
+// bounded buffers, timeouts).
 //
-// Wire (T45 remote-Listen L1 — each client has its own end-to-end
-// WebTransport connection, bridged opaquely by the relay; there is no
-// relay-assigned client tag or shared-connection demux):
-//
-//   - Bidi stream framing: each application message is sent as a
-//     length-prefixed frame [4-byte big-endian length][payload].
-//   - First message on every sub-stream is the unencrypted stream-header
-//     [varint name-len][name-bytes]. The primary stream (used for the
-//     relay greeting) is the per-connection control stream and carries
-//     no application stream-header.
-//   - After the header, every subsequent message on a sub-stream is
-//     AEAD-encrypted with the Session's crypto.Channel.
-//   - Datagrams are AEAD([varint channel-id][payload]) sent directly;
-//     the channel-id is looked up from the pre-agreed name → id map both
-//     peers share. No routing prefix — the relay forwards opaquely.
-//
-// Connect handshake:
-//   1. WebTransport `${relayURL}/pigeon`.
-//   2. Open a bidirectional stream (the primary).
-//   3. Write length-prefixed "connect:<instanceID>" greeting; read
-//      length-prefixed "ok" ack. The "ok" means the relay has matched a
-//      parked backend listen and bridged the two connections end-to-end,
-//      so the primary is now a clean pipe straight to the backend.
+// Wire, briefly:
+//   1. `${relayURL}/pigeon`, primary stream, frame "connect:<id>",
+//      frame "ok": the relay has bridged this connection to the peer.
+//   2. The Noise_IKpsk2 handshake on the primary stream (pairing:
+//      purpose "pair", psk from the token; session: purpose "session",
+//      psk from the stored record), then the confirm record.
+//   3. Each stream: a number the opener allocates, a sealed open record
+//      carrying the name, data records and an authenticated close.
+//   4. Datagrams: an explicit sequence checked by a 64-entry replay
+//      window, with the channel ID and fragment header inside.
 
 import {
-  E2EChannel,
-  PairingRecord,
-  SESSION_SALT_ACK,
-  SESSION_SALT_LEN,
-  deriveChannelFromRecord,
-  generateSessionSalt,
-} from "./crypto.js";
+  CoreConn,
+  CoreConnect,
+  CorePairing,
+  CoreSession,
+  CoreStream,
+  CoreToken,
+  Identity,
+  OutKind,
+  PigeonError,
+  Status,
+  isAbort,
+  loadCore,
+  recordInfo,
+} from "./core.js";
 import {
-  encodeStreamHeader as wireEncodeStreamHeader,
-  decodeStreamHeader as wireDecodeStreamHeader,
-  encodeDatagramPlaintext as wireEncodeDatagramPlaintext,
-  decodeDatagramPlaintext as wireDecodeDatagramPlaintext,
-  encodeRelayGreetingConnect as wireEncodeRelayGreetingConnect,
-} from "./wireGen.js";
+  type Dialer,
+  FrameReader,
+  type PigeonBidiStream,
+  type PigeonTransport,
+  frame,
+  relayEndpoint,
+  webTransportDialer,
+  withDeadline,
+} from "./transport.js";
+import { encodeRelayGreetingConnect } from "./wireGen.js";
 
-// Re-export generated wire helpers under the names tests / consumers
-// have used historically.
-export {
-  encodeUvarint,
-  decodeUvarint,
-} from "./wireGen.js";
+// --- Limits ----------------------------------------------------------
 
-// --- Public API types ----------------------------------------------
+/** The handshake deadline, from the relay's "ok" (section 14). */
+export const HANDSHAKE_DEADLINE_MS = 10_000;
+/** How long a rejecting side lingers so the peer can read the reject. */
+const REJECT_LINGER_MS = 10_000;
+/** How long a closing pairing waits for the peer's close record. */
+const CLOSE_LINGER_MS = 10_000;
+/** A peer-opened stream must complete its first frame within this. */
+export const FIRST_FRAME_DEADLINE_MS = 10_000;
+/** Peer-opened streams still reading their first frame, at most. */
+export const MAX_PENDING_INCOMING = 16;
+/** How long an un-accepted stream waits for acceptStream (Go: DefaultStreamRendezvous). */
+export const STREAM_RENDEZVOUS_MS = 2_000;
+/** Un-accepted streams parked per name (Go: DefaultMaxBufferedStreams). */
+export const MAX_BUFFERED_PER_NAME = 1;
+/** Un-accepted streams parked per session, across names. */
+export const MAX_BUFFERED_STREAMS = 8;
+/** Undelivered datagram parts queued per channel; newer parts are dropped. */
+export const MAX_DATAGRAM_QUEUE = 64;
+/** How long Session.close waits for its close record to be written. */
+const CLOSE_FLUSH_MS = 2_000;
+/** After the carrier closes, how long the primary stream may still report a clean close. */
+const LOST_GRACE_MS = 250;
 
-/**
- * The identity an app passes to connect(). Kept on the interface to
- * mirror the Go side (ConnectArgs.Identity) and reserve room for the
- * activation handshake; under the T45 model the browser client derives
- * its AEAD channel directly from the supplied PairingRecord, so none of
- * these fields ride the relay greeting. `publicKey` and
- * `deriveSharedSecret` remain available for future negotiation that
- * doesn't go through a stored PairingRecord.
- */
-export interface Identity {
-  publicKey: Uint8Array;
-  instanceID: string;
-  deriveSharedSecret(
-    peerPublicKey: Uint8Array,
-    info: Uint8Array,
-  ): Promise<Uint8Array>;
+// QUIC application error codes (sections 13 and 14).
+const CLOSE_CODE = 0;
+const ABORT_CODE = 1;
+
+// --- Carrier -------------------------------------------------------------
+
+interface StreamIO {
+  ready: Promise<void>;
+  chain: Promise<void>;
+  writer: WritableStreamDefaultWriter<Uint8Array> | null;
+  reader: FrameReader | null;
+  writeError: unknown;
 }
 
-/** Options for connect(). */
-export interface ConnectArgs {
-  /** Relay base URL, e.g. "https://relay.example.com:4433". */
-  relayURL: string;
-  /** Backend's stable instance ID. */
-  instanceID: string;
-  /** Client identity (provides instanceID and ECDH primitives). */
-  identity: Identity;
-  /** PairingRecord persisted from the pairing ceremony. */
-  record: PairingRecord;
-  /** Pre-agreed name → channel-id map for datagrams. ID 0 is reserved. */
-  datagrams: Map<string, bigint>;
+/** @internal One relay connection: its streams' readers and write queues. */
+export class Carrier {
+  readonly wt: PigeonTransport;
+  readonly conn: CoreConn;
+  private ios = new Map<number, StreamIO>();
+  private dgWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  private dgChain: Promise<void> = Promise.resolve();
+  closed = false;
+
+  private constructor(wt: PigeonTransport, conn: CoreConn, primary: StreamIO) {
+    this.wt = wt;
+    this.conn = conn;
+    this.ios.set(conn.primaryID, primary);
+  }
+
+  /** Dials the relay and runs its greeting (section 4, step 1). */
+  static async dial(dialer: Dialer, relayURL: string, instanceID: string): Promise<Carrier> {
+    if (!relayURL) throw new Error("pigeon: no relay URL");
+    const m = await loadCore();
+    const wt = await dialer(relayEndpoint(relayURL));
+    try {
+      await wt.ready;
+      const primary = await wt.createBidirectionalStream();
+      const writer = primary.writable.getWriter();
+      const reader = new FrameReader(primary.readable);
+      await writer.write(frame(encodeRelayGreetingConnect(instanceID)));
+      const ack = await withDeadline(reader.read(), HANDSHAKE_DEADLINE_MS, "relay connect");
+      if (ack.kind !== "frame" || new TextDecoder().decode(ack.data) !== "ok") {
+        throw new Error("pigeon: relay did not bridge the connection");
+      }
+      const io: StreamIO = { ready: Promise.resolve(), chain: Promise.resolve(), writer, reader, writeError: null };
+      return new Carrier(wt, new CoreConn(m), io);
+    } catch (e) {
+      try { wt.close({ closeCode: CLOSE_CODE, reason: "" }); } catch { /* ignore */ }
+      throw e;
+    }
+  }
+
+  /** Writes out everything the core queued, in order per stream. */
+  flush(): void {
+    for (const ev of this.conn.drain()) {
+      switch (ev.kind) {
+        case OutKind.OPEN: {
+          const io: StreamIO = { ready: Promise.resolve(), chain: Promise.resolve(), writer: null, reader: null, writeError: null };
+          io.ready = this.wt.createBidirectionalStream().then((b) => {
+            io.writer = b.writable.getWriter();
+            io.reader = new FrameReader(b.readable);
+          });
+          io.chain = io.ready.catch((e) => { io.writeError = e; });
+          this.ios.set(ev.id, io);
+          break;
+        }
+        case OutKind.FRAME:
+          this.enqueue(ev.id, (w) => w.write(frame(ev.data)));
+          break;
+        case OutKind.FIN:
+          this.enqueue(ev.id, (w) => w.close());
+          break;
+        case OutKind.RESET: {
+          this.ios.get(ev.id)?.reader?.cancel();
+          this.enqueue(ev.id, (w) => w.abort());
+          break;
+        }
+        case OutKind.DATAGRAM: {
+          const data = ev.data;
+          this.dgChain = this.dgChain
+            .then(() => {
+              this.dgWriter ??= this.wt.datagrams.writable.getWriter();
+              return this.dgWriter.write(data);
+            })
+            .catch(() => { /* datagrams are unreliable */ });
+          break;
+        }
+      }
+    }
+  }
+
+  private enqueue(id: number, op: (w: WritableStreamDefaultWriter<Uint8Array>) => Promise<void>): void {
+    const io = this.ios.get(id);
+    if (!io) return;
+    io.chain = io.chain
+      .then(() => (io.writer && !io.writeError ? op(io.writer) : undefined))
+      .catch((e) => { io.writeError ??= e; });
+  }
+
+  /** Resolves once stream id's queued writes are done; throws if one failed. */
+  async settled(id: number): Promise<void> {
+    const io = this.ios.get(id);
+    if (!io) return;
+    await io.chain;
+    if (io.writeError) throw new PigeonError(Status.RESET, "stream write");
+  }
+
+  /** The stream's reader, once the stream exists. */
+  async reader(id: number): Promise<FrameReader | null> {
+    const io = this.ios.get(id);
+    if (!io) return null;
+    await io.ready.catch(() => {});
+    return io.reader;
+  }
+
+  bindIncoming(id: number, bidi: PigeonBidiStream, reader: FrameReader): void {
+    this.ios.set(id, {
+      ready: Promise.resolve(),
+      chain: Promise.resolve(),
+      writer: bidi.writable.getWriter(),
+      reader,
+      writeError: null,
+    });
+  }
+
   /**
-   * Optional WebTransport server certificate hashes (for self-signed
-   * certs in dev). Each entry: { algorithm: "sha-256", value: ArrayBuffer }.
+   * Reads the next frame (or the end) of stream id into the core.
+   * With a deadline, a timeout is pushed as a failed stream, so the
+   * core step that follows fails instead of finding nothing.
    */
+  async pull(id: number, deadlineMs?: number): Promise<void> {
+    const reader = await this.reader(id);
+    if (!reader) {
+      this.conn.pushEnd(id, true);
+      return;
+    }
+    let r;
+    try {
+      r = deadlineMs === undefined ? await reader.read() : await withDeadline(reader.read(), deadlineMs, "read");
+    } catch {
+      r = { kind: "reset" } as const;
+    }
+    if (!this.conn.ptr) return;
+    try {
+      switch (r.kind) {
+        case "frame": this.conn.pushFrame(id, r.data); break;
+        // A FIN inside a frame is a truncation too (section 11.7).
+        case "fin": this.conn.pushEnd(id, false); break;
+        default: this.conn.pushEnd(id, true); break;
+      }
+    } catch {
+      // The stream already ended (an earlier timeout); the core reads that.
+    }
+  }
+
+  /** Ends this side of the primary stream (FIN). */
+  finPrimary(): void {
+    this.enqueue(this.conn.primaryID, (w) => w.close());
+  }
+
+  release(id: number): void {
+    this.ios.delete(id);
+    this.conn.release(id);
+  }
+
+  close(code: number): void {
+    if (this.closed) return;
+    this.closed = true;
+    try { this.wt.close({ closeCode: code, reason: "" }); } catch { /* ignore */ }
+  }
+}
+
+// --- Pairing (section 8), initiator -------------------------------------
+
+/** Options for pair(). */
+export interface PairArgs {
+  /** The token text from the QR code (base64url-nopad). */
+  token: string;
+  /** This device's static key. */
+  identity: Identity;
+  /** The carrier; defaults to browser WebTransport. */
+  dial?: Dialer;
+  /** For the default dialer: pinned hashes of a self-signed relay certificate. */
   serverCertificateHashes?: WebTransportHash[];
 }
 
-// --- Wire constants and helpers ------------------------------------
-
 /**
- * Maximum size of a length-prefixed stream message. Mirrors the Go
- * side's MaxMessageSize. Frames larger than this are rejected on both
- * ends — keeping the limit tight bounds peer memory usage and matches
- * what the relay enforces.
+ * Scans a pairing token: dials the relay, runs the "pair" handshake and
+ * returns once the 6-digit confirmation code exists. Show `code`; on
+ * the user's yes call confirm() and store the record it returns; on no,
+ * reject().
  */
-const MAX_MESSAGE_SIZE = 1 << 20; // 1 MiB
-
-/**
- * Encode a sub-stream header: [varint name-len][name-bytes]. Empty name
- * → just [0x00]. Thin shim over the generated `encodeStreamHeader`; the
- * T45 header carries only the name (no client tag — each connection is a
- * dedicated end-to-end pipe).
- */
-export function encodeStreamHeader(name: string): Uint8Array {
-  return wireEncodeStreamHeader(name);
-}
-
-/** Decode a sub-stream header. Returns [name, bytesConsumed]. */
-export function decodeStreamHeader(buf: Uint8Array): [string, number] {
-  const d = wireDecodeStreamHeader(buf);
-  return [d.name, d.consumed];
-}
-
-/**
- * Encode a client-side datagram payload: AEAD([varint channel-id][payload]).
- * The protogen-generated `encodeDatagramPlaintext` produces the
- * pre-AEAD bytes; the wrapper layers `channel.encrypt` on top.
- */
-export async function encodeDatagram(
-  channel: E2EChannel,
-  channelId: bigint,
-  payload: Uint8Array,
-): Promise<Uint8Array> {
-  return channel.encrypt(wireEncodeDatagramPlaintext(channelId, payload));
-}
-
-/**
- * Decode a client-side datagram from the wire. Returns [channelId, payload].
- */
-export async function decodeDatagram(
-  channel: E2EChannel,
-  wire: Uint8Array,
-): Promise<[bigint, Uint8Array]> {
-  const plain = await channel.decrypt(wire);
-  const d = wireDecodeDatagramPlaintext(plain);
-  return [d.channelId, d.payload];
-}
-
-// --- Length-prefixed frame I/O on a single stream ------------------
-
-/**
- * Per-stream reader that owns a ReadableStreamDefaultReader and a
- * leftover-bytes buffer. Length-prefixed frames don't necessarily
- * align with WebTransport read chunks, so the reader has to be able
- * to carry remainder bytes between calls.
- */
-class FramedReader {
-  private reader: ReadableStreamDefaultReader<Uint8Array>;
-  private remainder: Uint8Array | null = null;
-
-  constructor(reader: ReadableStreamDefaultReader<Uint8Array>) {
-    this.reader = reader;
-  }
-
-  async readMessage(): Promise<Uint8Array> {
-    const hdr = await this.readExact(4);
-    const length = new DataView(
-      hdr.buffer,
-      hdr.byteOffset,
-      hdr.byteLength,
-    ).getUint32(0, false);
-    if (length > MAX_MESSAGE_SIZE) {
-      throw new Error(`message too large: ${length} > ${MAX_MESSAGE_SIZE}`);
+export async function pair(args: PairArgs): Promise<PairingCeremony> {
+  const m = await loadCore();
+  const token = CoreToken.decode(m, args.token.trim());
+  let carrier: Carrier | null = null;
+  let p: CorePairing | null = null;
+  try {
+    // Before any network I/O (section 8.3).
+    if (token.expired(Date.now() / 1000)) throw new PigeonError(Status.TOKEN_EXPIRED, "pairing token");
+    const dial = args.dial ?? webTransportDialer({ serverCertificateHashes: args.serverCertificateHashes });
+    carrier = await Carrier.dial(dial, token.relayURL, token.relayInstanceID);
+    p = new CorePairing(carrier.conn, args.identity, token);
+    p.writeMessage1();
+    carrier.flush();
+    await carrier.pull(carrier.conn.primaryID, HANDSHAKE_DEADLINE_MS);
+    p.readMessage2(); // and queues the confirm record
+    carrier.flush();
+    return new PairingCeremony(carrier, p, token, p.code());
+  } catch (e) {
+    p?.free();
+    token.free();
+    if (carrier) {
+      carrier.close(ABORT_CODE);
+      carrier.conn.free();
     }
-    return this.readExact(length);
-  }
-
-  private async readExact(n: number): Promise<Uint8Array> {
-    const buf = new Uint8Array(n);
-    let offset = 0;
-
-    if (this.remainder !== null) {
-      const rem = this.remainder;
-      const take = Math.min(rem.length, n);
-      buf.set(rem.subarray(0, take), 0);
-      offset = take;
-      this.remainder = take < rem.length ? rem.subarray(take) : null;
-    }
-
-    while (offset < n) {
-      const { value, done } = await this.reader.read();
-      if (done || !value) {
-        throw new Error("stream ended before expected bytes were read");
-      }
-      const take = Math.min(value.length, n - offset);
-      buf.set(value.subarray(0, take), offset);
-      offset += take;
-      if (take < value.length) {
-        this.remainder = value.subarray(take);
-      }
-    }
-    return buf;
+    throw e;
   }
 }
 
-async function writeFrame(
-  writer: WritableStreamDefaultWriter<Uint8Array>,
-  data: Uint8Array,
-): Promise<void> {
-  if (data.length > MAX_MESSAGE_SIZE) {
-    throw new Error(
-      `message too large: ${data.length} > ${MAX_MESSAGE_SIZE}`,
-    );
-  }
-  const frame = new Uint8Array(4 + data.length);
-  new DataView(frame.buffer).setUint32(0, data.length, false);
-  frame.set(data, 4);
-  await writer.write(frame);
-}
+/** One pairing in progress, after the handshake. */
+export class PairingCeremony {
+  /** The 6-digit confirmation code to show the user. */
+  readonly code: string;
+  private carrier: Carrier;
+  private p: CorePairing;
+  private token: CoreToken;
+  private decided = false;
+  private cancel: () => void = () => {};
+  private cancelled: Promise<"cancelled">;
 
-// --- Stream / Datagram / Session -----------------------------------
-
-/**
- * A reliable, ordered, message-framed channel encrypted with the
- * Session's AEAD channel. Created via Session.openStream(name) or
- * Session.acceptStream(name).
- */
-export class Stream {
-  readonly name: string;
-  private reader: FramedReader;
-  private writer: WritableStreamDefaultWriter<Uint8Array>;
-  private channel: E2EChannel;
-  private closed = false;
-
-  /** @internal Use Session.openStream / Session.acceptStream. */
-  constructor(
-    name: string,
-    reader: FramedReader,
-    writer: WritableStreamDefaultWriter<Uint8Array>,
-    channel: E2EChannel,
-  ) {
-    this.name = name;
-    this.reader = reader;
-    this.writer = writer;
-    this.channel = channel;
+  /** @internal Use pair(). */
+  constructor(carrier: Carrier, p: CorePairing, token: CoreToken, code: string) {
+    this.carrier = carrier;
+    this.p = p;
+    this.token = token;
+    this.code = code;
+    this.cancelled = new Promise((resolve) => { this.cancel = () => resolve("cancelled"); });
   }
 
-  /** Encrypt and send one message on the stream. */
-  async send(msg: Uint8Array): Promise<void> {
-    if (this.closed) throw new Error("stream closed");
-    const ct = await this.channel.encrypt(msg);
-    await writeFrame(this.writer, ct);
+  /**
+   * The codes match: sends accept and waits for the peer's verdict.
+   * Returns the pairing record to store (an opaque blob; it holds the
+   * pairing secret, so keep it where the platform protects secrets).
+   * Throws a PigeonError with Status.REJECTED when the peer rejected.
+   */
+  async confirm(): Promise<Uint8Array> {
+    const record = await this.finish(true);
+    return record!;
   }
 
-  /** Read the next message from the stream and decrypt it. */
-  async recv(): Promise<Uint8Array> {
-    if (this.closed) throw new Error("stream closed");
-    const ct = await this.reader.readMessage();
-    return this.channel.decrypt(ct);
-  }
-
-  async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    try {
-      await this.writer.close();
-    } catch {
-      // Closing a writer that's already errored is fine.
-    }
-  }
-}
-
-/**
- * A pre-agreed unreliable, unordered channel keyed by a varint
- * channel-id. Both peers must declare the same name → id map.
- */
-export class Datagram {
-  readonly name: string;
-  private id: bigint;
-  private session: Session;
-  /** Inbound queue + a single waiter (FIFO). The Session pump pushes here. */
-  private rxQueue: Uint8Array[] = [];
-  private rxWaiters: Array<{
-    resolve: (v: Uint8Array) => void;
-    reject: (err: unknown) => void;
-  }> = [];
-
-  /** @internal Use Session.datagram(name). */
-  constructor(name: string, id: bigint, session: Session) {
-    this.name = name;
-    this.id = id;
-    this.session = session;
-  }
-
-  /** Encrypt and send one datagram. */
-  async send(payload: Uint8Array): Promise<void> {
-    const wire = await encodeDatagram(
-      this.session.cryptoChannel,
-      this.id,
-      payload,
-    );
-    const writer = this.session.datagramWriter;
-    await writer.write(wire);
-  }
-
-  /** Block until the next datagram on this channel arrives. */
-  recv(): Promise<Uint8Array> {
-    if (this.rxQueue.length > 0) {
-      return Promise.resolve(this.rxQueue.shift()!);
-    }
-    return new Promise<Uint8Array>((resolve, reject) => {
-      this.rxWaiters.push({ resolve, reject });
+  /** The codes differ (or the user cancelled): sends reject. Nothing is stored. */
+  async reject(): Promise<void> {
+    await this.finish(false).catch((e) => {
+      if (!(e instanceof PigeonError && e.code === Status.REJECTED)) throw e;
     });
   }
 
-  /** @internal Called by the Session datagram pump. */
-  deliver(payload: Uint8Array): void {
-    const w = this.rxWaiters.shift();
-    if (w) {
-      w.resolve(payload);
-    } else {
-      this.rxQueue.push(payload);
+  /** Aborts the ceremony if no verdict was sent; idempotent. */
+  close(): void {
+    this.cancel();
+    if (!this.decided) this.teardown(ABORT_CODE);
+  }
+
+  private async finish(accept: boolean): Promise<Uint8Array | null> {
+    if (this.decided) throw new PigeonError(Status.STATE, "pairing verdict already sent");
+    this.decided = true;
+    const c = this.carrier;
+    const primary = c.conn.primaryID;
+    try {
+      this.p.sendVerdict(accept);
+      if (!accept) this.p.close(); // a reject decides the outcome now
+      c.flush();
+      // The verdict wait is the users' time, so an accept has no
+      // deadline; close() cancels it. A reject only lingers.
+      const read = c.pull(primary, accept ? undefined : REJECT_LINGER_MS);
+      if ((await Promise.race([read, this.cancelled])) === "cancelled") {
+        throw new PigeonError(Status.ABORTED, "pairing closed");
+      }
+      const peer = this.p.readVerdict();
+      c.flush();
+      if (accept && peer !== Status.OK && peer !== Status.REJECTED) {
+        throw new PigeonError(peer, "pairing verdict");
+      }
+      const outcome = accept ? peer : Status.REJECTED;
+      // Both verdicts are known; the close exchange is best effort. The
+      // primary stream ends only after the peer's close record arrived,
+      // so a verdict still in flight is not torn down (pairing.h).
+      if (accept) this.p.close();
+      c.flush();
+      await c.pull(primary, CLOSE_LINGER_MS);
+      this.p.awaitClose();
+      c.finPrimary();
+      c.flush();
+      const record = outcome === Status.OK ? this.p.record() : null;
+      await c.settled(primary).catch(() => {});
+      this.teardown(CLOSE_CODE);
+      if (outcome !== Status.OK) throw new PigeonError(outcome, "pairing");
+      return record;
+    } catch (e) {
+      this.teardown(ABORT_CODE);
+      throw e;
     }
   }
 
-  /** @internal Called by Session.close() to unblock pending recv()s. */
-  failPending(err: unknown): void {
-    const waiters = this.rxWaiters;
-    this.rxWaiters = [];
-    for (const w of waiters) w.reject(err);
+  private teardown(code: number): void {
+    if (!this.p.ptr) return;
+    this.carrier.close(code);
+    this.p.free();
+    this.token.free();
+    this.carrier.conn.free();
   }
 }
 
+// --- Sessions (sections 10-13) ------------------------------------------
+
+/** Options for connect(). */
+export interface ConnectArgs {
+  /** This device's static key: the one the record was made for. */
+  identity: Identity;
+  /** The stored pairing record (the blob PairingCeremony.confirm returned). */
+  record: Uint8Array;
+  /** Optional service route (0..128 bytes of UTF-8); travels encrypted. */
+  route?: string;
+  /** Overrides the record's relay URL. */
+  relayURL?: string;
+  /** Pre-agreed datagram channels, name to ID (ID 0 is reserved). Both peers declare the same map. */
+  datagrams?: Map<string, bigint>;
+  /** If set, the only stream names acceptStream will see; others are reset. */
+  streams?: string[];
+  /** The carrier; defaults to browser WebTransport. */
+  dial?: Dialer;
+  /** For the default dialer: pinned hashes of a self-signed relay certificate. */
+  serverCertificateHashes?: WebTransportHash[];
+}
+
 /**
- * An end-to-end encrypted session to a paired backend through the
- * pigeon WebTransport relay. Carries one or more named, AEAD-encrypted
- * streams (openStream/acceptStream) and pre-agreed datagram channels
- * (datagram).
+ * Connects to the paired backend named by the record and runs the
+ * "session" handshake. Returns once message 2 has decrypted and the
+ * confirm record is queued (section 7).
  */
+export async function connect(args: ConnectArgs): Promise<Session> {
+  const info = recordInfo(args.identity, args.record);
+  const dial = args.dial ?? webTransportDialer({ serverCertificateHashes: args.serverCertificateHashes });
+  const datagrams = args.datagrams ?? new Map<string, bigint>();
+  const carrier = await Carrier.dial(dial, args.relayURL ?? info.relayURL, info.peerInstanceID);
+  let hs: CoreConnect | null = null;
+  try {
+    hs = new CoreConnect(carrier.conn, args.identity, args.record, args.route ?? "", datagrams);
+    hs.writeMessage1();
+    carrier.flush();
+    await carrier.pull(carrier.conn.primaryID, HANDSHAKE_DEADLINE_MS);
+    const core = hs.readMessage2();
+    carrier.flush(); // the confirm record
+    return new Session(carrier, core, datagrams, args.streams);
+  } catch (e) {
+    carrier.close(ABORT_CODE);
+    carrier.conn.free();
+    throw e;
+  } finally {
+    hs?.free();
+  }
+}
+
+/** Why a session ended. */
+export type SessionEnd =
+  /** This side called close(). */
+  | "closed"
+  /** The peer sent its close record (section 13). */
+  | "peer-closed"
+  /** The connection ended without a close record. */
+  | "lost"
+  /** A record failed authentication or broke the protocol (section 14). */
+  | "aborted";
+
+interface AcceptWaiter {
+  resolve: (s: Stream) => void;
+  reject: (e: unknown) => void;
+}
+
+interface Parked {
+  stream: Stream;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+/** An end-to-end session with a paired backend. */
 export class Session {
+  /** InstanceID of the peer's authenticated static key (section 3). */
   readonly peerID: string;
-  /** @internal */
-  readonly cryptoChannel: E2EChannel;
+  /** Resolves when the session ends, with the reason. */
+  readonly ended: Promise<SessionEnd>;
 
-  private transport: WebTransport;
-  /** Per-client primary stream — kept open for session lifetime. */
-  private primaryWriter: WritableStreamDefaultWriter<Uint8Array>;
-  private primaryReader: FramedReader;
-
-  /** @internal — Datagrams writes through this. */
-  readonly datagramWriter: WritableStreamDefaultWriter<Uint8Array>;
-  private datagramReader: ReadableStreamDefaultReader<Uint8Array>;
-
-  /** datagram-id → Datagram (both directions of the name → id map). */
-  private datagramsById: Map<bigint, Datagram>;
-  /** name → Datagram (the user's index). */
-  private datagramsByName: Map<string, Datagram>;
-
-  /** Stream rendezvous — same shape as Go's pendingOpens / bufferedStreams. */
-  private pendingAccepts: Map<string, Array<(s: Stream) => void>> = new Map();
-  private bufferedStreams: Map<string, Stream[]> = new Map();
-
-  private closed = false;
-  private datagramPumpRunning = true;
-  private acceptPumpRunning = true;
+  /** @internal */ readonly carrier: Carrier;
+  /** @internal */ readonly core: CoreSession;
+  private resolveEnded!: (r: SessionEnd) => void;
+  private endReason: SessionEnd | null = null;
+  private streams = new Set<Stream>();
+  private waiters = new Map<string, AcceptWaiter[]>();
+  private parked = new Map<string, Parked[]>();
+  private parkedCount = 0;
+  private pendingIncoming = 0;
+  private allow: Set<string> | null;
+  private datagramsByName = new Map<string, Datagram>();
+  private datagramsByID = new Map<bigint, Datagram>();
 
   /** @internal Use connect(). */
-  constructor(
-    transport: WebTransport,
-    primaryWriter: WritableStreamDefaultWriter<Uint8Array>,
-    primaryReader: FramedReader,
-    channel: E2EChannel,
-    peerID: string,
-    datagrams: Map<string, bigint>,
-  ) {
-    this.transport = transport;
-    this.primaryWriter = primaryWriter;
-    this.primaryReader = primaryReader;
-    this.cryptoChannel = channel;
-    this.peerID = peerID;
-    this.datagramWriter = transport.datagrams.writable.getWriter();
-    this.datagramReader = transport.datagrams.readable.getReader();
-
-    this.datagramsById = new Map();
-    this.datagramsByName = new Map();
+  constructor(carrier: Carrier, core: CoreSession, datagrams: Map<string, bigint>, streams?: string[]) {
+    this.carrier = carrier;
+    this.core = core;
+    this.peerID = core.peerInstanceID;
+    this.allow = streams && streams.length > 0 ? new Set(streams) : null;
+    this.ended = new Promise((resolve) => { this.resolveEnded = resolve; });
     for (const [name, id] of datagrams) {
-      if (id === 0n) {
-        throw new Error(`datagram channel "${name}": id 0 is reserved`);
-      }
-      if (this.datagramsById.has(id)) {
-        throw new Error(`datagram channel id ${id} used twice`);
-      }
-      const dg = new Datagram(name, id, this);
-      this.datagramsByName.set(name, dg);
-      this.datagramsById.set(id, dg);
+      const d = new Datagram(this, name, id);
+      this.datagramsByName.set(name, d);
+      this.datagramsByID.set(id, d);
     }
-
+    void this.watchPrimary();
+    void this.acceptLoop();
     void this.datagramPump();
-    void this.acceptPump();
+    // The primary watcher normally reports the end; this covers a
+    // carrier that closes without failing its streams' reads.
+    const lost = () => setTimeout(() => this.end("lost", CLOSE_CODE), LOST_GRACE_MS);
+    void carrier.wt.closed.then(lost, lost);
   }
 
-  /**
-   * Open a fresh, reliable, ordered stream identified by `name`. Both
-   * peers must call openStream/acceptStream with the same name; the
-   * backend's matching call unblocks when the named stream arrives.
-   */
+  /** True once the session has ended for any reason. */
+  get isEnded(): boolean {
+    return this.endReason !== null;
+  }
+
+  /** Datagrams the core dropped (replay window, tag, plaintext, channel). */
+  get datagramsDropped(): number {
+    return this.core.ptr ? this.core.datagramsDropped : 0;
+  }
+
+  /** Opens a stream; the name (1..64 bytes of UTF-8, no 0x00) travels sealed. */
   async openStream(name: string): Promise<Stream> {
-    if (name === "") throw new Error("openStream: name must be non-empty");
-    if (this.closed) throw new Error("session closed");
-
-    const stream = await this.transport.createBidirectionalStream();
-    const writer = stream.writable.getWriter();
-    const reader = new FramedReader(stream.readable.getReader());
-
-    // First message on the stream: unencrypted client stream-header.
-    await writeFrame(writer, encodeStreamHeader(name));
-
-    return new Stream(name, reader, writer, this.cryptoChannel);
+    this.ensureOpen();
+    let core: CoreStream;
+    try {
+      core = this.core.open(name);
+    } catch (e) {
+      this.carrier.flush();
+      throw e;
+    }
+    this.carrier.flush();
+    const s = new Stream(this, core);
+    this.streams.add(s);
+    return s;
   }
 
   /**
-   * Block until the peer opens a stream with the given name. Streams
-   * that arrive before this call are buffered and delivered in FIFO
-   * order when their name is later requested.
+   * Waits for the peer to open a stream with this name. One stream that
+   * arrives first is parked for STREAM_RENDEZVOUS_MS.
    */
   acceptStream(name: string): Promise<Stream> {
-    if (name === "") {
-      return Promise.reject(new Error("acceptStream: name must be non-empty"));
+    if (this.endReason) return Promise.reject(this.endedError());
+    const q = this.parked.get(name);
+    if (q && q.length > 0) {
+      const p = q.shift()!;
+      if (q.length === 0) this.parked.delete(name);
+      this.parkedCount--;
+      clearTimeout(p.timer);
+      return Promise.resolve(p.stream);
     }
-    if (this.closed) {
-      return Promise.reject(new Error("session closed"));
-    }
-    const buf = this.bufferedStreams.get(name);
-    if (buf && buf.length > 0) {
-      const s = buf.shift()!;
-      if (buf.length === 0) this.bufferedStreams.delete(name);
-      return Promise.resolve(s);
-    }
-    return new Promise<Stream>((resolve) => {
-      const q = this.pendingAccepts.get(name) ?? [];
-      q.push(resolve);
-      this.pendingAccepts.set(name, q);
+    return new Promise((resolve, reject) => {
+      const w = this.waiters.get(name) ?? [];
+      w.push({ resolve, reject });
+      this.waiters.set(name, w);
     });
   }
 
-  /** Look up a pre-declared datagram channel by name. */
+  /** A pre-declared datagram channel. */
   datagram(name: string): Datagram {
-    const dg = this.datagramsByName.get(name);
-    if (!dg) {
-      throw new Error(
-        `pigeon: datagram channel "${name}" not declared in connect args`,
-      );
-    }
-    return dg;
+    const d = this.datagramsByName.get(name);
+    if (!d) throw new Error(`pigeon: datagram channel "${name}" not declared in connect args`);
+    return d;
   }
 
-  /** Tear down the Session and the underlying WebTransport. */
+  /** The largest datagram the carrier takes; larger sends are split. */
+  setMaxDatagramPayload(max: number): void {
+    this.ensureOpen();
+    this.core.setMaxDatagramPayload(max);
+  }
+
+  /** Closes gracefully: a close record on the primary stream, then the connection (section 13). */
   async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    this.datagramPumpRunning = false;
-    this.acceptPumpRunning = false;
-
-    // Unblock any pending datagram and stream waiters.
-    const closedErr = new Error("session closed");
-    for (const dg of this.datagramsById.values()) dg.failPending(closedErr);
-    for (const queue of this.pendingAccepts.values()) {
-      for (const _resolve of queue) {
-        // We deliberately do not reject acceptStream waiters — the spec
-        // says it returns a Stream. We just leave them pending; the
-        // caller's surrounding logic (e.g. an AbortController) is
-        // expected to wrap acceptStream if cancellation is needed.
-        void _resolve;
-      }
-    }
-    this.pendingAccepts.clear();
-
-    try { await this.primaryWriter.close(); } catch { /* ignore */ }
-    try { this.datagramWriter.releaseLock(); } catch { /* ignore */ }
-    try { this.datagramReader.releaseLock(); } catch { /* ignore */ }
-    try { this.transport.close(); } catch { /* ignore */ }
+    if (this.endReason) return;
+    this.core.close();
+    this.carrier.flush();
+    const primary = this.carrier.conn.primaryID;
+    await withDeadline(this.carrier.settled(primary), CLOSE_FLUSH_MS, "close").catch(() => {});
+    this.end("closed", CLOSE_CODE);
   }
 
-  /** Pump incoming datagrams: decrypt, dispatch by channel-id. */
-  private async datagramPump(): Promise<void> {
-    while (this.datagramPumpRunning) {
-      let value: Uint8Array | undefined;
+  // --- internals ---
+
+  /** @internal */
+  ensureOpen(): void {
+    if (this.endReason) throw this.endedError();
+  }
+
+  /** @internal */
+  endedError(): PigeonError {
+    return new PigeonError(this.endReason === "aborted" ? Status.ABORTED : Status.SESSION_LOST,
+      `session ${this.endReason ?? "ended"}`);
+  }
+
+  /** @internal Called for an error from the core: aborts if it was aborting. */
+  fail(e: unknown): void {
+    if (e instanceof PigeonError && (isAbort(e.code) || this.core.aborted)) this.end("aborted", ABORT_CODE);
+  }
+
+  /** @internal */
+  forget(s: Stream): void {
+    this.streams.delete(s);
+  }
+
+  private async watchPrimary(): Promise<void> {
+    const primary = this.carrier.conn.primaryID;
+    await this.carrier.pull(primary);
+    if (this.endReason) return;
+    const rv = this.core.awaitClose();
+    this.carrier.flush();
+    if (rv === Status.OK) this.end("peer-closed", CLOSE_CODE);
+    else if (rv === Status.SESSION_LOST) this.end("lost", CLOSE_CODE);
+    else this.end("aborted", ABORT_CODE);
+  }
+
+  private async acceptLoop(): Promise<void> {
+    const incoming = this.carrier.wt.incomingBidirectionalStreams.getReader();
+    for (;;) {
+      let r: ReadableStreamReadResult<PigeonBidiStream>;
       try {
-        const r = await this.datagramReader.read();
-        if (r.done) return;
-        value = r.value;
+        r = await incoming.read();
       } catch {
         return;
       }
-      if (!value) continue;
-      try {
-        const [id, payload] = await decodeDatagram(this.cryptoChannel, value);
-        const dg = this.datagramsById.get(id);
-        if (dg) dg.deliver(payload);
-        // Unknown channel-id: drop silently (matches Go session.go).
-      } catch {
-        // Drop bad datagrams (matches Go session.go: AEAD failures
-        // and varint failures are logged-and-dropped, never fatal).
+      if (r.done) return;
+      if (this.endReason || this.pendingIncoming >= MAX_PENDING_INCOMING) {
+        resetBidi(r.value);
+        continue;
       }
+      // Each stream reads its first frame on its own: one that never
+      // completes it cannot hold up the next.
+      void this.admit(r.value);
     }
+  }
+
+  private async admit(bidi: PigeonBidiStream): Promise<void> {
+    this.pendingIncoming++;
+    const reader = new FrameReader(bidi.readable);
+    let first;
+    try {
+      const ended = this.ended.then(() => null);
+      first = await withDeadline(Promise.race([reader.read(), ended]), FIRST_FRAME_DEADLINE_MS, "first frame");
+    } catch {
+      first = null;
+    } finally {
+      this.pendingIncoming--;
+    }
+    if (this.endReason || !first || first.kind !== "frame") {
+      // Discarded without delivery and without touching the seen-number
+      // state (section 11.7).
+      reader.cancel();
+      resetBidi(bidi);
+      return;
+    }
+    const conn = this.carrier.conn;
+    const id = conn.incoming();
+    this.carrier.bindIncoming(id, bidi, reader);
+    conn.pushFrame(id, first.data);
+    conn.queueAccept(id);
+    let core: CoreStream | null;
+    try {
+      core = this.core.accept();
+    } catch (e) {
+      this.carrier.flush();
+      this.fail(e);
+      return;
+    }
+    this.carrier.flush(); // a reset for a discarded library stream
+    if (!core) {
+      this.carrier.release(id);
+      return;
+    }
+    const s = new Stream(this, core);
+    this.streams.add(s);
+    this.deliver(s);
+  }
+
+  private deliver(s: Stream): void {
+    if (this.allow && !this.allow.has(s.name)) {
+      s.reset();
+      return;
+    }
+    const w = this.waiters.get(s.name);
+    if (w && w.length > 0) {
+      const next = w.shift()!;
+      if (w.length === 0) this.waiters.delete(s.name);
+      next.resolve(s);
+      return;
+    }
+    const q = this.parked.get(s.name) ?? [];
+    if (q.length >= MAX_BUFFERED_PER_NAME || this.parkedCount >= MAX_BUFFERED_STREAMS) {
+      s.reset();
+      return;
+    }
+    const entry: Parked = {
+      stream: s,
+      timer: setTimeout(() => {
+        const list = this.parked.get(s.name);
+        const i = list ? list.indexOf(entry) : -1;
+        if (i < 0) return;
+        list!.splice(i, 1);
+        if (list!.length === 0) this.parked.delete(s.name);
+        this.parkedCount--;
+        s.reset();
+      }, STREAM_RENDEZVOUS_MS),
+    };
+    q.push(entry);
+    this.parked.set(s.name, q);
+    this.parkedCount++;
+  }
+
+  private async datagramPump(): Promise<void> {
+    const reader = this.carrier.wt.datagrams.readable.getReader();
+    for (;;) {
+      let r: ReadableStreamReadResult<Uint8Array>;
+      try {
+        r = await reader.read();
+      } catch {
+        return;
+      }
+      if (r.done || this.endReason) return;
+      if (!r.value || !this.carrier.conn.pushDatagram(r.value)) continue;
+      const part = this.core.datagramRecv();
+      if (!part) continue; // dropped and counted by the core
+      this.datagramsByID.get(part.channelID)?.deliver({
+        msgID: part.msgID,
+        index: part.index,
+        total: part.total,
+        payload: part.payload,
+      });
+    }
+  }
+
+  private end(reason: SessionEnd, code: number): void {
+    if (this.endReason) return;
+    this.endReason = reason;
+    const err = this.endedError();
+    for (const list of this.waiters.values()) for (const w of list) w.reject(err);
+    this.waiters.clear();
+    for (const list of this.parked.values()) for (const p of list) clearTimeout(p.timer);
+    this.parked.clear();
+    this.parkedCount = 0;
+    for (const d of this.datagramsByName.values()) d.fail(err);
+    this.carrier.close(code);
+    // Wipe every key: streams first, then the session, then the queues.
+    for (const s of this.streams) s.release();
+    this.streams.clear();
+    this.core.free();
+    this.carrier.conn.free();
+    this.resolveEnded(reason);
+  }
+}
+
+function resetBidi(bidi: PigeonBidiStream): void {
+  bidi.writable.abort().catch(() => {});
+  bidi.readable.cancel().catch(() => {});
+}
+
+/**
+ * A reliable, ordered, message-framed stream. Each message is one sealed
+ * record; the end of the peer's direction is authenticated.
+ */
+export class Stream {
+  readonly name: string;
+  private session: Session;
+  private core: CoreStream;
+  private recvChain: Promise<unknown> = Promise.resolve();
+  /** The read side's end: null (clean close), an error, or undefined (open). */
+  private readEnd: PigeonError | null | undefined = undefined;
+  private writeDone = false;
+
+  /** @internal */
+  constructor(session: Session, core: CoreStream) {
+    this.session = session;
+    this.core = core;
+    this.name = core.name;
+  }
+
+  /** Seals and sends one message (at most 1 048 559 bytes). */
+  async send(msg: Uint8Array): Promise<void> {
+    this.live();
+    try {
+      this.core.send(msg);
+    } catch (e) {
+      this.session.carrier.flush();
+      this.session.fail(e);
+      throw e;
+    }
+    this.session.carrier.flush();
+    await this.session.carrier.settled(this.core.id);
   }
 
   /**
-   * Pump incoming sub-streams the backend opens. Reads each new
-   * stream's first-message header, then dispatches by name. In
-   * practice the backend rarely opens streams against the client in
-   * v1, but the API stays symmetric with Go's clientAcceptLoop.
+   * The next message, or null once the peer closed its direction with a
+   * verified close record. A stream that ended without one throws a
+   * PigeonError with Status.TRUNCATED; a reset throws Status.RESET.
    */
-  private async acceptPump(): Promise<void> {
-    const incoming = this.transport.incomingBidirectionalStreams.getReader();
-    try {
-      while (this.acceptPumpRunning) {
-        let stream: WebTransportBidirectionalStream | undefined;
-        try {
-          const r = await incoming.read();
-          if (r.done) return;
-          stream = r.value;
-        } catch {
-          return;
-        }
-        if (!stream) continue;
+  recv(): Promise<Uint8Array | null> {
+    const next = this.recvChain.then(() => this.recvOne());
+    this.recvChain = next.catch(() => {});
+    return next;
+  }
 
-        const writer = stream.writable.getWriter();
-        const reader = new FramedReader(stream.readable.getReader());
-        let name: string;
-        try {
-          const hdr = await reader.readMessage();
-          [name] = decodeStreamHeader(hdr);
-        } catch {
-          try { await writer.close(); } catch { /* ignore */ }
-          continue;
-        }
-        const s = new Stream(name, reader, writer, this.cryptoChannel);
-        this.deliverIncomingStream(name, s);
-      }
-    } finally {
-      try { incoming.releaseLock(); } catch { /* ignore */ }
+  private async recvOne(): Promise<Uint8Array | null> {
+    if (this.readEnd !== undefined) {
+      if (this.readEnd === null) return null;
+      throw this.readEnd;
     }
-  }
-
-  private deliverIncomingStream(name: string, s: Stream): void {
-    const q = this.pendingAccepts.get(name);
-    if (q && q.length > 0) {
-      const resolve = q.shift()!;
-      if (q.length === 0) this.pendingAccepts.delete(name);
-      resolve(s);
-      return;
+    this.live();
+    const id = this.core.id;
+    await this.session.carrier.pull(id);
+    this.live();
+    const r = this.core.recv();
+    this.session.carrier.flush();
+    if (r.kind === "data") return r.data;
+    if (r.code === Status.EOF) {
+      this.readEnd = null;
+      this.maybeRelease();
+      return null;
     }
-    const buf = this.bufferedStreams.get(name) ?? [];
-    buf.push(s);
-    this.bufferedStreams.set(name, buf);
+    const err = new PigeonError(r.code, `stream "${this.name}" recv`);
+    if (r.code === Status.TRUNCATED || r.code === Status.RESET) {
+      this.readEnd = err;
+      this.maybeRelease();
+    } else {
+      this.session.fail(err);
+    }
+    throw err;
+  }
+
+  /** Ends this side: a close record, then FIN. */
+  async closeWrite(): Promise<void> {
+    if (this.writeDone) return;
+    this.live();
+    this.writeDone = true;
+    const rv = this.core.closeWrite();
+    this.session.carrier.flush();
+    if (rv < 0) {
+      const err = new PigeonError(rv, `stream "${this.name}" close`);
+      this.session.fail(err);
+      throw err;
+    }
+    const id = this.core.id;
+    await this.session.carrier.settled(id).catch(() => {});
+    this.maybeRelease();
+  }
+
+  /** Same as closeWrite. */
+  close(): Promise<void> {
+    return this.closeWrite();
+  }
+
+  /** Aborts both directions (RESET_STREAM). */
+  reset(): void {
+    if (!this.core.ptr) return;
+    this.core.reset();
+    this.session.carrier.flush();
+    this.writeDone = true;
+    this.readEnd ??= new PigeonError(Status.RESET, `stream "${this.name}" reset`);
+    this.release();
+  }
+
+  private live(): void {
+    this.session.ensureOpen();
+    if (!this.core.ptr) throw new PigeonError(Status.STATE, `stream "${this.name}" is finished`);
+  }
+
+  private maybeRelease(): void {
+    if (this.writeDone && this.readEnd !== undefined) this.release();
+  }
+
+  /** @internal Wipes the stream's keys; later calls fail. */
+  release(): void {
+    if (!this.core.ptr) return;
+    const id = this.core.id;
+    this.core.free();
+    this.session.carrier.release(id);
+    this.session.forget(this);
   }
 }
 
-// --- connect -------------------------------------------------------
+/** One received datagram part. Whole messages have total 1. */
+export interface DatagramPart {
+  msgID: number;
+  index: number;
+  total: number;
+  payload: Uint8Array;
+}
 
-/**
- * Connect to a paired backend through the pigeon WebTransport relay.
- *
- * Browser-only — uses the global WebTransport API. Returns a Session
- * ready for openStream/datagram traffic. The returned Session's
- * cryptoChannel is derived from the supplied PairingRecord (client →
- * backend / backend → client direction).
- *
- * Under the T45 remote-Listen L1 model the relay exposes a single
- * `/pigeon` endpoint; the greeting on the primary stream selects the
- * role. A browser is a client, so it sends `connect:<instanceID>`. The
- * "ok" ack means the relay has matched a parked backend listen and
- * bridged the two connections end-to-end — the primary is then a clean
- * pipe straight to the backend with no relay framing.
- */
-export async function connect(args: ConnectArgs): Promise<Session> {
-  const baseURL = args.relayURL.replace(/^https?:/, "https:").replace(/\/$/, "");
-  const url = `${baseURL}/pigeon`;
+/** A pre-declared, unreliable, unordered datagram channel. */
+export class Datagram {
+  readonly name: string;
+  readonly id: bigint;
+  /** Parts dropped here because the queue was full. */
+  dropped = 0;
+  private session: Session;
+  private queue: DatagramPart[] = [];
+  private waiters: Array<{ resolve: (p: DatagramPart) => void; reject: (e: unknown) => void }> = [];
 
-  const wtOpts: WebTransportOptions = {};
-  if (args.serverCertificateHashes) {
-    wtOpts.serverCertificateHashes = args.serverCertificateHashes;
+  /** @internal */
+  constructor(session: Session, name: string, id: bigint) {
+    this.session = session;
+    this.name = name;
+    this.id = id;
   }
 
-  const transport = new WebTransport(url, wtOpts);
-  await transport.ready;
-
-  // Open the primary stream and run the relay-level greeting handshake
-  // ("connect:<id>" → "ok"). The greeting is sent length-prefixed via
-  // writeFrame; the relay consumes it, matches a parked listen, writes
-  // "ok", then transparently bridges the rest of the connection.
-  const stream = await transport.createBidirectionalStream();
-  const writer = stream.writable.getWriter();
-  const reader = new FramedReader(stream.readable.getReader());
-
-  await writeFrame(writer, wireEncodeRelayGreetingConnect(args.instanceID));
-  const ack = await reader.readMessage();
-  const ackStr = new TextDecoder().decode(ack);
-  if (ackStr !== "ok") {
-    transport.close();
-    throw new Error(`relay handshake: expected "ok", got ${JSON.stringify(ackStr)}`);
+  /** Seals and sends one message; a large one goes as several parts. */
+  send(payload: Uint8Array): void {
+    this.session.ensureOpen();
+    this.session.core.datagramSend(this.name, payload);
+    this.session.carrier.flush();
   }
 
-  // 🎯T50 session-salt handshake on the bridged primary: mint a fresh
-  // salt, send it plaintext, wait for SESSION_SALT_ACK, then derive
-  // with HKDF info = direction-label || salt so each reconnect under
-  // the same PairingRecord gets distinct AEAD keys. The peer must call
-  // acceptSessionSalt with the mirrored record.
-  const salt = generateSessionSalt();
-  await writeFrame(writer, salt);
-  const saltAck = await reader.readMessage();
-  const saltAckStr = new TextDecoder().decode(saltAck);
-  if (saltAckStr !== SESSION_SALT_ACK) {
-    transport.close();
-    throw new Error(
-      `session salt handshake: expected ${JSON.stringify(SESSION_SALT_ACK)}, got ${JSON.stringify(saltAckStr)}`,
-    );
+  /** The next part on this channel. */
+  recv(): Promise<DatagramPart> {
+    const p = this.queue.shift();
+    if (p) return Promise.resolve(p);
+    if (this.session.isEnded) return Promise.reject(this.session.endedError());
+    return new Promise((resolve, reject) => this.waiters.push({ resolve, reject }));
   }
 
-  // Same info strings as Go's api.go Connect (client side:
-  // send=client->backend, recv=backend->client), with the session salt
-  // folded in.
-  const channel = await deriveChannelFromRecord(
-    args.record,
-    new TextEncoder().encode("client->backend"),
-    new TextEncoder().encode("backend->client"),
-    salt,
-  );
+  /** @internal */
+  deliver(p: DatagramPart): void {
+    const w = this.waiters.shift();
+    if (w) w.resolve(p);
+    else if (this.queue.length < MAX_DATAGRAM_QUEUE) this.queue.push(p);
+    else this.dropped++;
+  }
 
-  return new Session(transport, writer, reader, channel, args.instanceID, args.datagrams);
+  /** @internal */
+  fail(e: unknown): void {
+    const w = this.waiters;
+    this.waiters = [];
+    for (const x of w) x.reject(e);
+  }
 }
 
 /**
- * Peer/backend side of the 🎯T50 session-salt handshake on an already-
- * bridged primary stream: read the client's salt, reply
- * SESSION_SALT_ACK, derive channel with the same salt.
- *
- * Direction labels default to the backend side of Connect
- * (send=backend->client, recv=client->backend).
- */
-export async function acceptSessionSalt(
-  writer: WritableStreamDefaultWriter<Uint8Array>,
-  reader: { readMessage(): Promise<Uint8Array> },
-  record: PairingRecord,
-  sendInfo: Uint8Array = new TextEncoder().encode("backend->client"),
-  recvInfo: Uint8Array = new TextEncoder().encode("client->backend"),
-): Promise<E2EChannel> {
-  const salt = await reader.readMessage();
-  if (salt.length !== SESSION_SALT_LEN) {
-    throw new Error(
-      `session salt handshake: expected ${SESSION_SALT_LEN}-byte salt, got ${salt.length}`,
-    );
-  }
-  await writeFrame(writer, new TextEncoder().encode(SESSION_SALT_ACK));
-  return deriveChannelFromRecord(record, sendInfo, recvInfo, salt);
-}
-
-/**
- * Wake a Fly.io relay that may be auto-stopped. Sends an HTTPS
- * request to /health, which triggers Fly's proxy to start the
- * machine. No-op if the relay is already running. Best-effort —
- * errors are silently ignored. Useful to call before connect().
+ * Wakes a Fly.io relay that may be auto-stopped by requesting /health.
+ * Best effort.
  */
 export async function wakeRelay(relayURL: string): Promise<void> {
-  const healthURL = relayURL.replace(/\/$/, "") + "/health";
   try {
-    await fetch(healthURL);
+    await fetch(relayURL.replace(/\/$/, "") + "/health");
   } catch {
-    // Best-effort.
+    // Best effort.
   }
 }

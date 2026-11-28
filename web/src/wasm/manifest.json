@@ -1,0 +1,19 @@
+{
+  "emscripten": "7.0.1",
+  "libsodium": "77e1ce5d6dee871c49ef211222ba18ef0c486bda",
+  "inputs": {
+    "dist/pigeon.c": "503bc0574f11e65e261010eef54a1bf829895c0491dbb978ebdc32dd456f6d37",
+    "dist/pigeon.h": "59813c192a45ca49349f7e2b604ab772ab0d2640dc4baf1c4b60f1f864be8880",
+    "dist/loopback.h": "a59cbc9b16a5a2cf0fd89039130f2c8291bb27d0790cd790fcf594236e81e8db",
+    "dist/pairing_driver_fsm.h": "2cc02423f0213550cbeebb2420c91baa55b903ea22f0c0fbf8fb7a7e98b89eb7",
+    "web/wasm/pigeon_wasm.c": "c1f52a6430a1dda384e51b9bc76b4041dad726e07d48c026baa4ba71bf163925",
+    "web/wasm/pigeon_vectors.c": "60d7a70b80120193d2091c2a16720ca12fec29897664ec8415cafc7b22fb00bf",
+    "web/wasm/build.sh": "c57374d38bd340d88967ad6a6f01a4cddebeb23a0ea4ee9bedf9b192e42299fa"
+  },
+  "artifacts": {
+    "pigeon_core.mjs": "04cd884ec78ed8c71edffe032856c5addc190920f1f953190039426e6448b6c1",
+    "pigeon_core.wasm": "e494e05bcc8c58905beed7cc1cf429ee6c1b27be892d31b239b1da099e50e45e",
+    "pigeon_vectors.mjs": "411d6cf80c55196d4f5db799c2a1a43152a9dbffd9d995049899b44bf4216215",
+    "pigeon_vectors.wasm": "b7f10261ca63070740b96e926b8699a003e0ac73e4aa2a7bc8bcc51101d0959d"
+  }
+}

@@ -1,12 +1,12 @@
 {
   "name": "@marcelocantos/pigeon",
   "version": "0.2.0",
-  "description": "TypeScript/Web client for pigeon WebTransport relay with E2E encryption",
+  "description": "Web client for the pigeon relay: the pigeon C core as WebAssembly, over WebTransport",
   "type": "module",
   "exports": "./src/index.ts",
   "main": "./src/index.ts",
   "scripts": {
-    "test": "npx tsx --test src/crypto.test.ts src/PairingCeremonyMachine.test.ts src/relay.test.ts",
+    "test": "npx tsx --test src/wasm.test.ts src/vectors.test.ts src/PairingCeremonyMachine.test.ts src/interop.test.ts",
     "test:e2e": "npx playwright test"
   },
   "devDependencies": {
