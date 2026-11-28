@@ -25,8 +25,16 @@ type Identity interface {
 	InstanceID() string
 
 	// DeriveSharedSecret performs X25519 ECDH against peerPub, then HKDF
-	// with the given info label. Used during pairing and on every connect.
+	// with the given info label. Used for the relay ownership proof.
 	DeriveSharedSecret(peerPub, info []byte) ([]byte, error)
+
+	// ECDH returns the raw 32-byte X25519 output of the identity's static
+	// private key with peerPub. It is the static-key DH of the v2 Noise
+	// handshake (docs/protocol-v2.md section 6), which mixes raw DH
+	// outputs into its own key schedule; the private key never leaves
+	// the identity. Implementations must return an error, not zeros, for
+	// an all-zero result.
+	ECDH(peerPub []byte) ([]byte, error)
 
 	// Sign produces an Ed25519 signature over msg using the identity's
 	// signing key. Used to authenticate during pairing and connect handshakes.
@@ -136,6 +144,15 @@ func (f *fileIdentity) DeriveSharedSecret(peerPub, info []byte) ([]byte, error) 
 		return nil, err
 	}
 	return hkdfDerive(shared, info)
+}
+
+func (f *fileIdentity) ECDH(peerPub []byte) ([]byte, error) {
+	pub, err := ecdh.X25519().NewPublicKey(peerPub)
+	if err != nil {
+		return nil, fmt.Errorf("parse peer public key: %w", err)
+	}
+	// crypto/ecdh rejects an all-zero X25519 result.
+	return f.xPriv.ECDH(pub)
 }
 
 func (f *fileIdentity) Sign(msg []byte) ([]byte, error) {

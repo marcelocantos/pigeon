@@ -377,6 +377,13 @@ func (v vectorIdentity) DeriveSharedSecret(peerPub, info []byte) ([]byte, error)
 	}
 	return crypto.DeriveSessionKey(v.key, pub, info)
 }
+func (v vectorIdentity) ECDH(peerPub []byte) ([]byte, error) {
+	pub, err := ecdh.X25519().NewPublicKey(peerPub)
+	if err != nil {
+		return nil, err
+	}
+	return v.key.ECDH(pub)
+}
 func (v vectorIdentity) Sign([]byte) ([]byte, error) { return nil, errors.New("unused") }
 
 func TestRelayAuthVector(t *testing.T) {

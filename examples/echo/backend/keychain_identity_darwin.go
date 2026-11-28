@@ -165,6 +165,14 @@ func (k *keychainIdentity) DeriveSharedSecret(peerPub, info []byte) ([]byte, err
 	return key, nil
 }
 
+func (k *keychainIdentity) ECDH(peerPub []byte) ([]byte, error) {
+	pub, err := ecdh.X25519().NewPublicKey(peerPub)
+	if err != nil {
+		return nil, fmt.Errorf("parse peer public key: %w", err)
+	}
+	return k.xPriv.ECDH(pub)
+}
+
 func (k *keychainIdentity) Sign(msg []byte) ([]byte, error) {
 	return ed25519.Sign(k.edPriv, msg), nil
 }
