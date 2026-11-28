@@ -83,38 +83,31 @@ Build-time version injection: `-ldflags "-X main.version=<version> -X github.com
 
 *Stability: Stable. The `pair` subcommand is Needs Review — added in v0.19.0; flag set may settle further as deploy-script use cases land.*
 
-### Wire format (encrypted message frame — streams)
+### Wire format (protocol v2 session records)
 
-```
-[8-byte sequence number, little-endian uint64]
-[ciphertext (variable length)]
-[16-byte AES-GCM authentication tag]
-```
+Specified byte for byte in `docs/protocol-v2.md`; every SDK seals and opens
+records in the one C core. Streams (section 11): a stream's first frame is
+`LE64(stream number) || type || ChaCha20-Poly1305(open body: name length ||
+name)`; every later frame is `type || ciphertext || tag`, with the record
+counter implicit and the type byte as associated data. A stream ends cleanly
+only with a sealed close record; a FIN without one is a truncation error.
+The primary stream carries message 1, message 2, the confirm record and the
+session close record (section 11.4). Reserved library names
+(`0x00 || "pigeon.enumerate"`, `"pigeon.lan"`, `"pigeon.goaway"`) travel
+inside the sealed open record.
 
-The sequence number doubles as both the replay-prevention counter and the
-AES-GCM nonce (first 8 bytes of the 12-byte nonce, remaining 4 bytes zero).
+### Wire format (protocol v2 datagrams)
 
-*Stability: Stable.*
+Each QUIC datagram is `LE64(sequence) || ChaCha20-Poly1305(channel ID ||
+message ID || part index || part total || chunk)` with the sequence as nonce
+and associated data, checked against a 64-entry replay window (section 12).
+Large logical messages are split on send into independently sealed parts; the
+receiver **delivers each part as it arrives** with metadata (`msg_id`,
+`index`, `total`) — the library does not reassemble (🎯T59). Removed in v2:
+the outer `0x00` / `0x40` prefix and the cleartext fragment header, and the
+v1 AES-GCM frame `[8-byte sequence][ciphertext][tag]`.
 
-### Wire format (datagram framing)
-
-Every QUIC datagram carries a 1-byte outer prefix. Application channel
-demux lives inside per-part AEAD plaintext (`varint channel_id || chunk`).
-Large logical messages are split on send into independently-AEAD'd parts;
-the receiver **delivers each part as it arrives** with metadata
-(`msg_id`, `index`, `total`) — the library does not reassemble (🎯T59).
-
-```
-0x00 + AEAD(cid||payload)                              — whole (total=1, index=0)
-0x40 + frag header (8B) + AEAD(cid||chunk)             — multi-part fragment
-```
-
-Fragment header: `[4B msg ID][2B frag index][2B total fragments]` (big-endian).
-Parts of one logical message share `msg_id`; `index` is 0-based in `[0, total)`.
-Lost parts simply never arrive (datagram semantics). `0x80` / `0xC0` remain
-reserved constants; channel identity is inside AEAD under the T45 multi-channel model.
-
-*Stability: Needs Review (progressive-part delivery; was reassembly in v0.9.0 docs).*
+*Stability: Fluid — protocol v2 (🎯T73), breaking, unreleased.*
 
 ### Root Go package (`github.com/marcelocantos/pigeon`)
 
@@ -144,34 +137,52 @@ type Identity interface {
 }
 func NewFileIdentity(path string) (Identity, error)        // file-backed reference implementation
 
-// RegisterArgs / ConnectArgs — structured config replacing the old Config+relayURL pair
+// RegisterArgs / ConnectArgs — protocol v2 reconnect (🎯T73.4, breaking).
+// Register and Connect run the Noise_IKpsk2 "session" handshake in the C
+// core; there is no pairing mode (pairing runs on a PairingPipe).
 type RegisterArgs struct {
-    Identity      crypto.Identity
-    Pairing       func(clientID string) (*crypto.PairingRecordV1, error) // v1 activation until 🎯T73.4
+    Identity      crypto.Identity    // required: the instance ID derives from it
+    // Required. peerInstanceID is InstanceID of the client's authenticated
+    // static key (never a wire field); the record must be a responder
+    // record for that key.
+    Pairing       func(peerInstanceID string) (*crypto.PairingRecord, error)
+    Discover      func(clientID string) ([]RouteEntry, error)
     Relay         string
     TLS           *tls.Config
     Token         string
-    Datagrams     map[string]uint64  // name → pre-agreed channel ID; 0 reserved
+    Datagrams     map[string]uint64  // ≤ 16 channels, names 1..63 bytes; ID 0 reserved
     Streams       []string           // AcceptStream allowlist; empty = any name
+    LAN           *LANServer
     WebTransport  bool               // HTTP/3 instead of raw QUIC
 }
 type ConnectArgs struct {
-    InstanceID    string
-    Record        *crypto.PairingRecordV1 // v1 activation until 🎯T73.4
-    Identity      crypto.Identity
-    Relay         string
+    Record        *crypto.PairingRecord // required, role initiator; dials Record.PeerInstanceID
+    Identity      crypto.Identity       // required; Record.LocalStaticPublic
+    Route         string                // 0..128 bytes; sealed in message 1
+    Relay         string                // "" ⇒ Record.RelayURL
     TLS           *tls.Config
     Token         string
     Datagrams     map[string]uint64
     Streams       []string
-    WebTransport  bool               // HTTP/3 instead of raw QUIC
+    PreferLAN     bool
+    LANTLS        *tls.Config           // nil ⇒ pin the offered certificate hash
+    WebTransport  bool                  // HTTP/3 instead of raw QUIC
 }
+// ConnectArgs.InstanceID is removed (the record names the backend).
+const DefaultHandshakeDeadline = 10 * time.Second // backend: from message 1's first byte
+const MaxRouteLen, MaxStreamNameLen = 128, 64
+var ErrHandshake, ErrUnknownPeer, ErrStreamTruncated, ErrStreamReset,
+    ErrSessionAborted, ErrStreamName error
 
-// Listener — backend-side acceptor; yields one Session per paired client
+// Listener — backend-side acceptor; yields one Session per paired client,
+// only after its confirm record verified. A failed handshake is returned
+// from Accept as an error (ErrHandshake / ErrUnknownPeer) and frees its
+// listen-pool slot.
 type Listener struct { /* unexported fields */ }
 func Register(ctx context.Context, args *RegisterArgs) (*Listener, string, error)
 func (l *Listener) ID() string
 func (l *Listener) Accept(ctx context.Context) (*Session, error)
+func (l *Listener) ParkedListenCount() int
 func (l *Listener) Close() error
 
 // Connect — client-side; returns one Session to the paired backend
@@ -179,16 +190,26 @@ func Connect(ctx context.Context, args *ConnectArgs) (*Session, error)
 
 // Session — one end-to-end encrypted peer ↔ peer association
 type Session struct { /* unexported fields */ }
-func (s *Session) PeerID() string
-func (s *Session) OpenStream(ctx context.Context, name string) (*Stream, error)
+func (s *Session) PeerID() string // InstanceID of the authenticated peer key
+func (s *Session) Route() string
+func (s *Session) OpenStream(ctx context.Context, name string) (*Stream, error) // name: 1..64 bytes UTF-8, no 0x00
 func (s *Session) AcceptStream(ctx context.Context, name string) (*Stream, error)
 func (s *Session) Datagram(name string) *Datagram
-func (s *Session) GoAway() error // drain: refuse new streams; in-flight stay up
-func (s *Session) Close() error  // abort: cancel + tear the QUIC connection
+func (s *Session) SetMaxDatagramPayload(n int) error
+func (s *Session) Enumerate(ctx context.Context) ([]RouteEntry, error)
+func (s *Session) LANReady() <-chan struct{}
+func (s *Session) UsingLAN() bool
+func (s *Session) GoAway() error // drain; signalled as a sealed library stream
+func (s *Session) Close() error  // sealed close record, then close the QUIC connection
+// Removed (🎯T73.4): Session.Primary() and Stream.UnderlyingPairingRWC()
+// (the plaintext pairing-mode session).
 
-// Stream — reliable, ordered, AEAD-encrypted named channel
-// Close / CloseWrite = QUIC STREAM FIN (write half-close).
-// Reset = QUIC RESET_STREAM + STOP_SENDING (abort).
+// Stream — reliable, ordered named channel on the v2 record layer
+// Close / CloseWrite = sealed close record + QUIC STREAM FIN; the peer's
+// Recv returns io.EOF only after the close record (a bare FIN is
+// ErrStreamTruncated). Reset = QUIC RESET_STREAM + STOP_SENDING
+// (ErrStreamReset). A Recv cancelled by its ctx keeps its read in place
+// for the next Recv; Recv calls on one stream are serialised (F11).
 // Unmatched incoming names park for DefaultStreamRendezvous (2s),
 // at most DefaultMaxBufferedStreams (1) per name, then reset.
 type Stream struct { /* unexported fields */ }
@@ -199,10 +220,13 @@ func (s *Stream) CloseWrite() error
 func (s *Stream) Reset() error
 func (s *Stream) Close() error // same as CloseWrite (FIN)
 
-// Datagram — unreliable, pre-declared AEAD-encrypted channel
+// Datagram — unreliable, pre-declared channel; parts delivered as they arrive
 type Datagram struct { /* unexported fields */ }
 func (d *Datagram) Send(payload []byte) error
-func (d *Datagram) Recv(ctx context.Context) ([]byte, error)
+func (d *Datagram) Recv(ctx context.Context) (DatagramPart, error)
+func (d *Datagram) Name() string
+type DatagramPart struct { MsgID uint32; Index, Total uint16; Payload []byte }
+func IsStreamReset(err error) bool
 
 // --- Pairing pipes (protocol v2 pairing, 🎯T73.5) ---
 // The bridged primary stream of a pairing connection: framed bytes, no
@@ -528,6 +552,32 @@ func (c *Ceremony) Close() error // before a verdict: abort
 Distributed as an amalgamated single-header/single-source pair. Requires
 libsodium for crypto primitives.
 
+**Protocol v2 reconnect (🎯T73.4, breaking, unreleased; `pigeon/connect.h`):**
+the Noise_IKpsk2 "session" handshake (`docs/protocol-v2.md` section 10) on the
+bridged primary stream: prologue `pigeon/v2` || `session` || InstanceID(responder
+static key), psk = the v2 record's pairing secret, the route only inside message
+1's encrypted payload, exact message lengths (97..225 / 48) checked before any
+DH. The responder finds the record by the initiator's authenticated static key
+(`pigeon_pairing_lookup_fn`) and returns a session only after the confirm record
+verifies. Step API `pigeon_session_handshake_*` plus `pigeon_session_connect` /
+`pigeon_session_accept`; sessions expose `pigeon_session_peer_static`,
+`pigeon_session_peer_instance_id` (computed from the key) and
+`pigeon_session_route`. New status `PIGEON_ERR_UNKNOWN_PEER`.
+`pigeon_listener_init` takes `pigeon_listener_args` (static key + lookup) and
+serves `InstanceID(identity)`; `pigeon_register` takes `pigeon_register_args`
+(identity required) and `pigeon_connect` takes `pigeon_connect_args` (identity
+key pair, v2 record, route). The core has no clock: the transport must bound
+the handshake (`PIGEON_SESSION_DEADLINE_MS`); the ngtcp2 transport has no
+per-read deadline yet, so `pigeon_listener_accept` relies on QUIC idle
+timeouts. Removed: the v1 `auth_request` / `auth_ok` activation
+(`pigeon/activation.h`: `pigeon_encode_auth_*`, `pigeon_decode_auth_*`,
+`pigeon_run_backend_activation`, `pigeon_run_client_activation`,
+`PIGEON_AUTH_*`), `pigeon_connect_on_transport`, `pigeon_resolve_device_fn`,
+`pigeon_v1_pairing_record` with `pigeon_v1_pairing_record_serialize` /
+`_deserialize` and `PIGEON_V1_PAIRING_RECORD_SIZE`, and the relay-assigned-ID
+(capability) path of `pigeon_register` (relay-assigned IDs are for pairing
+only, section 3).
+
 **Pairing-ceremony FSM (🎯T73.5, breaking, unreleased):**
 `protocol/pairing.yaml` now describes the v2 pairing (message1, message2,
 confirm, verdicts) with actors `responder` / `initiator`:
@@ -548,11 +598,9 @@ DH callback, so an identity store keeps its private key);
 it. Removed: the v1 JSON wire driver `pigeon_pair_acceptor` /
 `pigeon_pair_initiator`, `pigeon_confirm_fn`, `pigeon_sas_commit` /
 `pigeon_sas_commit_verify`, and the hand-rolled JSON and base64 helpers. The
-v1 record is renamed `pigeon_v1_pairing_record` (with
-`pigeon_v1_pairing_record_serialize` / `_deserialize`,
-`PIGEON_V1_PAIRING_RECORD_SIZE`) and survives only for the v1 activation path
-until 🎯T73.4; `pigeon_derive_confirmation_code` and `pigeon_pairing_pipe` are
-v1-only (Kotlin and Swift v1 pairing) until 🎯T73.7 / 🎯T73.8.
+v1 record went with v1 activation (🎯T73.4);
+`pigeon_derive_confirmation_code` and `pigeon_pairing_pipe` are v1-only
+(Kotlin and Swift v1 pairing) until 🎯T73.7 / 🎯T73.8.
 
 **Protocol v2 session API (🎯T73.3, breaking, unreleased):**
 `pigeon_session` and `pigeon_stream` are now opaque heap objects on the v2
@@ -578,20 +626,15 @@ session (🎯T73 decision 7): `pigeon_channel`, `pigeon_channel_mode`,
 `pigeon_session_close(void)` (now `pigeon_session_free`; `pigeon_session_close`
 is the graceful primary close), and `pigeon_loopback_accept_with_header`. The
 v1 AEAD survives only in the internal `c/src/v1_internal.h` for the
-not-yet-migrated v1 code (🎯T73.4–🎯T73.8). `pigeon_connect_on_transport` and
-`pigeon_connect` now require a pairing record (no pairing mode) and return a
-v2 session; pairing uses the new `pigeon_pairing_pipe`. The in-memory
+not-yet-migrated v1 code (the Kotlin SDK, 🎯T73.8). The in-memory
 `pigeon_test_session_pair` (loopback.h) is the test-only way to get a session
-pair without a relay.
+pair without a relay; it now runs the real session handshake on two minted
+records.
 
 **Multi-channel wire helpers (T32):**
 `pigeon_uvarint_encode`, `pigeon_uvarint_decode`, and the generated
 `pigeon_wire_stream_header_encode` / `_decode` (v1 stream header, still used by
 the Go Session until 🎯T73.6).
-
-**v1 PairingRecord serialisation (T32; v1 only, removed by 🎯T73.4):**
-Fixed-schema binary format (420 bytes, magic `PGR\x01`):
-`pigeon_v1_pairing_record_serialize`, `pigeon_v1_pairing_record_deserialize`.
 
 ```c
 // Build-time knob
@@ -599,9 +642,6 @@ Fixed-schema binary format (420 bytes, magic `PGR\x01`):
 
 // Crypto types
 typedef struct { uint8_t private_key[32]; uint8_t public_key[32]; } pigeon_keypair;
-typedef struct { char peer_instance_id[64]; char relay_url[256];
-    uint8_t local_private_key[32]; uint8_t local_public_key[32]; uint8_t peer_public_key[32];
-} pigeon_v1_pairing_record;   // v1 record; v1 activation only, removed by 🎯T73.4
 
 // Transport abstraction
 typedef struct pigeon_stream_handle pigeon_stream_handle;  // opaque
@@ -641,6 +681,7 @@ typedef struct {
 #define PIGEON_ERR_TOKEN_USED (-16)
 #define PIGEON_ERR_MALFORMED (-17)      // bad token or stored record
 #define PIGEON_ERR_STATE (-18)          // call out of order
+#define PIGEON_ERR_UNKNOWN_PEER (-19)   // session handshake: no record for the initiator's key
 
 // v2 session types (🎯T73.3)
 #define PIGEON_MAX_DATAGRAM_CHANNELS 16
@@ -702,23 +743,14 @@ void pigeon_stream_free(pigeon_stream *st);
 int  pigeon_session_get_datagram(pigeon_session *s, const char *name, pigeon_datagram *out);
 int  pigeon_datagram_send(pigeon_datagram *d, const uint8_t *payload, size_t payload_len);
 int  pigeon_datagram_recv(pigeon_datagram *d, uint8_t *buf, size_t buf_len, pigeon_datagram_part *part);
-
-// v1 activation onto a v2 session (replaced by the session handshake in 🎯T73.4)
-int  pigeon_connect_on_transport(const pigeon_transport *transport, pigeon_stream_handle *primary_handle,
-                                 const char *peer_instance_id, const char *device_id,
-                                 const pigeon_v1_pairing_record *record,
-                                 const pigeon_dgchannel_def *datagrams, size_t datagram_count,
-                                 pigeon_session **out_session);
+int  pigeon_session_peer_static(const pigeon_session *s, uint8_t out[32]);
+const char *pigeon_session_peer_instance_id(const pigeon_session *s);   // InstanceID(peer static)
+const char *pigeon_session_route(const pigeon_session *s);
 
 // v1 pairing pipe (Swift/Kotlin v1 JSON ceremony; removed by 🎯T73.7 / 🎯T73.8)
 int  pigeon_pairing_pipe_connect(pigeon_pairing_pipe *out, const pigeon_transport *transport, pigeon_stream_handle *primary);
 int  pigeon_pairing_pipe_send(const pigeon_pairing_pipe *p, const uint8_t *msg, size_t len);
 int  pigeon_pairing_pipe_recv(const pigeon_pairing_pipe *p, uint8_t *buf, size_t buf_len);
-
-// v1 PairingRecord binary serialisation (v1 activation only; removed by 🎯T73.4)
-#define PIGEON_V1_PAIRING_RECORD_SIZE 420
-int pigeon_v1_pairing_record_serialize(const pigeon_v1_pairing_record *rec, uint8_t *buf, size_t buf_len);
-int pigeon_v1_pairing_record_deserialize(pigeon_v1_pairing_record *rec, const uint8_t *buf, size_t buf_len);
 
 // Pairing ceremony FSM (generated from protocol/pairing.yaml)
 void pigeon_responder_machine_init(pigeon_responder_machine *m);
@@ -786,6 +818,57 @@ int  pigeon_pairing_finish(pigeon_pairing *p, bool accept, pigeon_pairing_record
 int  pigeon_pairing_get_record(const pigeon_pairing *p, pigeon_pairing_record *out);
 bool pigeon_pairing_aborted(const pigeon_pairing *p);
 void pigeon_pairing_free(pigeon_pairing *p);
+
+// Protocol v2 reconnect (connect.h, 🎯T73.4; docs/protocol-v2.md section 10)
+#define PIGEON_SESSION_ROUTE_MAX 128
+#define PIGEON_SESSION_DEADLINE_MS 10000    // enforced by the transport
+typedef int (*pigeon_pairing_lookup_fn)(void *userdata, const uint8_t peer_static_public[32],
+                                        pigeon_pairing_record *out_record);
+typedef struct {
+    const pigeon_noise_static_key *identity;
+    const pigeon_pairing_record *record; const char *route;        // initiator
+    pigeon_pairing_lookup_fn lookup; void *lookup_userdata;        // responder
+    const pigeon_transport *transport; pigeon_stream_handle *primary;
+    const pigeon_dgchannel_def *datagrams; size_t datagram_count;
+} pigeon_session_handshake_args;
+typedef struct pigeon_session_handshake pigeon_session_handshake;   // opaque
+int  pigeon_session_handshake_initiator_new(const pigeon_session_handshake_args *a, pigeon_session_handshake **out);
+int  pigeon_session_handshake_responder_new(const pigeon_session_handshake_args *a, pigeon_session_handshake **out);
+int  pigeon_session_handshake_write_message1(pigeon_session_handshake *hs);   // initiator
+int  pigeon_session_handshake_read_message1(pigeon_session_handshake *hs);    // responder (writes message 2)
+int  pigeon_session_handshake_read_message2(pigeon_session_handshake *hs, pigeon_session **out); // sends confirm
+int  pigeon_session_handshake_read_confirm(pigeon_session_handshake *hs, pigeon_session **out);  // key confirmation
+void pigeon_session_handshake_free(pigeon_session_handshake *hs);
+int  pigeon_session_connect(const pigeon_session_handshake_args *a, pigeon_session **out);
+int  pigeon_session_accept(const pigeon_session_handshake_args *a, pigeon_session **out);
+
+typedef struct pigeon_listener pigeon_listener;   // opaque
+typedef int (*pigeon_listen_dialer)(void *userdata, pigeon_transport *out_transport,
+                                    pigeon_stream_handle **out_primary, void **out_owner);
+typedef struct {
+    const pigeon_transport *control; const pigeon_noise_static_key *identity;
+    pigeon_listen_dialer dial_listen; void *dial_userdata;
+    pigeon_listen_owner_fn owner_close, owner_free;
+    pigeon_pairing_lookup_fn lookup; void *lookup_userdata;
+    const pigeon_dgchannel_def *datagrams; size_t datagram_count;
+} pigeon_listener_args;
+int  pigeon_listener_init(const pigeon_listener_args *args, pigeon_listener **out);
+const char *pigeon_listener_instance_id(const pigeon_listener *l);   // InstanceID(identity)
+int  pigeon_listener_accept(pigeon_listener *l, pigeon_session **out_session);
+void pigeon_listener_close(pigeon_listener *l);
+
+// ngtcp2 conveniences (listener_ngtcp2.c)
+typedef struct { const char *relay_host, *relay_port, *instance_id; const pigeon_keypair *identity;
+                 const char *token; pigeon_pairing_lookup_fn lookup; void *lookup_userdata;
+                 const pigeon_dgchannel_def *datagrams; size_t datagram_count; } pigeon_register_args;
+int  pigeon_register(const pigeon_register_args *a, pigeon_listener **out, char *out_id, size_t cap);
+typedef struct pigeon_connection pigeon_connection;   // opaque
+typedef struct { const char *relay_host, *relay_port, *token; const pigeon_keypair *identity;
+                 const pigeon_pairing_record *record; const char *route;
+                 const pigeon_dgchannel_def *datagrams; size_t datagram_count; } pigeon_connect_args;
+int  pigeon_connect(const pigeon_connect_args *a, pigeon_connection **out);
+pigeon_session *pigeon_connect_session(pigeon_connection *c);
+void pigeon_connect_close(pigeon_connection *c);
 ```
 
 *Stability: Fluid — substantially extended in v0.21.0 (multi-channel session API,

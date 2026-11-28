@@ -53,7 +53,8 @@ composed pairing+session+transport spec in TLC.
 
 - **Source:** `protocol/session.yaml` **Pairing** phase only (`ExportTLAPhase "Pairing"`).
 - **Scope:** Token lifecycle, ECDH + confirmation path in the unified session YAML,
-  `paired_devices`, device secret, **`AuthCheck` → `SessionActive`**, adversary
+  `paired_devices`, device secret, the v2 reconnect handshake
+  (**`LookupRecord` → `AwaitConfirm` → `SessionActive`**), adversary
   actions from `session.yaml` (`adversary_guard` limits interleaving to enrollment).
 - **Why technically required for 🎯T55:** The five security invariants in
   §5 live in the Pairing phase variables and transitions of `session.yaml`. They
@@ -112,8 +113,14 @@ TLC model.
 
 ```tla
 ValidPairingRecord(r) ==
-  r.peer_instance_id /= "none" /\ r.peer_eph_pub /= "none"
+  r.peer_static_pub /= "none" /\ r.pairing_secret /= "none" /\
+  r.peer_instance_id = InstanceIDOf(r.peer_static_pub)
 ```
+
+This is the protocol v2 record shape (docs/protocol-v2.md section 9): the
+peer's authenticated static key, the pairing secret (the session psk), and
+an instance ID computed from the key. `protocol/pairing.yaml` and
+`protocol/session.yaml` carry the same definition.
 
 | Side | Obligation |
 |------|------------|
@@ -129,11 +136,11 @@ This preserves the 🎯T39.2 join **and** refines it: ceremony hands off to
 
 ```tla
 EnrollmentComplete(e) ==
-  /\ e.device_id \in e.paired_devices
+  /\ e.peer_static \in e.paired_devices
   /\ e.device_secret /= "none"
   /\ e.backend_session = backend_SessionActive
   /\ e.client_session = client_SessionActive
-  /\ e.auth_nonce \in e.auth_nonces_used
+  /\ e.confirmed_session_key = SessionKey(e.client_eph, e.backend_eph)
   /\ used_tokens \intersect active_tokens = {}
 ```
 
@@ -143,7 +150,7 @@ Where `e` bundles the enrollment-facing slice of state at the
 
 | Side | Obligation |
 |------|------------|
-| **Producer** (`SessionEnrollment.tla`) | **`EnrollmentCompletes`:** any reachable state where both sides have completed enrollment (backend and client in `SessionActive` with consistent `paired_devices`, consumed auth nonce, token hygiene) satisfies `EnrollmentComplete`. |
+| **Producer** (`SessionEnrollment.tla`) | **`EnrollmentCompletes`:** any reachable state where both sides have completed enrollment (backend and client in `SessionActive` with consistent `paired_devices`, a verified confirm record, token hygiene) satisfies `EnrollmentComplete`. |
 | **Consumer** (`SessionMachine.tla`) | **Assumption:** transport execution starts from a world where enrollment has completed — equivalently, reconnection may skip ceremony/enrollment and begin at `RelayConnected` with a **`ValidPairingRecord`**-compatible persisted record, but **must not** violate transport invariants under that axiom. |
 
 **Note:** `SessionMachine` today does not re-check Phase-1 invariants; it
@@ -163,7 +170,7 @@ developer machines (same engineering bar as `SessionMachine`):
    sequence channels).
 3. **`adversary_guard`** — adversary disabled once backend enters Transport
    states (already in YAML).
-4. **Finite constants** — bounded token/code/auth nonce universes (pattern:
+4. **Finite constants** — bounded token/code/ephemeral-key universes (pattern:
    `PairingCeremony.cfg` / `SessionMachine.cfg`); document chosen bounds in the
    cfg comment block.
 5. **No composed spec** — do not “fix” vacuity by joining modules.
@@ -179,7 +186,7 @@ These must be listed in **`SessionEnrollment.cfg` `INVARIANTS`** and must be
 |----------|--------|
 | `NoTokenReuse` | Revoked tokens never re-enter `active_tokens` |
 | `AuthRequiresCompletedPairing` | `SessionActive` ⇒ device ∈ `paired_devices` |
-| `NoNonceReuse` | Auth nonces consumed at most once **checkably** (§5.1) |
+| `SessionRequiresKeyConfirmation` | `SessionActive` ⇒ the accepted confirm record was sealed under this handshake's keys (§5.1) |
 | `DeviceSecretSecrecy` | Adversary knowledge never contains plaintext device secret |
 | `MitMPrevented` | Adversary-held ECDH key ⇒ backend never reaches post-pair success states |
 
@@ -187,44 +194,43 @@ Properties such as `MitMDetectedByCodeMismatch` may remain in the YAML for
 authoring clarity but are **not** part of the five-invariant 🎯T55 acceptance
 set.
 
-### 5.1 `NoNonceReuse` and live `nonce_fresh` (not implemented at 🎯T55.1)
+### 5.1 `SessionRequiresKeyConfirmation` (protocol v2, 🎯T73.4)
 
-**Current gap (observed):**
+Protocol v2 removed the v1 `auth_request` / `auth_ok` activation and its
+client-chosen nonce, so the v1 `NoNonceReuse` property and `nonce_fresh`
+guard are gone. Replay protection is key confirmation
+(docs/protocol-v2.md section 7): a replayed message 1 meets a fresh
+responder ephemeral, and only a confirm record sealed under keys from both
+of this handshake's ephemerals moves the backend to `SessionActive`.
 
-- Invariant in `session.yaml` uses
-  `received_auth_nonce \notin (auth_nonces_used \ {received_auth_nonce})`,
-  which is a **tautology** (always true).
-- Guard `nonce_fresh` exists but is **not** on the `AuthCheck → SessionActive`
-  `verify` transition (only `device_known` is wired).
+In `session.yaml` the backend's only way into `SessionActive` is
+`AwaitConfirm → SessionActive` on `recv session_confirm` guarded by
+`confirm_valid`, and the invariant is:
 
-**Contract requirement (🎯T55.2):**
+```tla
+SessionRequiresKeyConfirmation ==
+  backend_state = backend_SessionActive =>
+    (backend_session_eph /= "none" /\
+     confirmed_session_key = SessionKey(received_client_eph, backend_session_eph))
+```
 
-1. **Live guard:** `AuthCheck → SessionActive` on `verify` must include
-   **`nonce_fresh`** alongside `device_known`.
-2. **Checkable invariant** (replace tautology), e.g.:
-
-   ```tla
-   NoNonceReuse ==
-     backend_state = backend_SessionActive =>
-       received_auth_nonce \in auth_nonces_used
-   ```
-
-   With (1), reaching `SessionActive` without recording the nonce violates the
-   invariant; replay with an already-used nonce fails the guard instead of
-   advancing.
+`protocol/formal_verification_contract_test.go` checks the guard and that
+the invariant mentions the fresh ephemeral. The adversary's
+`session_replay` action replays recorded `session_message1` and
+`session_confirm` messages.
 
 ### 5.2 Semantic negative oracle (🎯T55.2)
 
 Following `formal/PairingCeremonyOracleBroken.tla`, ship
 **`formal/SessionEnrollmentOracleBroken.tla`**: a deliberate mutation (e.g. drop
-`nonce_fresh` or restore the tautological `NoNonceReuse`) such that TLC **must**
+the `confirm_valid` guard) such that TLC **must**
 report an invariant violation. Wired into CI negative-control script (same class
 as existing pairing oracle broken test).
 
 **At 🎯T55.1:** only the **pattern** is specified; the broken module is **not**
 required to exist yet. **`protocol/formal_verification_contract_test.go`**
-enforces wiring **when** `SessionEnrollment.tla` exists (and when `nonce_fresh`
-is live alongside that module) — it does not fail merely because 🎯T55.2 landed.
+enforces wiring **when** `SessionEnrollment.tla` exists — it does not fail
+merely because 🎯T55.2 landed.
 
 ---
 
@@ -246,8 +252,7 @@ Do **not** claim Session Phase-1 security invariants are model-checked until
 
 - **No** runtime Session security implementation (wire fixes, executor changes)
   is part of 🎯T55.1 or this contract.
-- **No** claim that `SessionEnrollment.tla` or fixed `NoNonceReuse` already
-  exists in the tree at 🎯T55.1.
+- **No** claim that `SessionEnrollment.tla` already exists in the tree.
 - **No** composed `Session.tla` / `Session_Pairing.tla`.
 - **`SessionMachine` stays transport-only** — do not add Phase-1 invariants to
   `SessionMachine.cfg` as a shortcut.
@@ -259,7 +264,8 @@ Do **not** claim Session Phase-1 security invariants are model-checked until
 1. Protogen: export Pairing phase as `formal/SessionEnrollment.tla`; keep
    suppressing `Session.tla` and `Session_Pairing.tla`.
 2. Add `SessionEnrollment.cfg` (§4) with §5 invariants.
-3. Fix `NoNonceReuse` + wire `nonce_fresh` in `session.yaml`; regenerate.
+3. Keep `SessionRequiresKeyConfirmation` and the `confirm_valid` guard
+   (protocol v2, §5.1) in `session.yaml`; regenerate.
 4. Add `SessionEnrollmentOracleBroken.tla` + CI negative oracle (§5.2).
 5. Extend `make bullseye` TLC step: `./tlc SessionEnrollment` and bump expected
    success count.
@@ -275,7 +281,7 @@ Do **not** claim Session Phase-1 security invariants are model-checked until
 > never a composed session spec. Ceremony proves **`ValidPairingRecord`** into
 > enrollment; enrollment proves **`EnrollmentComplete`** into transport.
 > **`SessionMachine` keeps a transport-only property budget.** The five 🎯T55
-> invariants are checked only in **`SessionEnrollment`**, with a **live
-> `nonce_fresh` guard** and a **non-tautological `NoNonceReuse`**, plus a
+> invariants are checked only in **`SessionEnrollment`**, with the
+> **`confirm_valid`** guard and **`SessionRequiresKeyConfirmation`**, plus a
 > **semantic negative oracle**. 🎯T39.2 remains achieved history; this document
 > is **versioned forward supersession** for 🎯T55.2 implementation.
