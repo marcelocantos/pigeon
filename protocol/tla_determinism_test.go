@@ -4,10 +4,10 @@
 package protocol_test
 
 import (
-"bytes"
-"testing"
+	"bytes"
+	"testing"
 
-"github.com/marcelocantos/pigeon/protocol"
+	"github.com/marcelocantos/pigeon/protocol"
 )
 
 func TestExportTLAIsDeterministic(t *testing.T) {
