@@ -102,7 +102,10 @@ fi
 
 undefined_inv_log="$(mktemp)"
 : >"$undefined_inv_log"
-cat > /tmp/pigeon-oracle-broken-inv.cfg <<'EOF'
+# TLC 1.7.4 resolves -config relative to the spec's directory, so the
+# fixture lives next to the spec (cwd is formal/), not under /tmp.
+undefined_inv_cfg=ci-oracle-undefined-inv.cfg
+cat > "$undefined_inv_cfg" <<'EOF'
 SPECIFICATION Spec
 CHECK_DEADLOCK FALSE
 CONSTANTS
@@ -119,8 +122,8 @@ CONSTANTS
 INVARIANTS
   CIOacleNegativeNever
 EOF
-./tlc PairingCeremony -config /tmp/pigeon-oracle-broken-inv.cfg >>"$undefined_inv_log" 2>&1 || true
-rm -f /tmp/pigeon-oracle-broken-inv.cfg
+./tlc PairingCeremony -config "$undefined_inv_cfg" >>"$undefined_inv_log" 2>&1 || true
+rm -f "$undefined_inv_cfg"
 if tlc_log_semantic_invariant_violation "$undefined_inv_log"; then
     echo "error: undefined invariant cfg must not count as semantic negative oracle" >&2
     exit 1

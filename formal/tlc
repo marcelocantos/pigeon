@@ -32,21 +32,35 @@ fi
 
 echo "── Running TLC ──"
 config_override=false
+metadir_override=false
 for arg in "$@"; do
-    if [ "$arg" = "-config" ]; then
-        config_override=true
-        break
-    fi
+    case "$arg" in
+        -config) config_override=true ;;
+        -metadir) metadir_override=true ;;
+    esac
 done
+# TLC 1.7.x names its default state directory states/<timestamp to the
+# second> and aborts if that directory exists, so two runs started in the
+# same second collide. Give each run its own directory unless the caller
+# chose one.
+meta_args=()
+if [ "$metadir_override" = false ]; then
+    mkdir -p "$SCRIPT_DIR/states"
+    metadir="$(mktemp -d "$SCRIPT_DIR/states/$MODULE.XXXXXX")"
+    trap 'rm -rf "$metadir"' EXIT
+    meta_args=(-metadir "$metadir")
+fi
 if [ "$config_override" = false ]; then
     java -cp "$JAR" tlc2.TLC \
         -config "$CFG_FILE" \
         -workers auto \
+        ${meta_args[@]+"${meta_args[@]}"} \
         "$@" \
         "$TLA_FILE"
 else
     java -cp "$JAR" tlc2.TLC \
         -workers auto \
+        ${meta_args[@]+"${meta_args[@]}"} \
         "$@" \
         "$TLA_FILE"
 fi
