@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Every generated wire decoder in c/src/wire_gen.c (protocol/
-// wireformats.yaml) and the uvarint decoder they share, plus the
+// wireformats.yaml: the relay greeting) and the uvarint decoder, plus the
 // generated pairing and session machines (their inputs are enum values,
 // not bytes, so they are fed arbitrary integers).
 //
@@ -33,36 +33,6 @@ static void uvarint(const uint8_t *in, size_t len)
         uint64_t w = 0;
         FUZZ_ASSERT(pigeon_uvarint_decode(enc, (size_t)m, &w) == m && w == v);
     }
-}
-
-static void stream_header(const uint8_t *in, size_t len, size_t cap)
-{
-    char *name = (char *)malloc(cap > 0 ? cap : 1);
-    if (!name) abort();
-    size_t name_len = 0;
-    int n = pigeon_wire_stream_header_decode(in, len, name, cap, &name_len);
-    if (n >= 0) {
-        FUZZ_ASSERT((size_t)n <= len && name_len < cap && name[name_len] == '\0');
-        uint8_t enc[PIGEON_MAX_VARINT_LEN + 256];
-        if (name_len <= 256) {
-            int m = pigeon_wire_stream_header_encode(name, name_len, enc, sizeof(enc));
-            FUZZ_ASSERT(m > 0 && (size_t)m <= (size_t)n);
-        }
-    }
-    free(name);
-}
-
-static void datagram_plaintext(const uint8_t *in, size_t len, size_t cap)
-{
-    uint8_t *payload = (uint8_t *)malloc(cap > 0 ? cap : 1);
-    if (!payload) abort();
-    uint64_t id = 0;
-    size_t plen = 0;
-    int n = pigeon_wire_datagram_plaintext_decode(in, len, &id, payload, cap, &plen);
-    if (n >= 0) {
-        FUZZ_ASSERT((size_t)n == len && plen <= cap && plen <= len);
-    }
-    free(payload);
 }
 
 static void relay_greeting(const uint8_t *in, size_t len, size_t cap)
@@ -151,11 +121,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     uint8_t *in = (uint8_t *)malloc(len > 0 ? len : 1);
     if (!in) abort();
     if (len > 0) memcpy(in, data + 2, len);
-    switch (mode % 5) {
+    switch (mode % 3) {
     case 0: uvarint(in, len); break;
-    case 1: stream_header(in, len, cap); break;
-    case 2: datagram_plaintext(in, len, cap); break;
-    case 3: relay_greeting(in, len, cap); break;
+    case 1: relay_greeting(in, len, cap); break;
     default: machines(in, len); break;
     }
     free(in);

@@ -196,9 +196,9 @@ set.
 
 ### 5.1 `SessionRequiresKeyConfirmation` (protocol v2, 🎯T73.4)
 
-Protocol v2 removed the v1 `auth_request` / `auth_ok` activation and its
-client-chosen nonce, so the v1 `NoNonceReuse` property and `nonce_fresh`
-guard are gone. Replay protection is key confirmation
+Protocol v2 removed the v1 plaintext activation exchange and its
+client-chosen nonce (docs/protocol-v2.md section 19), so the v1
+`NoNonceReuse` property and `nonce_fresh` guard are gone. Replay protection is key confirmation
 (docs/protocol-v2.md section 7): a replayed message 1 meets a fresh
 responder ephemeral, and only a confirm record sealed under keys from both
 of this handshake's ephemerals moves the backend to `SessionActive`.

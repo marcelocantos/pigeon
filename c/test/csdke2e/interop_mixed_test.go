@@ -7,16 +7,16 @@ package csdke2e
 
 // 🎯T33 cross-language wire interop. The four tests below mix the Go
 // peer (pigeon.Register / pigeon.Connect — uses Go's quic-go transport
-// plus libpigeon-via-cwire for activation, session, and AEAD) with
+// plus libpigeon-via-cwire for the handshake, session, and AEAD) with
 // the C peer (pigeon_register / pigeon_connect — uses C/ngtcp2 for
 // transport and libpigeon directly for everything else). Both peers
 // talk through the same in-process Go relay (pigeon.NewQUICServer).
 //
 // Why this matters: post-T34 the Go peer library is a thin shim over
 // libpigeon, but it still rides a different transport (Go quic-go,
-// not ngtcp2). The wire-format primitives — stream headers, datagram
-// framing, activation auth_request/auth_ok, per-client tag demux —
-// must agree byte-for-byte between the two transports. Pure-C tests
+// not ngtcp2). The wire-format primitives — the relay greeting, frame
+// length prefixes, the v2 handshake messages, stream-open and datagram
+// records — must agree byte-for-byte between the two transports. Pure-C tests
 // (TestCSDK*) verify ngtcp2 ↔ ngtcp2, and pure-Go tests (TestE2E*)
 // verify quic-go ↔ quic-go. These mixed tests verify ngtcp2 ↔
 // quic-go through the relay, which is the only configuration that

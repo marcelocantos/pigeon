@@ -342,18 +342,10 @@ static void wire_seeds(void)
     const uint8_t varint[] = {0, 32, 0xac, 0x02};
     put(&s, varint, sizeof(varint));
     write_seed("wire", "uvarint", &s);
-    s.n = 0;
-    const uint8_t header[] = {1, 32, 4, 'c', 'h', 'a', 't'};
-    put(&s, header, sizeof(header));
-    write_seed("wire", "stream-header", &s);
-    s.n = 0;
-    const uint8_t plain[] = {2, 32, 0xac, 0x02, 'h', 'i'};
-    put(&s, plain, sizeof(plain));
-    write_seed("wire", "datagram-plaintext", &s);
     const char *greetings[] = {"connect:AbCd", "register:tok:id", "listen::id", "register"};
     for (size_t i = 0; i < 4; i++) {
         s.n = 0;
-        put_u8(&s, 3);
+        put_u8(&s, 1);
         put_u8(&s, 32);
         put(&s, greetings[i], strlen(greetings[i]));
         char name[32];
@@ -361,7 +353,7 @@ static void wire_seeds(void)
         write_seed("wire", name, &s);
     }
     s.n = 0;
-    put_u8(&s, 4);
+    put_u8(&s, 2);
     put_u8(&s, 0);
     for (uint8_t k = 0; k < 24; k++) {
         put_u8(&s, k);

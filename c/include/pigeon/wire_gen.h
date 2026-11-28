@@ -18,14 +18,6 @@ extern "C" {
 int pigeon_uvarint_encode(uint64_t v, uint8_t *buf, size_t buf_len);
 int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out);
 
-// stream_header — First message on every stream — binds the stream to a name.
-int pigeon_wire_stream_header_encode(const char *name, size_t name_len, uint8_t *out, size_t out_len);
-int pigeon_wire_stream_header_decode(const uint8_t *buf, size_t buf_len, char *name_buf, size_t name_buf_len, size_t *name_len_out);
-
-// datagram_plaintext — Plaintext layout of a datagram before AEAD encryption.
-int pigeon_wire_datagram_plaintext_encode(uint64_t channel_id, const uint8_t *payload, size_t payload_len, uint8_t *out, size_t out_len);
-int pigeon_wire_datagram_plaintext_decode(const uint8_t *buf, size_t buf_len, uint64_t *channel_id, uint8_t *payload_buf, size_t payload_buf_len, size_t *payload_len_out);
-
 // relay_greeting — Relay-side greeting sent on the primary stream after dial.
 typedef enum {
     RELAY_GREETING_CONNECT = 0,

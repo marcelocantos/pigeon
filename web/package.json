@@ -6,7 +6,7 @@
   "exports": "./src/index.ts",
   "main": "./src/index.ts",
   "scripts": {
-    "test": "npx tsx --test src/wasm.test.ts src/vectors.test.ts src/PairingCeremonyMachine.test.ts src/interop.test.ts",
+    "test": "npx tsx --test src/wasm.test.ts src/vectors.test.ts src/interop.test.ts",
     "test:e2e": "npx playwright test"
   },
   "devDependencies": {

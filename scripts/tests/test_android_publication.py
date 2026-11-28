@@ -29,7 +29,7 @@ class PublicationTest(unittest.TestCase):
         self.pom = (f"<project><groupId>com.github.marcelocantos</groupId>"
                     f"<artifactId>pigeon</artifactId><version>{SHA}</version>"
                     "<packaging>aar</packaging></project>").encode()
-        self.jar = zipped({"com/marcelocantos/pigeon/crypto/E2EChannel.class": b"class"})
+        self.jar = zipped({name: b"class" for name in publication.REQUIRED_CLASSES})
         self.aar = zipped({"jni/arm64-v8a/libpigeon-jni.so": b"\x7fELF" * 25001,
                            "classes.jar": self.jar})
 
@@ -48,9 +48,18 @@ class PublicationTest(unittest.TestCase):
             self.run_check(aar=zipped({"classes.jar": self.jar}))
 
     def test_missing_kotlin_class_fails(self):
-        with self.assertRaisesRegex(RuntimeError, "E2EChannel"):
-            self.run_check(aar=zipped({"jni/arm64-v8a/libpigeon-jni.so": b"x" * 100001,
-                                       "classes.jar": zipped({"unrelated.class": b"x"})}))
+        for missing in publication.REQUIRED_CLASSES:
+            jar = zipped({name: b"class" for name in publication.REQUIRED_CLASSES if name != missing})
+            with self.subTest(missing=missing), self.assertRaisesRegex(RuntimeError, "missing v2 Kotlin class"):
+                self.run_check(aar=zipped({"jni/arm64-v8a/libpigeon-jni.so": b"x" * 100001,
+                                           "classes.jar": jar}))
+
+    def test_v1_kotlin_class_fails(self):
+        for forbidden in publication.FORBIDDEN_CLASSES:
+            jar = zipped({name: b"class" for name in publication.REQUIRED_CLASSES + (forbidden,)})
+            with self.subTest(forbidden=forbidden), self.assertRaisesRegex(RuntimeError, "v1 Kotlin class"):
+                self.run_check(aar=zipped({"jni/arm64-v8a/libpigeon-jni.so": b"x" * 100001,
+                                           "classes.jar": jar}))
 
     def test_wrong_pom_coordinates_fail(self):
         with self.assertRaisesRegex(RuntimeError, "groupId"):

@@ -16,24 +16,9 @@ name: pigeon_wire
 
 formats:
 
-  # T22 stream-name binding header — written as the first message on
-  # every stream the application opens. Under T45's remote-Listen L1,
-  # each accepted client has its own end-to-end QUIC pipe; there is no
-  # backend/client variant and no 4-byte clientTag prefix.
-  - name: stream_header
-    desc: First message on every stream — binds the stream to a name.
-    fields:
-      - { name: name, kind: string_with_varint_length }
-
-  # Datagram channel-id framing — the *plaintext* layout before AEAD
-  # encryption. AEAD itself is not part of this spec; the encoder
-  # returns the plaintext to be encrypted. Under T45 there is no
-  # backend-side clientTag prefix; the QUIC pipe IS the demux.
-  - name: datagram_plaintext
-    desc: Plaintext layout of a datagram before AEAD encryption.
-    fields:
-      - { name: channel_id, kind: varint }
-      - { name: payload,    kind: bytes_to_end }
+  # Stream names and datagram channel IDs travel only inside sealed
+  # records (docs/protocol-v2.md sections 11.5 and 12.3), which the C
+  # core builds; no cleartext stream header or datagram prefix exists.
 
   # Relay greeting. Three top-level variants under T45's remote-Listen
   # L1 model:

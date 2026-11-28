@@ -118,16 +118,29 @@ func TestSessionRequiresKeyConfirmationPropertyPresentInYAML(t *testing.T) {
 
 // The backend reaches SessionActive only from AwaitConfirm, on the
 // confirm record, under the confirm_valid guard (section 7), and the
-// v1 auth_request / auth_ok activation is gone.
+// model's messages are exactly the v2 handshake's and the transport
+// phase's: the v1 activation exchange is gone, and a new message is a
+// deliberate change to this list.
 func TestSessionActiveRequiresConfirmGuard(t *testing.T) {
 	p, err := LoadYAML("session.yaml")
 	if err != nil {
 		t.Fatalf("LoadYAML: %v", err)
 	}
+	want := map[string]bool{
+		// The enrollment sketch (the v2 ceremony is pairing.yaml's).
+		"pair_hello": true, "pair_hello_ack": true, "pair_confirm": true, "pair_complete": true,
+		// The v2 session handshake (docs/protocol-v2.md section 10).
+		"session_message1": true, "session_message2": true, "session_confirm": true,
+		// Transport: candidates and path health.
+		"candidates": true, "pair_check": true, "pair_check_ack": true, "path_ping": true, "path_pong": true,
+	}
 	for _, m := range p.Messages {
-		if m.Type == "auth_request" || m.Type == "auth_ok" {
-			t.Fatalf("v1 activation message %q still in session.yaml", m.Type)
+		if !want[string(m.Type)] {
+			t.Fatalf("session.yaml declares message %q, which is not in the v2 model", m.Type)
 		}
+	}
+	if len(p.Messages) != len(want) {
+		t.Fatalf("session.yaml declares %d messages, want %d", len(p.Messages), len(want))
 	}
 	found := false
 	for _, a := range p.Actors {

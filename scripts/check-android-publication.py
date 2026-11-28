@@ -16,6 +16,22 @@ import zipfile
 BASE = "https://jitpack.io/com/github/marcelocantos/pigeon"
 MAX_AAR = 100 * 1024 * 1024
 
+# The protocol v2 Kotlin surface (🎯T73.8): sessions, the reconnect and
+# pairing entry points, identities, records and the JNI binding.
+REQUIRED_CLASSES = (
+    "com/marcelocantos/pigeon/peer/Session.class",
+    "com/marcelocantos/pigeon/peer/RelayClientKt.class",        # connectPaired
+    "com/marcelocantos/pigeon/peer/PairingInitiatorKt.class",   # pair
+    "com/marcelocantos/pigeon/crypto/Identity.class",
+    "com/marcelocantos/pigeon/crypto/PairingRecord.class",
+    "com/marcelocantos/pigeon/jni/PigeonNative.class",
+)
+# v1 classes that must never ship again (the Kotlin AES-GCM channel).
+FORBIDDEN_CLASSES = (
+    "com/marcelocantos/pigeon/crypto/E2EChannel.class",
+    "com/marcelocantos/pigeon/crypto/E2EKeyPair.class",
+)
+
 
 def fetch(url, limit):
     # curl uses the host OS trust store on macOS, where a framework Python
@@ -62,8 +78,13 @@ def check(version):
         if "classes.jar" not in names:
             raise RuntimeError("missing Kotlin classes.jar")
         with zipfile.ZipFile(io.BytesIO(aar.read("classes.jar"))) as classes:
-            if "com/marcelocantos/pigeon/crypto/E2EChannel.class" not in classes.namelist():
-                raise RuntimeError("missing E2EChannel Kotlin class")
+            present = set(classes.namelist())
+            for cls in REQUIRED_CLASSES:
+                if cls not in present:
+                    raise RuntimeError(f"missing v2 Kotlin class {cls}")
+            for cls in FORBIDDEN_CLASSES:
+                if cls in present:
+                    raise RuntimeError(f"v1 Kotlin class still published: {cls}")
     print(f"GREEN remote POM + arm64-v8a JNI AAR + Kotlin classes: {url}")
 
 

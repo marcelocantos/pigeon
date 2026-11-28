@@ -211,21 +211,9 @@ typedef enum {
 } session_cmd_id;
 
 // Wire constants.
-#define PIGEON_WIRE_DG_CONN_WHOLE ((uint8_t)0x00) // conn-level single-frame datagram
-#define PIGEON_WIRE_DG_PING ((uint8_t)0x10) // health ping on direct path
-#define PIGEON_WIRE_DG_PONG ((uint8_t)0x11) // health pong on direct path
-#define PIGEON_WIRE_DG_CONN_FRAGMENT ((uint8_t)0x40) // conn-level multi-frame datagram
-#define PIGEON_WIRE_DG_CHAN_WHOLE ((uint8_t)0x80) // channel single-frame datagram
-#define PIGEON_WIRE_DG_CHAN_FRAGMENT ((uint8_t)0xC0) // channel multi-frame datagram
-#define PIGEON_WIRE_FRAG_HEADER_SIZE 8 // fragment header: msgID(4) + fragIdx(2) + totalFrags(2)
-#define PIGEON_WIRE_CHAN_ID_SIZE 2 // channel ID prefix size in bytes
+#define PIGEON_WIRE_FRAG_HEADER_SIZE 8 // part header: msgID(4) + fragIdx(2) + totalFrags(2)
 #define PIGEON_WIRE_MAX_DATAGRAM_PAYLOAD 1200 // max payload per QUIC datagram (bytes)
 #define PIGEON_WIRE_FRAGMENT_TIMEOUT_MS 5000 /* ms */ // fragment reassembly timeout
-#define PIGEON_WIRE_FRAME_APP ((uint8_t)0x00) // application data
-#define PIGEON_WIRE_FRAME_CANDIDATES ((uint8_t)0x01) // candidate set advertisement (relay control channel)
-#define PIGEON_WIRE_FRAME_CUTOVER ((uint8_t)0x02) // transport cutover marker
-#define PIGEON_WIRE_FRAME_PAIR_CHECK ((uint8_t)0x03) // candidate-pair connectivity-check challenge (on candidate pipe)
-#define PIGEON_WIRE_FRAME_PAIR_CHECK_ACK ((uint8_t)0x04) // candidate-pair connectivity-check ack / implicit nomination (on candidate pipe)
 #define PIGEON_WIRE_CAND_HOST "host" // host candidate (local interface address; what LAN-direct uses)
 #define PIGEON_WIRE_CAND_SRFLX "srflx" // server-reflexive candidate (STUN-derived public address; Phase 1 STUN target)
 #define PIGEON_WIRE_MAX_MESSAGE_SIZE 1048576 // max stream message size (1 MiB)
@@ -234,11 +222,6 @@ typedef enum {
 #define PIGEON_WIRE_PONG_TIMEOUT_MS 4000 /* ms */ // pong reply timeout
 #define PIGEON_WIRE_MAX_PING_FAILURES 3 // consecutive failures before fallback
 #define PIGEON_WIRE_MAX_BACKOFF_LEVEL 5 // exponential backoff cap
-#define PIGEON_WIRE_STREAM_CHANNEL_OPENER_SUFFIX ":o2a" // HKDF info suffix for opener→acceptor stream key
-#define PIGEON_WIRE_STREAM_CHANNEL_ACCEPT_SUFFIX ":a2o" // HKDF info suffix for acceptor→opener stream key
-#define PIGEON_WIRE_DG_CHANNEL_SEND_SUFFIX ":dg:send" // HKDF info suffix for datagram send key
-#define PIGEON_WIRE_DG_CHANNEL_RECV_SUFFIX ":dg:recv" // HKDF info suffix for datagram recv key
-#define PIGEON_WIRE_CHANNEL_ID_HASH_MULTIPLIER 31 // hash multiplier for channel name → uint16 ID
 
 // Guard and action callback types.
 typedef bool (*pigeon_guard_fn)(void *ctx);

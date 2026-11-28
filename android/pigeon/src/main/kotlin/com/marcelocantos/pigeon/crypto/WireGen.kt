@@ -34,47 +34,6 @@ object PigeonWire {
         throw PigeonWireException("truncated uvarint")
     }
 
-    fun encodeStreamHeader(name: String): ByteArray {
-        val out = ArrayList<Byte>()
-        run {
-            val bytes = name.toByteArray(Charsets.UTF_8)
-            for (b in encodeUvarint(bytes.size.toULong())) out.add(b)
-            for (b in bytes) out.add(b)
-        }
-        return out.toByteArray()
-    }
-
-    data class StreamHeaderDecoded(val name: String, val consumed: Int)
-
-    fun decodeStreamHeader(buf: ByteArray): StreamHeaderDecoded {
-        var off = 0
-        val (_lenU, _ln) = decodeUvarint(buf, off)
-        off += _ln
-        val _len = _lenU.toInt()
-        if (buf.size - off < _len) throw PigeonWireException("truncated string")
-        val name = String(buf, off, _len, Charsets.UTF_8)
-        off += _len
-        return StreamHeaderDecoded(name, off)
-    }
-
-    fun encodeDatagramPlaintext(channelId: ULong, payload: ByteArray): ByteArray {
-        val out = ArrayList<Byte>()
-        for (b in encodeUvarint(channelId)) out.add(b)
-        for (b in payload) out.add(b)
-        return out.toByteArray()
-    }
-
-    data class DatagramPlaintextDecoded(val channelId: ULong, val payload: ByteArray, val consumed: Int)
-
-    fun decodeDatagramPlaintext(buf: ByteArray): DatagramPlaintextDecoded {
-        var off = 0
-        val (channelId, _vn) = decodeUvarint(buf, off)
-        off += _vn
-        val payload = buf.copyOfRange(off, buf.size)
-        off = buf.size
-        return DatagramPlaintextDecoded(channelId, payload, off)
-    }
-
     enum class RelayGreetingVariant { CONNECT, REGISTER, LISTEN }
 
     data class RelayGreetingDecoded(

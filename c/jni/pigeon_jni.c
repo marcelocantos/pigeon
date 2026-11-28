@@ -295,28 +295,6 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_uvarintEncode(
     return bytes_to_jba(env, buf, (size_t)n);
 }
 
-JNIEXPORT jbyteArray JNICALL
-Java_com_marcelocantos_pigeon_jni_PigeonNative_encodeStreamHeader(
-    JNIEnv *env, jclass cls, jstring jname)
-{
-    (void)cls;
-    const char *name = NULL;
-    size_t name_len = 0;
-    if (jname) {
-        name = (*env)->GetStringUTFChars(env, jname, NULL);
-        if (!name) return NULL; // OutOfMemoryError pending
-        name_len = strlen(name);
-    }
-    uint8_t out[PIGEON_MAX_STREAM_HEADER];
-    int n = pigeon_wire_stream_header_encode(name, name_len, out, sizeof(out));
-    if (jname) (*env)->ReleaseStringUTFChars(env, jname, name);
-    if (n < 0) {
-        throw_runtime(env, "pigeon_wire_stream_header_encode failed");
-        return NULL;
-    }
-    return bytes_to_jba(env, out, (size_t)n);
-}
-
 // ----------------------------------------------------------------------------
 // Session holders.
 // ----------------------------------------------------------------------------

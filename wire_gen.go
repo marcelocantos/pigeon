@@ -17,69 +17,6 @@ var (
 	_ = strings.HasPrefix
 )
 
-// EncodeStreamHeader — First message on every stream — binds the stream to a name.
-func EncodeStreamHeader(name string) []byte {
-	var buf []byte
-	{
-		var tmp [binary.MaxVarintLen64]byte
-		n := binary.PutUvarint(tmp[:], uint64(len(name)))
-		buf = append(buf, tmp[:n]...)
-		buf = append(buf, []byte(name)...)
-	}
-	return buf
-}
-
-// DecodeStreamHeader — First message on every stream — binds the stream to a name.
-func DecodeStreamHeader(buf []byte) (name string, err error) {
-	off := 0
-	{
-		ln, n := binary.Uvarint(buf[off:])
-		if n <= 0 {
-			err = errors.New("bad varint length name")
-			return
-		}
-		off += n
-		if uint64(len(buf)-off) < ln {
-			err = errors.New("truncated name")
-			return
-		}
-		name = string(buf[off : off+int(ln)])
-		off += int(ln)
-	}
-	_ = off
-	return
-}
-
-// EncodeDatagramPlaintext — Plaintext layout of a datagram before AEAD encryption.
-func EncodeDatagramPlaintext(channelId uint64, payload []byte) []byte {
-	var buf []byte
-	{
-		var tmp [binary.MaxVarintLen64]byte
-		n := binary.PutUvarint(tmp[:], channelId)
-		buf = append(buf, tmp[:n]...)
-	}
-	buf = append(buf, payload...)
-	return buf
-}
-
-// DecodeDatagramPlaintext — Plaintext layout of a datagram before AEAD encryption.
-func DecodeDatagramPlaintext(buf []byte) (channelId uint64, payload []byte, err error) {
-	off := 0
-	{
-		v, n := binary.Uvarint(buf[off:])
-		if n <= 0 {
-			err = errors.New("bad varint channel_id")
-			return
-		}
-		channelId = v
-		off += n
-	}
-	payload = append([]byte(nil), buf[off:]...)
-	off = len(buf)
-	_ = off
-	return
-}
-
 // RelayGreetingVariant identifies which union variant a decoded
 // relay_greeting message belongs to.
 type RelayGreetingVariant int

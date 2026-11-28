@@ -483,6 +483,12 @@ func (*Machine) Step(ev EventID) (State, error)
 func (*Machine) State() State
 ```
 
+Removed (🎯T73.13): `protocol/session_gen.go`, a stale generated copy of the
+v1 session machine (`protocol.Session()`, `SessionBackendMachine`,
+`SessionClientMachine`, the v1 activation states) that no
+generator wrote any more; the live session machine is the root package's
+`session_gen.go`, generated from `protocol/session.yaml`.
+
 *Stability: `Machine` API is Stable (HandleEvent is the preferred entry point;
 HandleMessage/Step retained for backward compatibility). Export functions are
 Needs Review — generated output format may evolve. Hierarchy types (StateNode,
@@ -653,9 +659,19 @@ pair without a relay; it now runs the real session handshake on two minted
 records.
 
 **Multi-channel wire helpers (T32):**
-`pigeon_uvarint_encode`, `pigeon_uvarint_decode`, and the generated
-`pigeon_wire_stream_header_encode` / `_decode` (v1 stream header, still used by
-the Go Session until 🎯T73.6).
+`pigeon_uvarint_encode` and `pigeon_uvarint_decode`, and the generated relay
+greeting codec (`pigeon_wire_relay_greeting_*`). Removed (🎯T73.13): the v1
+stream-header and datagram-plaintext codecs (`pigeon_wire_stream_header_*`,
+`pigeon_wire_datagram_plaintext_*`, `PIGEON_MAX_STREAM_HEADER`) in every SDK
+(Go `EncodeStreamHeader` / `DecodeStreamHeader` / `EncodeDatagramPlaintext` /
+`DecodeDatagramPlaintext`, `cwire.EncodeStreamHeader` / `DecodeStreamHeader`,
+Swift `PigeonWire.encodeStreamHeader` / `decodeStreamHeader`, Kotlin
+`PigeonNative.encodeStreamHeader`, TS `wireGen.ts`), and the v1 session wire
+constants (outer datagram type bytes `DgConnWhole`…`DgChanFragment`,
+`ChanIdSize`, the `Frame*` stream-plaintext type bytes, the stream/datagram
+key-derivation suffixes and `ChannelIdHashMultiplier`). v2 carries stream
+names and channel IDs only inside sealed records (docs/protocol-v2.md
+sections 11.5, 12.3).
 
 ```c
 // Build-time knob
@@ -1492,8 +1508,10 @@ datagrams, a stalled peer stream, a stripped close record reported as
 truncation) via `cmd/pigeon-web-fixture`, whose TCP bridge stands in for
 WebTransport in node. `web/journey/client.ts` is the SDK's client in the
 journey (`make journey`), through the same bridge (`pigeon-web-fixture
--bridge-to <relay>`) to the real relay binary. The generated machines (`*Machine.ts`) are not used
-by the SDK; `wireGen.ts` supplies the relay greeting.
+-bridge-to <relay>`) to the real relay binary. `wireGen.ts` (the relay
+greeting) is the only generated module: protogen no longer emits
+`*Machine.ts`, which the SDK never used (removed in 🎯T73.13 with their
+test).
 
 *Stability: Fluid — the v2 API is new (breaking from the v1 E2EChannel /
 salt-handshake client, removed) and npm publication is still being shaped.

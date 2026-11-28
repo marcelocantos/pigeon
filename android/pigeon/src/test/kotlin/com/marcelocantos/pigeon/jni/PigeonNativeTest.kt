@@ -13,11 +13,6 @@ import kotlin.test.assertTrue
 /**
  * Low-level tests for [PigeonNative] — exercise the JNI surface
  * directly, no Kotlin idiomatic wrappers.
- *
- * Pinned wire-byte vectors mirror c/test/test_pigeon.c::test_stream_header
- * so any drift between implementations breaks here too. Three independent
- * implementations (Go native, C, Kotlin-via-C) all agree on the same
- * bytes by construction.
  */
 class PigeonNativeTest {
 
@@ -42,41 +37,6 @@ class PigeonNativeTest {
         assertTrue(id.all { it.isLetterOrDigit() || it == '-' || it == '_' }, id)
         assertFailsWith<IllegalArgumentException> { PigeonNative.publicKey(ByteArray(31)) }
         assertFailsWith<IllegalArgumentException> { PigeonNative.instanceId(ByteArray(33)) }
-    }
-
-    @Test
-    fun streamHeaderEmptyName() {
-        // Pinned vector: empty-name header is `[0x00]` (single varint zero).
-        // Post-T45 the header is symmetric `[uvarint name-len][name]` —
-        // no clientTag prefix.
-        val hdr = PigeonNative.encodeStreamHeader("")
-        assertContentEquals(byteArrayOf(0x00), hdr,
-            "empty-name header must be a single zero byte")
-    }
-
-    @Test
-    fun streamHeaderControl() {
-        // Pinned vector: "control" header.
-        val hdr = PigeonNative.encodeStreamHeader("control")
-        assertContentEquals(
-            byteArrayOf(0x07, 'c'.code.toByte(), 'o'.code.toByte(), 'n'.code.toByte(),
-                't'.code.toByte(), 'r'.code.toByte(), 'o'.code.toByte(), 'l'.code.toByte()),
-            hdr,
-        )
-    }
-
-    @Test
-    fun streamHeaderChat() {
-        // Pinned vector: "chat" header — `varint(4) + "chat"`.
-        val hdr = PigeonNative.encodeStreamHeader("chat")
-        assertContentEquals(
-            byteArrayOf(
-                0x04,                            // varint(4)
-                'c'.code.toByte(), 'h'.code.toByte(),
-                'a'.code.toByte(), 't'.code.toByte(),
-            ),
-            hdr,
-        )
     }
 
     @Test

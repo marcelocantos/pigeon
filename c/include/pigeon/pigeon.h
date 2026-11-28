@@ -12,8 +12,8 @@
 #include "pairingceremony_gen.h"
 #include "pairing_driver_fsm.h"
 
-// Include the protogen-generated wire-format helpers (stream_header,
-// datagram_plaintext, relay_greeting). Generated from
+// Include the protogen-generated wire-format helpers (the relay
+// greeting). Generated from
 // protocol/wireformats.yaml.
 #include "wire_gen.h"
 
@@ -209,11 +209,6 @@ uint32_t pigeon_read_frame_length(const uint8_t *buf);
 // covers uint64). Matches encoding/binary.MaxVarintLen64.
 #define PIGEON_MAX_VARINT_LEN 10
 
-// Maximum size of an unencrypted stream-header: varint name-len +
-// 256 bytes name. Under T45 there is no clientTag prefix — each
-// session rides its own end-to-end QUIC pipe.
-#define PIGEON_MAX_STREAM_HEADER (PIGEON_MAX_VARINT_LEN + 256)
-
 // Encode an unsigned varint (Go's binary.PutUvarint format) into buf.
 // Returns number of bytes written, or -1 if buf_len is insufficient.
 // Each byte stores 7 bits of value; the high bit signals continuation.
@@ -223,11 +218,6 @@ int pigeon_uvarint_encode(uint64_t v, uint8_t *buf, size_t buf_len);
 // value to *out and returns the number of bytes consumed (1..10).
 // Returns 0 if buf is too short, -1 if the encoding overflows uint64.
 int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out);
-
-// Stream-header encoder/decoder moved to wire_gen.h (protogen-
-// generated from protocol/wireformats.yaml): see
-// pigeon_wire_stream_header_encode, pigeon_wire_stream_header_decode.
-// Under T45 the header is just [varint name-len][name].
 
 // --- Status codes ---
 //

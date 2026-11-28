@@ -14,43 +14,6 @@ import CPigeon
 
 final class SessionTests: XCTestCase {
 
-    // MARK: - Wire vectors (cross-language)
-    //
-    // Under the T45 remote-Listen L1 wire model every stream header is a
-    // symmetric [uvarint name-len][name] — there is no longer a backend
-    // variant with a 4-byte clientTag prefix (each Session rides its own
-    // end-to-end connection, so the relay never tags streams). These
-    // vectors match wire_vectors_test.go and the C / Kotlin / TS suites.
-
-    func testEmptyStreamHeader() throws {
-        // Empty-name primary stream encodes to a single 0 byte.
-        let bytes = PigeonWire.encodeStreamHeader(name: "")
-        XCTAssertEqual([UInt8](bytes), [0x00])
-        let decoded = try PigeonWire.decodeStreamHeader(bytes)
-        XCTAssertEqual(decoded.name, "")
-        XCTAssertEqual(decoded.consumed, 1)
-    }
-
-    func testChatStreamHeader() throws {
-        // "chat" -> [0x04, 'c','h','a','t']
-        let bytes = PigeonWire.encodeStreamHeader(name: "chat")
-        XCTAssertEqual([UInt8](bytes),
-                       [0x04, 0x63, 0x68, 0x61, 0x74])
-        let decoded = try PigeonWire.decodeStreamHeader(bytes)
-        XCTAssertEqual(decoded.name, "chat")
-        XCTAssertEqual(decoded.consumed, 5)
-    }
-
-    func testControlStreamHeader() throws {
-        // "control" -> [0x07, 'c','o','n','t','r','o','l']
-        let bytes = PigeonWire.encodeStreamHeader(name: "control")
-        XCTAssertEqual([UInt8](bytes),
-                       [0x07, 0x63, 0x6f, 0x6e, 0x74, 0x72, 0x6f, 0x6c])
-        let decoded = try PigeonWire.decodeStreamHeader(bytes)
-        XCTAssertEqual(decoded.name, "control")
-        XCTAssertEqual(decoded.consumed, 8)
-    }
-
     // MARK: - Relay greeting vectors
 
     func testGreetingRegister() throws {

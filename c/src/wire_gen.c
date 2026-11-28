@@ -6,45 +6,6 @@
 #include "pigeon/wire_gen.h"
 #include <string.h>
 
-int pigeon_wire_stream_header_encode(const char *name, size_t name_len, uint8_t *out, size_t out_len)
-{
-    size_t off = 0;
-    { int _n = pigeon_uvarint_encode((uint64_t)name_len, out + off, out_len - off); if (_n < 0) return -1; off += (size_t)_n; }
-    if (off + name_len > out_len) return -1;
-    if (name_len > 0) { if (!name) return -1; memcpy(out + off, name, name_len); off += name_len; }
-    return (int)off;
-}
-
-int pigeon_wire_stream_header_decode(const uint8_t *buf, size_t buf_len, char *name_buf, size_t name_buf_len, size_t *name_len_out)
-{
-    size_t off = 0;
-    { uint64_t _len = 0; int _n = pigeon_uvarint_decode(buf + off, buf_len - off, &_len); if (_n <= 0) return -1; off += (size_t)_n;
-      if (_len > buf_len - off) return -1;
-      if (_len + 1 > name_buf_len) return -1;
-      if (_len > 0) memcpy(name_buf, buf + off, (size_t)_len);
-      name_buf[_len] = '\0';
-      if (name_len_out) *name_len_out = (size_t)_len;
-      off += (size_t)_len; }
-    return (int)off;
-}
-
-int pigeon_wire_datagram_plaintext_encode(uint64_t channel_id, const uint8_t *payload, size_t payload_len, uint8_t *out, size_t out_len)
-{
-    size_t off = 0;
-    { int _n = pigeon_uvarint_encode(channel_id, out + off, out_len - off); if (_n < 0) return -1; off += (size_t)_n; }
-    if (off + payload_len > out_len) return -1;
-    if (payload_len > 0) { memcpy(out + off, payload, payload_len); off += payload_len; }
-    return (int)off;
-}
-
-int pigeon_wire_datagram_plaintext_decode(const uint8_t *buf, size_t buf_len, uint64_t *channel_id, uint8_t *payload_buf, size_t payload_buf_len, size_t *payload_len_out)
-{
-    size_t off = 0;
-    { uint64_t _v = 0; int _n = pigeon_uvarint_decode(buf + off, buf_len - off, &_v); if (_n <= 0) return -1; if (channel_id) *channel_id = _v; off += (size_t)_n; }
-    { size_t _n = buf_len - off; if (_n > payload_buf_len) return -1; if (_n > 0) memcpy(payload_buf, buf + off, _n); if (payload_len_out) *payload_len_out = _n; off = buf_len; }
-    return (int)off;
-}
-
 int pigeon_wire_relay_greeting_encode_connect(const char *instance_id, size_t instance_id_len, uint8_t *out, size_t out_len)
 {
     size_t off = 0;

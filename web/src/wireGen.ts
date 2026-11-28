@@ -23,60 +23,6 @@ export function decodeUvarint(buf: Uint8Array, offset = 0): [bigint, number] {
   throw new Error("uvarint: truncated");
 }
 
-export function encodeStreamHeader(name: string): Uint8Array {
-  const parts: Uint8Array[] = [];
-  {
-    const bytes = new TextEncoder().encode(name);
-    parts.push(encodeUvarint(BigInt(bytes.length)));
-    parts.push(bytes);
-  }
-  let total = 0; for (const p of parts) total += p.length;
-  const out = new Uint8Array(total); let off = 0;
-  for (const p of parts) { out.set(p, off); off += p.length; }
-  return out;
-}
-
-export interface StreamHeaderDecoded {
-  name: string;
-  consumed: number;
-}
-
-export function decodeStreamHeader(buf: Uint8Array): StreamHeaderDecoded {
-  let off = 0;
-  const [_lenU, _ln] = decodeUvarint(buf, off);
-  off += _ln;
-  const _len = Number(_lenU);
-  if (buf.length - off < _len) throw new Error("truncated string");
-  const name = new TextDecoder().decode(buf.subarray(off, off + _len));
-  off += _len;
-  return { name, consumed: off };
-}
-
-export function encodeDatagramPlaintext(channelId: bigint, payload: Uint8Array): Uint8Array {
-  const parts: Uint8Array[] = [];
-  parts.push(encodeUvarint(channelId));
-  parts.push(payload);
-  let total = 0; for (const p of parts) total += p.length;
-  const out = new Uint8Array(total); let off = 0;
-  for (const p of parts) { out.set(p, off); off += p.length; }
-  return out;
-}
-
-export interface DatagramPlaintextDecoded {
-  channelId: bigint;
-  payload: Uint8Array;
-  consumed: number;
-}
-
-export function decodeDatagramPlaintext(buf: Uint8Array): DatagramPlaintextDecoded {
-  let off = 0;
-  const [channelId, _vn] = decodeUvarint(buf, off);
-  off += _vn;
-  const payload = buf.slice(off);
-  off = buf.length;
-  return { channelId, payload, consumed: off };
-}
-
 export const enum RelayGreetingVariant { Connect = "connect", Register = "register", Listen = "listen" }
 
 export interface RelayGreetingDecoded {

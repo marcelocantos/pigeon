@@ -316,71 +316,6 @@ static void test_uvarint(void)
     PASS();
 }
 
-static void test_stream_header(void)
-{
-    TEST("stream-header encode/decode (T45: [varint name-len][name])");
-
-    // "chat" (length 4 -> varint 0x04). Expected wire: 04 'c' 'h' 'a' 't'.
-    {
-        uint8_t out[32];
-        int n = pigeon_wire_stream_header_encode("chat", 4, out, sizeof(out));
-        if (n != 5) { FAIL("chat encode wrong length"); return; }
-        const uint8_t want[] = {0x04, 'c','h','a','t'};
-        if (memcmp(out, want, 5) != 0) { FAIL("chat encode bytes mismatch"); return; }
-
-        char name[32]; size_t name_len = 0;
-        int consumed = pigeon_wire_stream_header_decode(out, (size_t)n,
-                                                        name, sizeof(name),
-                                                        &name_len);
-        if (consumed != 5) { FAIL("chat decode consumed wrong"); return; }
-        if (name_len != 4 || strcmp(name, "chat") != 0) { FAIL("chat decode name mismatch"); return; }
-    }
-
-    // Primary: empty name -> [0x00] (just the varint 0).
-    {
-        uint8_t out[32];
-        int n = pigeon_wire_stream_header_encode(NULL, 0, out, sizeof(out));
-        if (n != 1) { FAIL("empty encode wrong length"); return; }
-        if (out[0] != 0x00) { FAIL("empty encode byte"); return; }
-
-        char name[8]; size_t name_len = 1;
-        int consumed = pigeon_wire_stream_header_decode(out, (size_t)n,
-                                                        name, sizeof(name),
-                                                        &name_len);
-        if (consumed != 1) { FAIL("empty decode consumed"); return; }
-        if (name_len != 0 || name[0] != '\0') { FAIL("empty decode name"); return; }
-    }
-
-    // Named: "control" (length 7 -> varint 0x07).
-    {
-        uint8_t out[32];
-        int n = pigeon_wire_stream_header_encode("control", 7, out, sizeof(out));
-        if (n != 8) { FAIL("control encode wrong length"); return; }
-        const uint8_t want[] = {0x07, 'c','o','n','t','r','o','l'};
-        if (memcmp(out, want, 8) != 0) { FAIL("control encode bytes"); return; }
-
-        char name[16]; size_t name_len = 0;
-        int consumed = pigeon_wire_stream_header_decode(out, (size_t)n,
-                                                        name, sizeof(name),
-                                                        &name_len);
-        if (consumed != 8) { FAIL("control decode consumed"); return; }
-        if (name_len != 7 || strcmp(name, "control") != 0) { FAIL("control decode name"); return; }
-    }
-
-    // Decode rejects a name longer than name_buf (must leave room for NUL).
-    {
-        uint8_t out[32];
-        int n = pigeon_wire_stream_header_encode("abcdef", 6, out, sizeof(out));
-        if (n != 7) { FAIL("setup"); return; }
-        char small[6]; size_t nl = 0;
-        if (pigeon_wire_stream_header_decode(out, (size_t)n, small, sizeof(small), &nl) >= 0) {
-            FAIL("decode should fail when name_buf too small for NUL"); return;
-        }
-    }
-
-    PASS();
-}
-
 // --- In-process loopback transport ---
 //
 // A minimal pigeon_transport implementation that wires two sessions
@@ -1772,7 +1707,6 @@ int main(void)
     test_state_machine_init();
     test_state_machine_transitions();
     test_uvarint();
-    test_stream_header();
     test_session_stream_roundtrip();
     test_stream_fin_vs_reset_symbols();
     test_stream_fin_vs_reset_vtable();

@@ -235,29 +235,13 @@ const (
 // Wire constants — protocol-level values shared across all platforms.
 // DatagramFraming
 const (
-	DgConnWhole    byte = 0x00 // conn-level single-frame datagram
-	DgPing         byte = 0x10 // health ping on direct path
-	DgPong         byte = 0x11 // health pong on direct path
-	DgConnFragment byte = 0x40 // conn-level multi-frame datagram
-	DgChanWhole    byte = 0x80 // channel single-frame datagram
-	DgChanFragment byte = 0xC0 // channel multi-frame datagram
-	FragHeaderSize      = 8    // fragment header: msgID(4) + fragIdx(2) + totalFrags(2)
-	ChanIdSize          = 2    // channel ID prefix size in bytes
+	FragHeaderSize = 8 // part header: msgID(4) + fragIdx(2) + totalFrags(2)
 )
 
 // DatagramLimits
 const (
 	MaxDatagramPayload = 1200 // max payload per QUIC datagram (bytes)
 	FragmentTimeoutMs  = 5000 // ms // fragment reassembly timeout
-)
-
-// MessageFraming
-const (
-	FrameApp          byte = 0x00 // application data
-	FrameCandidates   byte = 0x01 // candidate set advertisement (relay control channel)
-	FrameCutover      byte = 0x02 // transport cutover marker
-	FramePairCheck    byte = 0x03 // candidate-pair connectivity-check challenge (on candidate pipe)
-	FramePairCheckAck byte = 0x04 // candidate-pair connectivity-check ack / implicit nomination (on candidate pipe)
 )
 
 // Candidates
@@ -278,15 +262,6 @@ const (
 	PongTimeoutMs   = 4000 // ms // pong reply timeout
 	MaxPingFailures = 3    // consecutive failures before fallback
 	MaxBackoffLevel = 5    // exponential backoff cap
-)
-
-// ChannelKeys
-const (
-	StreamChannelOpenerSuffix = ":o2a"     // HKDF info suffix for opener→acceptor stream key
-	StreamChannelAcceptSuffix = ":a2o"     // HKDF info suffix for acceptor→opener stream key
-	DgChannelSendSuffix       = ":dg:send" // HKDF info suffix for datagram send key
-	DgChannelRecvSuffix       = ":dg:recv" // HKDF info suffix for datagram recv key
-	ChannelIdHashMultiplier   = 31         // hash multiplier for channel name → uint16 ID
 )
 
 func SessionProtocol() *Protocol {

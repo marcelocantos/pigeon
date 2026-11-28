@@ -17,8 +17,11 @@
 //	docs/<name>-relay.puml
 //	Sources/PigeonCore/<Name>Machine.swift
 //	android/pigeon/src/main/kotlin/com.marcelocantos.pigeon/crypto/<Name>Machine.kt
-//	web/src/<Name>Machine.ts
 //	<name>_gen.go           (only when --root-pkg is set)
+//
+// No TypeScript machine is emitted: the web SDK runs the C core as
+// WebAssembly and uses none (🎯T73.9); web/src/wireGen.ts (below) is its
+// only generated module.
 //
 // --wireformats mode (one-shot byte formats; no FSM, no TLA+):
 //
@@ -169,15 +172,6 @@ func main() {
 					func(f *os.File) error {
 						return p.ExportKotlin(f, "com.marcelocantos.pigeon.crypto")
 					},
-				)
-			},
-		},
-		{
-			path: filepath.Join("web", "src", p.Name+"Machine.ts"),
-			gen: func() error {
-				return writeFile(
-					filepath.Join("web", "src", p.Name+"Machine.ts"),
-					func(f *os.File) error { return p.ExportTypeScript(f) },
 				)
 			},
 		},

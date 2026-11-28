@@ -59,9 +59,6 @@ object PigeonNative {
     /** Encode an unsigned varint in Go's binary.PutUvarint format. */
     @JvmStatic external fun uvarintEncode(v: Long): ByteArray
 
-    /** Encode the generated stream-header helper: `[uvarint name-len][name]`. */
-    @JvmStatic external fun encodeStreamHeader(name: String): ByteArray
-
     // --- Sessions built by a test handshake ---
 
     /**

@@ -36,43 +36,6 @@ public enum PigeonWire {
         throw PigeonWireError.truncated
     }
 
-    public static func encodeStreamHeader(name: String) -> Data {
-        var out = Data()
-        do {
-            let bytes = Array(name.utf8)
-            out.append(PigeonWire.encodeUvarint(UInt64(bytes.count)))
-            out.append(contentsOf: bytes)
-        }
-        return out
-    }
-
-    public static func decodeStreamHeader(_ data: Data) throws -> (name: String, consumed: Int) {
-        var off = 0
-        let (_lenU, _ln) = try PigeonWire.decodeUvarint(data.subdata(in: (data.startIndex + off)..<data.endIndex))
-        off += _ln
-        let _len = Int(_lenU)
-        if data.count - off < _len { throw PigeonWireError.truncated }
-        let name = String(data: data.subdata(in: (data.startIndex + off)..<(data.startIndex + off + _len)), encoding: .utf8) ?? ""
-        off += _len
-        return (name, off)
-    }
-
-    public static func encodeDatagramPlaintext(channelId: UInt64, payload: Data) -> Data {
-        var out = Data()
-        out.append(PigeonWire.encodeUvarint(channelId))
-        out.append(payload)
-        return out
-    }
-
-    public static func decodeDatagramPlaintext(_ data: Data) throws -> (channelId: UInt64, payload: Data, consumed: Int) {
-        var off = 0
-        let (channelId, _vn) = try PigeonWire.decodeUvarint(data.subdata(in: (data.startIndex + off)..<data.endIndex))
-        off += _vn
-        let payload = data.subdata(in: (data.startIndex + off)..<data.endIndex)
-        off = data.count
-        return (channelId, payload, off)
-    }
-
     public enum RelayGreetingVariant {
         case connect
         case register

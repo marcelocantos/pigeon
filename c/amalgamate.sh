@@ -37,7 +37,7 @@ sed '/#include "pairingceremony_gen.h"/r '"$OUTDIR/.gen_fragment.h" \
     > "$OUTDIR/pigeon.h"
 
 # Inline the protogen-generated wire_gen.h declarations (one-shot byte
-# formats: stream_header, datagram_plaintext, relay_greeting). The
+# formats: relay_greeting). The
 # extern "C" guard pair is dropped; the surrounding pigeon.h is
 # already inside its own.
 cat "$SRCDIR/include/pigeon/wire_gen.h" \

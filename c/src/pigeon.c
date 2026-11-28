@@ -62,10 +62,3 @@ int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out)
     return 0; // truncated
 }
 
-// Stream-header encoder/decoder are protogen-generated in
-// c/src/wire_gen.c — pigeon_wire_stream_header_{encode,decode}. Under
-// T45's remote-Listen L1 model each accepted client rides its own
-// end-to-end QUIC pipe, so the header is just [varint name-len][name]
-// with no backend/client variant and no 4-byte clientTag prefix. Call
-// sites use the generated names directly; we no longer hand-roll them
-// here.
