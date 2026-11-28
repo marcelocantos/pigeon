@@ -123,6 +123,68 @@ jobs:
           bash c/vendor/build.sh ngtcp2
       - run: swift test
 
+  # 🎯T73.12: libFuzzer harnesses (c/fuzz/) under ASan + UBSan, 60 s
+  # each from the checked-in seeds; any finding fails the job. Separate
+  # from the fast unit jobs. The compiler is pinned: the runner image and
+  # the clang-18 packages, never a floating "clang".
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Install clang 18 with libFuzzer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 libclang-rt-18-dev
+          clang-18 --version
+      - name: Resolve vendor pinned SHAs
+        id: vendor-shas
+        run: |
+          {
+            echo "libsodium=$(git ls-tree HEAD c/vendor/github.com/jedisct1/libsodium | awk '{print $3}')"
+            echo "openssl=$(git ls-tree HEAD c/vendor/github.com/quictls/openssl | awk '{print $3}')"
+            echo "ngtcp2=$(git ls-tree HEAD c/vendor/github.com/ngtcp2/ngtcp2 | awk '{print $3}')"
+          } >> $GITHUB_OUTPUT
+      - name: Cache vendored C deps
+        id: cache-vendor
+        uses: actions/cache@v5
+        with:
+          path: c/vendor/build
+          key: vendor-${{ runner.os }}-sodium-${{ steps.vendor-shas.outputs.libsodium }}-ossl-${{ steps.vendor-shas.outputs.openssl }}-ngtcp2-${{ steps.vendor-shas.outputs.ngtcp2 }}-${{ hashFiles('c/vendor/build.sh') }}
+      - name: Init vendored submodules
+        if: steps.cache-vendor.outputs.cache-hit != 'true'
+        run: |
+          git submodule update --init --depth 1 c/vendor/github.com/jedisct1/libsodium
+          git submodule update --init --depth 1 c/vendor/github.com/quictls/openssl
+          git submodule update --init --depth 1 c/vendor/github.com/ngtcp2/ngtcp2
+      - name: Build vendored C deps
+        if: steps.cache-vendor.outputs.cache-hit != 'true'
+        run: |
+          bash c/vendor/build.sh libsodium
+          bash c/vendor/build.sh openssl
+          bash c/vendor/build.sh ngtcp2
+      - name: Shipped builds keep authentication (fuzzing flag absent, tags verified)
+        run: |
+          bash scripts/check-fuzz-flag.sh
+          make amalgamate
+          clang-18 -DPIGEON_CRYPTO_LIBSODIUM -Idist -Ic/src -Ic/vendor/build/include \
+            dist/pigeon.c c/test/test_record.c c/vendor/build/lib/libsodium.a -lpthread \
+            -o "$RUNNER_TEMP/test_record"
+          "$RUNNER_TEMP/test_record"
+      - name: Fuzz every harness for 60 s
+        run: make fuzz FUZZ_CC=clang-18 FUZZ_TIME=60 FUZZ_JOBS=2
+      - name: Upload fuzz findings
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-findings
+          path: |
+            c/fuzz/work/artifacts
+            c/fuzz/work/*.log
+
   tlc:
     runs-on: ubuntu-latest
     steps:
@@ -166,7 +228,7 @@ jobs:
 
   deploy:
     name: Deploy to Fly.io
-    needs: [test, web-e2e, amalgamate, swift-test, tlc, kotlin, sdlc]
+    needs: [test, web-e2e, amalgamate, swift-test, fuzz, tlc, kotlin, sdlc]
     if: github.ref == 'refs/heads/master' && github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:

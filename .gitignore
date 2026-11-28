@@ -39,6 +39,7 @@ formal/*_TTrace_*.tla
 .sawmill/
 c/test/test_pigeon
 c/test/test_ngtcp2
+c/test/test_ngtcp2_fin
 .claude/
 .playwright-mcp/
 /c/test/test_pigeon_asan
@@ -55,3 +56,6 @@ c/test/test_pairing*.dSYM/
 
 # ProVerif built by scripts/formal-fetch-proverif.sh
 formal/.tools/
+
+# libFuzzer scratch: generated inputs, logs, crash artifacts (🎯T73.12)
+c/fuzz/work/

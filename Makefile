@@ -185,6 +185,7 @@ test-c-only: $(SODIUM_SENTINEL)
 		dist/pigeon.c c/test/test_pigeon.c $(SODIUM_LDFLAGS) \
 		-o c/test/test_pigeon
 	./c/test/test_pigeon
+	bash scripts/check-fuzz-flag.sh
 	$(MAKE) --no-print-directory test-c-noise
 	$(MAKE) --no-print-directory test-c-record
 	$(MAKE) --no-print-directory test-c-pairing
@@ -259,6 +260,49 @@ test-c-pairing: $(SODIUM_SENTINEL)
 	ASAN_OPTIONS=detect_leaks=$(NOISE_ASAN_LEAKS):abort_on_error=1:halt_on_error=1 \
 		UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
 		./c/test/test_pairing_asan
+
+# --- Fuzzing (🎯T73.12) ---
+#
+# libFuzzer harnesses under c/fuzz/ for the Noise handshake, the pairing
+# token and record decoders, the session and pairing handshakes through
+# the real state code, the record layer, the generated wire decoders and
+# machines, and the ngtcp2 transport's receive path. Each is built with
+# ASan + UBSan and the fuzzing-only identity cipher
+# (PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG), then run for FUZZ_TIME seconds
+# from its checked-in seeds (c/fuzz/corpus). Any finding fails the run.
+#
+#   make fuzz                          every harness, 60 s each
+#   make fuzz FUZZ_TIME=600 FUZZ_JOBS=4
+#   make fuzz FUZZ_HARNESSES="record wire"
+#   make fuzz-seeds                    regenerate c/fuzz/corpus
+#
+# Apple clang ships no libFuzzer runtime, so macOS uses Homebrew LLVM's
+# clang (the compiler only: nothing links against Homebrew libraries).
+ifeq ($(shell uname -s),Darwin)
+  FUZZ_CC ?= $(firstword $(wildcard /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang) clang)
+else
+  FUZZ_CC ?= clang
+endif
+FUZZ_TIME ?= 60
+FUZZ_JOBS ?= 1
+FUZZ_HARNESSES ?=
+
+.PHONY: fuzz fuzz-seeds
+fuzz: amalgamate build-vendor-deps
+	FUZZ_CC="$(FUZZ_CC)" FUZZ_TIME=$(FUZZ_TIME) FUZZ_JOBS=$(FUZZ_JOBS) \
+		bash scripts/fuzz.sh $(FUZZ_HARNESSES)
+
+FUZZ_SEED_BIN = c/fuzz/work/bin/gen_seeds
+fuzz-seeds: amalgamate $(SODIUM_SENTINEL)
+	mkdir -p c/fuzz/work/bin
+	$(FUZZ_CC) -g -O1 -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION \
+		-DPIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG -DPIGEON_NOISE_TEST_HOOKS \
+		-DPIGEON_CRYPTO_LIBSODIUM -Idist -Ic/src -Ic/include -Ic/fuzz $(SODIUM_CFLAGS) \
+		c/fuzz/gen_seeds.c dist/pigeon.c $(SODIUM_LDFLAGS) -lpthread -o $(FUZZ_SEED_BIN)
+	rm -rf c/fuzz/corpus/session_handshake c/fuzz/corpus/pairing_ceremony \
+		c/fuzz/corpus/noise c/fuzz/corpus/pairing_codec c/fuzz/corpus/record c/fuzz/corpus/wire \
+		c/fuzz/corpus/ngtcp2_recv
+	./$(FUZZ_SEED_BIN) c/fuzz/corpus
 
 # --- Sanitiser-instrumented C tests ---
 #
