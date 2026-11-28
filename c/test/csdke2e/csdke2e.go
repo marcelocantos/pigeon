@@ -387,7 +387,7 @@ func (d *datagramHandle) Recv() ([]byte, error) {
 
 // --- PairingRecord conversion ---
 
-// PairingRecord is the cgo-side mirror of pigeon_pairing_record.
+// PairingRecord is the cgo-side mirror of pigeon_v1_pairing_record.
 type PairingRecord struct {
 	PeerInstanceID string
 	RelayURL       string
@@ -396,8 +396,8 @@ type PairingRecord struct {
 	PeerPubKey     [32]byte
 }
 
-func (r *PairingRecord) toC() C.pigeon_pairing_record {
-	var c C.pigeon_pairing_record
+func (r *PairingRecord) toC() C.pigeon_v1_pairing_record {
+	var c C.pigeon_v1_pairing_record
 	for i, b := range []byte(r.PeerInstanceID) {
 		if i >= len(c.peer_instance_id)-1 {
 			break
@@ -457,6 +457,6 @@ func csdke2eResolveTrampoline(udata unsafe.Pointer, deviceID *C.char,
 	if !ok || rec == nil {
 		return -1
 	}
-	*(*C.pigeon_pairing_record)(outRecord) = rec.toC()
+	*(*C.pigeon_v1_pairing_record)(outRecord) = rec.toC()
 	return 0
 }

@@ -115,7 +115,7 @@ func selfSignedCert(t *testing.T) tls.Certificate {
 // PairingRecords representing a completed pairing between a backend
 // and a client. Skips the ceremony — the test mints both records
 // directly from a shared ECDH exchange.
-func pairingPair(t *testing.T, relayURL string) (backendID crypto.Identity, clientID crypto.Identity, backendRec, clientRec *crypto.PairingRecord) {
+func pairingPair(t *testing.T, relayURL string) (backendID crypto.Identity, clientID crypto.Identity, backendRec, clientRec *crypto.PairingRecordV1) {
 	t.Helper()
 	tmp := t.TempDir()
 	bid, err := crypto.NewFileIdentity(tmp + "/backend-id.json")
@@ -138,8 +138,8 @@ func pairingPair(t *testing.T, relayURL string) (backendID crypto.Identity, clie
 	cPubB, _ := ecdh.X25519().NewPublicKey(ckp.Public.Bytes())
 	bPubC, _ := ecdh.X25519().NewPublicKey(bkp.Public.Bytes())
 
-	backendRec = crypto.NewPairingRecord(cid.InstanceID(), relayURL, bkp, cPubB)
-	clientRec = crypto.NewPairingRecord(bid.InstanceID(), relayURL, ckp, bPubC)
+	backendRec = crypto.NewPairingRecordV1(cid.InstanceID(), relayURL, bkp, cPubB)
+	clientRec = crypto.NewPairingRecordV1(bid.InstanceID(), relayURL, ckp, bPubC)
 	return bid, cid, backendRec, clientRec
 }
 
@@ -153,7 +153,7 @@ func TestE2ESingleClientChat(t *testing.T) {
 
 	bid, cid, brec, crec := pairingPair(t, relayURL)
 
-	pairings := map[string]*crypto.PairingRecord{cid.InstanceID(): brec}
+	pairings := map[string]*crypto.PairingRecordV1{cid.InstanceID(): brec}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -162,7 +162,7 @@ func TestE2ESingleClientChat(t *testing.T) {
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: bid,
-		Pairing: func(clientInstanceID string) (*crypto.PairingRecord, error) {
+		Pairing: func(clientInstanceID string) (*crypto.PairingRecordV1, error) {
 			rec, ok := pairings[clientInstanceID]
 			if !ok {
 				return nil, fmt.Errorf("unknown client %q", clientInstanceID)
@@ -266,7 +266,7 @@ func TestE2ERoutedSessions(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 
 	bid, cid, brec, crec := pairingPair(t, relayURL)
-	pairings := map[string]*crypto.PairingRecord{cid.InstanceID(): brec}
+	pairings := map[string]*crypto.PairingRecordV1{cid.InstanceID(): brec}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -274,7 +274,7 @@ func TestE2ERoutedSessions(t *testing.T) {
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: bid,
-		Pairing: func(clientInstanceID string) (*crypto.PairingRecord, error) {
+		Pairing: func(clientInstanceID string) (*crypto.PairingRecordV1, error) {
 			rec, ok := pairings[clientInstanceID]
 			if !ok {
 				return nil, fmt.Errorf("unknown client %q", clientInstanceID)
@@ -370,7 +370,7 @@ func TestE2EDiscovery(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 
 	bid, cid, brec, crec := pairingPair(t, relayURL)
-	pairings := map[string]*crypto.PairingRecord{cid.InstanceID(): brec}
+	pairings := map[string]*crypto.PairingRecordV1{cid.InstanceID(): brec}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -380,7 +380,7 @@ func TestE2EDiscovery(t *testing.T) {
 	// exists and is joinable but is hidden from discovery.
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: bid,
-		Pairing: func(id string) (*crypto.PairingRecord, error) {
+		Pairing: func(id string) (*crypto.PairingRecordV1, error) {
 			rec, ok := pairings[id]
 			if !ok {
 				return nil, fmt.Errorf("unknown client %q", id)
@@ -479,7 +479,7 @@ func TestE2EMultiServiceNode(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 
 	bid, cid, brec, crec := pairingPair(t, relayURL)
-	pairings := map[string]*crypto.PairingRecord{cid.InstanceID(): brec}
+	pairings := map[string]*crypto.PairingRecordV1{cid.InstanceID(): brec}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -487,7 +487,7 @@ func TestE2EMultiServiceNode(t *testing.T) {
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: bid,
-		Pairing: func(id string) (*crypto.PairingRecord, error) {
+		Pairing: func(id string) (*crypto.PairingRecordV1, error) {
 			rec, ok := pairings[id]
 			if !ok {
 				return nil, fmt.Errorf("unknown client %q", id)
@@ -602,7 +602,7 @@ func TestE2EMultiStreamMultiDatagram(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 
 	bid, cid, brec, crec := pairingPair(t, relayURL)
-	pairings := map[string]*crypto.PairingRecord{cid.InstanceID(): brec}
+	pairings := map[string]*crypto.PairingRecordV1{cid.InstanceID(): brec}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -613,7 +613,7 @@ func TestE2EMultiStreamMultiDatagram(t *testing.T) {
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity:  bid,
-		Pairing:   func(s string) (*crypto.PairingRecord, error) { return pairings[s], nil },
+		Pairing:   func(s string) (*crypto.PairingRecordV1, error) { return pairings[s], nil },
 		Relay:     relayURL,
 		TLS:       tlsCfg,
 		Datagrams: dgChannels,
@@ -780,8 +780,8 @@ func TestE2EMultiClient(t *testing.T) {
 
 	bid, _, _, _ := pairingPair(t, relayURL)
 	clientIDs := make([]crypto.Identity, numClients)
-	clientRecs := make([]*crypto.PairingRecord, numClients)
-	pairings := make(map[string]*crypto.PairingRecord, numClients)
+	clientRecs := make([]*crypto.PairingRecordV1, numClients)
+	pairings := make(map[string]*crypto.PairingRecordV1, numClients)
 
 	tmp := t.TempDir()
 	bkp, err := crypto.GenerateKeyPair()
@@ -800,8 +800,8 @@ func TestE2EMultiClient(t *testing.T) {
 		}
 		cPubB, _ := ecdh.X25519().NewPublicKey(ckp.Public.Bytes())
 		bPubC, _ := ecdh.X25519().NewPublicKey(bkp.Public.Bytes())
-		brec := crypto.NewPairingRecord(ci.InstanceID(), relayURL, bkp, cPubB)
-		crec := crypto.NewPairingRecord(bid.InstanceID(), relayURL, ckp, bPubC)
+		brec := crypto.NewPairingRecordV1(ci.InstanceID(), relayURL, bkp, cPubB)
+		crec := crypto.NewPairingRecordV1(bid.InstanceID(), relayURL, ckp, bPubC)
 		clientIDs[i] = ci
 		clientRecs[i] = crec
 		pairings[ci.InstanceID()] = brec
@@ -814,7 +814,7 @@ func TestE2EMultiClient(t *testing.T) {
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: bid,
-		Pairing:  func(s string) (*crypto.PairingRecord, error) { return pairings[s], nil },
+		Pairing:  func(s string) (*crypto.PairingRecordV1, error) { return pairings[s], nil },
 		Relay:    relayURL,
 		TLS:      tlsCfg,
 	})
@@ -913,7 +913,7 @@ func TestE2ELANUpgrade(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 
 	bid, cid, brec, crec := pairingPair(t, relayURL)
-	pairings := map[string]*crypto.PairingRecord{cid.InstanceID(): brec}
+	pairings := map[string]*crypto.PairingRecordV1{cid.InstanceID(): brec}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -929,7 +929,7 @@ func TestE2ELANUpgrade(t *testing.T) {
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: bid,
-		Pairing: func(clientInstanceID string) (*crypto.PairingRecord, error) {
+		Pairing: func(clientInstanceID string) (*crypto.PairingRecordV1, error) {
 			rec, ok := pairings[clientInstanceID]
 			if !ok {
 				return nil, fmt.Errorf("unknown client %q", clientInstanceID)

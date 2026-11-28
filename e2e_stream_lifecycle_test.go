@@ -101,13 +101,13 @@ func pairedSessionCarrier(t *testing.T, streams []string, webTransport bool) (ba
 	}
 
 	bid, cid, brec, crec := pairingPair(t, relayURL)
-	pairings := map[string]*crypto.PairingRecord{cid.InstanceID(): brec}
+	pairings := map[string]*crypto.PairingRecordV1{cid.InstanceID(): brec}
 	setupCtx, setupCancel := context.WithTimeout(context.Background(), e2ePairSetupTimeout)
 	t.Cleanup(setupCancel)
 
 	listener, _, err := pigeon.Register(setupCtx, &pigeon.RegisterArgs{
 		Identity: bid,
-		Pairing: func(id string) (*crypto.PairingRecord, error) {
+		Pairing: func(id string) (*crypto.PairingRecordV1, error) {
 			rec, ok := pairings[id]
 			if !ok {
 				return nil, fmt.Errorf("unknown client %q", id)

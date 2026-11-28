@@ -919,7 +919,7 @@ func TestCSDKCloseWriteIsStreamFIN(t *testing.T) {
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: p.backendID,
-		Pairing: func(id string) (*crypto.PairingRecord, error) {
+		Pairing: func(id string) (*crypto.PairingRecordV1, error) {
 			if id != p.clientID.InstanceID() {
 				return nil, fmt.Errorf("unknown client %q", id)
 			}
@@ -1019,7 +1019,7 @@ func TestCSDKResetIsRESETSTREAM(t *testing.T) {
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: p.backendID,
-		Pairing: func(id string) (*crypto.PairingRecord, error) {
+		Pairing: func(id string) (*crypto.PairingRecordV1, error) {
 			if id != p.clientID.InstanceID() {
 				return nil, fmt.Errorf("unknown client %q", id)
 			}

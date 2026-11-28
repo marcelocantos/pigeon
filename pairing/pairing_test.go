@@ -68,7 +68,7 @@ func TestCeremonyEndToEnd(t *testing.T) {
 	defer pairer.Close()
 
 	type accResult struct {
-		rec  *crypto.PairingRecord
+		rec  *crypto.PairingRecordV1
 		code string
 		err  error
 	}

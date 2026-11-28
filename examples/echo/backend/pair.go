@@ -128,7 +128,7 @@ func handlePairingCLI(
 	sess *backchannel.Session,
 	pairer *pairing.Pairer,
 	mu *sync.RWMutex,
-	pairings *map[string]*crypto.PairingRecord,
+	pairings *map[string]*crypto.PairingRecordV1,
 	storePath string,
 ) {
 	defer sess.Close()
@@ -199,7 +199,7 @@ func handlePairingCLI(
 
 	mu.Lock()
 	(*pairings)[rec.PeerInstanceID] = rec
-	snap := make(map[string]*crypto.PairingRecord, len(*pairings))
+	snap := make(map[string]*crypto.PairingRecordV1, len(*pairings))
 	for k, v := range *pairings {
 		snap[k] = v
 	}

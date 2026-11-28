@@ -302,11 +302,13 @@ const SessionSaltLen = 16
 // AEAD is established).
 const SessionSaltAck = "session_salt_ack"
 
-// PairingRecord holds the persistent state from a completed pairing
-// ceremony. Serialize this (e.g., JSON) and store it securely. On
-// reconnect, load it and call DeriveChannel() to derive session keys
-// without repeating the ECDH ceremony.
-type PairingRecord struct {
+// PairingRecordV1 is the PROTOCOL v1 record that the v1 auth_request /
+// auth_ok activation path (pigeon.Connect, pigeon.Register) derives its
+// keys from. It stores a local private key, which v2 forbids
+// (docs/protocol-v2.md section 9), and it is removed by 🎯T73.4 together
+// with that path. Pairing produces the v2 PairingRecord; nothing in v2
+// creates a PairingRecordV1.
+type PairingRecordV1 struct {
 	PeerInstanceID  string `json:"peer_instance_id"`
 	RelayURL        string `json:"relay_url"`
 	LocalPrivateKey []byte `json:"local_private_key"` // raw X25519, 32 bytes
@@ -314,9 +316,9 @@ type PairingRecord struct {
 	PeerPublicKey   []byte `json:"peer_public_key"`   // raw X25519, 32 bytes
 }
 
-// NewPairingRecord creates a record from a completed pairing ceremony.
-func NewPairingRecord(peerInstanceID, relayURL string, localKP *KeyPair, peerPubKey *ecdh.PublicKey) *PairingRecord {
-	return &PairingRecord{
+// NewPairingRecordV1 creates a record from a completed pairing ceremony.
+func NewPairingRecordV1(peerInstanceID, relayURL string, localKP *KeyPair, peerPubKey *ecdh.PublicKey) *PairingRecordV1 {
+	return &PairingRecordV1{
 		PeerInstanceID:  peerInstanceID,
 		RelayURL:        relayURL,
 		LocalPrivateKey: localKP.Private.Bytes(),
@@ -345,7 +347,7 @@ func GenerateSessionSalt() ([]byte, error) {
 // PairingRecord derive distinct AEAD keys (🎯T50). Pass nil/empty only for
 // tests that intentionally exercise the static pre-T50 derivation. When
 // non-empty, len(sessionSalt) must equal SessionSaltLen.
-func (r *PairingRecord) DeriveChannel(sendInfo, recvInfo, sessionSalt []byte) (*Channel, error) {
+func (r *PairingRecordV1) DeriveChannel(sendInfo, recvInfo, sessionSalt []byte) (*Channel, error) {
 	if n := len(sessionSalt); n != 0 && n != SessionSaltLen {
 		return nil, fmt.Errorf("session salt must be %d bytes, got %d", SessionSaltLen, n)
 	}
@@ -375,13 +377,13 @@ func (r *PairingRecord) DeriveChannel(sendInfo, recvInfo, sessionSalt []byte) (*
 }
 
 // Marshal serializes the record to JSON.
-func (r *PairingRecord) Marshal() ([]byte, error) {
+func (r *PairingRecordV1) Marshal() ([]byte, error) {
 	return json.Marshal(r)
 }
 
-// UnmarshalPairingRecord deserializes a record from JSON.
-func UnmarshalPairingRecord(data []byte) (*PairingRecord, error) {
-	var r PairingRecord
+// UnmarshalPairingRecordV1 deserializes a record from JSON.
+func UnmarshalPairingRecordV1(data []byte) (*PairingRecordV1, error) {
+	var r PairingRecordV1
 	if err := json.Unmarshal(data, &r); err != nil {
 		return nil, err
 	}

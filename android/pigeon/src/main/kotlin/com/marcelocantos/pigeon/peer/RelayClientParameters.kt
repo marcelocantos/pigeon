@@ -28,7 +28,7 @@ internal data class RelayEndpoint(val host: String, val port: String) {
 }
 
 /**
- * libpigeon's version-1 420-byte pairing record (pigeon_pairing_record_serialize).
+ * libpigeon's version-1 420-byte pairing record (pigeon_v1_pairing_record_serialize).
  * Encode explicitly rather than passing a JVM object with an unstable JNI layout.
  * Native code MUST validate the magic, version, length and NUL-terminated fields.
  */

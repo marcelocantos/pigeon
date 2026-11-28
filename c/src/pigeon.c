@@ -81,10 +81,10 @@ int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out)
 #define PIGEON_PR_MAGIC2 0x52u /* 'R' */
 #define PIGEON_PR_VERSION 1u
 
-int pigeon_pairing_record_serialize(const pigeon_pairing_record *rec,
+int pigeon_v1_pairing_record_serialize(const pigeon_v1_pairing_record *rec,
                                     uint8_t *buf, size_t buf_len)
 {
-    if (buf_len < PIGEON_PAIRING_RECORD_SIZE) return -1;
+    if (buf_len < PIGEON_V1_PAIRING_RECORD_SIZE) return -1;
 
     buf[0] = PIGEON_PR_MAGIC0;
     buf[1] = PIGEON_PR_MAGIC1;
@@ -97,13 +97,13 @@ int pigeon_pairing_record_serialize(const pigeon_pairing_record *rec,
     memcpy(buf + 356, rec->local_public_key,   32);
     memcpy(buf + 388, rec->peer_public_key,    32);
 
-    return PIGEON_PAIRING_RECORD_SIZE;
+    return PIGEON_V1_PAIRING_RECORD_SIZE;
 }
 
-int pigeon_pairing_record_deserialize(pigeon_pairing_record *rec,
+int pigeon_v1_pairing_record_deserialize(pigeon_v1_pairing_record *rec,
                                       const uint8_t *buf, size_t buf_len)
 {
-    if (buf_len < PIGEON_PAIRING_RECORD_SIZE) return -1;
+    if (buf_len < PIGEON_V1_PAIRING_RECORD_SIZE) return -1;
     if (buf[0] != PIGEON_PR_MAGIC0 ||
         buf[1] != PIGEON_PR_MAGIC1 ||
         buf[2] != PIGEON_PR_MAGIC2) return -1;
@@ -115,7 +115,7 @@ int pigeon_pairing_record_deserialize(pigeon_pairing_record *rec,
     memcpy(rec->local_public_key,  buf + 356,  32);
     memcpy(rec->peer_public_key,   buf + 388,  32);
 
-    return PIGEON_PAIRING_RECORD_SIZE;
+    return PIGEON_V1_PAIRING_RECORD_SIZE;
 }
 
 // --- v1 activation (🎯T73.4 replaces it) ---
@@ -125,7 +125,7 @@ int pigeon_pairing_record_deserialize(pigeon_pairing_record *rec,
 // using `send_info` / `recv_info` as separate KDF context labels.
 // Writes 32-byte send/recv keys into out_send/out_recv. Returns 0 on
 // success.
-static int derive_session_channel(const pigeon_pairing_record *rec,
+static int derive_session_channel(const pigeon_v1_pairing_record *rec,
                                   const uint8_t *send_info, size_t send_info_len,
                                   const uint8_t *recv_info, size_t recv_info_len,
                                   const uint8_t *nonce,
@@ -157,7 +157,7 @@ int pigeon_connect_on_transport(const pigeon_transport *transport,
                                 pigeon_stream_handle *primary_handle,
                                 const char *peer_instance_id,
                                 const char *device_id,
-                                const pigeon_pairing_record *record,
+                                const pigeon_v1_pairing_record *record,
                                 const pigeon_dgchannel_def *datagrams,
                                 size_t datagram_count,
                                 pigeon_session **out_session)

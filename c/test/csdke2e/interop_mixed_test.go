@@ -47,17 +47,17 @@ import (
 	"github.com/marcelocantos/pigeon/crypto"
 )
 
-// pairingPairFor builds matching backend and client crypto.PairingRecord
+// pairingPairFor builds matching backend and client crypto.PairingRecordV1
 // views plus a csdke2e.PairingRecord view of each, for use by the C side.
 // All four records describe the same ECDH bond — pigeon.Register/Connect
 // and connectClient/registerBackend derive identical AEAD keys from them.
 type interopBond struct {
 	backendID    crypto.Identity
 	clientID     crypto.Identity
-	backendGo    *crypto.PairingRecord // backend's view, for pigeon.Register's resolver
-	clientGo     *crypto.PairingRecord // client's view, for pigeon.Connect
-	backendCView *PairingRecord        // backend's view, for csdke2e registerBackend's resolver
-	clientCView  *PairingRecord        // client's view, for csdke2e connectClient
+	backendGo    *crypto.PairingRecordV1 // backend's view, for pigeon.Register's resolver
+	clientGo     *crypto.PairingRecordV1 // client's view, for pigeon.Connect
+	backendCView *PairingRecord          // backend's view, for csdke2e registerBackend's resolver
+	clientCView  *PairingRecord          // client's view, for csdke2e connectClient
 }
 
 func mintInteropBond(t *testing.T, tmp, relayURL, suffix string) *interopBond {
@@ -84,8 +84,8 @@ func mintInteropBond(t *testing.T, tmp, relayURL, suffix string) *interopBond {
 	bond := &interopBond{
 		backendID: bid,
 		clientID:  cid,
-		backendGo: crypto.NewPairingRecord(cid.InstanceID(), relayURL, bkp, cPubB),
-		clientGo:  crypto.NewPairingRecord(bid.InstanceID(), relayURL, ckp, bPubC),
+		backendGo: crypto.NewPairingRecordV1(cid.InstanceID(), relayURL, bkp, cPubB),
+		clientGo:  crypto.NewPairingRecordV1(bid.InstanceID(), relayURL, ckp, bPubC),
 		backendCView: &PairingRecord{
 			PeerInstanceID: cid.InstanceID(),
 			RelayURL:       relayURL,
@@ -317,12 +317,12 @@ func TestInteropGoBackendCClient(t *testing.T) {
 	defer cancel()
 	tlsCfg := &tls.Config{InsecureSkipVerify: true}
 
-	pairings := map[string]*crypto.PairingRecord{
+	pairings := map[string]*crypto.PairingRecordV1{
 		bond.clientID.InstanceID(): bond.backendGo,
 	}
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: bond.backendID,
-		Pairing: func(id string) (*crypto.PairingRecord, error) {
+		Pairing: func(id string) (*crypto.PairingRecordV1, error) {
 			rec, ok := pairings[id]
 			if !ok {
 				return nil, fmt.Errorf("unknown client %q", id)
@@ -510,10 +510,10 @@ func TestInteropGoBackendTwoCClients(t *testing.T) {
 	type clientPair struct {
 		id      crypto.Identity
 		cView   *PairingRecord
-		backRec *crypto.PairingRecord
+		backRec *crypto.PairingRecordV1
 	}
 	clients := make([]clientPair, numClients)
-	pairings := make(map[string]*crypto.PairingRecord, numClients)
+	pairings := make(map[string]*crypto.PairingRecordV1, numClients)
 
 	for i := range numClients {
 		ci, err := crypto.NewFileIdentity(fmt.Sprintf("%s/twoc-client-%d.json", tmp, i))
@@ -525,7 +525,7 @@ func TestInteropGoBackendTwoCClients(t *testing.T) {
 			t.Fatalf("client %d kp: %v", i, err)
 		}
 		cPubB, _ := ecdh.X25519().NewPublicKey(ckp.Public.Bytes())
-		backRec := crypto.NewPairingRecord(ci.InstanceID(), relay.url, bkp, cPubB)
+		backRec := crypto.NewPairingRecordV1(ci.InstanceID(), relay.url, bkp, cPubB)
 		// The C-side cv (csdke2e.PairingRecord) is built directly from
 		// the raw key bytes below; no Go-side client view is needed
 		// because the client is a C peer.
@@ -548,7 +548,7 @@ func TestInteropGoBackendTwoCClients(t *testing.T) {
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: bid,
-		Pairing: func(id string) (*crypto.PairingRecord, error) {
+		Pairing: func(id string) (*crypto.PairingRecordV1, error) {
 			r, ok := pairings[id]
 			if !ok {
 				return nil, fmt.Errorf("unknown client %q", id)
@@ -657,8 +657,8 @@ func TestInteropCBackendTwoGoClients(t *testing.T) {
 
 	type clientPair struct {
 		id       crypto.Identity
-		cv       *crypto.PairingRecord // client's own view, for pigeon.Connect
-		backView *PairingRecord        // backend's view of this client, for the C resolver
+		cv       *crypto.PairingRecordV1 // client's own view, for pigeon.Connect
+		backView *PairingRecord          // backend's view of this client, for the C resolver
 	}
 	clients := make([]clientPair, numClients)
 	resolveTable := map[string]*PairingRecord{}
@@ -674,7 +674,7 @@ func TestInteropCBackendTwoGoClients(t *testing.T) {
 		}
 		cPubB, _ := ecdh.X25519().NewPublicKey(ckp.Public.Bytes())
 		bPubC, _ := ecdh.X25519().NewPublicKey(bkp.Public.Bytes())
-		cv := crypto.NewPairingRecord(bid.InstanceID(), relay.url, ckp, bPubC)
+		cv := crypto.NewPairingRecordV1(bid.InstanceID(), relay.url, ckp, bPubC)
 
 		bv := &PairingRecord{
 			PeerInstanceID: ci.InstanceID(),

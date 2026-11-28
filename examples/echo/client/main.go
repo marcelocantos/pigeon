@@ -37,8 +37,8 @@ var dgChannels = map[string]uint64{
 
 // peerEntry bundles what the client needs to reach a paired backend.
 type peerEntry struct {
-	InstanceID string                `json:"instance_id"`
-	Record     *crypto.PairingRecord `json:"record"`
+	InstanceID string                  `json:"instance_id"`
+	Record     *crypto.PairingRecordV1 `json:"record"`
 }
 
 func loadPeers(path string) (map[string]*peerEntry, error) {

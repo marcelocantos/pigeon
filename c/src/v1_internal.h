@@ -90,7 +90,7 @@ typedef struct {
     pigeon_channel stream_channel;
     pigeon_channel datagram_channel;
     uint8_t hkdf_scratch[96];
-    pigeon_pairing_record record;
+    pigeon_v1_pairing_record record;
     pigeon_transport transport;
     uint8_t read_buf[PIGEON_MAX_MSG];
     uint8_t write_buf[PIGEON_MAX_MSG];

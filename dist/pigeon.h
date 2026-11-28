@@ -180,13 +180,18 @@ typedef struct {
     uint8_t public_key[32];
 } pigeon_keypair;
 
+// PROTOCOL v1 ONLY (removed by 🎯T73.4): the record the v1 auth_request /
+// auth_ok activation path derives its keys from. It stores a local
+// private key, which v2 forbids (docs/protocol-v2.md section 9). Pairing
+// produces the v2 pigeon_pairing_record (pigeon/pairing.h) instead;
+// nothing in v2 creates one of these.
 typedef struct {
     char peer_instance_id[64];
     char relay_url[256];
     uint8_t local_private_key[32];
     uint8_t local_public_key[32];
     uint8_t peer_public_key[32];
-} pigeon_pairing_record;
+} pigeon_v1_pairing_record;
 
 // --- Transport abstraction ---
 // User provides these callbacks to connect pigeon to their QUIC stack.
@@ -598,7 +603,7 @@ int pigeon_connect_on_transport(const pigeon_transport *transport,
                                 pigeon_stream_handle *primary_handle,
                                 const char *peer_instance_id,
                                 const char *device_id,
-                                const pigeon_pairing_record *record,
+                                const pigeon_v1_pairing_record *record,
                                 const pigeon_dgchannel_def *datagrams,
                                 size_t datagram_count,
                                 pigeon_session **out_session);
@@ -662,7 +667,7 @@ int pigeon_pair_acceptor(
     const char *instance_id,
     int (*confirm_fn)(void *userdata, const char *code),
     void *userdata,
-    pigeon_pairing_record *out_record,
+    pigeon_v1_pairing_record *out_record,
     char *out_code);
 
 // acc_eph_pub: 32-byte acceptor ephemeral public key decoded from the token.
@@ -677,10 +682,12 @@ int pigeon_pair_initiator(
     const char *acc_instance,
     int (*confirm_fn)(void *userdata, const char *code),
     void *userdata,
-    pigeon_pairing_record *out_record,
+    pigeon_v1_pairing_record *out_record,
     char *out_code);
 
-// --- PairingRecord serialisation ---
+// --- v1 PairingRecord serialisation (PROTOCOL v1 ONLY; removed by 🎯T73.4) ---
+// Still read by the v1 activation path of the Kotlin SDK. The v2 record
+// ("PGR" version 2) is pigeon_pairing_record_encode / _decode.
 // Fixed-schema, zero-alloc format:
 //   [0]     magic byte 0x50 ('P')
 //   [1]     magic byte 0x47 ('G')
@@ -693,16 +700,16 @@ int pigeon_pair_initiator(
 //   [388..419] peer_public_key (32 bytes)
 // Total: 420 bytes.
 
-#define PIGEON_PAIRING_RECORD_SIZE 420
+#define PIGEON_V1_PAIRING_RECORD_SIZE 420
 
-// Serialise rec into buf. Returns PIGEON_PAIRING_RECORD_SIZE on success,
-// or -1 if buf_len < PIGEON_PAIRING_RECORD_SIZE.
-int pigeon_pairing_record_serialize(const pigeon_pairing_record *rec,
+// Serialise rec into buf. Returns PIGEON_V1_PAIRING_RECORD_SIZE on success,
+// or -1 if buf_len < PIGEON_V1_PAIRING_RECORD_SIZE.
+int pigeon_v1_pairing_record_serialize(const pigeon_v1_pairing_record *rec,
                                     uint8_t *buf, size_t buf_len);
 
-// Deserialise rec from buf. Returns PIGEON_PAIRING_RECORD_SIZE on success,
-// or -1 if buf_len < PIGEON_PAIRING_RECORD_SIZE or the header is malformed.
-int pigeon_pairing_record_deserialize(pigeon_pairing_record *rec,
+// Deserialise rec from buf. Returns PIGEON_V1_PAIRING_RECORD_SIZE on success,
+// or -1 if buf_len < PIGEON_V1_PAIRING_RECORD_SIZE or the header is malformed.
+int pigeon_v1_pairing_record_deserialize(pigeon_v1_pairing_record *rec,
                                       const uint8_t *buf, size_t buf_len);
 
 // --- Multi-client Listener (post-T32.2) ---
@@ -741,7 +748,7 @@ typedef struct pigeon_listener pigeon_listener;
 // same name in activation.h — repeated here (C11 allows redundant
 // typedefs of the same shape) so the listener API doesn't require
 // the activation header. Return 0 on success (out_record populated
-// as a pigeon_pairing_record*), -1 to reject the client.
+// as a pigeon_v1_pairing_record*), -1 to reject the client.
 typedef int (*pigeon_resolve_device_fn)(void *userdata,
                                         const char *device_id,
                                         void *out_record);
@@ -881,7 +888,7 @@ int pigeon_connect(const char *relay_host,
                    const char *peer_instance_id,
                    const char *device_id,
                    const char *token, // may be NULL
-                   const pigeon_pairing_record *record,
+                   const pigeon_v1_pairing_record *record,
                    const pigeon_dgchannel_def *datagrams,
                    size_t datagram_count,
                    pigeon_connection **out_conn);
@@ -1325,7 +1332,7 @@ int pigeon_decode_auth_ok(const uint8_t *payload, size_t payload_len,
 // device is unknown or the lookup fails. Mirrors Go's
 // runBackendActivation's `resolve(deviceID) (*crypto.PairingRecord,
 // error)` shape.
-// out_record is a `pigeon_pairing_record *` (cast from void *). The
+// out_record is a `pigeon_v1_pairing_record *` (cast from void *). The
 // callback writes the resolved record into *out_record.
 typedef int (*pigeon_resolve_device_fn)(void *userdata,
                                         const char *device_id,
@@ -1349,7 +1356,7 @@ typedef int (*pigeon_resolve_device_fn)(void *userdata,
 // transport / stream / out_machine / out_record are all opaque
 // pointer types here — see the comment block above. Pass real
 // pigeon_transport* / pigeon_stream_handle* / pigeon_backend_machine*
-// / pigeon_pairing_record* values (cast happens internally).
+// / pigeon_v1_pairing_record* values (cast happens internally).
 //
 // On success (return 0), out_nonce receives the PIGEON_AUTH_NONCE_LEN-byte
 // session nonce decoded from the client's auth_request; the caller folds it

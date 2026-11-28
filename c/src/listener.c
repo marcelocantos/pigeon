@@ -91,7 +91,7 @@ struct pigeon_listener {
 // the session exists only after the client's confirm record verifies.
 static int v1_backend_session(const pigeon_transport *transport,
                               pigeon_stream_handle *primary,
-                              const pigeon_pairing_record *rec,
+                              const pigeon_v1_pairing_record *rec,
                               const uint8_t *nonce,
                               const pigeon_dgchannel_def *datagrams,
                               size_t datagram_count,
@@ -146,7 +146,7 @@ int pigeon_v1_accept_on_transport(const pigeon_transport *transport,
     // pipe, so it doubles as the "a client really matched" gate.
     pigeon_backend_machine machine;
     char device_id[PIGEON_AUTH_MAX_DEVICE_ID + 1] = {0};
-    pigeon_pairing_record record = {0};
+    pigeon_v1_pairing_record record = {0};
     uint8_t session_nonce[PIGEON_AUTH_NONCE_LEN];
     int rc = pigeon_run_backend_activation(transport, primary, resolve, resolve_userdata,
                                            &machine, device_id, sizeof(device_id),

@@ -260,7 +260,7 @@ int pigeon_pair_acceptor(
     const char *instance_id,
     int (*confirm_fn)(void *userdata, const char *code),
     void *userdata,
-    pigeon_pairing_record *out_record,
+    pigeon_v1_pairing_record *out_record,
     char *out_code)
 {
     if (!transport || !local_eph_priv || !local_eph_pub ||
@@ -388,7 +388,7 @@ int pigeon_pair_initiator(
     const char *acc_instance,
     int (*confirm_fn)(void *userdata, const char *code),
     void *userdata,
-    pigeon_pairing_record *out_record,
+    pigeon_v1_pairing_record *out_record,
     char *out_code)
 {
     if (!transport || !local_eph_priv || !local_eph_pub ||

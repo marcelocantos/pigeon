@@ -92,11 +92,11 @@ func TestRelayRecvFirstRequestReply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	backendRecord := crypto.NewPairingRecord(client.InstanceID(), relayURL, backendKP, clientPub)
-	clientRecord := crypto.NewPairingRecord(backend.InstanceID(), relayURL, clientKP, backendPub)
+	backendRecord := crypto.NewPairingRecordV1(client.InstanceID(), relayURL, backendKP, clientPub)
+	clientRecord := crypto.NewPairingRecordV1(backend.InstanceID(), relayURL, clientKP, backendPub)
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: backend, Relay: relayURL, TLS: tlsClient,
-		Pairing: func(id string) (*crypto.PairingRecord, error) {
+		Pairing: func(id string) (*crypto.PairingRecordV1, error) {
 			if id != client.InstanceID() {
 				return nil, fmt.Errorf("unexpected client %q", id)
 			}

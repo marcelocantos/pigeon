@@ -1297,7 +1297,7 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionActivate(
     native_connection *c = (native_connection *)(intptr_t)connHandle;
     if (!c || c->transport.role != PIGEON_ROLE_CONNECT || c->sessions ||
         !deviceId || !pairingRecord ||
-        (*env)->GetArrayLength(env, pairingRecord) != PIGEON_PAIRING_RECORD_SIZE) {
+        (*env)->GetArrayLength(env, pairingRecord) != PIGEON_V1_PAIRING_RECORD_SIZE) {
         throw_argument(env, "activation requires unused CONNECT, deviceId and 420-byte record");
         return 0;
     }
@@ -1308,14 +1308,14 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionActivate(
         throw_argument(env, "empty deviceId");
         return 0;
     }
-    pigeon_pairing_record rec = {0};
-    jbyte bytes[PIGEON_PAIRING_RECORD_SIZE];
+    pigeon_v1_pairing_record rec = {0};
+    jbyte bytes[PIGEON_V1_PAIRING_RECORD_SIZE];
     (*env)->GetByteArrayRegion(env, pairingRecord, 0, sizeof(bytes), bytes);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ReleaseStringUTFChars(env, deviceId, id);
         return 0;
     }
-    if (pigeon_pairing_record_deserialize(&rec, (const uint8_t *)bytes, sizeof(bytes)) < 0 ||
+    if (pigeon_v1_pairing_record_deserialize(&rec, (const uint8_t *)bytes, sizeof(bytes)) < 0 ||
         !memchr(rec.peer_instance_id, 0, sizeof(rec.peer_instance_id)) ||
         strcmp(rec.peer_instance_id, c->transport.instance_id) != 0) {
         (*env)->ReleaseStringUTFChars(env, deviceId, id);

@@ -46,22 +46,22 @@ var dgChannels = map[string]uint64{
 // `pair` subcommand and the running daemon is how the CLI finds us.
 const appName = "echo-backend"
 
-func loadPairings(path string) (map[string]*crypto.PairingRecord, error) {
+func loadPairings(path string) (map[string]*crypto.PairingRecordV1, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return map[string]*crypto.PairingRecord{}, nil
+			return map[string]*crypto.PairingRecordV1{}, nil
 		}
 		return nil, err
 	}
-	out := map[string]*crypto.PairingRecord{}
+	out := map[string]*crypto.PairingRecordV1{}
 	if err := json.Unmarshal(b, &out); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-func savePairings(path string, pairings map[string]*crypto.PairingRecord) error {
+func savePairings(path string, pairings map[string]*crypto.PairingRecordV1) error {
 	b, err := json.MarshalIndent(pairings, "", "  ")
 	if err != nil {
 		return err
@@ -135,7 +135,7 @@ func main() {
 
 	lis, id, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: identity,
-		Pairing: func(clientID string) (*crypto.PairingRecord, error) {
+		Pairing: func(clientID string) (*crypto.PairingRecordV1, error) {
 			mu.RLock()
 			defer mu.RUnlock()
 			rec, ok := pairings[clientID]

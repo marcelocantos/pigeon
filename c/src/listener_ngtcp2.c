@@ -254,7 +254,7 @@ int pigeon_connect(const char *relay_host,
                    const char *peer_instance_id,
                    const char *device_id,
                    const char *token,
-                   const pigeon_pairing_record *record,
+                   const pigeon_v1_pairing_record *record,
                    const pigeon_dgchannel_def *datagrams,
                    size_t datagram_count,
                    pigeon_connection **out_conn)

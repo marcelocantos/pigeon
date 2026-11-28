@@ -209,14 +209,14 @@ func TestCrossLanguagePairingGoAcceptorSwiftInitiator(t *testing.T) {
 
 	// Cross-DeriveChannel interop: build channels from each side's record
 	// and round-trip a payload Go→Swift and Swift→Go.
-	goRec := &crypto.PairingRecord{
+	goRec := &crypto.PairingRecordV1{
 		PeerInstanceID:  rec.PeerInstanceID,
 		RelayURL:        "https://relay.test",
 		LocalPrivateKey: rec.LocalPrivKey,
 		LocalPublicKey:  rec.LocalPubKey,
 		PeerPublicKey:   rec.PeerPubKey,
 	}
-	swiftRec := &crypto.PairingRecord{
+	swiftRec := &crypto.PairingRecordV1{
 		PeerInstanceID:  swiftResult.Record.PeerInstanceID,
 		RelayURL:        swiftResult.Record.RelayURL,
 		LocalPrivateKey: swiftResult.Record.LocalPrivateKey,

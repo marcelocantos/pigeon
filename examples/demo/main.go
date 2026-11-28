@@ -202,10 +202,10 @@ func main() {
 	type clientSeed struct {
 		id        string
 		identity  crypto.Identity
-		clientRec *crypto.PairingRecord
+		clientRec *crypto.PairingRecordV1
 	}
 	seeds := make([]clientSeed, 0, *numClients)
-	pairings := make(map[string]*crypto.PairingRecord, *numClients)
+	pairings := make(map[string]*crypto.PairingRecordV1, *numClients)
 
 	for i := 1; i <= *numClients; i++ {
 		cid, err := crypto.NewFileIdentity(fmt.Sprintf("%s/client-%d-id.json", tmp, i))
@@ -440,7 +440,7 @@ func startRelay(ctx context.Context, b *bus) (string, error) {
 // autoPair runs the pairing ceremony for one (backend, client) pair
 // and returns (backendRecord, clientRecord). Auto-confirms on both
 // sides as soon as the codes match.
-func autoPair(ctx context.Context, relayURL string, bid, cid crypto.Identity, _ *bus) (*crypto.PairingRecord, *crypto.PairingRecord, error) {
+func autoPair(ctx context.Context, relayURL string, bid, cid crypto.Identity, _ *bus) (*crypto.PairingRecordV1, *crypto.PairingRecordV1, error) {
 	pairer, err := pairing.Register(ctx, &pairing.Args{Relay: relayURL, Identity: bid})
 	if err != nil {
 		return nil, nil, fmt.Errorf("pairing.Register: %w", err)
@@ -448,7 +448,7 @@ func autoPair(ctx context.Context, relayURL string, bid, cid crypto.Identity, _ 
 	defer pairer.Close()
 
 	type accResult struct {
-		rec *crypto.PairingRecord
+		rec *crypto.PairingRecordV1
 		err error
 	}
 	accCh := make(chan accResult, 1)
@@ -505,7 +505,7 @@ func runBackend(
 	ctx context.Context,
 	relayURL string,
 	identity crypto.Identity,
-	pairings map[string]*crypto.PairingRecord,
+	pairings map[string]*crypto.PairingRecordV1,
 	idLookup map[string]string,
 	b *bus,
 	ready chan<- struct{},
@@ -514,7 +514,7 @@ func runBackend(
 
 	lis, id, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: identity,
-		Pairing: func(clientID string) (*crypto.PairingRecord, error) {
+		Pairing: func(clientID string) (*crypto.PairingRecordV1, error) {
 			rec, ok := pairings[clientID]
 			if !ok {
 				return nil, fmt.Errorf("unknown client %q", clientID)
@@ -646,7 +646,7 @@ func serveBackendSession(ctx context.Context, sess *pigeon.Session, clientID str
 	<-ctx.Done()
 }
 
-func startClient(ctx context.Context, relayURL, demoID string, identity crypto.Identity, backendInstance string, crec *crypto.PairingRecord, b *bus) (*clientHarness, error) {
+func startClient(ctx context.Context, relayURL, demoID string, identity crypto.Identity, backendInstance string, crec *crypto.PairingRecordV1, b *bus) (*clientHarness, error) {
 	tlsCfg := &tls.Config{InsecureSkipVerify: true}
 	sess, err := pigeon.Connect(ctx, &pigeon.ConnectArgs{
 		InstanceID: backendInstance,

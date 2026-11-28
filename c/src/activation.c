@@ -4,7 +4,7 @@
 #include "pigeon/activation.h"
 
 // pigeon.h gives us pigeon_transport / pigeon_stream_handle /
-// pigeon_pairing_record. session_gen.h gives us the SessionMachine
+// pigeon_v1_pairing_record. session_gen.h gives us the SessionMachine
 // state / event constants and the per-side machine struct
 // definitions. Post-T32.1's protogen rename of the COUNT sentinels,
 // pairingceremony_gen.h (transitively via pigeon.h) and

@@ -1034,7 +1034,7 @@ static void test_pairing_record_roundtrip(void)
 {
     TEST("pairing record serialize/deserialize round-trip");
 
-    pigeon_pairing_record orig;
+    pigeon_v1_pairing_record orig;
     memset(&orig, 0, sizeof(orig));
 
     // Fill with recognisable data.
@@ -1046,41 +1046,41 @@ static void test_pairing_record_roundtrip(void)
         orig.peer_public_key[i]   = (uint8_t)(0x30 + i);
     }
 
-    uint8_t buf[PIGEON_PAIRING_RECORD_SIZE];
-    int written = pigeon_pairing_record_serialize(&orig, buf, sizeof(buf));
-    if (written != PIGEON_PAIRING_RECORD_SIZE) { FAIL("serialize returned wrong size"); return; }
+    uint8_t buf[PIGEON_V1_PAIRING_RECORD_SIZE];
+    int written = pigeon_v1_pairing_record_serialize(&orig, buf, sizeof(buf));
+    if (written != PIGEON_V1_PAIRING_RECORD_SIZE) { FAIL("serialize returned wrong size"); return; }
 
-    pigeon_pairing_record decoded;
+    pigeon_v1_pairing_record decoded;
     memset(&decoded, 0xff, sizeof(decoded)); // Fill with garbage before decode.
-    int consumed = pigeon_pairing_record_deserialize(&decoded, buf, sizeof(buf));
-    if (consumed != PIGEON_PAIRING_RECORD_SIZE) { FAIL("deserialize returned wrong size"); return; }
+    int consumed = pigeon_v1_pairing_record_deserialize(&decoded, buf, sizeof(buf));
+    if (consumed != PIGEON_V1_PAIRING_RECORD_SIZE) { FAIL("deserialize returned wrong size"); return; }
 
     if (memcmp(&orig, &decoded, sizeof(orig)) != 0) { FAIL("round-trip mismatch"); return; }
 
     // Buffer-too-small rejection.
-    if (pigeon_pairing_record_serialize(&orig, buf, PIGEON_PAIRING_RECORD_SIZE - 1) >= 0) {
+    if (pigeon_v1_pairing_record_serialize(&orig, buf, PIGEON_V1_PAIRING_RECORD_SIZE - 1) >= 0) {
         FAIL("serialize with small buf should return -1"); return;
     }
-    if (pigeon_pairing_record_deserialize(&decoded, buf, PIGEON_PAIRING_RECORD_SIZE - 1) >= 0) {
+    if (pigeon_v1_pairing_record_deserialize(&decoded, buf, PIGEON_V1_PAIRING_RECORD_SIZE - 1) >= 0) {
         FAIL("deserialize with small buf should return -1"); return;
     }
 
     // Bad magic rejection.
     buf[0] = 0x00;
-    if (pigeon_pairing_record_serialize(&orig, buf, sizeof(buf)) != PIGEON_PAIRING_RECORD_SIZE) {
+    if (pigeon_v1_pairing_record_serialize(&orig, buf, sizeof(buf)) != PIGEON_V1_PAIRING_RECORD_SIZE) {
         FAIL("re-serialize failed"); return;
     }
     buf[0] = 0xFF; // Corrupt magic.
-    if (pigeon_pairing_record_deserialize(&decoded, buf, sizeof(buf)) >= 0) {
+    if (pigeon_v1_pairing_record_deserialize(&decoded, buf, sizeof(buf)) >= 0) {
         FAIL("deserialize with bad magic should return -1"); return;
     }
 
     // Bad version rejection.
-    if (pigeon_pairing_record_serialize(&orig, buf, sizeof(buf)) != PIGEON_PAIRING_RECORD_SIZE) {
+    if (pigeon_v1_pairing_record_serialize(&orig, buf, sizeof(buf)) != PIGEON_V1_PAIRING_RECORD_SIZE) {
         FAIL("re-serialize failed"); return;
     }
     buf[3] = 99; // Corrupt version.
-    if (pigeon_pairing_record_deserialize(&decoded, buf, sizeof(buf)) >= 0) {
+    if (pigeon_v1_pairing_record_deserialize(&decoded, buf, sizeof(buf)) >= 0) {
         FAIL("deserialize with bad version should return -1"); return;
     }
 
@@ -1762,7 +1762,7 @@ typedef struct {
     pigeon_backend_machine *machine;
     char                   *device_id_seen;
     size_t                  device_id_cap;
-    pigeon_pairing_record  *record;
+    pigeon_v1_pairing_record  *record;
     uint8_t                 nonce[PIGEON_AUTH_NONCE_LEN];
     int                     rc;
 } backend_thread_args;
@@ -1793,7 +1793,7 @@ static void test_activation_known_device(void)
     pigeon_backend_machine bm;
     pigeon_client_machine  cm;
     char device_id_seen[PIGEON_AUTH_MAX_DEVICE_ID + 1];
-    pigeon_pairing_record record;
+    pigeon_v1_pairing_record record;
 
     backend_thread_args args = {
         .transport = &tb, .stream = bs, .rctx = &rctx,
@@ -1841,7 +1841,7 @@ static void test_activation_unknown_device(void)
     pigeon_backend_machine bm;
     pigeon_client_machine  cm;
     char device_id_seen[PIGEON_AUTH_MAX_DEVICE_ID + 1];
-    pigeon_pairing_record record;
+    pigeon_v1_pairing_record record;
     char client_reason[PIGEON_AUTH_MAX_REASON];
 
     backend_thread_args args = {
@@ -1901,7 +1901,7 @@ static int listener_resolve(void *ud, const char *device_id, void *out_record)
             && strcmp(device_id, r->want_id_2) != 0) {
         return -1;
     }
-    pigeon_pairing_record *rec = (pigeon_pairing_record *)out_record;
+    pigeon_v1_pairing_record *rec = (pigeon_v1_pairing_record *)out_record;
     memset(rec, 0, sizeof(*rec));
     memcpy(rec->local_private_key, r->kp.private_key, 32);
     memcpy(rec->local_public_key,  r->kp.public_key,  32);
@@ -1974,7 +1974,7 @@ static void *run_listener_client(void *p)
         a->rc = -1;
         return NULL;
     }
-    pigeon_pairing_record rec;
+    pigeon_v1_pairing_record rec;
     memset(&rec, 0, sizeof(rec));
     memcpy(rec.local_private_key, a->kp->private_key, 32);
     memcpy(rec.local_public_key,  a->kp->public_key,  32);
@@ -2165,7 +2165,7 @@ typedef struct {
     pigeon_backend_machine *machine;
     char                   *device_id_seen;
     size_t                  device_id_cap;
-    pigeon_pairing_record  *record;
+    pigeon_v1_pairing_record  *record;
     const pigeon_dgchannel_def *datagrams;
     size_t                  datagram_count;
     uint8_t                 nonce[PIGEON_AUTH_NONCE_LEN];
@@ -2215,10 +2215,10 @@ static void *run_backend_connect_thread(void *p)
     return NULL;
 }
 
-// Build a pigeon_pairing_record pair (backend + client) with matching
+// Build a pigeon_v1_pairing_record pair (backend + client) with matching
 // X25519 keys so both sides derive the same keys. Returns 0 on success.
-static int build_paired_records(pigeon_pairing_record *backend_rec,
-                                pigeon_pairing_record *client_rec)
+static int build_paired_records(pigeon_v1_pairing_record *backend_rec,
+                                pigeon_v1_pairing_record *client_rec)
 {
     memset(backend_rec, 0, sizeof(*backend_rec));
     memset(client_rec,  0, sizeof(*client_rec));
@@ -2250,7 +2250,7 @@ static void test_pigeon_connect_loopback(void)
     activation_pair_setup(&eb, &ec, &tb, &tc, &bs, &cs);
     if (cs == NULL || bs == NULL) { loopback_endpoint_drain(&eb); loopback_endpoint_drain(&ec); return; }
 
-    pigeon_pairing_record backend_rec, client_rec;
+    pigeon_v1_pairing_record backend_rec, client_rec;
     if (build_paired_records(&backend_rec, &client_rec) != 0) {
         FAIL("build paired records"); return;
     }

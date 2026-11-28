@@ -28,7 +28,7 @@ package cwire
 //     const uint8_t *priv, const uint8_t *pub,
 //     const uint8_t *idpub, const char *iid,
 //     void *udata,
-//     pigeon_pairing_record *rec, char *code)
+//     pigeon_v1_pairing_record *rec, char *code)
 // {
 //     return pigeon_pair_acceptor(t, priv, pub, idpub, iid,
 //                                 cwire_confirm_trampoline, udata, rec, code);
@@ -39,7 +39,7 @@ package cwire
 //     const uint8_t *idpub, const char *iid,
 //     const uint8_t *accpub, const char *acciid,
 //     void *udata,
-//     pigeon_pairing_record *rec, char *code)
+//     pigeon_v1_pairing_record *rec, char *code)
 // {
 //     return pigeon_pair_initiator(t, priv, pub, idpub, iid,
 //                                  accpub, acciid,
@@ -273,7 +273,7 @@ func DeriveConfirmationCode(pubA, pubB []byte) (string, error) {
 	return C.GoString(&out[0]), nil
 }
 
-// PairingRecord mirrors pigeon_pairing_record for return values from the
+// PairingRecord mirrors pigeon_v1_pairing_record for return values from the
 // C pairing drivers. relay_url is not filled by the C driver (the caller
 // must supply the relay URL if needed).
 type PairingRecord struct {
@@ -325,7 +325,7 @@ func RunAcceptor(args *RunAcceptorArgs) (*PairingRecord, string, error) {
 	cInstanceID := C.CString(args.InstanceID)
 	defer C.free(unsafe.Pointer(cInstanceID))
 
-	var rec C.pigeon_pairing_record
+	var rec C.pigeon_v1_pairing_record
 	var code [7]C.char
 
 	// ConfirmFn is invoked synchronously from pigeon_pair_acceptor; bridge
@@ -394,7 +394,7 @@ func RunInitiator(args *RunInitiatorArgs) (*PairingRecord, string, error) {
 	cAccInstance := C.CString(args.AccInstance)
 	defer C.free(unsafe.Pointer(cAccInstance))
 
-	var rec C.pigeon_pairing_record
+	var rec C.pigeon_v1_pairing_record
 	var code [7]C.char
 
 	confirmH := newConfirmHandle(args.ConfirmFn)
@@ -420,7 +420,7 @@ func RunInitiator(args *RunInitiatorArgs) (*PairingRecord, string, error) {
 	return pr, codeStr, nil
 }
 
-func recordFromC(rec *C.pigeon_pairing_record) *PairingRecord {
+func recordFromC(rec *C.pigeon_v1_pairing_record) *PairingRecord {
 	pr := &PairingRecord{
 		PeerInstanceID: C.GoString(&rec.peer_instance_id[0]),
 		LocalPrivKey:   make([]byte, 32),

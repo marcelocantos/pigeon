@@ -1019,7 +1019,7 @@ int pigeon_relay_step(pigeon_relay_machine *m, session_event_id event)
 
 
 // pigeon.h gives us pigeon_transport / pigeon_stream_handle /
-// pigeon_pairing_record. session_gen.h gives us the SessionMachine
+// pigeon_v1_pairing_record. session_gen.h gives us the SessionMachine
 // state / event constants and the per-side machine struct
 // definitions. Post-T32.1's protogen rename of the COUNT sentinels,
 // pairingceremony_gen.h (transitively via pigeon.h) and
@@ -1474,7 +1474,7 @@ typedef struct {
     pigeon_channel stream_channel;
     pigeon_channel datagram_channel;
     uint8_t hkdf_scratch[96];
-    pigeon_pairing_record record;
+    pigeon_v1_pairing_record record;
     pigeon_transport transport;
     uint8_t read_buf[PIGEON_MAX_MSG];
     uint8_t write_buf[PIGEON_MAX_MSG];
@@ -4894,10 +4894,10 @@ int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out)
 #define PIGEON_PR_MAGIC2 0x52u /* 'R' */
 #define PIGEON_PR_VERSION 1u
 
-int pigeon_pairing_record_serialize(const pigeon_pairing_record *rec,
+int pigeon_v1_pairing_record_serialize(const pigeon_v1_pairing_record *rec,
                                     uint8_t *buf, size_t buf_len)
 {
-    if (buf_len < PIGEON_PAIRING_RECORD_SIZE) return -1;
+    if (buf_len < PIGEON_V1_PAIRING_RECORD_SIZE) return -1;
 
     buf[0] = PIGEON_PR_MAGIC0;
     buf[1] = PIGEON_PR_MAGIC1;
@@ -4910,13 +4910,13 @@ int pigeon_pairing_record_serialize(const pigeon_pairing_record *rec,
     memcpy(buf + 356, rec->local_public_key,   32);
     memcpy(buf + 388, rec->peer_public_key,    32);
 
-    return PIGEON_PAIRING_RECORD_SIZE;
+    return PIGEON_V1_PAIRING_RECORD_SIZE;
 }
 
-int pigeon_pairing_record_deserialize(pigeon_pairing_record *rec,
+int pigeon_v1_pairing_record_deserialize(pigeon_v1_pairing_record *rec,
                                       const uint8_t *buf, size_t buf_len)
 {
-    if (buf_len < PIGEON_PAIRING_RECORD_SIZE) return -1;
+    if (buf_len < PIGEON_V1_PAIRING_RECORD_SIZE) return -1;
     if (buf[0] != PIGEON_PR_MAGIC0 ||
         buf[1] != PIGEON_PR_MAGIC1 ||
         buf[2] != PIGEON_PR_MAGIC2) return -1;
@@ -4928,7 +4928,7 @@ int pigeon_pairing_record_deserialize(pigeon_pairing_record *rec,
     memcpy(rec->local_public_key,  buf + 356,  32);
     memcpy(rec->peer_public_key,   buf + 388,  32);
 
-    return PIGEON_PAIRING_RECORD_SIZE;
+    return PIGEON_V1_PAIRING_RECORD_SIZE;
 }
 
 // --- v1 activation (🎯T73.4 replaces it) ---
@@ -4938,7 +4938,7 @@ int pigeon_pairing_record_deserialize(pigeon_pairing_record *rec,
 // using `send_info` / `recv_info` as separate KDF context labels.
 // Writes 32-byte send/recv keys into out_send/out_recv. Returns 0 on
 // success.
-static int derive_session_channel(const pigeon_pairing_record *rec,
+static int derive_session_channel(const pigeon_v1_pairing_record *rec,
                                   const uint8_t *send_info, size_t send_info_len,
                                   const uint8_t *recv_info, size_t recv_info_len,
                                   const uint8_t *nonce,
@@ -4970,7 +4970,7 @@ int pigeon_connect_on_transport(const pigeon_transport *transport,
                                 pigeon_stream_handle *primary_handle,
                                 const char *peer_instance_id,
                                 const char *device_id,
-                                const pigeon_pairing_record *record,
+                                const pigeon_v1_pairing_record *record,
                                 const pigeon_dgchannel_def *datagrams,
                                 size_t datagram_count,
                                 pigeon_session **out_session)
@@ -5433,7 +5433,7 @@ int pigeon_pair_acceptor(
     const char *instance_id,
     int (*confirm_fn)(void *userdata, const char *code),
     void *userdata,
-    pigeon_pairing_record *out_record,
+    pigeon_v1_pairing_record *out_record,
     char *out_code)
 {
     if (!transport || !local_eph_priv || !local_eph_pub ||
@@ -5561,7 +5561,7 @@ int pigeon_pair_initiator(
     const char *acc_instance,
     int (*confirm_fn)(void *userdata, const char *code),
     void *userdata,
-    pigeon_pairing_record *out_record,
+    pigeon_v1_pairing_record *out_record,
     char *out_code)
 {
     if (!transport || !local_eph_priv || !local_eph_pub ||
@@ -5746,7 +5746,7 @@ struct pigeon_listener {
 // the session exists only after the client's confirm record verifies.
 static int v1_backend_session(const pigeon_transport *transport,
                               pigeon_stream_handle *primary,
-                              const pigeon_pairing_record *rec,
+                              const pigeon_v1_pairing_record *rec,
                               const uint8_t *nonce,
                               const pigeon_dgchannel_def *datagrams,
                               size_t datagram_count,
@@ -5801,7 +5801,7 @@ int pigeon_v1_accept_on_transport(const pigeon_transport *transport,
     // pipe, so it doubles as the "a client really matched" gate.
     pigeon_backend_machine machine;
     char device_id[PIGEON_AUTH_MAX_DEVICE_ID + 1] = {0};
-    pigeon_pairing_record record = {0};
+    pigeon_v1_pairing_record record = {0};
     uint8_t session_nonce[PIGEON_AUTH_NONCE_LEN];
     int rc = pigeon_run_backend_activation(transport, primary, resolve, resolve_userdata,
                                            &machine, device_id, sizeof(device_id),

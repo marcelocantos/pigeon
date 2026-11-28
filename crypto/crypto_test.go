@@ -453,14 +453,14 @@ func TestPairingRecordRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	record := NewPairingRecord("server-uuid", "https://relay.example.com", clientKP, serverKP.Public)
+	record := NewPairingRecordV1("server-uuid", "https://relay.example.com", clientKP, serverKP.Public)
 
 	// Marshal/unmarshal.
 	data, err := record.Marshal()
 	if err != nil {
 		t.Fatal(err)
 	}
-	restored, err := UnmarshalPairingRecord(data)
+	restored, err := UnmarshalPairingRecordV1(data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -651,7 +651,7 @@ func TestDecryptTooShort(t *testing.T) {
 }
 
 func TestUnmarshalPairingRecordInvalidJSON(t *testing.T) {
-	if _, err := UnmarshalPairingRecord([]byte("{bad json")); err == nil {
+	if _, err := UnmarshalPairingRecordV1([]byte("{bad json")); err == nil {
 		t.Fatal("expected error for invalid JSON")
 	}
 }
@@ -671,7 +671,7 @@ func TestDeriveChannelPerSessionSaltDistinct(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec := NewPairingRecord("peer-001", "https://relay.example.com", localKP, peerKP.Public)
+	rec := NewPairingRecordV1("peer-001", "https://relay.example.com", localKP, peerKP.Public)
 
 	salt1 := bytes.Repeat([]byte{0x11}, SessionSaltLen)
 	salt2 := bytes.Repeat([]byte{0x22}, SessionSaltLen)
@@ -728,7 +728,7 @@ func TestDeriveChannelPerSessionSaltDistinct(t *testing.T) {
 }
 
 func TestPairingRecordDeriveChannelBadLocalKey(t *testing.T) {
-	r := &PairingRecord{
+	r := &PairingRecordV1{
 		LocalPrivateKey: []byte("not-a-valid-x25519-key"),
 		PeerPublicKey:   make([]byte, 32),
 	}
@@ -743,7 +743,7 @@ func TestPairingRecordDeriveChannelBadPeerKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &PairingRecord{
+	r := &PairingRecordV1{
 		LocalPrivateKey: kp.Private.Bytes(),
 		PeerPublicKey:   []byte("not-a-valid-x25519-key"),
 	}

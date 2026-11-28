@@ -4,7 +4,7 @@
 // Package pairing performs the device-pairing ceremony for pigeon.
 //
 // Pairing is decoupled from connecting: pairing.Register / pairing.Initiate
-// produce a *crypto.PairingRecord that callers persist and supply to
+// produce a *crypto.PairingRecordV1 that callers persist and supply to
 // pigeon.Connect / pigeon.Register later.
 //
 // Acceptor side (long-lived backend that accepts new clients):
@@ -243,7 +243,7 @@ type Ceremony struct {
 }
 
 type ceremonyResult struct {
-	rec *crypto.PairingRecord
+	rec *crypto.PairingRecordV1
 	err error
 }
 
@@ -275,7 +275,7 @@ func (c *Ceremony) Code(ctx context.Context) (string, error) {
 // Confirm signals "the user said the codes match." Blocks until the peer
 // also confirms (or cancels / times out). On success returns the new
 // PairingRecord.
-func (c *Ceremony) Confirm(ctx context.Context) (*crypto.PairingRecord, error) {
+func (c *Ceremony) Confirm(ctx context.Context) (*crypto.PairingRecordV1, error) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -328,7 +328,7 @@ func (c *Ceremony) signalCode(code string, err error) {
 	})
 }
 
-func (c *Ceremony) deliverResult(rec *crypto.PairingRecord, err error) {
+func (c *Ceremony) deliverResult(rec *crypto.PairingRecordV1, err error) {
 	if err != nil {
 		c.signalCode("", err)
 	}
@@ -407,7 +407,7 @@ func runAcceptorOnStream(ctx context.Context, stream *pigeon.Stream, eph *ecdh.P
 	// safe. Bounded by ctx so a stuck peer still aborts.
 	drainPeerStream(ctx, rwc)
 
-	cer.deliverResult(&crypto.PairingRecord{
+	cer.deliverResult(&crypto.PairingRecordV1{
 		PeerInstanceID:  rec.PeerInstanceID,
 		RelayURL:        relayURL,
 		LocalPrivateKey: rec.LocalPrivKey,
@@ -463,7 +463,7 @@ func runInitiatorOnStream(ctx context.Context, stream *pigeon.Stream, eph *ecdh.
 		return
 	}
 
-	cer.deliverResult(&crypto.PairingRecord{
+	cer.deliverResult(&crypto.PairingRecordV1{
 		PeerInstanceID:  rec.PeerInstanceID,
 		RelayURL:        payload.Relay,
 		LocalPrivateKey: rec.LocalPrivKey,

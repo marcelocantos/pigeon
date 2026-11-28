@@ -148,8 +148,8 @@ func ConnectOnTransport(
 	cDeviceID := C.CString(deviceID)
 	defer C.free(unsafe.Pointer(cDeviceID))
 
-	var crec C.pigeon_pairing_record
-	C.memset(unsafe.Pointer(&crec), 0, C.sizeof_pigeon_pairing_record)
+	var crec C.pigeon_v1_pairing_record
+	C.memset(unsafe.Pointer(&crec), 0, C.sizeof_pigeon_v1_pairing_record)
 	if len(record.PeerInstanceID) > 0 {
 		src := []byte(record.PeerInstanceID)
 		n := len(src)
@@ -180,7 +180,7 @@ func ConnectOnTransport(
 	if err != nil {
 		return nil, err
 	}
-	defer C.pigeon_secure_zero(unsafe.Pointer(&crec), C.sizeof_pigeon_pairing_record)
+	defer C.pigeon_secure_zero(unsafe.Pointer(&crec), C.sizeof_pigeon_v1_pairing_record)
 
 	s := &Session{}
 	var defsPtr *C.pigeon_dgchannel_def
@@ -248,12 +248,12 @@ func cwireGoResolve(udata unsafe.Pointer, deviceID *C.char, outRecord unsafe.Poi
 		return -1
 	}
 
-	// Write the PairingRecord into the C-side pigeon_pairing_record.
-	cr := (*C.pigeon_pairing_record)(outRecord)
+	// Write the PairingRecord into the C-side pigeon_v1_pairing_record.
+	cr := (*C.pigeon_v1_pairing_record)(outRecord)
 
 	// Zero first (callee guarantee: the output struct is value-passed,
 	// stack-allocated in the C caller; we write all fields explicitly).
-	C.memset(unsafe.Pointer(cr), 0, C.sizeof_pigeon_pairing_record)
+	C.memset(unsafe.Pointer(cr), 0, C.sizeof_pigeon_v1_pairing_record)
 
 	// peer_instance_id (NUL-terminated, 64 bytes)
 	if len(rec.PeerInstanceID) > 0 {

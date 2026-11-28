@@ -128,7 +128,7 @@ func run(ctx context.Context, relay string, s *state, token chan<- string) error
 	// A fresh device must reconnect with its just-derived PairingRecord.
 	listener, id, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: identity, Relay: relay, TLS: &tls.Config{InsecureSkipVerify: true},
-		Streams: []string{"chat"}, Pairing: func(peer string) (*crypto.PairingRecord, error) {
+		Streams: []string{"chat"}, Pairing: func(peer string) (*crypto.PairingRecordV1, error) {
 			if peer != record.PeerInstanceID {
 				return nil, fmt.Errorf("unpaired peer %q", peer)
 			}

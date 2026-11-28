@@ -124,7 +124,7 @@ int pigeon_decode_auth_ok(const uint8_t *payload, size_t payload_len,
 // device is unknown or the lookup fails. Mirrors Go's
 // runBackendActivation's `resolve(deviceID) (*crypto.PairingRecord,
 // error)` shape.
-// out_record is a `pigeon_pairing_record *` (cast from void *). The
+// out_record is a `pigeon_v1_pairing_record *` (cast from void *). The
 // callback writes the resolved record into *out_record.
 typedef int (*pigeon_resolve_device_fn)(void *userdata,
                                         const char *device_id,
@@ -148,7 +148,7 @@ typedef int (*pigeon_resolve_device_fn)(void *userdata,
 // transport / stream / out_machine / out_record are all opaque
 // pointer types here — see the comment block above. Pass real
 // pigeon_transport* / pigeon_stream_handle* / pigeon_backend_machine*
-// / pigeon_pairing_record* values (cast happens internally).
+// / pigeon_v1_pairing_record* values (cast happens internally).
 //
 // On success (return 0), out_nonce receives the PIGEON_AUTH_NONCE_LEN-byte
 // session nonce decoded from the client's auth_request; the caller folds it

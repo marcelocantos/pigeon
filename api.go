@@ -42,7 +42,7 @@ type RegisterArgs struct {
 
 	// Pairing resolves an incoming client's stable identifier to its
 	// PairingRecord. Returning (nil, err) rejects the connection.
-	Pairing func(clientID string) (*crypto.PairingRecord, error)
+	Pairing func(clientID string) (*crypto.PairingRecordV1, error)
 
 	// Discover, if set, makes this node answer route-enumeration requests
 	// (Session.Enumerate) from accepted clients (🎯T44.3). It returns the
@@ -107,7 +107,7 @@ type ConnectArgs struct {
 	Route string
 
 	// Record is the PairingRecord persisted from the pairing ceremony.
-	Record *crypto.PairingRecord
+	Record *crypto.PairingRecordV1
 
 	// Identity is the client's long-term keypair.
 	Identity crypto.Identity
@@ -391,13 +391,13 @@ func (l *Listener) activate(tr *transport) (*Session, error) {
 	ref := cwire.NewGoTransportRef(adapter)
 	cwirePrimary := adapter.adoptPrimary(tr.primary)
 
-	var rec *crypto.PairingRecord
+	var rec *crypto.PairingRecordV1
 	result, err := cwire.RunBackendActivation(&cwire.RunBackendActivationArgs{
 		Ref:    ref,
 		Stream: cwirePrimary,
-		// Translate the public Pairing func ([id] → *crypto.PairingRecord, error)
+		// Translate the public Pairing func ([id] → *crypto.PairingRecordV1, error)
 		// to the cwire resolver shape ([id] → *cwire.PairingRecord, bool) and
-		// capture the matched *crypto.PairingRecord for Go-side channel
+		// capture the matched *crypto.PairingRecordV1 for Go-side channel
 		// derivation below.
 		ResolveFn: func(deviceID string) (*cwire.PairingRecord, bool) {
 			r, err := l.args.Pairing(deviceID)

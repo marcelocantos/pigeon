@@ -29,7 +29,7 @@ package cwire
 //     void *resolve_udata,
 //     pigeon_backend_machine *out_machine,
 //     char *out_device_id, size_t out_device_id_cap,
-//     pigeon_pairing_record *out_record,
+//     pigeon_v1_pairing_record *out_record,
 //     uint8_t *out_nonce,
 //     char *out_route, size_t out_route_cap)
 // {
@@ -147,8 +147,8 @@ func Connect(args *ConnectArgs) (*Session, error) {
 	defer C.free(unsafe.Pointer(cDeviceID))
 
 	// Marshal the Go PairingRecord to a C struct; wiped after use.
-	var cRec C.pigeon_pairing_record
-	defer C.pigeon_secure_zero(unsafe.Pointer(&cRec), C.sizeof_pigeon_pairing_record)
+	var cRec C.pigeon_v1_pairing_record
+	defer C.pigeon_secure_zero(unsafe.Pointer(&cRec), C.sizeof_pigeon_v1_pairing_record)
 	{
 		r := args.Record
 		if len(r.LocalPrivKey) != 32 || len(r.LocalPubKey) != 32 || len(r.PeerPubKey) != 32 {
@@ -347,7 +347,7 @@ func RunBackendActivation(args *RunBackendActivationArgs) (*BackendActivationRes
 	C.pigeon_backend_machine_init(&machine)
 
 	var outDeviceID [129]C.char
-	var outRec C.pigeon_pairing_record
+	var outRec C.pigeon_v1_pairing_record
 	var outNonce [nonceLen]C.uint8_t
 	var outRoute [maxRoute + 1]C.char
 
@@ -494,7 +494,7 @@ func DeriveSessionMaterial(rec *PairingRecord, isBackend bool, nonce []byte) (*S
 		return nil, fmt.Errorf("cwire: DeriveSessionMaterial: nonce must be %d bytes", nonceLen)
 	}
 
-	var cRec C.pigeon_pairing_record
+	var cRec C.pigeon_v1_pairing_record
 	copy((*[32]byte)(unsafe.Pointer(&cRec.local_private_key[0]))[:], rec.LocalPrivKey)
 	copy((*[32]byte)(unsafe.Pointer(&cRec.peer_public_key[0]))[:], rec.PeerPubKey)
 
