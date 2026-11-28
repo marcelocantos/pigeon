@@ -5,6 +5,7 @@ package crypto
 
 import (
 	"bytes"
+	"crypto/ecdh"
 	"crypto/rand"
 	"errors"
 	"testing"
@@ -12,11 +13,11 @@ import (
 
 func testRecord(t *testing.T) *PairingRecord {
 	t.Helper()
-	local, err := GenerateKeyPair()
+	local, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	peer, err := GenerateKeyPair()
+	peer, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,9 +27,9 @@ func testRecord(t *testing.T) *PairingRecord {
 	}
 	return &PairingRecord{
 		Role:              RoleInitiator,
-		LocalStaticPublic: local.Public.Bytes(),
-		PeerStaticPublic:  peer.Public.Bytes(),
-		PeerInstanceID:    InstanceIDFromPublicKey(peer.Public.Bytes()),
+		LocalStaticPublic: local.PublicKey().Bytes(),
+		PeerStaticPublic:  peer.PublicKey().Bytes(),
+		PeerInstanceID:    InstanceIDFromPublicKey(peer.PublicKey().Bytes()),
 		PairingSecret:     secret,
 		RelayURL:          "https://relay.example.com",
 	}
@@ -87,8 +88,8 @@ func TestPairingRecordV2TamperRejected(t *testing.T) {
 			t.Errorf("%s: got %v, want ErrInvalidPairingRecord", name, err)
 		}
 	}
-	other, _ := GenerateKeyPair()
-	if _, err := UnmarshalPairingRecord(enc, other.Public.Bytes()); !errors.Is(err, ErrInvalidPairingRecord) {
+	other, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	if _, err := UnmarshalPairingRecord(enc, other.PublicKey().Bytes()); !errors.Is(err, ErrInvalidPairingRecord) {
 		t.Errorf("another identity's record: got %v", err)
 	}
 	bad := *r

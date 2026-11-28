@@ -5,7 +5,6 @@ package cwire_test
 
 import (
 	"bytes"
-	"crypto/ecdh"
 	"crypto/rand"
 	"errors"
 	"io"
@@ -119,30 +118,6 @@ func TestInitiatorFSMMatchesGo(t *testing.T) {
 func TestPairingDriverReplayHappyPath(t *testing.T) {
 	if err := cwire.PairingDriverReplayHappyPath(); err != nil {
 		t.Fatal(err)
-	}
-}
-
-// TestConfirmationCodeMatchesGo proves the PROTOCOL v1 code still shared
-// by the Kotlin SDK and the cross-language fixtures (removed by 🎯T73.8)
-// matches between C and Go and is order-independent.
-func TestConfirmationCodeMatchesGo(t *testing.T) {
-	a, _ := ecdh.X25519().GenerateKey(rand.Reader)
-	b, _ := ecdh.X25519().GenerateKey(rand.Reader)
-	want, err := crypto.DeriveConfirmationCode(a.PublicKey(), b.PublicKey())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, pair := range [][2][]byte{
-		{a.PublicKey().Bytes(), b.PublicKey().Bytes()},
-		{b.PublicKey().Bytes(), a.PublicKey().Bytes()},
-	} {
-		got, err := cwire.DeriveConfirmationCode(pair[0], pair[1])
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got != want {
-			t.Fatalf("C code %q != Go code %q", got, want)
-		}
 	}
 }
 

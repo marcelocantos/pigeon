@@ -616,20 +616,3 @@ func (m *InitiatorMachine) Free() {
 		m.c = nil
 	}
 }
-
-// DeriveConfirmationCode wraps the PROTOCOL v1 pigeon_derive_confirmation_code
-// (removed by 🎯T73.8). v2 codes come from Pairing.Code.
-func DeriveConfirmationCode(pubA, pubB []byte) (string, error) {
-	if len(pubA) != staticKeyLen || len(pubB) != staticKeyLen {
-		return "", errors.New("cwire: pubkeys must be 32 bytes")
-	}
-	var out [7]C.char // 6 digits + NUL
-	rv := C.pigeon_derive_confirmation_code(
-		(*C.uint8_t)(unsafe.Pointer(&pubA[0])),
-		(*C.uint8_t)(unsafe.Pointer(&pubB[0])),
-		&out[0])
-	if rv != 0 {
-		return "", errors.New("cwire: derive_confirmation_code failed")
-	}
-	return C.GoString(&out[0]), nil
-}

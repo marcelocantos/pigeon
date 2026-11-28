@@ -1,64 +1,35 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-// Package crypto provides end-to-end encryption for traffic relayed
-// through pigeon. The relay sees only ciphertext.
+// Package crypto holds pigeon's long-term key handling in Go: the
+// Identity interface (an endpoint's X25519 static key), instance IDs
+// derived from it, the protocol v2 stored PairingRecord, and the
+// relay-auth key derivation the Go relay checks ownership proofs with.
 //
-// The exported Channel type is a pure-Go AES-GCM reference used by pairing
-// tests, cross-language vectors, and examples. Production pigeon.Session
-// stream/datagram AEAD uses cwire.Channel (C-backed, 🎯T53 per-path keys)
-// — not crypto.Channel. Wire formats match so tests can compare bytes.
-//
-// Key exchange uses ECDH (X25519). Symmetric encryption uses AES-256-GCM
-// with a monotonic counter nonce. Session keys are derived via HKDF-SHA256.
+// It has no handshake and no AEAD. The Noise_IKpsk2 handshake and the
+// record layer are implemented once, in the C core, and Go reaches them
+// through package cwire (docs/protocol-v2.md section 2, 🎯T73 decision
+// 6). No API here takes or returns a symmetric traffic key.
 package crypto
 
 import (
-	"bytes"
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/ecdh"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/binary"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"sync"
-	"sync/atomic"
 
 	"golang.org/x/crypto/hkdf"
 )
 
-// KeyPair holds an ECDH X25519 key pair for key exchange.
-type KeyPair struct {
-	Private *ecdh.PrivateKey
-	Public  *ecdh.PublicKey
-}
-
-// GenerateKeyPair creates a new X25519 key pair.
-func GenerateKeyPair() (*KeyPair, error) {
-	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, err
-	}
-	return &KeyPair{Private: priv, Public: priv.PublicKey()}, nil
-}
-
-// DeriveSessionKey performs ECDH with the peer's public key and derives
-// a 256-bit AES key via HKDF-SHA256.
+// DeriveSessionKey performs X25519 with peerPub and derives a 32-byte key
+// with HKDF-SHA256 (empty salt) under info. It is the relay-auth KDF of
+// docs/protocol-v2.md section 5.3 (info "pigeon/v2/relay-auth"); crypto/ecdh
+// rejects an all-zero X25519 result.
 func DeriveSessionKey(priv *ecdh.PrivateKey, peerPub *ecdh.PublicKey, info []byte) ([]byte, error) {
 	shared, err := priv.ECDH(peerPub)
 	if err != nil {
 		return nil, err
 	}
+	defer clear(shared)
 	return hkdfDerive(shared, info)
-}
-
-// DeriveKeyFromSecret derives a session key from a persistent secret
-// and a random nonce via HKDF-SHA256.
-func DeriveKeyFromSecret(secret, nonce []byte) ([]byte, error) {
-	return hkdfDerive(secret, nonce)
 }
 
 func hkdfDerive(ikm, info []byte) ([]byte, error) {
@@ -68,296 +39,4 @@ func hkdfDerive(ikm, info []byte) ([]byte, error) {
 		return nil, err
 	}
 	return key, nil
-}
-
-// GenerateNonce creates a random 32-byte nonce for session key derivation.
-func GenerateNonce() ([]byte, error) {
-	nonce := make([]byte, 32)
-	_, err := rand.Read(nonce)
-	return nonce, err
-}
-
-// GenerateSecret creates a random 32-byte persistent device secret.
-func GenerateSecret() ([]byte, error) {
-	secret := make([]byte, 32)
-	_, err := rand.Read(secret)
-	return secret, err
-}
-
-// DeriveConfirmationCode is the PROTOCOL v1 code (removed by 🎯T73.8
-// with the Kotlin and cross-language v1 fixtures that still use it). v2
-// pairing derives the code from the final handshake hash in the C core
-// (docs/protocol-v2.md section 8.5).
-//
-// It computes a 6-digit confirmation code from both ECDH public keys.
-// The code is deterministic and order-independent:
-// DeriveConfirmationCode(a, b) == DeriveConfirmationCode(b, a).
-//
-// Both sides of the key exchange compute this independently. Under
-// honest conditions, both derive the same code. Under a MitM attack
-// (where the adversary substituted its own public key), each side
-// computes a different code — the mismatch aborts pairing.
-func DeriveConfirmationCode(pubA, pubB *ecdh.PublicKey) (string, error) {
-	a, b := pubA.Bytes(), pubB.Bytes()
-	if bytes.Compare(a, b) > 0 {
-		a, b = b, a
-	}
-	ikm := append(a, b...)
-	r := hkdf.New(sha256.New, ikm, nil, []byte("pairing-confirmation"))
-	buf := make([]byte, 4)
-	if _, err := r.Read(buf); err != nil {
-		return "", err
-	}
-	code := binary.BigEndian.Uint32(buf) % 1000000
-	return fmt.Sprintf("%06d", code), nil
-}
-
-// ChannelMode controls how Decrypt handles sequence numbers.
-type ChannelMode int
-
-const (
-	// ModeStrict (default) requires sequence numbers to be strictly
-	// monotonic with no gaps. Any out-of-order or replayed packet is
-	// rejected. Suitable for reliable transports (streams).
-	ModeStrict ChannelMode = iota
-
-	// ModeDatagrams allows gaps in the sequence number space, which
-	// is expected on lossy transports (UDP, H.264 video streams).
-	// Any packet with a sequence number greater than the last received
-	// is accepted and the counter jumps forward. Packets with a
-	// sequence number less than or equal to the last received are
-	// rejected to prevent replay attacks.
-	ModeDatagrams
-)
-
-// Channel is the pure-Go AES-GCM reference (see package doc). Production
-// relay sessions encrypt via cwire.Channel on the data path.
-//
-// Uses AES-256-GCM with a monotonic counter nonce to prevent nonce reuse.
-type Channel struct {
-	sendGCM cipher.AEAD
-	recvGCM cipher.AEAD
-	sendSeq atomic.Uint64
-	recvSeq uint64
-	recvMu  sync.Mutex
-	mode    ChannelMode
-}
-
-// NewChannel creates an encrypted channel from a shared key.
-// sendKey and recvKey should be different (derived with different info
-// strings) to prevent nonce collision on the two directions.
-func NewChannel(sendKey, recvKey []byte) (*Channel, error) {
-	sendBlock, err := aes.NewCipher(sendKey)
-	if err != nil {
-		return nil, err
-	}
-	sendGCM, err := cipher.NewGCM(sendBlock)
-	if err != nil {
-		return nil, err
-	}
-
-	recvBlock, err := aes.NewCipher(recvKey)
-	if err != nil {
-		return nil, err
-	}
-	recvGCM, err := cipher.NewGCM(recvBlock)
-	if err != nil {
-		return nil, err
-	}
-
-	return &Channel{sendGCM: sendGCM, recvGCM: recvGCM}, nil
-}
-
-// NewDatagramChannel creates a channel in ModeDatagrams. It is a
-// convenience wrapper around NewChannel for lossy transports such as
-// UDP or H.264 video streams.
-func NewDatagramChannel(sendKey, recvKey []byte) (*Channel, error) {
-	ch, err := NewChannel(sendKey, recvKey)
-	if err != nil {
-		return nil, err
-	}
-	ch.mode = ModeDatagrams
-	return ch, nil
-}
-
-// SetMode changes the sequence-number checking behaviour of Decrypt.
-// It is safe to call before any Decrypt calls; calling it concurrently
-// with Decrypt is not supported.
-func (c *Channel) SetMode(mode ChannelMode) {
-	c.recvMu.Lock()
-	defer c.recvMu.Unlock()
-	c.mode = mode
-}
-
-// NewSymmetricChannel creates a channel where both directions use the
-// same key but different nonce prefixes (0x00 for client→server,
-// 0x01 for server→client). Use this for the persistent secret path.
-func NewSymmetricChannel(key []byte, isServer bool) (*Channel, error) {
-	sendInfo := []byte("client-to-server")
-	recvInfo := []byte("server-to-client")
-	if isServer {
-		sendInfo, recvInfo = recvInfo, sendInfo
-	}
-
-	sendKey, err := hkdfDerive(key, sendInfo)
-	if err != nil {
-		return nil, err
-	}
-	recvKey, err := hkdfDerive(key, recvInfo)
-	if err != nil {
-		return nil, err
-	}
-
-	return NewChannel(sendKey, recvKey)
-}
-
-// Encrypt encrypts a plaintext message. The returned ciphertext includes
-// the 8-byte sequence number prefix.
-func (c *Channel) Encrypt(plaintext []byte) []byte {
-	seq := c.sendSeq.Add(1) - 1
-	nonce := makeNonce(c.sendGCM.NonceSize(), seq)
-	seqBytes := make([]byte, 8)
-	binary.LittleEndian.PutUint64(seqBytes, seq)
-	ciphertext := c.sendGCM.Seal(nil, nonce, plaintext, seqBytes)
-	return append(seqBytes, ciphertext...)
-}
-
-// Decrypt decrypts a ciphertext message. Verifies the sequence number
-// to prevent replay attacks.
-func (c *Channel) Decrypt(data []byte) ([]byte, error) {
-	if len(data) < 8 {
-		return nil, errors.New("ciphertext too short")
-	}
-
-	seqBytes := data[:8]
-	seq := binary.LittleEndian.Uint64(seqBytes)
-	ciphertext := data[8:]
-
-	c.recvMu.Lock()
-	defer c.recvMu.Unlock()
-
-	switch c.mode {
-	case ModeStrict:
-		if seq != c.recvSeq {
-			return nil, errors.New("unexpected sequence number")
-		}
-		c.recvSeq++
-	case ModeDatagrams:
-		// c.recvSeq holds the highest accepted seq + 1 (or 0 if none yet).
-		// Accept any seq >= c.recvSeq (gaps allowed); reject seq < c.recvSeq
-		// (replay protection — we have already received something at or after
-		// this position).
-		if seq < c.recvSeq {
-			return nil, errors.New("sequence number replayed or too old")
-		}
-		c.recvSeq = seq + 1
-	}
-
-	nonce := makeNonce(c.recvGCM.NonceSize(), seq)
-	return c.recvGCM.Open(nil, nonce, ciphertext, seqBytes)
-}
-
-func makeNonce(size int, seq uint64) []byte {
-	nonce := make([]byte, size)
-	binary.LittleEndian.PutUint64(nonce, seq)
-	return nonce
-}
-
-// SessionSaltLen is the length of the per-session diversifier folded into
-// DeriveChannel's HKDF info (🎯T50). Matches the activation-path nonce
-// length (cwire.nonceLen / T44.1) so reconnects and concurrent sessions
-// under one PairingRecord never share an AEAD key.
-const SessionSaltLen = 16
-
-// SessionSaltAck is the fixed peer reply to a session-salt handshake on
-// the artifact/reconnect path (plaintext on the primary stream before
-// AEAD is established).
-const SessionSaltAck = "session_salt_ack"
-
-// PairingRecordV1 is the PROTOCOL v1 record that the v1 auth_request /
-// auth_ok activation path (pigeon.Connect, pigeon.Register) derives its
-// keys from. It stores a local private key, which v2 forbids
-// (docs/protocol-v2.md section 9), and it is removed by 🎯T73.4 together
-// with that path. Pairing produces the v2 PairingRecord; nothing in v2
-// creates a PairingRecordV1.
-type PairingRecordV1 struct {
-	PeerInstanceID  string `json:"peer_instance_id"`
-	RelayURL        string `json:"relay_url"`
-	LocalPrivateKey []byte `json:"local_private_key"` // raw X25519, 32 bytes
-	LocalPublicKey  []byte `json:"local_public_key"`  // raw X25519, 32 bytes
-	PeerPublicKey   []byte `json:"peer_public_key"`   // raw X25519, 32 bytes
-}
-
-// NewPairingRecordV1 creates a record from a completed pairing ceremony.
-func NewPairingRecordV1(peerInstanceID, relayURL string, localKP *KeyPair, peerPubKey *ecdh.PublicKey) *PairingRecordV1 {
-	return &PairingRecordV1{
-		PeerInstanceID:  peerInstanceID,
-		RelayURL:        relayURL,
-		LocalPrivateKey: localKP.Private.Bytes(),
-		LocalPublicKey:  localKP.Public.Bytes(),
-		PeerPublicKey:   peerPubKey.Bytes(),
-	}
-}
-
-// GenerateSessionSalt returns SessionSaltLen cryptographically random
-// bytes for use as a per-session DeriveChannel diversifier (🎯T50).
-func GenerateSessionSalt() ([]byte, error) {
-	salt := make([]byte, SessionSaltLen)
-	if _, err := rand.Read(salt); err != nil {
-		return nil, err
-	}
-	return salt, nil
-}
-
-// DeriveChannel derives an encrypted channel from the stored keys.
-// The info parameters should match what was used during the original pairing
-// (e.g., "server-to-client" and "client-to-server").
-//
-// sessionSalt is a per-session diversifier (typically SessionSaltLen random
-// bytes exchanged during reconnect). When non-empty it is appended to each
-// direction label (HKDF info = label || salt), so two sessions under one
-// PairingRecord derive distinct AEAD keys (🎯T50). Pass nil/empty only for
-// tests that intentionally exercise the static pre-T50 derivation. When
-// non-empty, len(sessionSalt) must equal SessionSaltLen.
-func (r *PairingRecordV1) DeriveChannel(sendInfo, recvInfo, sessionSalt []byte) (*Channel, error) {
-	if n := len(sessionSalt); n != 0 && n != SessionSaltLen {
-		return nil, fmt.Errorf("session salt must be %d bytes, got %d", SessionSaltLen, n)
-	}
-
-	priv, err := ecdh.X25519().NewPrivateKey(r.LocalPrivateKey)
-	if err != nil {
-		return nil, fmt.Errorf("parse local key: %w", err)
-	}
-	peerPub, err := ecdh.X25519().NewPublicKey(r.PeerPublicKey)
-	if err != nil {
-		return nil, fmt.Errorf("parse peer key: %w", err)
-	}
-
-	sendKeyInfo := append(append([]byte{}, sendInfo...), sessionSalt...)
-	recvKeyInfo := append(append([]byte{}, recvInfo...), sessionSalt...)
-
-	sendKey, err := DeriveSessionKey(priv, peerPub, sendKeyInfo)
-	if err != nil {
-		return nil, fmt.Errorf("derive send key: %w", err)
-	}
-	recvKey, err := DeriveSessionKey(priv, peerPub, recvKeyInfo)
-	if err != nil {
-		return nil, fmt.Errorf("derive recv key: %w", err)
-	}
-
-	return NewChannel(sendKey, recvKey)
-}
-
-// Marshal serializes the record to JSON.
-func (r *PairingRecordV1) Marshal() ([]byte, error) {
-	return json.Marshal(r)
-}
-
-// UnmarshalPairingRecordV1 deserializes a record from JSON.
-func UnmarshalPairingRecordV1(data []byte) (*PairingRecordV1, error) {
-	var r PairingRecordV1
-	if err := json.Unmarshal(data, &r); err != nil {
-		return nil, err
-	}
-	return &r, nil
 }
