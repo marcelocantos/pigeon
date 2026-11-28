@@ -20,6 +20,7 @@ package cwire
 // extern int cwireGoResetStream(void *udata, pigeon_stream_handle *h);
 // extern int cwireGoSendDatagram(void *udata, uint8_t *data, size_t len);
 // extern int cwireGoRecvDatagram(void *udata, uint8_t *buf, size_t buf_len, size_t *out_len);
+// extern void cwireGoAbort(void *udata, uint64_t app_error_code);
 //
 // // Defined in cwire_pigeon.c.
 // extern void cwire_make_go_transport(void *udata, pigeon_transport *out);
@@ -68,6 +69,15 @@ type GoTransport interface {
 	ResetStream(handle unsafe.Pointer) error
 	SendDatagram(payload []byte) error
 	RecvDatagram() ([]byte, error)
+}
+
+// Aborter is implemented by a GoTransport whose connection the C core can
+// abort: on every session, session-handshake and pairing abort the core
+// calls Abort(0x1), and the transport closes its connection with that
+// QUIC application error code and an empty reason (docs/protocol-v2.md
+// section 14). Blocked and later calls then fail.
+type Aborter interface {
+	Abort(appErrorCode uint64)
 }
 
 // StreamReleaser is implemented by a GoTransport that keeps per-handle
@@ -248,6 +258,13 @@ func cwireGoRecvDatagram(udata unsafe.Pointer, buf *C.uint8_t, buflen C.size_t, 
 	}
 	*outlen = C.size_t(len(msg))
 	return 0
+}
+
+//export cwireGoAbort
+func cwireGoAbort(udata unsafe.Pointer, code C.uint64_t) {
+	if a, ok := recoverGoTransport(udata).(Aborter); ok {
+		a.Abort(uint64(code))
+	}
 }
 
 func recoverGoTransport(udata unsafe.Pointer) GoTransport {

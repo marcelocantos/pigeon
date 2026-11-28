@@ -34,5 +34,7 @@ class PigeonException(message: String, val code: Int) : RuntimeException(message
         const val STATE = -18
         /** Session handshake: the responder has no pairing record for this device. */
         const val UNKNOWN_PEER = -19
+        /** The handshake deadline (10 s, docs/protocol-v2.md section 14) passed; the connection was aborted. */
+        const val TIMEOUT = -20
     }
 }

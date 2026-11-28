@@ -1331,6 +1331,47 @@ static const uint8_t *noise_nonnull(const uint8_t *p, size_t len)
     return len > 0 ? p : k_noise_empty;
 }
 
+// --- AEAD ---
+//
+// PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG (FUZZING ONLY): an identity cipher
+// that accepts any tag, so a fuzzer reaches the payload parsers behind
+// authentication (see record.c, which documents and guards the flag).
+#if defined(PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG) && !defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION)
+#error "PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG disables authentication; fuzzing builds only"
+#endif
+
+static void noise_aead_encrypt(uint8_t *c, unsigned long long *c_len,
+                               const uint8_t *m, size_t m_len,
+                               const uint8_t *ad, size_t ad_len,
+                               const uint8_t *nonce, const uint8_t *key)
+{
+#if defined(PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG)
+    (void)ad; (void)ad_len; (void)nonce; (void)key;
+    if (m_len > 0) memmove(c, m, m_len);
+    memset(c + m_len, 0, PIGEON_NOISE_TAG_LEN);
+    *c_len = (unsigned long long)m_len + PIGEON_NOISE_TAG_LEN;
+#else
+    crypto_aead_chacha20poly1305_ietf_encrypt(c, c_len, m, m_len, ad, ad_len, NULL, nonce, key);
+#endif
+}
+
+static int noise_aead_decrypt(uint8_t *m, unsigned long long *m_len,
+                              const uint8_t *c, size_t c_len,
+                              const uint8_t *ad, size_t ad_len,
+                              const uint8_t *nonce, const uint8_t *key)
+{
+#if defined(PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG)
+    (void)ad; (void)ad_len; (void)nonce; (void)key;
+    if (c_len < PIGEON_NOISE_TAG_LEN) return -1;
+    size_t n = c_len - PIGEON_NOISE_TAG_LEN;
+    if (n > 0) memmove(m, c, n);
+    *m_len = n;
+    return 0;
+#else
+    return crypto_aead_chacha20poly1305_ietf_decrypt(m, m_len, NULL, c, c_len, ad, ad_len, nonce, key);
+#endif
+}
+
 // --- CipherState (Noise section 5.1) ---
 
 static void noise_nonce(uint8_t nonce[NOISE_NONCE_LEN], uint64_t n)
@@ -1369,10 +1410,8 @@ int pigeon_noise_cs_encrypt(pigeon_noise_cipherstate *cs,
     uint8_t nonce[NOISE_NONCE_LEN];
     noise_nonce(nonce, cs->n);
     unsigned long long c_len = 0;
-    crypto_aead_chacha20poly1305_ietf_encrypt(out, &c_len,
-                                              noise_nonnull(p, p_len), p_len,
-                                              noise_nonnull(ad, ad_len), ad_len,
-                                              NULL, nonce, cs->k);
+    noise_aead_encrypt(out, &c_len, noise_nonnull(p, p_len), p_len,
+                       noise_nonnull(ad, ad_len), ad_len, nonce, cs->k);
     cs->n++;
     *out_len = (size_t)c_len;
     return PIGEON_NOISE_OK;
@@ -1400,9 +1439,8 @@ int pigeon_noise_cs_decrypt(pigeon_noise_cipherstate *cs,
     uint8_t nonce[NOISE_NONCE_LEN];
     noise_nonce(nonce, cs->n);
     unsigned long long m_len = 0;
-    if (crypto_aead_chacha20poly1305_ietf_decrypt(dest, &m_len, NULL, c, c_len,
-                                                  noise_nonnull(ad, ad_len), ad_len,
-                                                  nonce, cs->k) != 0) {
+    if (noise_aead_decrypt(dest, &m_len, c, c_len,
+                           noise_nonnull(ad, ad_len), ad_len, nonce, cs->k) != 0) {
         if (p_len > 0) sodium_memzero(out, p_len);
         return PIGEON_NOISE_ERR_DECRYPT;
     }
@@ -2314,6 +2352,56 @@ _Static_assert(PIGEON_RECORD_STREAM_NUMBER_WINDOW % PIGEON_RECORD_WINDOW_WORD_BI
 // A non-NULL stand-in for zero-length buffers handed to libsodium.
 static const uint8_t k_record_empty[1] = {0};
 
+// --- AEAD ---
+//
+// Every record-layer seal and open goes through these two functions.
+//
+// PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG (FUZZING ONLY) turns them into an
+// identity cipher: the "ciphertext" is the plaintext followed by 16 zero
+// bytes, and open accepts any tag. That lets a fuzzer reach the parsers
+// behind authentication. It must never be defined in a shipped build:
+// it requires FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION (the libFuzzer
+// convention), and the default-build test "record: tags are verified"
+// (c/test/test_record.c) fails if it is on.
+#if defined(PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG) && !defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION)
+#error "PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG disables authentication; fuzzing builds only"
+#endif
+
+static void record_aead_encrypt(uint8_t *c, unsigned long long *c_len,
+                                const uint8_t *m, size_t m_len,
+                                const uint8_t *ad, size_t ad_len,
+                                const uint8_t nonce[crypto_aead_chacha20poly1305_ietf_NPUBBYTES],
+                                const uint8_t key[PIGEON_RECORD_KEY_LEN])
+{
+#if defined(PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG)
+    (void)ad; (void)ad_len; (void)nonce; (void)key;
+    if (m_len > 0) memmove(c, m, m_len);
+    memset(c + m_len, 0, PIGEON_RECORD_TAG_LEN);
+    *c_len = (unsigned long long)m_len + PIGEON_RECORD_TAG_LEN;
+#else
+    crypto_aead_chacha20poly1305_ietf_encrypt(c, c_len, m, m_len, ad, ad_len, NULL, nonce, key);
+#endif
+}
+
+// Returns 0 when the tag verifies (and writes the plaintext), -1 otherwise.
+static int record_aead_decrypt(uint8_t *m, unsigned long long *m_len,
+                               const uint8_t *c, size_t c_len,
+                               const uint8_t *ad, size_t ad_len,
+                               const uint8_t nonce[crypto_aead_chacha20poly1305_ietf_NPUBBYTES],
+                               const uint8_t key[PIGEON_RECORD_KEY_LEN])
+{
+#if defined(PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG)
+    (void)ad; (void)ad_len; (void)nonce; (void)key;
+    if (c_len < PIGEON_RECORD_TAG_LEN) return -1;
+    size_t n = c_len - PIGEON_RECORD_TAG_LEN;
+    if (n > 0) memmove(m, c, n);
+    *m_len = n;
+    return 0;
+#else
+    return crypto_aead_chacha20poly1305_ietf_decrypt(m, m_len, NULL, c, c_len, ad, ad_len, nonce, key);
+#endif
+}
+
 static const uint8_t *record_nonnull(const uint8_t *p, size_t len)
 {
     return len > 0 ? p : k_record_empty;
@@ -2451,10 +2539,9 @@ int pigeon_record_seal(pigeon_record_cipher *c, uint8_t type,
     record_nonce(nonce, c->counter);
     out[0] = type;
     unsigned long long c_len = 0;
-    crypto_aead_chacha20poly1305_ietf_encrypt(out + PIGEON_RECORD_TYPE_LEN, &c_len,
-                                              record_nonnull(p, p_len), p_len,
-                                              out, PIGEON_RECORD_TYPE_LEN,
-                                              NULL, nonce, c->key);
+    record_aead_encrypt(out + PIGEON_RECORD_TYPE_LEN, &c_len,
+                        record_nonnull(p, p_len), p_len,
+                        out, PIGEON_RECORD_TYPE_LEN, nonce, c->key);
     c->counter++;
     *out_len = PIGEON_RECORD_TYPE_LEN + (size_t)c_len;
     return PIGEON_RECORD_OK;
@@ -2482,11 +2569,9 @@ int pigeon_record_open(pigeon_record_cipher *c,
     uint8_t nonce[RECORD_NONCE_LEN];
     record_nonce(nonce, c->counter);
     unsigned long long m_len = 0;
-    if (crypto_aead_chacha20poly1305_ietf_decrypt(dest, &m_len, NULL,
-                                                  rec + PIGEON_RECORD_TYPE_LEN,
-                                                  rec_len - PIGEON_RECORD_TYPE_LEN,
-                                                  rec, PIGEON_RECORD_TYPE_LEN,
-                                                  nonce, c->key) != 0) {
+    if (record_aead_decrypt(dest, &m_len,
+                            rec + PIGEON_RECORD_TYPE_LEN, rec_len - PIGEON_RECORD_TYPE_LEN,
+                            rec, PIGEON_RECORD_TYPE_LEN, nonce, c->key) != 0) {
         if (p_len > 0) sodium_memzero(out, p_len);
         return PIGEON_RECORD_ERR_AUTH;
     }
@@ -2719,10 +2804,9 @@ int pigeon_record_datagram_seal(const uint8_t key[PIGEON_RECORD_KEY_LEN], uint64
     uint8_t nonce[RECORD_NONCE_LEN];
     record_nonce(nonce, q);
     unsigned long long c_len = 0;
-    crypto_aead_chacha20poly1305_ietf_encrypt(out + PIGEON_RECORD_DATAGRAM_SEQ_LEN, &c_len,
-                                              plain, p_len,
-                                              out, PIGEON_RECORD_DATAGRAM_SEQ_LEN,
-                                              NULL, nonce, key);
+    record_aead_encrypt(out + PIGEON_RECORD_DATAGRAM_SEQ_LEN, &c_len,
+                        plain, p_len,
+                        out, PIGEON_RECORD_DATAGRAM_SEQ_LEN, nonce, key);
     sodium_memzero(plain, p_len);
     free(plain);
     *out_len = PIGEON_RECORD_DATAGRAM_SEQ_LEN + (size_t)c_len;
@@ -2762,10 +2846,9 @@ int pigeon_record_datagram_open(const uint8_t key[PIGEON_RECORD_KEY_LEN],
     uint8_t nonce[RECORD_NONCE_LEN];
     record_nonce(nonce, q);
     unsigned long long m_len = 0;
-    if (crypto_aead_chacha20poly1305_ietf_decrypt(plain, &m_len, NULL,
-                                                  in + PIGEON_RECORD_DATAGRAM_SEQ_LEN, c_len,
-                                                  in, PIGEON_RECORD_DATAGRAM_SEQ_LEN,
-                                                  nonce, key) != 0) {
+    if (record_aead_decrypt(plain, &m_len,
+                            in + PIGEON_RECORD_DATAGRAM_SEQ_LEN, c_len,
+                            in, PIGEON_RECORD_DATAGRAM_SEQ_LEN, nonce, key) != 0) {
         free(plain); // nothing was written: the tag did not verify
         return PIGEON_RECORD_ERR_AUTH;
     }
@@ -2832,6 +2915,9 @@ struct pigeon_stream {
     pthread_mutex_t       send_mu;
     pigeon_record_cipher  send;
     bool                  send_closed; // close record sent
+    // Set by pigeon_stream_reset without send_mu, which a sender blocked
+    // in the transport may hold; checked by every send under send_mu.
+    atomic_bool           reset;
 
     // Receive side.
     pthread_mutex_t       recv_mu;
@@ -3001,12 +3087,15 @@ int pigeon_session_datagram_recv_any(pigeon_session *s,
 
 // --- Abort (section 14) ---
 
-// Marks the session aborted and wipes every session-level key. Callers
-// must not hold any session lock. Stream keys are wiped by each stream
-// the next time it is used, and by pigeon_stream_free.
+// Marks the session aborted, wipes every session-level key and closes
+// the connection with application error 0x1 through the transport's
+// abort hook. Callers must not hold any session lock. Stream keys are
+// wiped by each stream the next time it is used, and by
+// pigeon_stream_free.
 static void session_abort(pigeon_session *s)
 {
     if (atomic_exchange(&s->aborted, true)) return;
+    if (s->transport.abort) s->transport.abort(s->transport.userdata, PIGEON_ABORT_ERROR_CODE);
     pthread_mutex_lock(&s->masters_mu);
     sodium_memzero(s->send_master, sizeof(s->send_master));
     sodium_memzero(s->recv_master, sizeof(s->recv_master));
@@ -3052,6 +3141,7 @@ static pigeon_stream *stream_alloc(pigeon_session *s, pigeon_stream_handle *hand
     st->handle = handle;
     st->opener_role = opener_role;
     st->number = number;
+    atomic_init(&st->reset, false);
     pthread_mutex_init(&st->send_mu, NULL);
     pthread_mutex_init(&st->recv_mu, NULL);
     return st;
@@ -3092,6 +3182,19 @@ static void transport_reset(pigeon_session *s, pigeon_stream_handle *h)
     }
 }
 
+// The core is done with h: let the transport recycle it.
+static void transport_release(pigeon_session *s, pigeon_stream_handle *h)
+{
+    if (s->transport.release_stream && h) s->transport.release_stream(s->transport.userdata, h);
+}
+
+// Resets a peer stream the session will not deliver, and releases it.
+static void transport_discard(pigeon_session *s, pigeon_stream_handle *h)
+{
+    transport_reset(s, h);
+    transport_release(s, h);
+}
+
 static size_t bounded_name_len(const char *name)
 {
     size_t n = 0;
@@ -3124,7 +3227,7 @@ static int session_open(pigeon_session *s, const uint8_t *name, size_t name_len,
     }
     pigeon_stream *st = stream_alloc(s, h, s->role, s->next_stream_number);
     if (!st) {
-        transport_reset(s, h);
+        transport_discard(s, h);
         pthread_mutex_unlock(&s->open_mu);
         return PIGEON_ERR;
     }
@@ -3148,7 +3251,7 @@ static int session_open(pigeon_session *s, const uint8_t *name, size_t name_len,
     pthread_mutex_unlock(&s->open_mu);
 
     if (rv != PIGEON_OK) {
-        transport_reset(s, h);
+        transport_discard(s, h);
         stream_destroy(st);
         return rv;
     }
@@ -3309,19 +3412,19 @@ static int session_accept(pigeon_session *s, const char *name, pigeon_stream **o
                                         SESSION_FRAME_CAP, &got) != 0) {
             // The stream ended before its first frame was complete:
             // discard it without touching the seen-number state.
-            transport_reset(s, h);
+            transport_discard(s, h);
             continue;
         }
         first_frame_outcome outcome = FIRST_FRAME_DISCARD;
         pigeon_stream *in = NULL;
         rv = accept_first_frame(s, h, frame, got, &outcome, &in);
         if (rv != PIGEON_OK) {
-            transport_reset(s, h);
+            transport_discard(s, h);
             if (rv != PIGEON_ERR) session_abort(s);
             break;
         }
         if (outcome == FIRST_FRAME_DISCARD) {
-            transport_reset(s, h);
+            transport_discard(s, h);
             continue;
         }
         if (!name || (in->name[0] != '\0' && strcmp(in->name, name) == 0)) {
@@ -3329,7 +3432,7 @@ static int session_accept(pigeon_session *s, const char *name, pigeon_stream **o
             break;
         }
         if (!put_buffered(s, in)) {
-            transport_reset(s, h);
+            transport_discard(s, h);
             stream_destroy(in);
         }
     }
@@ -3370,7 +3473,7 @@ int pigeon_stream_send(pigeon_stream *st, const uint8_t *msg, size_t msg_len)
     if (session_is_aborted(s)) {
         pigeon_record_cipher_wipe(&st->send);
         rv = PIGEON_ERR_ABORTED;
-    } else if (st->send_closed) {
+    } else if (st->send_closed || atomic_load(&st->reset)) {
         rv = PIGEON_ERR;
     } else {
         size_t rec_len = 0;
@@ -3465,6 +3568,8 @@ int pigeon_stream_close_write(pigeon_stream *st)
     if (session_is_aborted(s)) {
         pigeon_record_cipher_wipe(&st->send);
         rv = PIGEON_ERR_ABORTED;
+    } else if (atomic_load(&st->reset)) {
+        rv = PIGEON_ERR;
     } else if (!st->send_closed) {
         uint8_t rec[PIGEON_RECORD_OVERHEAD];
         size_t rec_len = 0;
@@ -3497,11 +3602,10 @@ int pigeon_stream_reset(pigeon_stream *st)
 {
     if (!st || !st->session) return PIGEON_ERR;
     pigeon_session *s = st->session;
-    pthread_mutex_lock(&st->send_mu);
-    st->send_closed = true;
-    pthread_mutex_unlock(&st->send_mu);
-    // Not under send_mu: a reset must be able to interrupt a sender that
-    // is blocked in the transport.
+    // No send_mu here: a sender may hold it while blocked in the
+    // transport, and the reset is what unblocks it. The flag stops every
+    // later send and close; the transport's reset fails the blocked one.
+    atomic_store(&st->reset, true);
     int rv = PIGEON_OK;
     if (s->transport.reset_stream) {
         rv = s->transport.reset_stream(s->transport.userdata, st->handle) == 0 ? PIGEON_OK : PIGEON_ERR;
@@ -3513,7 +3617,9 @@ int pigeon_stream_reset(pigeon_stream *st)
 
 void pigeon_stream_free(pigeon_stream *st)
 {
-    if (st) stream_destroy(st);
+    if (!st) return;
+    if (st->session) transport_release(st->session, st->handle);
+    stream_destroy(st);
 }
 
 // --- The primary stream (section 11.4) ---
@@ -3544,13 +3650,14 @@ static int primary_recv_empty(pigeon_session *s, uint8_t want_type)
     uint8_t *frame = (uint8_t *)malloc(SESSION_FRAME_CAP);
     if (!frame) return PIGEON_ERR;
     int rv = PIGEON_ERR_PROTOCOL;
+    int t = 0;
     pthread_mutex_lock(&s->primary_recv_mu);
     size_t got = 0;
     if (session_is_aborted(s)) {
         rv = PIGEON_ERR_ABORTED;
-    } else if (s->transport.recv_on_stream(s->transport.userdata, s->primary,
-                                           frame, SESSION_FRAME_CAP, &got) != 0) {
-        rv = PIGEON_ERR_SESSION_LOST;
+    } else if ((t = s->transport.recv_on_stream(s->transport.userdata, s->primary,
+                                                frame, SESSION_FRAME_CAP, &got)) != 0) {
+        rv = t == PIGEON_TRANSPORT_TIMEOUT ? PIGEON_ERR_TIMEOUT : PIGEON_ERR_SESSION_LOST;
     } else if (got == SESSION_CONFIRM_FRAME_LEN) {
         uint8_t type = 0;
         size_t p_len = 0;
@@ -3693,8 +3800,8 @@ int pigeon_session_new_from_masters(const pigeon_session_masters_args *a,
     if (s->role == PIGEON_RECORD_ROLE_INITIATOR) {
         rv = primary_send(s, PIGEON_RECORD_TYPE_DATA);
     } else {
-        rv = primary_recv_empty(s, PIGEON_RECORD_TYPE_DATA) == PIGEON_OK ? PIGEON_OK
-                                                                         : PIGEON_ERR_HANDSHAKE;
+        rv = primary_recv_empty(s, PIGEON_RECORD_TYPE_DATA);
+        if (rv != PIGEON_OK && rv != PIGEON_ERR_TIMEOUT) rv = PIGEON_ERR_HANDSHAKE;
     }
     if (rv != PIGEON_OK) {
         session_destroy(s);
@@ -3749,7 +3856,7 @@ void pigeon_session_free(pigeon_session *s)
     if (!s) return;
     for (size_t i = 0; i < PIGEON_SESSION_MAX_INCOMING; i++) {
         if (s->incoming[i]) {
-            transport_reset(s, s->incoming[i]->handle);
+            transport_discard(s, s->incoming[i]->handle);
             stream_destroy(s->incoming[i]);
             s->incoming[i] = NULL;
         }
@@ -4815,12 +4922,25 @@ struct pigeon_pairing {
     pigeon_initiator_machine initiator_fsm;
 };
 
+// Arms (timeout_ms > 0) or clears (0) the transport's read deadline,
+// when it has one (section 14).
+static void pairing_deadline(pigeon_pairing *p, uint32_t timeout_ms, unsigned flags)
+{
+    if (p->transport.set_read_deadline) {
+        (void)p->transport.set_read_deadline(p->transport.userdata, timeout_ms, flags);
+    }
+}
+
 // Aborts (section 14): wipes every key, steps the generated machine to
-// Aborted, and makes every later call fail. Returns rv for tail calls.
+// Aborted, closes the connection with application error 0x1 through the
+// transport's abort hook, and makes every later call fail. Returns rv
+// for tail calls.
 static int pairing_abort(pigeon_pairing *p, int rv)
 {
     if (!p->aborted) {
         p->aborted = true;
+        pairing_deadline(p, 0, 0);
+        if (p->transport.abort) p->transport.abort(p->transport.userdata, PIGEON_ABORT_ERROR_CODE);
         if (p->role == PIGEON_PAIRING_ROLE_RESPONDER) {
             (void)pigeon_pair_driver_responder_abort(&p->responder_fsm);
         } else {
@@ -4855,13 +4975,15 @@ static int pairing_send(pigeon_pairing *p, const uint8_t *frame, size_t len)
                ? PIGEON_OK : PIGEON_ERR;
 }
 
-// Reads one frame. A clean end of stream is PIGEON_ERR_SESSION_LOST; a
-// reset, a failure or a frame over PAIR_FRAME_CAP is PIGEON_ERR.
+// Reads one frame. A clean end of stream is PIGEON_ERR_SESSION_LOST, the
+// deadline passing PIGEON_ERR_TIMEOUT; a reset, a failure or a frame
+// over PAIR_FRAME_CAP is PIGEON_ERR.
 static int pairing_recv(pigeon_pairing *p, uint8_t frame[PAIR_FRAME_CAP], size_t *len)
 {
     int rv = p->transport.recv_on_stream(p->transport.userdata, p->primary,
                                          frame, PAIR_FRAME_CAP, len);
     if (rv == PIGEON_TRANSPORT_STREAM_END) return PIGEON_ERR_SESSION_LOST;
+    if (rv == PIGEON_TRANSPORT_TIMEOUT) return PIGEON_ERR_TIMEOUT;
     return rv == 0 ? PIGEON_OK : PIGEON_ERR;
 }
 
@@ -4981,6 +5103,9 @@ int pigeon_pairing_write_message1(pigeon_pairing *p)
         n != PAIR_MESSAGE1_LEN) {
         return pairing_abort(p, PIGEON_ERR_HANDSHAKE);
     }
+    // The initiator's deadline runs from the relay's "ok", just before
+    // this call (section 14).
+    pairing_deadline(p, PIGEON_PAIRING_DEADLINE_MS, 0);
     if (pairing_send(p, msg, n) != PIGEON_OK) return pairing_abort(p, PIGEON_ERR);
     if (pigeon_pair_driver_initiator_before_message1(&p->initiator_fsm) != 0) {
         return pairing_abort(p, PIGEON_ERR_STATE);
@@ -4996,6 +5121,9 @@ int pigeon_pairing_read_message1(pigeon_pairing *p)
         p->responder_fsm.state != PIGEON_RESPONDER_WAITING_FOR_MESSAGE1) {
         return PIGEON_ERR_STATE;
     }
+    // The relay does not signal a match: the responder's deadline runs
+    // from the first byte it reads (section 14).
+    pairing_deadline(p, PIGEON_PAIRING_DEADLINE_MS, PIGEON_TRANSPORT_DEADLINE_FROM_FIRST_BYTE);
     uint8_t frame[PAIR_FRAME_CAP];
     size_t n = 0;
     int rv = pairing_recv(p, frame, &n);
@@ -5074,6 +5202,7 @@ int pigeon_pairing_read_message2(pigeon_pairing *p)
         return pairing_abort(p, PIGEON_ERR_STATE);
     }
     p->handshake_done = true;
+    pairing_deadline(p, 0, 0); // the verdicts wait on people, not the network
     return PIGEON_OK;
 }
 
@@ -5106,6 +5235,7 @@ int pigeon_pairing_read_confirm(pigeon_pairing *p)
         return pairing_abort(p, PIGEON_ERR_STATE);
     }
     p->handshake_done = true;
+    pairing_deadline(p, 0, 0); // the verdicts wait on people, not the network
     return PIGEON_OK;
 }
 
@@ -5382,8 +5512,17 @@ struct pigeon_session_handshake {
     pigeon_noise_result    *result; // after message 2
 };
 
+// Arms (timeout_ms > 0) or clears (0) the transport's read deadline,
+// when it has one (section 14).
+static void hs_deadline(pigeon_session_handshake *hs, uint32_t timeout_ms, unsigned flags)
+{
+    if (hs->transport.set_read_deadline) {
+        (void)hs->transport.set_read_deadline(hs->transport.userdata, timeout_ms, flags);
+    }
+}
+
 // Ends the handshake: wipes every secret it holds. Returns rv.
-static int hs_fail(pigeon_session_handshake *hs, int rv)
+static int hs_end(pigeon_session_handshake *hs, int rv)
 {
     hs->state = HS_DONE;
     pigeon_noise_handshake_free(hs->noise);
@@ -5392,6 +5531,15 @@ static int hs_fail(pigeon_session_handshake *hs, int rv)
     hs->result = NULL;
     sodium_memzero(hs->psk, sizeof(hs->psk));
     return rv;
+}
+
+// A failed handshake aborts (section 14): it ends, and the connection
+// is closed with application error 0x1 so the peer learns nothing more.
+static int hs_fail(pigeon_session_handshake *hs, int rv)
+{
+    hs_deadline(hs, 0, 0);
+    if (hs->transport.abort) hs->transport.abort(hs->transport.userdata, PIGEON_ABORT_ERROR_CODE);
+    return hs_end(hs, rv);
 }
 
 // A route is 0..128 bytes of UTF-8 with no 0x00 byte (section 6.7).
@@ -5521,11 +5669,13 @@ static int hs_send(pigeon_session_handshake *hs, const uint8_t *frame, size_t le
 }
 
 // Reads one frame. Any transport failure, a clean end of stream, or a
-// frame over HS_FRAME_CAP fails the handshake.
+// frame over HS_FRAME_CAP fails the handshake; the deadline passing is
+// PIGEON_ERR_TIMEOUT.
 static int hs_recv(pigeon_session_handshake *hs, uint8_t frame[HS_FRAME_CAP], size_t *len)
 {
     int rv = hs->transport.recv_on_stream(hs->transport.userdata, hs->primary,
                                           frame, HS_FRAME_CAP, len);
+    if (rv == PIGEON_TRANSPORT_TIMEOUT) return PIGEON_ERR_TIMEOUT;
     return rv == 0 ? PIGEON_OK : PIGEON_ERR_HANDSHAKE;
 }
 
@@ -5546,6 +5696,9 @@ int pigeon_session_handshake_write_message1(pigeon_session_handshake *hs)
     if (nrv != PIGEON_NOISE_OK || n != PIGEON_NOISE_MESSAGE1_OVERHEAD + payload_len) {
         return hs_fail(hs, PIGEON_ERR_HANDSHAKE);
     }
+    // The initiator's deadline runs from the relay's "ok", which the
+    // caller read just before this (section 14).
+    hs_deadline(hs, PIGEON_SESSION_DEADLINE_MS, 0);
     if (hs_send(hs, msg, n) != PIGEON_OK) return hs_fail(hs, PIGEON_ERR);
     hs->state = HS_INITIATOR_SENT_MESSAGE1;
     return PIGEON_OK;
@@ -5567,6 +5720,9 @@ int pigeon_session_handshake_read_message1(pigeon_session_handshake *hs)
     if (!hs) return PIGEON_ERR;
     if (hs->state != HS_RESPONDER_START) return PIGEON_ERR_STATE;
 
+    // The relay does not signal a match, so the responder's deadline
+    // runs from the first byte it reads (section 14).
+    hs_deadline(hs, PIGEON_SESSION_DEADLINE_MS, PIGEON_TRANSPORT_DEADLINE_FROM_FIRST_BYTE);
     uint8_t frame[HS_FRAME_CAP];
     size_t n = 0;
     int rv = hs_recv(hs, frame, &n);
@@ -5638,10 +5794,12 @@ static int hs_build_session(pigeon_session_handshake *hs, pigeon_session **out)
     int rv = pigeon_session_new(&sa, &s);
     if (rv != PIGEON_OK) {
         // The responder's failed key confirmation is a handshake failure.
-        return hs_fail(hs, hs->initiator ? rv : PIGEON_ERR_HANDSHAKE);
+        if (!hs->initiator && rv != PIGEON_ERR_TIMEOUT) rv = PIGEON_ERR_HANDSHAKE;
+        return hs_fail(hs, rv);
     }
     pigeon_session_set_route(s, hs->route, hs->route_len);
-    hs_fail(hs, PIGEON_OK); // wipes what the handshake still holds
+    hs_deadline(hs, 0, 0); // the handshake is done: the session has no deadline
+    hs_end(hs, PIGEON_OK); // wipes what the handshake still holds
     *out = s;
     return PIGEON_OK;
 }
@@ -5929,7 +6087,20 @@ struct pigeon_loopback_endpoint {
     int accept_head, accept_tail, accept_count;
 
     struct pigeon_loopback_endpoint *peer;
+
+    // Connection control (🎯T73.12). An abort on either endpoint closes
+    // the pair: every later call on both fails. The deadline is recorded
+    // only: loopback reads never block.
+    bool     aborted;
+    uint64_t abort_code;
+    uint32_t deadline_ms;
+    unsigned deadline_flags;
 };
+
+static bool lb_dead(const pigeon_loopback_endpoint *e)
+{
+    return !e || e->aborted;
+}
 
 static void free_stream(loop_stream *s)
 {
@@ -5956,6 +6127,7 @@ static loop_stream *lb_alloc_stream(pigeon_loopback_endpoint *e)
 static int lb_open_stream(void *ud, pigeon_stream_handle **out)
 {
     pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
+    if (lb_dead(e)) return -1;
     loop_stream *me = lb_alloc_stream(e);
     if (!me) return -1;
     pigeon_loopback_endpoint *p = e->peer;
@@ -5975,7 +6147,7 @@ static int lb_open_stream(void *ud, pigeon_stream_handle **out)
 static int lb_accept_stream(void *ud, pigeon_stream_handle **out)
 {
     pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
-    if (e->accept_count == 0) return -1;
+    if (lb_dead(e) || e->accept_count == 0) return -1;
     int id = e->accept_queue[e->accept_head];
     e->accept_head = (e->accept_head + 1) % LOOP_MAX_STREAMS;
     e->accept_count--;
@@ -5991,7 +6163,7 @@ static int lb_send_on_stream(void *ud, pigeon_stream_handle *h,
 {
     pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
     loop_stream *me = (loop_stream *)h;
-    if (!me || !me->in_use) return -1;
+    if (lb_dead(e) || !me || !me->in_use) return -1;
     if (!e->peer) return -1;
     loop_stream *peer = &e->peer->streams[me->id];
     if (!peer->in_use) return -1;
@@ -6012,9 +6184,8 @@ static int lb_send_on_stream(void *ud, pigeon_stream_handle *h,
 static int lb_recv_on_stream(void *ud, pigeon_stream_handle *h,
                              uint8_t *buf, size_t buf_len, size_t *out_len)
 {
-    (void)ud;
     loop_stream *me = (loop_stream *)h;
-    if (!me || !me->in_use) return -1;
+    if (lb_dead((pigeon_loopback_endpoint *)ud) || !me || !me->in_use) return -1;
     if (me->reset) return -1;
     if (me->msg_count == 0) return me->peer_fin ? PIGEON_TRANSPORT_STREAM_END : -1;
     size_t n = me->msg_lens[me->msg_head];
@@ -6056,7 +6227,7 @@ static int lb_reset_stream(void *ud, pigeon_stream_handle *h)
 static int lb_send_datagram(void *ud, const uint8_t *data, size_t len)
 {
     pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
-    if (!e->peer) return -1;
+    if (lb_dead(e) || !e->peer) return -1;
     pigeon_loopback_endpoint *p = e->peer;
     if (p->dgram_count >= LOOP_MAX_PENDING) return -1;
     if (len > PIGEON_MAX_MSG + 64) return -1;
@@ -6074,7 +6245,7 @@ static int lb_send_datagram(void *ud, const uint8_t *data, size_t len)
 static int lb_recv_datagram(void *ud, uint8_t *buf, size_t buf_len, size_t *out_len)
 {
     pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
-    if (e->dgram_count == 0) return -1;
+    if (lb_dead(e) || e->dgram_count == 0) return -1;
     size_t n = e->dgram_lens[e->dgram_head];
     if (n > buf_len) return -1;
     memcpy(buf, e->dgrams[e->dgram_head], n);
@@ -6082,6 +6253,41 @@ static int lb_recv_datagram(void *ud, uint8_t *buf, size_t buf_len, size_t *out_
     e->dgram_count--;
     *out_len = n;
     return 0;
+}
+
+static int lb_set_read_deadline(void *ud, uint32_t timeout_ms, unsigned flags)
+{
+    pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
+    if (!e) return -1;
+    e->deadline_ms = timeout_ms;
+    e->deadline_flags = timeout_ms > 0 ? flags : 0;
+    return 0;
+}
+
+static void lb_abort(void *ud, uint64_t app_error_code)
+{
+    pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
+    if (!e || e->aborted) return;
+    e->aborted = true;
+    e->abort_code = app_error_code;
+    // The peer sees the connection close with the same code.
+    if (e->peer && !e->peer->aborted) {
+        e->peer->aborted = true;
+        e->peer->abort_code = app_error_code;
+    }
+}
+
+bool pigeon_loopback_aborted(const pigeon_loopback_endpoint *e, uint64_t *app_error_code)
+{
+    if (!e || !e->aborted) return false;
+    if (app_error_code) *app_error_code = e->abort_code;
+    return true;
+}
+
+uint32_t pigeon_loopback_read_deadline(const pigeon_loopback_endpoint *e, unsigned *flags)
+{
+    if (flags) *flags = e ? e->deadline_flags : 0;
+    return e ? e->deadline_ms : 0;
 }
 
 pigeon_loopback_endpoint *pigeon_loopback_new(void)
@@ -6109,6 +6315,8 @@ void pigeon_loopback_fill_transport(pigeon_transport *t,
     t->reset_stream    = lb_reset_stream;
     t->send_datagram   = lb_send_datagram;
     t->recv_datagram   = lb_recv_datagram;
+    t->set_read_deadline = lb_set_read_deadline;
+    t->abort           = lb_abort;
 }
 
 void pigeon_loopback_free(pigeon_loopback_endpoint *e)

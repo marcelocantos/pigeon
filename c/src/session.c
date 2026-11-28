@@ -33,12 +33,15 @@
 
 // --- Abort (section 14) ---
 
-// Marks the session aborted and wipes every session-level key. Callers
-// must not hold any session lock. Stream keys are wiped by each stream
-// the next time it is used, and by pigeon_stream_free.
+// Marks the session aborted, wipes every session-level key and closes
+// the connection with application error 0x1 through the transport's
+// abort hook. Callers must not hold any session lock. Stream keys are
+// wiped by each stream the next time it is used, and by
+// pigeon_stream_free.
 static void session_abort(pigeon_session *s)
 {
     if (atomic_exchange(&s->aborted, true)) return;
+    if (s->transport.abort) s->transport.abort(s->transport.userdata, PIGEON_ABORT_ERROR_CODE);
     pthread_mutex_lock(&s->masters_mu);
     sodium_memzero(s->send_master, sizeof(s->send_master));
     sodium_memzero(s->recv_master, sizeof(s->recv_master));
@@ -84,6 +87,7 @@ static pigeon_stream *stream_alloc(pigeon_session *s, pigeon_stream_handle *hand
     st->handle = handle;
     st->opener_role = opener_role;
     st->number = number;
+    atomic_init(&st->reset, false);
     pthread_mutex_init(&st->send_mu, NULL);
     pthread_mutex_init(&st->recv_mu, NULL);
     return st;
@@ -124,6 +128,19 @@ static void transport_reset(pigeon_session *s, pigeon_stream_handle *h)
     }
 }
 
+// The core is done with h: let the transport recycle it.
+static void transport_release(pigeon_session *s, pigeon_stream_handle *h)
+{
+    if (s->transport.release_stream && h) s->transport.release_stream(s->transport.userdata, h);
+}
+
+// Resets a peer stream the session will not deliver, and releases it.
+static void transport_discard(pigeon_session *s, pigeon_stream_handle *h)
+{
+    transport_reset(s, h);
+    transport_release(s, h);
+}
+
 static size_t bounded_name_len(const char *name)
 {
     size_t n = 0;
@@ -156,7 +173,7 @@ static int session_open(pigeon_session *s, const uint8_t *name, size_t name_len,
     }
     pigeon_stream *st = stream_alloc(s, h, s->role, s->next_stream_number);
     if (!st) {
-        transport_reset(s, h);
+        transport_discard(s, h);
         pthread_mutex_unlock(&s->open_mu);
         return PIGEON_ERR;
     }
@@ -180,7 +197,7 @@ static int session_open(pigeon_session *s, const uint8_t *name, size_t name_len,
     pthread_mutex_unlock(&s->open_mu);
 
     if (rv != PIGEON_OK) {
-        transport_reset(s, h);
+        transport_discard(s, h);
         stream_destroy(st);
         return rv;
     }
@@ -341,19 +358,19 @@ static int session_accept(pigeon_session *s, const char *name, pigeon_stream **o
                                         SESSION_FRAME_CAP, &got) != 0) {
             // The stream ended before its first frame was complete:
             // discard it without touching the seen-number state.
-            transport_reset(s, h);
+            transport_discard(s, h);
             continue;
         }
         first_frame_outcome outcome = FIRST_FRAME_DISCARD;
         pigeon_stream *in = NULL;
         rv = accept_first_frame(s, h, frame, got, &outcome, &in);
         if (rv != PIGEON_OK) {
-            transport_reset(s, h);
+            transport_discard(s, h);
             if (rv != PIGEON_ERR) session_abort(s);
             break;
         }
         if (outcome == FIRST_FRAME_DISCARD) {
-            transport_reset(s, h);
+            transport_discard(s, h);
             continue;
         }
         if (!name || (in->name[0] != '\0' && strcmp(in->name, name) == 0)) {
@@ -361,7 +378,7 @@ static int session_accept(pigeon_session *s, const char *name, pigeon_stream **o
             break;
         }
         if (!put_buffered(s, in)) {
-            transport_reset(s, h);
+            transport_discard(s, h);
             stream_destroy(in);
         }
     }
@@ -402,7 +419,7 @@ int pigeon_stream_send(pigeon_stream *st, const uint8_t *msg, size_t msg_len)
     if (session_is_aborted(s)) {
         pigeon_record_cipher_wipe(&st->send);
         rv = PIGEON_ERR_ABORTED;
-    } else if (st->send_closed) {
+    } else if (st->send_closed || atomic_load(&st->reset)) {
         rv = PIGEON_ERR;
     } else {
         size_t rec_len = 0;
@@ -497,6 +514,8 @@ int pigeon_stream_close_write(pigeon_stream *st)
     if (session_is_aborted(s)) {
         pigeon_record_cipher_wipe(&st->send);
         rv = PIGEON_ERR_ABORTED;
+    } else if (atomic_load(&st->reset)) {
+        rv = PIGEON_ERR;
     } else if (!st->send_closed) {
         uint8_t rec[PIGEON_RECORD_OVERHEAD];
         size_t rec_len = 0;
@@ -529,11 +548,10 @@ int pigeon_stream_reset(pigeon_stream *st)
 {
     if (!st || !st->session) return PIGEON_ERR;
     pigeon_session *s = st->session;
-    pthread_mutex_lock(&st->send_mu);
-    st->send_closed = true;
-    pthread_mutex_unlock(&st->send_mu);
-    // Not under send_mu: a reset must be able to interrupt a sender that
-    // is blocked in the transport.
+    // No send_mu here: a sender may hold it while blocked in the
+    // transport, and the reset is what unblocks it. The flag stops every
+    // later send and close; the transport's reset fails the blocked one.
+    atomic_store(&st->reset, true);
     int rv = PIGEON_OK;
     if (s->transport.reset_stream) {
         rv = s->transport.reset_stream(s->transport.userdata, st->handle) == 0 ? PIGEON_OK : PIGEON_ERR;
@@ -545,7 +563,9 @@ int pigeon_stream_reset(pigeon_stream *st)
 
 void pigeon_stream_free(pigeon_stream *st)
 {
-    if (st) stream_destroy(st);
+    if (!st) return;
+    if (st->session) transport_release(st->session, st->handle);
+    stream_destroy(st);
 }
 
 // --- The primary stream (section 11.4) ---
@@ -576,13 +596,14 @@ static int primary_recv_empty(pigeon_session *s, uint8_t want_type)
     uint8_t *frame = (uint8_t *)malloc(SESSION_FRAME_CAP);
     if (!frame) return PIGEON_ERR;
     int rv = PIGEON_ERR_PROTOCOL;
+    int t = 0;
     pthread_mutex_lock(&s->primary_recv_mu);
     size_t got = 0;
     if (session_is_aborted(s)) {
         rv = PIGEON_ERR_ABORTED;
-    } else if (s->transport.recv_on_stream(s->transport.userdata, s->primary,
-                                           frame, SESSION_FRAME_CAP, &got) != 0) {
-        rv = PIGEON_ERR_SESSION_LOST;
+    } else if ((t = s->transport.recv_on_stream(s->transport.userdata, s->primary,
+                                                frame, SESSION_FRAME_CAP, &got)) != 0) {
+        rv = t == PIGEON_TRANSPORT_TIMEOUT ? PIGEON_ERR_TIMEOUT : PIGEON_ERR_SESSION_LOST;
     } else if (got == SESSION_CONFIRM_FRAME_LEN) {
         uint8_t type = 0;
         size_t p_len = 0;
@@ -725,8 +746,8 @@ int pigeon_session_new_from_masters(const pigeon_session_masters_args *a,
     if (s->role == PIGEON_RECORD_ROLE_INITIATOR) {
         rv = primary_send(s, PIGEON_RECORD_TYPE_DATA);
     } else {
-        rv = primary_recv_empty(s, PIGEON_RECORD_TYPE_DATA) == PIGEON_OK ? PIGEON_OK
-                                                                         : PIGEON_ERR_HANDSHAKE;
+        rv = primary_recv_empty(s, PIGEON_RECORD_TYPE_DATA);
+        if (rv != PIGEON_OK && rv != PIGEON_ERR_TIMEOUT) rv = PIGEON_ERR_HANDSHAKE;
     }
     if (rv != PIGEON_OK) {
         session_destroy(s);
@@ -781,7 +802,7 @@ void pigeon_session_free(pigeon_session *s)
     if (!s) return;
     for (size_t i = 0; i < PIGEON_SESSION_MAX_INCOMING; i++) {
         if (s->incoming[i]) {
-            transport_reset(s, s->incoming[i]->handle);
+            transport_discard(s, s->incoming[i]->handle);
             stream_destroy(s->incoming[i]);
             s->incoming[i] = NULL;
         }

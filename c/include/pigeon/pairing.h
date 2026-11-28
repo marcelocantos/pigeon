@@ -34,11 +34,14 @@
 // the token pairs at most once. A side has a record only if its own
 // user and the peer both accepted.
 //
-// Any failure aborts the ceremony: its keys are wiped and every later
-// call returns PIGEON_ERR_ABORTED. The caller then closes the
-// connection (application error 0x1) and frees the ceremony. The
-// transport enforces the handshake deadline (PIGEON_PAIRING_DEADLINE_MS):
-// it must fail a read that has not completed in time.
+// Any failure aborts the ceremony: its keys are wiped, the connection is
+// closed through the transport's abort hook (application error 0x1) and
+// every later call returns PIGEON_ERR_ABORTED; the caller frees the
+// ceremony. On a transport with set_read_deadline the core enforces the
+// handshake deadline (PIGEON_PAIRING_DEADLINE_MS, from the next byte on
+// the responder and from message 1 on the initiator) and reports
+// PIGEON_ERR_TIMEOUT; without the hook the transport must fail a read
+// that has not completed in time.
 //
 // No call takes a raw key: the psk lives only inside a token, and the
 // static key is an identity store's DH callback (pigeon_noise_static_key).

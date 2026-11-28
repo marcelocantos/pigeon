@@ -62,6 +62,22 @@ func newSessionTransport(ctx context.Context, carrier *transport) *sessionTransp
 
 var _ cwire.GoTransport = (*sessionTransport)(nil)
 var _ cwire.StreamReleaser = (*sessionTransport)(nil)
+var _ cwire.Aborter = (*sessionTransport)(nil)
+
+// Abort closes the current carrier with the v2 abort code when the C core
+// aborts the session or its handshake (docs/protocol-v2.md section 14).
+// Any other code closes it plainly.
+func (t *sessionTransport) Abort(appErrorCode uint64) {
+	c := t.current()
+	if c == nil {
+		return
+	}
+	if appErrorCode == abortErrorCode {
+		_ = c.abortConn()
+	} else {
+		_ = c.Close()
+	}
+}
 
 func (t *sessionTransport) startPumps(c *transport) {
 	t.pumps.Add(2)

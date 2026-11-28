@@ -81,13 +81,57 @@ typedef struct {
     // Close a specific stream with a write-side FIN (peer Recv sees EOF).
     int (*close_stream)(void *userdata, pigeon_stream_handle *handle);
     // Abort a stream with RESET_STREAM (peer Recv errors). Optional;
-    // NULL falls back to close_stream.
+    // NULL falls back to close_stream. Must not wait for a sender that
+    // is blocked on the same stream: a reset interrupts it.
     int (*reset_stream)(void *userdata, pigeon_stream_handle *handle);
+
+    // --- Connection control (🎯T73.12) ---
+    //
+    // Optional: a transport built by zeroing this struct and setting the
+    // callbacks above works unchanged, without deadlines or aborts.
+
+    // Bound every later blocking read on the transport (recv_on_stream,
+    // accept_stream, recv_datagram) until the next call: a read that has
+    // not completed by the deadline returns PIGEON_TRANSPORT_TIMEOUT.
+    // timeout_ms == 0 clears the deadline. With
+    // PIGEON_TRANSPORT_DEADLINE_FROM_FIRST_BYTE the clock starts when the
+    // next byte arrives on any stream (at once if bytes are already
+    // buffered) instead of now. Returns 0, or -1 if unsupported. The core
+    // arms PIGEON_SESSION_DEADLINE_MS / PIGEON_PAIRING_DEADLINE_MS with it
+    // for the handshake (docs/protocol-v2.md section 14) and clears it
+    // once the handshake is done.
+    int (*set_read_deadline)(void *userdata, uint32_t timeout_ms, unsigned flags);
+
+    // Close the whole connection with QUIC application error
+    // app_error_code and an empty reason, and fail every blocked and
+    // later call. The transport stays allocated until its owner frees it.
+    // The core calls it with PIGEON_ABORT_ERROR_CODE on every session,
+    // session-handshake and pairing abort (section 14).
+    void (*abort)(void *userdata, uint64_t app_error_code);
+
+    // The core will not use handle again: pigeon_stream_free freed the
+    // stream on it, or the session discarded a peer stream it reset. The
+    // transport may recycle the stream's state once QUIC has finished
+    // with it (a stream still open is stopped). Never called for the
+    // primary stream. With this hook, free every stream before freeing
+    // its transport (closing the transport first is fine).
+    void (*release_stream)(void *userdata, pigeon_stream_handle *handle);
 } pigeon_transport;
 
 // recv_on_stream's return value for a clean transport-level end of the
 // peer's direction (QUIC STREAM FIN with no partial message pending).
 #define PIGEON_TRANSPORT_STREAM_END 1
+
+// A blocking read's return value once the set_read_deadline deadline
+// has passed.
+#define PIGEON_TRANSPORT_TIMEOUT 2
+
+// set_read_deadline flag: start the clock at the next byte received.
+#define PIGEON_TRANSPORT_DEADLINE_FROM_FIRST_BYTE 0x1u
+
+// The QUIC application error code of an abort (section 14); 0x0 is a
+// graceful close (section 13).
+#define PIGEON_ABORT_ERROR_CODE 0x1
 
 // --- Crypto ---
 
@@ -212,6 +256,7 @@ int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out);
 #define PIGEON_ERR_MALFORMED      (-17) // a token or stored record failed to decode or check
 #define PIGEON_ERR_STATE          (-18) // a call out of order (e.g. a pairing code before the handshake)
 #define PIGEON_ERR_UNKNOWN_PEER   (-19) // session handshake: no pairing record for the initiator's key
+#define PIGEON_ERR_TIMEOUT        (-20) // the handshake deadline passed (section 14; the connection is aborted)
 
 // --- Sessions (protocol v2) ---
 //
@@ -382,8 +427,10 @@ int pigeon_stream_close(pigeon_stream *st);
 // transport does not implement reset_stream.
 int pigeon_stream_reset(pigeon_stream *st);
 
-// Wipe the stream's keys and free it. Does not touch the transport
-// stream: close or reset it first. NULL is ignored.
+// Wipe the stream's keys and free it, releasing its transport handle
+// (release_stream). Does not close or reset the stream: do that first. On
+// a transport with release_stream, call it before the transport is
+// freed. NULL is ignored.
 void pigeon_stream_free(pigeon_stream *st);
 
 // Look up a pre-declared datagram channel by name. Returns 0 on

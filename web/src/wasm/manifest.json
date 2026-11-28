@@ -2,9 +2,9 @@
   "emscripten": "7.0.1",
   "libsodium": "77e1ce5d6dee871c49ef211222ba18ef0c486bda",
   "inputs": {
-    "dist/pigeon.c": "2476dbe68a199feb89b0c87054ad3de99420e5f3383780b24aa88ae83b88c191",
-    "dist/pigeon.h": "847b1611e8eb13e68876f38d79d9a713206bf17dae53bc37edd449f40790d05f",
-    "dist/loopback.h": "a59cbc9b16a5a2cf0fd89039130f2c8291bb27d0790cd790fcf594236e81e8db",
+    "dist/pigeon.c": "1473278324c61b3e0b89fafa039ddffb35e50ae1af818643f2acb4f26e1110fd",
+    "dist/pigeon.h": "13fcf37e36ca6b2a94b1046ad07d50b99db28b70551364562aba3296d0219b41",
+    "dist/loopback.h": "f654f42362cb5ad06d8b155a4537c7001a6a17f8d7efb340288ded4c0af7e26b",
     "dist/pairing_driver_fsm.h": "2cc02423f0213550cbeebb2420c91baa55b903ea22f0c0fbf8fb7a7e98b89eb7",
     "web/wasm/pigeon_wasm.c": "c1f52a6430a1dda384e51b9bc76b4041dad726e07d48c026baa4ba71bf163925",
     "web/wasm/pigeon_vectors.c": "60d7a70b80120193d2091c2a16720ca12fec29897664ec8415cafc7b22fb00bf",
@@ -12,7 +12,7 @@
   },
   "artifacts": {
     "pigeon_core.mjs": "04cd884ec78ed8c71edffe032856c5addc190920f1f953190039426e6448b6c1",
-    "pigeon_core.wasm": "6a7fb019bc63abbb722329d01182cc9e7edc92c20cfb1640d5a3833912a883bc",
+    "pigeon_core.wasm": "1728fdd14417dca8ef9e1eb70785eb6504a44ec38415eba240a1ae6067f29df3",
     "pigeon_vectors.mjs": "411d6cf80c55196d4f5db799c2a1a43152a9dbffd9d995049899b44bf4216215",
     "pigeon_vectors.wasm": "b7f10261ca63070740b96e926b8699a003e0ac73e4aa2a7bc8bcc51101d0959d"
   }

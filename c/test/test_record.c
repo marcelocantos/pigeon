@@ -25,6 +25,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+// The fuzzing-only identity cipher (record.c) must never reach a build
+// that these tests, or any SDK, compile.
+#if defined(PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG) || defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION)
+#error "the default build must not enable the fuzzing-only AEAD bypass"
+#endif
+
 static int tests_run = 0;
 static int tests_passed = 0;
 static const char *current_test = "";
@@ -341,6 +347,40 @@ static void test_record_format_and_aad(void)
     rec[0] = 0x03;
     CHECK(pigeon_record_open(&e, rec, n, &type, out, sizeof(out), &pl) == PIGEON_RECORD_ERR_PROTOCOL,
           "unknown type is a protocol error");
+    PASS();
+}
+
+// The default amalgamation really encrypts and verifies tags: the
+// fuzzing build's identity cipher (PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG)
+// would leave the plaintext on the wire and accept a zero tag.
+static void test_tags_are_verified(void)
+{
+    TEST("record: tags are verified (fuzzing-only AEAD bypass compiled out)");
+    pigeon_record_cipher c, d;
+    randombytes_buf(c.key, 32);
+    c.counter = 0;
+    d = c;
+    const uint8_t msg[] = "plaintext!";
+    uint8_t rec[64];
+    size_t n = 0;
+    CHECK(pigeon_record_seal(&c, PIGEON_RECORD_TYPE_DATA, msg, 10, rec, sizeof(rec), &n) == 0, "seal");
+    CHECK(memcmp(rec + 1, msg, 10) != 0, "sealed bytes must not be the plaintext");
+    uint8_t forged[1 + 10 + 16] = {PIGEON_RECORD_TYPE_DATA};
+    memcpy(forged + 1, msg, 10); // identity "ciphertext" with an all-zero tag
+    uint8_t type = 0, out[16];
+    size_t pl = 0;
+    CHECK(pigeon_record_open(&d, forged, sizeof(forged), &type, out, sizeof(out), &pl) ==
+              PIGEON_RECORD_ERR_AUTH, "a zero tag must fail");
+
+    uint8_t key[32];
+    randombytes_buf(key, sizeof(key));
+    uint8_t dg[8 + 16 + 1 + 16] = {0}; // q = 0, header + 1 byte, zero tag
+    pigeon_record_window w;
+    pigeon_record_window_init(&w, PIGEON_RECORD_DATAGRAM_WINDOW);
+    pigeon_record_datagram_header h;
+    size_t cl = 0;
+    CHECK(pigeon_record_datagram_open(key, &w, dg, sizeof(dg), &h, out, sizeof(out), &cl) ==
+              PIGEON_RECORD_ERR_AUTH, "a zero datagram tag must fail");
     PASS();
 }
 
@@ -1242,6 +1282,7 @@ int main(int argc, char **argv)
     if (!only_concurrency) {
         test_kdf_matches_rfc5869();
         test_record_format_and_aad();
+        test_tags_are_verified();
         test_record_forgery_does_not_disturb_next();
         test_record_counter_exhaustion();
         test_window_cases();

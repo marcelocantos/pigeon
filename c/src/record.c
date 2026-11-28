@@ -55,6 +55,56 @@ _Static_assert(PIGEON_RECORD_STREAM_NUMBER_WINDOW % PIGEON_RECORD_WINDOW_WORD_BI
 // A non-NULL stand-in for zero-length buffers handed to libsodium.
 static const uint8_t k_record_empty[1] = {0};
 
+// --- AEAD ---
+//
+// Every record-layer seal and open goes through these two functions.
+//
+// PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG (FUZZING ONLY) turns them into an
+// identity cipher: the "ciphertext" is the plaintext followed by 16 zero
+// bytes, and open accepts any tag. That lets a fuzzer reach the parsers
+// behind authentication. It must never be defined in a shipped build:
+// it requires FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION (the libFuzzer
+// convention), and the default-build test "record: tags are verified"
+// (c/test/test_record.c) fails if it is on.
+#if defined(PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG) && !defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION)
+#error "PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG disables authentication; fuzzing builds only"
+#endif
+
+static void record_aead_encrypt(uint8_t *c, unsigned long long *c_len,
+                                const uint8_t *m, size_t m_len,
+                                const uint8_t *ad, size_t ad_len,
+                                const uint8_t nonce[crypto_aead_chacha20poly1305_ietf_NPUBBYTES],
+                                const uint8_t key[PIGEON_RECORD_KEY_LEN])
+{
+#if defined(PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG)
+    (void)ad; (void)ad_len; (void)nonce; (void)key;
+    if (m_len > 0) memmove(c, m, m_len);
+    memset(c + m_len, 0, PIGEON_RECORD_TAG_LEN);
+    *c_len = (unsigned long long)m_len + PIGEON_RECORD_TAG_LEN;
+#else
+    crypto_aead_chacha20poly1305_ietf_encrypt(c, c_len, m, m_len, ad, ad_len, NULL, nonce, key);
+#endif
+}
+
+// Returns 0 when the tag verifies (and writes the plaintext), -1 otherwise.
+static int record_aead_decrypt(uint8_t *m, unsigned long long *m_len,
+                               const uint8_t *c, size_t c_len,
+                               const uint8_t *ad, size_t ad_len,
+                               const uint8_t nonce[crypto_aead_chacha20poly1305_ietf_NPUBBYTES],
+                               const uint8_t key[PIGEON_RECORD_KEY_LEN])
+{
+#if defined(PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG)
+    (void)ad; (void)ad_len; (void)nonce; (void)key;
+    if (c_len < PIGEON_RECORD_TAG_LEN) return -1;
+    size_t n = c_len - PIGEON_RECORD_TAG_LEN;
+    if (n > 0) memmove(m, c, n);
+    *m_len = n;
+    return 0;
+#else
+    return crypto_aead_chacha20poly1305_ietf_decrypt(m, m_len, NULL, c, c_len, ad, ad_len, nonce, key);
+#endif
+}
+
 static const uint8_t *record_nonnull(const uint8_t *p, size_t len)
 {
     return len > 0 ? p : k_record_empty;
@@ -192,10 +242,9 @@ int pigeon_record_seal(pigeon_record_cipher *c, uint8_t type,
     record_nonce(nonce, c->counter);
     out[0] = type;
     unsigned long long c_len = 0;
-    crypto_aead_chacha20poly1305_ietf_encrypt(out + PIGEON_RECORD_TYPE_LEN, &c_len,
-                                              record_nonnull(p, p_len), p_len,
-                                              out, PIGEON_RECORD_TYPE_LEN,
-                                              NULL, nonce, c->key);
+    record_aead_encrypt(out + PIGEON_RECORD_TYPE_LEN, &c_len,
+                        record_nonnull(p, p_len), p_len,
+                        out, PIGEON_RECORD_TYPE_LEN, nonce, c->key);
     c->counter++;
     *out_len = PIGEON_RECORD_TYPE_LEN + (size_t)c_len;
     return PIGEON_RECORD_OK;
@@ -223,11 +272,9 @@ int pigeon_record_open(pigeon_record_cipher *c,
     uint8_t nonce[RECORD_NONCE_LEN];
     record_nonce(nonce, c->counter);
     unsigned long long m_len = 0;
-    if (crypto_aead_chacha20poly1305_ietf_decrypt(dest, &m_len, NULL,
-                                                  rec + PIGEON_RECORD_TYPE_LEN,
-                                                  rec_len - PIGEON_RECORD_TYPE_LEN,
-                                                  rec, PIGEON_RECORD_TYPE_LEN,
-                                                  nonce, c->key) != 0) {
+    if (record_aead_decrypt(dest, &m_len,
+                            rec + PIGEON_RECORD_TYPE_LEN, rec_len - PIGEON_RECORD_TYPE_LEN,
+                            rec, PIGEON_RECORD_TYPE_LEN, nonce, c->key) != 0) {
         if (p_len > 0) sodium_memzero(out, p_len);
         return PIGEON_RECORD_ERR_AUTH;
     }
@@ -460,10 +507,9 @@ int pigeon_record_datagram_seal(const uint8_t key[PIGEON_RECORD_KEY_LEN], uint64
     uint8_t nonce[RECORD_NONCE_LEN];
     record_nonce(nonce, q);
     unsigned long long c_len = 0;
-    crypto_aead_chacha20poly1305_ietf_encrypt(out + PIGEON_RECORD_DATAGRAM_SEQ_LEN, &c_len,
-                                              plain, p_len,
-                                              out, PIGEON_RECORD_DATAGRAM_SEQ_LEN,
-                                              NULL, nonce, key);
+    record_aead_encrypt(out + PIGEON_RECORD_DATAGRAM_SEQ_LEN, &c_len,
+                        plain, p_len,
+                        out, PIGEON_RECORD_DATAGRAM_SEQ_LEN, nonce, key);
     sodium_memzero(plain, p_len);
     free(plain);
     *out_len = PIGEON_RECORD_DATAGRAM_SEQ_LEN + (size_t)c_len;
@@ -503,10 +549,9 @@ int pigeon_record_datagram_open(const uint8_t key[PIGEON_RECORD_KEY_LEN],
     uint8_t nonce[RECORD_NONCE_LEN];
     record_nonce(nonce, q);
     unsigned long long m_len = 0;
-    if (crypto_aead_chacha20poly1305_ietf_decrypt(plain, &m_len, NULL,
-                                                  in + PIGEON_RECORD_DATAGRAM_SEQ_LEN, c_len,
-                                                  in, PIGEON_RECORD_DATAGRAM_SEQ_LEN,
-                                                  nonce, key) != 0) {
+    if (record_aead_decrypt(plain, &m_len,
+                            in + PIGEON_RECORD_DATAGRAM_SEQ_LEN, c_len,
+                            in, PIGEON_RECORD_DATAGRAM_SEQ_LEN, nonce, key) != 0) {
         free(plain); // nothing was written: the tag did not verify
         return PIGEON_RECORD_ERR_AUTH;
     }

@@ -47,7 +47,7 @@ public enum PigeonPairingError: LocalizedError, Equatable {
         case PIGEON_ERR_TOKEN_EXPIRED: self = .tokenExpired
         case PIGEON_ERR_TOKEN_USED: self = .tokenUsed
         case PIGEON_ERR_REJECTED: self = .rejected
-        case PIGEON_ERR_HANDSHAKE: self = .handshakeFailed
+        case PIGEON_ERR_HANDSHAKE, PIGEON_ERR_TIMEOUT: self = .handshakeFailed
         case PIGEON_ERR_STATE: self = .outOfOrder
         default: self = .failed(rc)
         }

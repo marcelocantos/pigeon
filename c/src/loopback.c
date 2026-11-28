@@ -37,7 +37,20 @@ struct pigeon_loopback_endpoint {
     int accept_head, accept_tail, accept_count;
 
     struct pigeon_loopback_endpoint *peer;
+
+    // Connection control (🎯T73.12). An abort on either endpoint closes
+    // the pair: every later call on both fails. The deadline is recorded
+    // only: loopback reads never block.
+    bool     aborted;
+    uint64_t abort_code;
+    uint32_t deadline_ms;
+    unsigned deadline_flags;
 };
+
+static bool lb_dead(const pigeon_loopback_endpoint *e)
+{
+    return !e || e->aborted;
+}
 
 static void free_stream(loop_stream *s)
 {
@@ -64,6 +77,7 @@ static loop_stream *lb_alloc_stream(pigeon_loopback_endpoint *e)
 static int lb_open_stream(void *ud, pigeon_stream_handle **out)
 {
     pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
+    if (lb_dead(e)) return -1;
     loop_stream *me = lb_alloc_stream(e);
     if (!me) return -1;
     pigeon_loopback_endpoint *p = e->peer;
@@ -83,7 +97,7 @@ static int lb_open_stream(void *ud, pigeon_stream_handle **out)
 static int lb_accept_stream(void *ud, pigeon_stream_handle **out)
 {
     pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
-    if (e->accept_count == 0) return -1;
+    if (lb_dead(e) || e->accept_count == 0) return -1;
     int id = e->accept_queue[e->accept_head];
     e->accept_head = (e->accept_head + 1) % LOOP_MAX_STREAMS;
     e->accept_count--;
@@ -99,7 +113,7 @@ static int lb_send_on_stream(void *ud, pigeon_stream_handle *h,
 {
     pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
     loop_stream *me = (loop_stream *)h;
-    if (!me || !me->in_use) return -1;
+    if (lb_dead(e) || !me || !me->in_use) return -1;
     if (!e->peer) return -1;
     loop_stream *peer = &e->peer->streams[me->id];
     if (!peer->in_use) return -1;
@@ -120,9 +134,8 @@ static int lb_send_on_stream(void *ud, pigeon_stream_handle *h,
 static int lb_recv_on_stream(void *ud, pigeon_stream_handle *h,
                              uint8_t *buf, size_t buf_len, size_t *out_len)
 {
-    (void)ud;
     loop_stream *me = (loop_stream *)h;
-    if (!me || !me->in_use) return -1;
+    if (lb_dead((pigeon_loopback_endpoint *)ud) || !me || !me->in_use) return -1;
     if (me->reset) return -1;
     if (me->msg_count == 0) return me->peer_fin ? PIGEON_TRANSPORT_STREAM_END : -1;
     size_t n = me->msg_lens[me->msg_head];
@@ -164,7 +177,7 @@ static int lb_reset_stream(void *ud, pigeon_stream_handle *h)
 static int lb_send_datagram(void *ud, const uint8_t *data, size_t len)
 {
     pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
-    if (!e->peer) return -1;
+    if (lb_dead(e) || !e->peer) return -1;
     pigeon_loopback_endpoint *p = e->peer;
     if (p->dgram_count >= LOOP_MAX_PENDING) return -1;
     if (len > PIGEON_MAX_MSG + 64) return -1;
@@ -182,7 +195,7 @@ static int lb_send_datagram(void *ud, const uint8_t *data, size_t len)
 static int lb_recv_datagram(void *ud, uint8_t *buf, size_t buf_len, size_t *out_len)
 {
     pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
-    if (e->dgram_count == 0) return -1;
+    if (lb_dead(e) || e->dgram_count == 0) return -1;
     size_t n = e->dgram_lens[e->dgram_head];
     if (n > buf_len) return -1;
     memcpy(buf, e->dgrams[e->dgram_head], n);
@@ -190,6 +203,41 @@ static int lb_recv_datagram(void *ud, uint8_t *buf, size_t buf_len, size_t *out_
     e->dgram_count--;
     *out_len = n;
     return 0;
+}
+
+static int lb_set_read_deadline(void *ud, uint32_t timeout_ms, unsigned flags)
+{
+    pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
+    if (!e) return -1;
+    e->deadline_ms = timeout_ms;
+    e->deadline_flags = timeout_ms > 0 ? flags : 0;
+    return 0;
+}
+
+static void lb_abort(void *ud, uint64_t app_error_code)
+{
+    pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
+    if (!e || e->aborted) return;
+    e->aborted = true;
+    e->abort_code = app_error_code;
+    // The peer sees the connection close with the same code.
+    if (e->peer && !e->peer->aborted) {
+        e->peer->aborted = true;
+        e->peer->abort_code = app_error_code;
+    }
+}
+
+bool pigeon_loopback_aborted(const pigeon_loopback_endpoint *e, uint64_t *app_error_code)
+{
+    if (!e || !e->aborted) return false;
+    if (app_error_code) *app_error_code = e->abort_code;
+    return true;
+}
+
+uint32_t pigeon_loopback_read_deadline(const pigeon_loopback_endpoint *e, unsigned *flags)
+{
+    if (flags) *flags = e ? e->deadline_flags : 0;
+    return e ? e->deadline_ms : 0;
 }
 
 pigeon_loopback_endpoint *pigeon_loopback_new(void)
@@ -217,6 +265,8 @@ void pigeon_loopback_fill_transport(pigeon_transport *t,
     t->reset_stream    = lb_reset_stream;
     t->send_datagram   = lb_send_datagram;
     t->recv_datagram   = lb_recv_datagram;
+    t->set_read_deadline = lb_set_read_deadline;
+    t->abort           = lb_abort;
 }
 
 void pigeon_loopback_free(pigeon_loopback_endpoint *e)

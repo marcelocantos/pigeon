@@ -70,8 +70,17 @@ struct pigeon_session_handshake {
     pigeon_noise_result    *result; // after message 2
 };
 
+// Arms (timeout_ms > 0) or clears (0) the transport's read deadline,
+// when it has one (section 14).
+static void hs_deadline(pigeon_session_handshake *hs, uint32_t timeout_ms, unsigned flags)
+{
+    if (hs->transport.set_read_deadline) {
+        (void)hs->transport.set_read_deadline(hs->transport.userdata, timeout_ms, flags);
+    }
+}
+
 // Ends the handshake: wipes every secret it holds. Returns rv.
-static int hs_fail(pigeon_session_handshake *hs, int rv)
+static int hs_end(pigeon_session_handshake *hs, int rv)
 {
     hs->state = HS_DONE;
     pigeon_noise_handshake_free(hs->noise);
@@ -80,6 +89,15 @@ static int hs_fail(pigeon_session_handshake *hs, int rv)
     hs->result = NULL;
     sodium_memzero(hs->psk, sizeof(hs->psk));
     return rv;
+}
+
+// A failed handshake aborts (section 14): it ends, and the connection
+// is closed with application error 0x1 so the peer learns nothing more.
+static int hs_fail(pigeon_session_handshake *hs, int rv)
+{
+    hs_deadline(hs, 0, 0);
+    if (hs->transport.abort) hs->transport.abort(hs->transport.userdata, PIGEON_ABORT_ERROR_CODE);
+    return hs_end(hs, rv);
 }
 
 // A route is 0..128 bytes of UTF-8 with no 0x00 byte (section 6.7).
@@ -209,11 +227,13 @@ static int hs_send(pigeon_session_handshake *hs, const uint8_t *frame, size_t le
 }
 
 // Reads one frame. Any transport failure, a clean end of stream, or a
-// frame over HS_FRAME_CAP fails the handshake.
+// frame over HS_FRAME_CAP fails the handshake; the deadline passing is
+// PIGEON_ERR_TIMEOUT.
 static int hs_recv(pigeon_session_handshake *hs, uint8_t frame[HS_FRAME_CAP], size_t *len)
 {
     int rv = hs->transport.recv_on_stream(hs->transport.userdata, hs->primary,
                                           frame, HS_FRAME_CAP, len);
+    if (rv == PIGEON_TRANSPORT_TIMEOUT) return PIGEON_ERR_TIMEOUT;
     return rv == 0 ? PIGEON_OK : PIGEON_ERR_HANDSHAKE;
 }
 
@@ -234,6 +254,9 @@ int pigeon_session_handshake_write_message1(pigeon_session_handshake *hs)
     if (nrv != PIGEON_NOISE_OK || n != PIGEON_NOISE_MESSAGE1_OVERHEAD + payload_len) {
         return hs_fail(hs, PIGEON_ERR_HANDSHAKE);
     }
+    // The initiator's deadline runs from the relay's "ok", which the
+    // caller read just before this (section 14).
+    hs_deadline(hs, PIGEON_SESSION_DEADLINE_MS, 0);
     if (hs_send(hs, msg, n) != PIGEON_OK) return hs_fail(hs, PIGEON_ERR);
     hs->state = HS_INITIATOR_SENT_MESSAGE1;
     return PIGEON_OK;
@@ -255,6 +278,9 @@ int pigeon_session_handshake_read_message1(pigeon_session_handshake *hs)
     if (!hs) return PIGEON_ERR;
     if (hs->state != HS_RESPONDER_START) return PIGEON_ERR_STATE;
 
+    // The relay does not signal a match, so the responder's deadline
+    // runs from the first byte it reads (section 14).
+    hs_deadline(hs, PIGEON_SESSION_DEADLINE_MS, PIGEON_TRANSPORT_DEADLINE_FROM_FIRST_BYTE);
     uint8_t frame[HS_FRAME_CAP];
     size_t n = 0;
     int rv = hs_recv(hs, frame, &n);
@@ -326,10 +352,12 @@ static int hs_build_session(pigeon_session_handshake *hs, pigeon_session **out)
     int rv = pigeon_session_new(&sa, &s);
     if (rv != PIGEON_OK) {
         // The responder's failed key confirmation is a handshake failure.
-        return hs_fail(hs, hs->initiator ? rv : PIGEON_ERR_HANDSHAKE);
+        if (!hs->initiator && rv != PIGEON_ERR_TIMEOUT) rv = PIGEON_ERR_HANDSHAKE;
+        return hs_fail(hs, rv);
     }
     pigeon_session_set_route(s, hs->route, hs->route_len);
-    hs_fail(hs, PIGEON_OK); // wipes what the handshake still holds
+    hs_deadline(hs, 0, 0); // the handshake is done: the session has no deadline
+    hs_end(hs, PIGEON_OK); // wipes what the handshake still holds
     *out = s;
     return PIGEON_OK;
 }

@@ -9,6 +9,7 @@
 
 #include "pigeon.h"
 #include "loopback.h"
+#include "ctl_transport.h"
 
 #include <sodium.h>
 #include <stdio.h>
@@ -92,6 +93,18 @@ static int tamper_close(void *ud, pigeon_stream_handle *h)
     return t->inner.close_stream(t->inner.userdata, h);
 }
 
+static int tamper_deadline(void *ud, uint32_t timeout_ms, unsigned flags)
+{
+    tamper_transport *t = (tamper_transport *)ud;
+    return t->inner.set_read_deadline(t->inner.userdata, timeout_ms, flags);
+}
+
+static void tamper_abort(void *ud, uint64_t code)
+{
+    tamper_transport *t = (tamper_transport *)ud;
+    t->inner.abort(t->inner.userdata, code);
+}
+
 static void tamper_fill(pigeon_transport *out, tamper_transport *t)
 {
     memset(out, 0, sizeof(*out));
@@ -99,6 +112,8 @@ static void tamper_fill(pigeon_transport *out, tamper_transport *t)
     out->send_on_stream = tamper_send;
     out->recv_on_stream = tamper_recv;
     out->close_stream = tamper_close;
+    out->set_read_deadline = tamper_deadline;
+    out->abort = tamper_abort;
 }
 
 // --- Fixture: two identities, a responder token and a connected pair
@@ -555,6 +570,10 @@ static void test_tampered_handshake(void)
     CHECK(fixture_new_ceremonies(&f) == PIGEON_OK, "new");
     CHECK(fixture_handshake(&f) == PIGEON_ERR_HANDSHAKE, "confirm refused");
     CHECK(!pigeon_pairing_token_used(f.res_token), "psk not consumed");
+    // The abort closed the connection with 0x1 (section 14).
+    uint64_t code = 0;
+    CHECK(pigeon_loopback_aborted(f.res_ep, &code) && code == PIGEON_ABORT_ERROR_CODE,
+          "abort closes the connection with 0x1");
     PASS();
 out:
     fixture_free(&f);
@@ -622,8 +641,12 @@ static void test_attacker_without_token(void)
     pigeon_noise_static_key evil_id;
     CHECK(pigeon_generate_keypair(&evil_kp) == 0, "keypair");
     pigeon_noise_static_key_from_keypair(&evil_id, &evil_kp);
+    // The attacker's own code would not close the connection when its
+    // handshake fails, so its transport has no abort hook.
+    pigeon_transport evil_t = f.ini_t;
+    evil_t.abort = NULL;
     pigeon_pairing_args ea = {.token = forged, .identity = &evil_id,
-                              .transport = &f.ini_t, .primary = f.ini_primary};
+                              .transport = &evil_t, .primary = f.ini_primary};
     CHECK(pigeon_pairing_initiator_new(&ea, &evil) == PIGEON_OK, "attacker initiator");
     CHECK(pigeon_pairing_write_message1(evil) == PIGEON_OK, "message 1");
     CHECK(pigeon_pairing_read_message1(f.res) == PIGEON_OK, "responder answers (psk unused in message 1)");
@@ -730,6 +753,64 @@ out:
     fixture_free(&f);
 }
 
+// --- Handshake deadline (section 14, 🎯T73.12) ---
+
+static uint64_t ctl_ms_since(uint64_t t0) { return (ctl_now_ns() - t0) / 1000000ull; }
+
+// The responder reads message 1; the initiator then goes silent. The
+// deadline, armed from that first byte, ends the ceremony with a timeout
+// and an abort, and the psk is not consumed.
+static void test_deadline_responder(void)
+{
+    TEST("pairing deadline: responder, message 1 then silence");
+    fixture f;
+    ctl_pair *p = ctl_pair_new();
+    CHECK(fixture_init(&f, now_seconds() + TEST_TOKEN_TTL_SECONDS) == 0, "fixture");
+    pigeon_stream_handle *ip = NULL, *rp = NULL;
+    p->end[0].vt.open_stream(&p->end[0], &ip);
+    p->end[1].vt.accept_stream(&p->end[1], &rp);
+    pigeon_pairing_args ia = {.token = f.ini_token, .identity = &f.ini_id,
+                              .transport = &p->end[0].vt, .primary = ip};
+    pigeon_pairing_args ra = {.token = f.res_token, .identity = &f.res_id,
+                              .transport = &p->end[1].vt, .primary = rp};
+    CHECK(pigeon_pairing_initiator_new(&ia, &f.ini) == PIGEON_OK &&
+          pigeon_pairing_responder_new(&ra, &f.res) == PIGEON_OK, "new");
+    CHECK(pigeon_pairing_write_message1(f.ini) == PIGEON_OK, "message 1");
+    uint64_t t0 = ctl_now_ns();
+    CHECK(pigeon_pairing_handshake(f.res) == PIGEON_ERR_TIMEOUT, "timeout");
+    CHECK(ctl_ms_since(t0) < 5000, "bounded");
+    CHECK(p->end[1].armed_ms == PIGEON_PAIRING_DEADLINE_MS &&
+          p->end[1].armed_flags == PIGEON_TRANSPORT_DEADLINE_FROM_FIRST_BYTE, "armed from the first byte");
+    CHECK(p->aborted && p->abort_code == PIGEON_ABORT_ERROR_CODE, "aborted with 0x1");
+    CHECK(pigeon_pairing_aborted(f.res) && !pigeon_pairing_token_used(f.res_token), "nothing consumed");
+    PASS();
+out:
+    fixture_free(&f);
+    ctl_pair_free(p);
+}
+
+// The responder never answers message 1: the initiator's deadline
+// (armed when it sent message 1) ends its ceremony.
+static void test_deadline_initiator(void)
+{
+    TEST("pairing deadline: initiator, responder never answers");
+    fixture f;
+    ctl_pair *p = ctl_pair_new();
+    CHECK(fixture_init(&f, now_seconds() + TEST_TOKEN_TTL_SECONDS) == 0, "fixture");
+    pigeon_stream_handle *ip = NULL;
+    p->end[0].vt.open_stream(&p->end[0], &ip);
+    pigeon_pairing_args ia = {.token = f.ini_token, .identity = &f.ini_id,
+                              .transport = &p->end[0].vt, .primary = ip};
+    CHECK(pigeon_pairing_initiator_new(&ia, &f.ini) == PIGEON_OK, "new");
+    CHECK(pigeon_pairing_handshake(f.ini) == PIGEON_ERR_TIMEOUT, "timeout");
+    CHECK(p->end[0].armed_ms == PIGEON_PAIRING_DEADLINE_MS && p->end[0].armed_flags == 0, "armed at message 1");
+    CHECK(p->aborted && p->abort_code == PIGEON_ABORT_ERROR_CODE, "aborted with 0x1");
+    PASS();
+out:
+    fixture_free(&f);
+    ctl_pair_free(p);
+}
+
 int main(void)
 {
     if (sodium_init() < 0) {
@@ -750,6 +831,8 @@ int main(void)
     test_attacker_without_token();
     test_static_key_callback();
     test_record_codec();
+    test_deadline_responder();
+    test_deadline_initiator();
 
     printf("\n%d/%d tests passed\n", tests_passed, tests_run);
     return tests_passed == tests_run ? 0 : 1;

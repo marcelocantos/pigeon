@@ -15,6 +15,7 @@
 #ifndef PIGEON_LOOPBACK_H
 #define PIGEON_LOOPBACK_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -41,6 +42,16 @@ void pigeon_loopback_fill_transport(pigeon_transport *t,
 
 // Free an endpoint allocated by pigeon_loopback_new. Idempotent on NULL.
 void pigeon_loopback_free(pigeon_loopback_endpoint *e);
+
+// The transport's abort hook closes both endpoints: every later call on
+// either fails. True once e's connection was aborted, with the QUIC
+// application error code in *app_error_code (may be NULL).
+bool pigeon_loopback_aborted(const pigeon_loopback_endpoint *e, uint64_t *app_error_code);
+
+// The read deadline last armed on e through set_read_deadline (0 =
+// none) and its flags. Loopback reads never block, so it is only
+// recorded, for tests that check the core arms and clears it.
+uint32_t pigeon_loopback_read_deadline(const pigeon_loopback_endpoint *e, unsigned *flags);
 
 // --- In-memory session handshake (TEST ONLY) ---
 //

@@ -57,6 +57,8 @@ func handshakeError(op string, rv C.int) error {
 		return fmt.Errorf("cwire: %s: %w", op, ErrUnknownPeer)
 	case C.PIGEON_ERR_HANDSHAKE:
 		return fmt.Errorf("cwire: %s: %w", op, ErrHandshake)
+	case C.PIGEON_ERR_TIMEOUT:
+		return fmt.Errorf("cwire: %s: %w (deadline)", op, ErrHandshake)
 	default:
 		return fmt.Errorf("cwire: %s: %w (%d)", op, ErrHandshake, int(rv))
 	}

@@ -76,7 +76,7 @@ func pairingError(op string, rv C.int) error {
 		base = ErrTokenUsed
 	case C.PIGEON_ERR_MALFORMED:
 		base = ErrTokenMalformed
-	case C.PIGEON_ERR_HANDSHAKE:
+	case C.PIGEON_ERR_HANDSHAKE, C.PIGEON_ERR_TIMEOUT:
 		base = ErrPairingHandshake
 	case C.PIGEON_ERR_STATE:
 		base = ErrPairingState
@@ -327,6 +327,15 @@ func (t *framePipeTransport) CloseStream(_ unsafe.Pointer) error { return t.pipe
 // ResetStream: a pairing pipe has no reset of its own; the ceremony's
 // caller aborts the connection.
 func (t *framePipeTransport) ResetStream(_ unsafe.Pointer) error { return t.pipe.CloseWrite() }
+
+// Abort aborts the pipe's connection when the pipe can (pigeon.PairingPipe
+// closes it with application error 0x1); the core calls it on every
+// pairing abort (docs/protocol-v2.md section 14).
+func (t *framePipeTransport) Abort(_ uint64) {
+	if a, ok := t.pipe.(interface{ Abort() error }); ok {
+		_ = a.Abort()
+	}
+}
 
 func (t *framePipeTransport) SendDatagram(_ []byte) error {
 	return errors.New("cwire: no datagrams on a pairing pipe")

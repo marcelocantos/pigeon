@@ -150,6 +150,7 @@ static const char *pigeon_error_name(int rv)
     case PIGEON_ERR_MALFORMED:     return "malformed token or record";
     case PIGEON_ERR_STATE:         return "call out of order";
     case PIGEON_ERR_UNKNOWN_PEER:  return "no pairing record for the peer";
+    case PIGEON_ERR_TIMEOUT:       return "handshake deadline passed";
     default:                       return "failed";
     }
 }

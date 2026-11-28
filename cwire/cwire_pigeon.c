@@ -74,6 +74,7 @@ extern int cwireGoResetStream(void *udata, pigeon_stream_handle *h);
 extern int cwireGoSendDatagram(void *udata, const uint8_t *data, size_t len);
 extern int cwireGoRecvDatagram(void *udata, uint8_t *buf, size_t buf_len,
                                size_t *out_len);
+extern void cwireGoAbort(void *udata, uint64_t app_error_code);
 
 // Populate a pigeon_transport vtable with the //export'd Go
 // callbacks. `udata` is the cgo.Handle (uintptr cast to void*) for
@@ -91,6 +92,10 @@ void cwire_make_go_transport(void *udata, pigeon_transport *out)
     out->reset_stream    = cwireGoResetStream;
     out->send_datagram   = cwireGoSendDatagram;
     out->recv_datagram   = cwireGoRecvDatagram;
+    // The Go SDK enforces the handshake deadline with QUIC stream
+    // deadlines (api.go), so set_read_deadline stays NULL. The core's
+    // aborts close the connection through cwireGoAbort.
+    out->abort           = cwireGoAbort;
 }
 
 // --- Pairing (protocol v2) ---

@@ -473,12 +473,25 @@ struct pigeon_pairing {
     pigeon_initiator_machine initiator_fsm;
 };
 
+// Arms (timeout_ms > 0) or clears (0) the transport's read deadline,
+// when it has one (section 14).
+static void pairing_deadline(pigeon_pairing *p, uint32_t timeout_ms, unsigned flags)
+{
+    if (p->transport.set_read_deadline) {
+        (void)p->transport.set_read_deadline(p->transport.userdata, timeout_ms, flags);
+    }
+}
+
 // Aborts (section 14): wipes every key, steps the generated machine to
-// Aborted, and makes every later call fail. Returns rv for tail calls.
+// Aborted, closes the connection with application error 0x1 through the
+// transport's abort hook, and makes every later call fail. Returns rv
+// for tail calls.
 static int pairing_abort(pigeon_pairing *p, int rv)
 {
     if (!p->aborted) {
         p->aborted = true;
+        pairing_deadline(p, 0, 0);
+        if (p->transport.abort) p->transport.abort(p->transport.userdata, PIGEON_ABORT_ERROR_CODE);
         if (p->role == PIGEON_PAIRING_ROLE_RESPONDER) {
             (void)pigeon_pair_driver_responder_abort(&p->responder_fsm);
         } else {
@@ -513,13 +526,15 @@ static int pairing_send(pigeon_pairing *p, const uint8_t *frame, size_t len)
                ? PIGEON_OK : PIGEON_ERR;
 }
 
-// Reads one frame. A clean end of stream is PIGEON_ERR_SESSION_LOST; a
-// reset, a failure or a frame over PAIR_FRAME_CAP is PIGEON_ERR.
+// Reads one frame. A clean end of stream is PIGEON_ERR_SESSION_LOST, the
+// deadline passing PIGEON_ERR_TIMEOUT; a reset, a failure or a frame
+// over PAIR_FRAME_CAP is PIGEON_ERR.
 static int pairing_recv(pigeon_pairing *p, uint8_t frame[PAIR_FRAME_CAP], size_t *len)
 {
     int rv = p->transport.recv_on_stream(p->transport.userdata, p->primary,
                                          frame, PAIR_FRAME_CAP, len);
     if (rv == PIGEON_TRANSPORT_STREAM_END) return PIGEON_ERR_SESSION_LOST;
+    if (rv == PIGEON_TRANSPORT_TIMEOUT) return PIGEON_ERR_TIMEOUT;
     return rv == 0 ? PIGEON_OK : PIGEON_ERR;
 }
 
@@ -639,6 +654,9 @@ int pigeon_pairing_write_message1(pigeon_pairing *p)
         n != PAIR_MESSAGE1_LEN) {
         return pairing_abort(p, PIGEON_ERR_HANDSHAKE);
     }
+    // The initiator's deadline runs from the relay's "ok", just before
+    // this call (section 14).
+    pairing_deadline(p, PIGEON_PAIRING_DEADLINE_MS, 0);
     if (pairing_send(p, msg, n) != PIGEON_OK) return pairing_abort(p, PIGEON_ERR);
     if (pigeon_pair_driver_initiator_before_message1(&p->initiator_fsm) != 0) {
         return pairing_abort(p, PIGEON_ERR_STATE);
@@ -654,6 +672,9 @@ int pigeon_pairing_read_message1(pigeon_pairing *p)
         p->responder_fsm.state != PIGEON_RESPONDER_WAITING_FOR_MESSAGE1) {
         return PIGEON_ERR_STATE;
     }
+    // The relay does not signal a match: the responder's deadline runs
+    // from the first byte it reads (section 14).
+    pairing_deadline(p, PIGEON_PAIRING_DEADLINE_MS, PIGEON_TRANSPORT_DEADLINE_FROM_FIRST_BYTE);
     uint8_t frame[PAIR_FRAME_CAP];
     size_t n = 0;
     int rv = pairing_recv(p, frame, &n);
@@ -732,6 +753,7 @@ int pigeon_pairing_read_message2(pigeon_pairing *p)
         return pairing_abort(p, PIGEON_ERR_STATE);
     }
     p->handshake_done = true;
+    pairing_deadline(p, 0, 0); // the verdicts wait on people, not the network
     return PIGEON_OK;
 }
 
@@ -764,6 +786,7 @@ int pigeon_pairing_read_confirm(pigeon_pairing *p)
         return pairing_abort(p, PIGEON_ERR_STATE);
     }
     p->handshake_done = true;
+    pairing_deadline(p, 0, 0); // the verdicts wait on people, not the network
     return PIGEON_OK;
 }
 

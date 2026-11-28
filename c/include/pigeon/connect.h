@@ -31,12 +31,19 @@
 // Nothing about the peer travels in cleartext: message 1 carries the
 // route only inside its encrypted payload, and the responder computes the
 // initiator's instance ID from the authenticated static key. Any failure
-// ends the handshake with no session and wipes its keys; the caller
-// closes the connection with application error 0x1 (section 14).
+// ends the handshake with no session, wipes its keys and aborts the
+// connection (application error 0x1, section 14).
 //
-// Deadline: the core has no clock. The transport must fail a read that
-// has not completed within PIGEON_SESSION_DEADLINE_MS of the first byte
-// of message 1 (responder) or of the relay's "ok" (initiator).
+// Deadline: the core has no clock. On a transport with set_read_deadline
+// it arms PIGEON_SESSION_DEADLINE_MS, from the next byte received
+// (responder: the first byte of message 1) or from message 1 being sent
+// (initiator: just after the relay's "ok"), and clears it once the
+// session exists; a read past it fails the handshake with
+// PIGEON_ERR_TIMEOUT. A transport without the hook must enforce the
+// deadline itself (the Go SDK sets QUIC stream deadlines).
+//
+// Abort: any failure closes the connection through the transport's abort
+// hook with application error 0x1 (section 14).
 
 #ifndef PIGEON_CONNECT_H
 #define PIGEON_CONNECT_H

@@ -32,6 +32,9 @@ struct pigeon_stream {
     pthread_mutex_t       send_mu;
     pigeon_record_cipher  send;
     bool                  send_closed; // close record sent
+    // Set by pigeon_stream_reset without send_mu, which a sender blocked
+    // in the transport may hold; checked by every send under send_mu.
+    atomic_bool           reset;
 
     // Receive side.
     pthread_mutex_t       recv_mu;

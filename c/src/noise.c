@@ -73,6 +73,47 @@ static const uint8_t *noise_nonnull(const uint8_t *p, size_t len)
     return len > 0 ? p : k_noise_empty;
 }
 
+// --- AEAD ---
+//
+// PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG (FUZZING ONLY): an identity cipher
+// that accepts any tag, so a fuzzer reaches the payload parsers behind
+// authentication (see record.c, which documents and guards the flag).
+#if defined(PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG) && !defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION)
+#error "PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG disables authentication; fuzzing builds only"
+#endif
+
+static void noise_aead_encrypt(uint8_t *c, unsigned long long *c_len,
+                               const uint8_t *m, size_t m_len,
+                               const uint8_t *ad, size_t ad_len,
+                               const uint8_t *nonce, const uint8_t *key)
+{
+#if defined(PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG)
+    (void)ad; (void)ad_len; (void)nonce; (void)key;
+    if (m_len > 0) memmove(c, m, m_len);
+    memset(c + m_len, 0, PIGEON_NOISE_TAG_LEN);
+    *c_len = (unsigned long long)m_len + PIGEON_NOISE_TAG_LEN;
+#else
+    crypto_aead_chacha20poly1305_ietf_encrypt(c, c_len, m, m_len, ad, ad_len, NULL, nonce, key);
+#endif
+}
+
+static int noise_aead_decrypt(uint8_t *m, unsigned long long *m_len,
+                              const uint8_t *c, size_t c_len,
+                              const uint8_t *ad, size_t ad_len,
+                              const uint8_t *nonce, const uint8_t *key)
+{
+#if defined(PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG)
+    (void)ad; (void)ad_len; (void)nonce; (void)key;
+    if (c_len < PIGEON_NOISE_TAG_LEN) return -1;
+    size_t n = c_len - PIGEON_NOISE_TAG_LEN;
+    if (n > 0) memmove(m, c, n);
+    *m_len = n;
+    return 0;
+#else
+    return crypto_aead_chacha20poly1305_ietf_decrypt(m, m_len, NULL, c, c_len, ad, ad_len, nonce, key);
+#endif
+}
+
 // --- CipherState (Noise section 5.1) ---
 
 static void noise_nonce(uint8_t nonce[NOISE_NONCE_LEN], uint64_t n)
@@ -111,10 +152,8 @@ int pigeon_noise_cs_encrypt(pigeon_noise_cipherstate *cs,
     uint8_t nonce[NOISE_NONCE_LEN];
     noise_nonce(nonce, cs->n);
     unsigned long long c_len = 0;
-    crypto_aead_chacha20poly1305_ietf_encrypt(out, &c_len,
-                                              noise_nonnull(p, p_len), p_len,
-                                              noise_nonnull(ad, ad_len), ad_len,
-                                              NULL, nonce, cs->k);
+    noise_aead_encrypt(out, &c_len, noise_nonnull(p, p_len), p_len,
+                       noise_nonnull(ad, ad_len), ad_len, nonce, cs->k);
     cs->n++;
     *out_len = (size_t)c_len;
     return PIGEON_NOISE_OK;
@@ -142,9 +181,8 @@ int pigeon_noise_cs_decrypt(pigeon_noise_cipherstate *cs,
     uint8_t nonce[NOISE_NONCE_LEN];
     noise_nonce(nonce, cs->n);
     unsigned long long m_len = 0;
-    if (crypto_aead_chacha20poly1305_ietf_decrypt(dest, &m_len, NULL, c, c_len,
-                                                  noise_nonnull(ad, ad_len), ad_len,
-                                                  nonce, cs->k) != 0) {
+    if (noise_aead_decrypt(dest, &m_len, c, c_len,
+                           noise_nonnull(ad, ad_len), ad_len, nonce, cs->k) != 0) {
         if (p_len > 0) sodium_memzero(out, p_len);
         return PIGEON_NOISE_ERR_DECRYPT;
     }

@@ -5,6 +5,7 @@
 #include "loopback.h"
 #include "record_internal.h"
 #include "session_internal.h"
+#include "ctl_transport.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -1481,6 +1482,272 @@ static void test_listener_unknown_client(void)
     PASS();
 }
 
+// --- Connection control: handshake deadline and abort (🎯T73.12) ---
+//
+// On ctl_transport.h: blocking reads with real (scaled) deadlines.
+
+static uint64_t ms_since(uint64_t start_ns)
+{
+    return (ctl_now_ns() - start_ns) / 1000000ull;
+}
+
+typedef struct {
+    paired_couple     *c;
+    pigeon_transport  *t;
+    pigeon_session    *s;
+    int                rv;
+} connect_job;
+
+static void *run_connect(void *arg)
+{
+    connect_job *j = (connect_job *)arg;
+    pigeon_stream_handle *primary = NULL;
+    j->t->open_stream(j->t->userdata, &primary);
+    pigeon_session_handshake_args a = client_args(j->c, j->t, primary, "r");
+    j->rv = pigeon_session_connect(&a, &j->s);
+    return NULL;
+}
+
+// The responder reads message 1, then the client goes silent: the
+// confirm record never comes, and the deadline armed from that first
+// byte ends the handshake with a timeout and an abort (section 14).
+static void test_deadline_responder_silent_after_message1(void)
+{
+    TEST("deadline: responder, message 1 then silence");
+    paired_couple c;
+    if (make_couple(&c) != 0) { FAIL("setup"); return; }
+    ctl_pair *p = ctl_pair_new();
+    pigeon_stream_handle *cp = NULL, *bp = NULL;
+    p->end[0].vt.open_stream(&p->end[0], &cp);
+    p->end[1].vt.accept_stream(&p->end[1], &bp);
+    pigeon_session_handshake_args ca = client_args(&c, &p->end[0].vt, cp, NULL);
+    pigeon_session_handshake *ih = NULL;
+    if (pigeon_session_handshake_initiator_new(&ca, &ih) != PIGEON_OK ||
+        pigeon_session_handshake_write_message1(ih) != PIGEON_OK) {
+        FAIL("message 1"); return;
+    }
+    pigeon_session_handshake_args ba = backend_args(&c, &p->end[1].vt, bp, couple_lookup);
+    pigeon_session *s = NULL;
+    uint64_t t0 = ctl_now_ns();
+    int rv = pigeon_session_accept(&ba, &s);
+    uint64_t took = ms_since(t0);
+    bool ok = rv == PIGEON_ERR_TIMEOUT && s == NULL && p->end[1].timeouts == 1 &&
+              p->end[1].armed_ms == PIGEON_SESSION_DEADLINE_MS &&
+              p->end[1].armed_flags == PIGEON_TRANSPORT_DEADLINE_FROM_FIRST_BYTE &&
+              p->aborted && p->abort_code == PIGEON_ABORT_ERROR_CODE &&
+              took >= PIGEON_SESSION_DEADLINE_MS / CTL_TIME_SCALE / 2 && took < 5000;
+    pigeon_session_handshake_free(ih);
+    ctl_pair_free(p);
+    if (!ok) { FAIL("expected a timeout, an abort with 0x1, and the deadline from the first byte"); return; }
+    PASS();
+}
+
+// The backend never answers: the client's deadline, armed when it sent
+// message 1, fails the connect.
+static void test_deadline_initiator_silent_backend(void)
+{
+    TEST("deadline: initiator, backend never answers");
+    paired_couple c;
+    if (make_couple(&c) != 0) { FAIL("setup"); return; }
+    ctl_pair *p = ctl_pair_new();
+    connect_job j = {.c = &c, .t = &p->end[0].vt};
+    run_connect(&j);
+    bool ok = j.rv == PIGEON_ERR_TIMEOUT && j.s == NULL &&
+              p->end[0].armed_ms == PIGEON_SESSION_DEADLINE_MS && p->end[0].armed_flags == 0 &&
+              p->aborted && p->abort_code == PIGEON_ABORT_ERROR_CODE;
+    ctl_pair_free(p);
+    if (!ok) { FAIL("expected a timeout and an abort"); return; }
+    PASS();
+}
+
+// A completed handshake leaves no deadline behind, and nothing aborts.
+static void test_deadline_cleared_after_handshake(void)
+{
+    TEST("deadline: cleared once both sessions exist");
+    paired_couple c;
+    if (make_couple(&c) != 0) { FAIL("setup"); return; }
+    ctl_pair *p = ctl_pair_new();
+    connect_job j = {.c = &c, .t = &p->end[0].vt};
+    pthread_t th;
+    pthread_create(&th, NULL, run_connect, &j);
+    pigeon_stream_handle *bp = NULL;
+    p->end[1].vt.accept_stream(&p->end[1], &bp);
+    pigeon_session_handshake_args ba = backend_args(&c, &p->end[1].vt, bp, couple_lookup);
+    pigeon_session *s = NULL;
+    int rv = pigeon_session_accept(&ba, &s);
+    pthread_join(th, NULL);
+    bool ok = rv == PIGEON_OK && j.rv == PIGEON_OK && !p->aborted &&
+              p->end[0].deadline_arms == 1 && p->end[1].deadline_arms == 1 &&
+              p->end[0].deadline_clears >= 1 && p->end[1].deadline_clears >= 1 &&
+              p->end[0].deadline_ns == 0 && p->end[0].pending_ns == 0 &&
+              p->end[1].deadline_ns == 0 && p->end[1].pending_ns == 0;
+    pigeon_session_free(s);
+    pigeon_session_free(j.s);
+    ctl_pair_free(p);
+    if (!ok) { FAIL("deadline left armed, or an abort"); return; }
+    PASS();
+}
+
+// Any handshake failure closes the connection with 0x1 (section 14).
+static void test_failed_handshake_aborts_connection(void)
+{
+    TEST("abort: a failed handshake closes with 0x1");
+    paired_couple c;
+    if (make_couple(&c) != 0) { FAIL("setup"); return; }
+    ctl_pair *p = ctl_pair_new();
+    connect_job j = {.c = &c, .t = &p->end[0].vt};
+    pthread_t th;
+    pthread_create(&th, NULL, run_connect, &j);
+    pigeon_stream_handle *bp = NULL;
+    p->end[1].vt.accept_stream(&p->end[1], &bp);
+    pigeon_session_handshake_args ba = backend_args(&c, &p->end[1].vt, bp, no_lookup);
+    pigeon_session *s = NULL;
+    int rv = pigeon_session_accept(&ba, &s);
+    pthread_join(th, NULL);
+    bool ok = rv == PIGEON_ERR_UNKNOWN_PEER && s == NULL && j.rv != PIGEON_OK && j.s == NULL &&
+              p->aborted && p->abort_code == PIGEON_ABORT_ERROR_CODE;
+    ctl_pair_free(p);
+    if (!ok) { FAIL("expected UNKNOWN_PEER and an abort with 0x1"); return; }
+    PASS();
+}
+
+// A session abort (here, a forged stream record) closes the connection.
+static void test_session_abort_closes_connection(void)
+{
+    TEST("abort: a session abort closes with 0x1");
+    pigeon_loopback_endpoint *a = pigeon_loopback_new(), *b = pigeon_loopback_new();
+    pigeon_loopback_pair(a, b);
+    pigeon_transport ta, tb;
+    pigeon_loopback_fill_transport(&ta, a);
+    pigeon_loopback_fill_transport(&tb, b);
+    pigeon_test_session_pair_args pa = {.initiator = &ta, .responder = &tb};
+    pigeon_session *si = NULL, *sr = NULL;
+    bool ok = pigeon_test_session_pair(&pa, &si, &sr) == 0;
+    uint64_t code = 0;
+    ok = ok && !pigeon_loopback_aborted(a, &code);
+    pigeon_stream *st = NULL, *in = NULL;
+    ok = ok && pigeon_session_open_stream(si, "x", &st) == PIGEON_OK &&
+         pigeon_session_accept_next_stream(sr, &in) == PIGEON_OK;
+    // A record with a bad tag on the stream.
+    uint8_t forged[1 + 4 + 16] = {PIGEON_RECORD_TYPE_DATA, 1, 2, 3, 4};
+    ok = ok && ta.send_on_stream(ta.userdata, pigeon_stream_transport_handle(st), forged, sizeof(forged)) == 0;
+    uint8_t buf[16];
+    ok = ok && pigeon_stream_recv(in, buf, sizeof(buf)) == PIGEON_ERR_AUTH && pigeon_session_aborted(sr);
+    ok = ok && pigeon_loopback_aborted(b, &code) && code == PIGEON_ABORT_ERROR_CODE &&
+         pigeon_loopback_aborted(a, &code) && code == PIGEON_ABORT_ERROR_CODE;
+    pigeon_stream_free(st);
+    pigeon_stream_free(in);
+    pigeon_session_free(si);
+    pigeon_session_free(sr);
+    pigeon_loopback_free(a);
+    pigeon_loopback_free(b);
+    if (!ok) { FAIL("expected the session abort to close the connection with 0x1"); return; }
+    PASS();
+}
+
+typedef struct {
+    pigeon_stream *st;
+    int            rv;
+    bool           done;
+    pthread_mutex_t *mu;
+    pthread_cond_t  *cv;
+} stream_job;
+
+static void *run_send(void *arg)
+{
+    stream_job *j = (stream_job *)arg;
+    int rv = pigeon_stream_send(j->st, (const uint8_t *)"stuck", 5);
+    pthread_mutex_lock(j->mu);
+    j->rv = rv;
+    j->done = true;
+    pthread_cond_broadcast(j->cv);
+    pthread_mutex_unlock(j->mu);
+    return NULL;
+}
+
+static void *run_reset(void *arg)
+{
+    stream_job *j = (stream_job *)arg;
+    int rv = pigeon_stream_reset(j->st);
+    pthread_mutex_lock(j->mu);
+    j->rv = rv;
+    j->done = true;
+    pthread_cond_broadcast(j->cv);
+    pthread_mutex_unlock(j->mu);
+    return NULL;
+}
+
+// Waits up to timeout_ms for j->done.
+static bool job_wait(stream_job *j, unsigned timeout_ms)
+{
+    uint64_t until = ctl_now_ns() + (uint64_t)timeout_ms * 1000000ull;
+    pthread_mutex_lock(j->mu);
+    while (!j->done && ctl_now_ns() < until) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 10000000;
+        if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+        pthread_cond_timedwait(j->cv, j->mu, &ts);
+    }
+    bool done = j->done;
+    pthread_mutex_unlock(j->mu);
+    return done;
+}
+
+// A sender blocked in the transport holds the stream's send lock; the
+// reset must not wait for it, and the reset is what unblocks it.
+static void test_reset_interrupts_blocked_sender(void)
+{
+    TEST("reset: interrupts a sender blocked in the transport");
+    paired_couple c;
+    if (make_couple(&c) != 0) { FAIL("setup"); return; }
+    ctl_pair *p = ctl_pair_new();
+    connect_job j = {.c = &c, .t = &p->end[0].vt};
+    pthread_t th;
+    pthread_create(&th, NULL, run_connect, &j);
+    pigeon_stream_handle *bp = NULL;
+    p->end[1].vt.accept_stream(&p->end[1], &bp);
+    pigeon_session_handshake_args ba = backend_args(&c, &p->end[1].vt, bp, couple_lookup);
+    pigeon_session *s = NULL;
+    int rv = pigeon_session_accept(&ba, &s);
+    pthread_join(th, NULL);
+    if (rv != PIGEON_OK || j.rv != PIGEON_OK) { FAIL("handshake"); ctl_pair_free(p); return; }
+
+    pigeon_stream *st = NULL;
+    if (pigeon_session_open_stream(j.s, "slow", &st) != PIGEON_OK) { FAIL("open"); return; }
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    pthread_mutex_lock(&p->mu);
+    p->end[0].block_sends = true;
+    pthread_mutex_unlock(&p->mu);
+    stream_job sender = {.st = st, .mu = &mu, .cv = &cv};
+    pthread_t ts;
+    pthread_create(&ts, NULL, run_send, &sender);
+    // Wait until the sender is inside the transport, holding send_mu.
+    pthread_mutex_lock(&p->mu);
+    while (!p->end[0].sender_blocked) pthread_cond_wait(&p->cv, &p->mu);
+    pthread_mutex_unlock(&p->mu);
+
+    stream_job resetter = {.st = st, .mu = &mu, .cv = &cv};
+    pthread_t tr;
+    pthread_create(&tr, NULL, run_reset, &resetter);
+    bool reset_returned = job_wait(&resetter, 2000);
+    bool sender_returned = job_wait(&sender, 2000);
+    if (!reset_returned || !sender_returned) {
+        ctl_abort(&p->end[0], PIGEON_ABORT_ERROR_CODE); // unwedge the threads before failing
+    }
+    pthread_join(tr, NULL);
+    pthread_join(ts, NULL);
+    bool ok = reset_returned && sender_returned && resetter.rv == PIGEON_OK && sender.rv != PIGEON_OK &&
+              pigeon_stream_send(st, (const uint8_t *)"x", 1) != PIGEON_OK;
+    pigeon_stream_free(st);
+    pigeon_session_free(s);
+    pigeon_session_free(j.s);
+    ctl_pair_free(p);
+    if (!ok) { FAIL("reset waited for the blocked sender, or the send succeeded"); return; }
+    PASS();
+}
+
 static void test_pairing_driver_fsm_conformance(void)
 {
     TEST("pairing driver FSM happy-path conformance (T60.4)");
@@ -1520,6 +1787,12 @@ int main(void)
     test_listener_two_clients();
     test_listener_unknown_client();
     test_pairing_driver_fsm_conformance();
+    test_deadline_responder_silent_after_message1();
+    test_deadline_initiator_silent_backend();
+    test_deadline_cleared_after_handshake();
+    test_failed_handshake_aborts_connection();
+    test_session_abort_closes_connection();
+    test_reset_interrupts_blocked_sender();
 
     printf("\n%d/%d tests passed\n", tests_passed, tests_run);
     return tests_passed == tests_run ? 0 : 1;
