@@ -189,11 +189,14 @@ const bridgeDrainTimeout = 2 * time.Second
 // Teardown drains before it closes. When one side's primary stream ends
 // (its FIN, or its connection going away), the relay ends the other
 // side's primary stream with a FIN after the last forwarded frame and
-// keeps everything else flowing. Closing a connection discards what the
-// relay has written to it but the peer has not yet read, so the relay
-// leaves the closing to the peers: it closes both connections once both
-// peers have closed theirs, or bridgeDrainTimeout after the first end,
-// whichever is sooner.
+// keeps everything else flowing. Closing a connection discards what has
+// not been read on it yet, at either end, so the relay leaves the
+// closing to the peers as far as it can: it closes both connections once
+// both peers have closed theirs; or once one peer has closed its
+// connection and the relay has read the other's primary stream to its
+// end (nothing that peer sent is left unread, and the peer that left has
+// read what it waited for; the remaining peer is waiting for the relay
+// to close it); or bridgeDrainTimeout after the first end.
 func bridge(inst *instance, client, backend relaySession) {
 	ctx, cancel := context.WithCancel(client.Context())
 	defer cancel()
@@ -300,12 +303,14 @@ func bridge(inst *instance, client, backend relaySession) {
 
 	// The first end. The primary pumps forward each FIN themselves and
 	// report on buffered channels, so they never wait on this loop.
-	clientGone, backendGone := false, false
+	upDone, downDone, clientGone, backendGone := false, false, false, false
 	clientCtx, backendCtx := client.Context().Done(), backend.Context().Done()
 	select {
 	case err := <-toBackend:
+		upDone = true
 		slog.Info("bridge: client primary ended", "instance", inst.id, "reason", err)
 	case err := <-toClient:
+		downDone = true
 		slog.Info("bridge: backend primary ended", "instance", inst.id, "reason", err)
 	case <-clientCtx:
 		clientGone, clientCtx = true, nil
@@ -315,12 +320,16 @@ func bridge(inst *instance, client, backend relaySession) {
 		slog.Info("bridge: backend session ended", "instance", inst.id)
 	}
 
-	// Drain until both peers have closed their connections. (A nil
-	// channel is one already seen; it never fires again.)
+	// Drain (see above). (A nil channel is one already seen; it never
+	// fires again.)
 	drain := time.NewTimer(bridgeDrainTimeout)
 	defer drain.Stop()
-	for !clientGone || !backendGone {
+	for !(clientGone && backendGone) && !(clientGone && downDone) && !(backendGone && upDone) {
 		select {
+		case <-toBackend:
+			upDone = true
+		case <-toClient:
+			downDone = true
 		case <-clientCtx:
 			clientGone, clientCtx = true, nil
 		case <-backendCtx:

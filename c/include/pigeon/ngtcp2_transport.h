@@ -179,6 +179,7 @@ typedef struct {
     bool                  peer_reset;   // RESET_STREAM from the peer
     bool                  closing;      // reset locally: reads and writes fail
     bool                  write_closed; // local FIN sent; the read half stays usable
+    bool                  fin_first;    // the peer's FIN arrived before ours (we answered it)
     bool                  write_broken; // a send failed part-way: no frame may follow
     bool                  read_done;    // the application saw the end of the read half
     bool                  released;     // the core gave the handle up (release_stream)
@@ -273,10 +274,11 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
 
 // Close the QUIC connection and free OpenSSL/ngtcp2 objects. Wakes and joins
 // already-entered transport operations. A graceful close lingers: if this
-// side has ended its primary stream (pigeon_session_close) and the peer has
-// not ended its own, it first waits up to 1 s for the peer's end, so the
-// relay reads the close record before the CONNECTION_CLOSE (🎯T73.13). Caller owns session/connection
-// quiescence and must not free the containing allocation until their
+// side has ended its primary stream (pigeon_session_close), it first waits
+// up to 1 s, for the peer's end if this side ended first, or for the relay
+// to close the connection if this side answered the peer's end, so the
+// relay reads the close record before the CONNECTION_CLOSE (🎯T73.13).
+// Caller owns session/connection quiescence and must not free the containing allocation until their
 // high-level pigeon_stream_* calls have returned; no new call may begin
 // once teardown starts.
 void pigeon_ngtcp2_transport_close(pigeon_ngtcp2_transport *t);

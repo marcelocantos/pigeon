@@ -808,7 +808,10 @@ static int slot_send(pigeon_ngtcp2_transport *t, pigeon_ngtcp2_stream_slot *s,
     }
     // stream_close_cb left the chunks to us while we were inside.
     if (s->quic_closed && s->senders == 0) slot_free_chunks(s);
-    if (rv == 0 && fin) s->write_closed = true;
+    if (rv == 0 && fin) {
+        s->write_closed = true;
+        s->fin_first = s->fin_received;
+    }
     return rv;
 }
 
@@ -1678,21 +1681,30 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
 // FIN), the relay and the peer still have to read what it sent, and a
 // CONNECTION_CLOSE makes the relay's QUIC stack discard stream data its
 // application has not read yet: a clean close would reach the peer as a
-// lost session. So wait, at most CLOSE_LINGER_MS, for the other end of
-// the primary stream (the peer's close record and FIN, which the relay
-// forwards once the peer has read ours). Called with io_mu held, before
-// teardown starts.
+// lost session. So wait, at most CLOSE_LINGER_MS:
+//   - the side that ended its primary first waits for the other end of
+//     it (the peer's answering close record and FIN, which the relay
+//     forwards once the peer has read ours);
+//   - the side whose peer had already ended (it answered) waits for the
+//     relay to close the connection, which the relay does once the
+//     first side has gone and it has read this side's primary to the
+//     end.
+// Called with io_mu held, before teardown starts.
 static void linger_for_primary_end(pigeon_ngtcp2_transport *t)
 {
     if (!t->conn || t->broken || t->stream_id < 0) return;
     int idx = find_slot(t, t->stream_id);
     if (idx < 0) return;
+    const pigeon_ngtcp2_stream_slot *s = &t->slots[idx];
+    if (!s->write_closed || s->peer_reset) return;
+    bool answering = s->fin_first;
     uint64_t until = now_ns() + CLOSE_LINGER_MS * NS_PER_MS;
     for (;;) {
-        const pigeon_ngtcp2_stream_slot *s = &t->slots[idx];
-        if (!s->in_use || s->stream_id != t->stream_id) return;
-        if (!s->write_closed || s->fin_received || s->peer_reset || s->quic_closed) return;
+        s = &t->slots[idx];
+        if (!s->in_use || s->stream_id != t->stream_id || s->peer_reset) return;
+        if (!answering && s->fin_received) return;
         if (now_ns() >= until) return;
+        // Fails once the relay has closed the connection (or it broke).
         if (pump(t, until) != 0) return;
     }
 }

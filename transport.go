@@ -56,6 +56,11 @@ type transport struct {
 	// abort (docs/protocol-v2.md section 14). nil falls back to closer.
 	abort func() error
 
+	// connDone, when set, is closed once the connection has ended, by
+	// either side. nil means unknown (Session.Close then does not wait
+	// for it).
+	connDone <-chan struct{}
+
 	// listenCapability is the relay-issued capability from a register
 	// ack for a relay-assigned ID (empty requested ID); listens on that
 	// ID present it. nil otherwise. See relayauth.go.
@@ -263,6 +268,7 @@ func quicTransport(conn *quic.Conn, stream *quic.Stream, instanceID string) *tra
 		closer:     quicCloser{conn},
 		instanceID: instanceID,
 		abort:      func() error { return conn.CloseWithError(abortErrorCode, "") },
+		connDone:   conn.Context().Done(),
 	}
 }
 
@@ -351,6 +357,7 @@ func wtTransport(session *webtransport.Session, stream *webtransport.Stream, ins
 		closer:     wtCloser{session},
 		instanceID: instanceID,
 		abort:      func() error { return session.CloseWithError(abortErrorCode, "") },
+		connDone:   session.Context().Done(),
 	}
 }
 

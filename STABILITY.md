@@ -53,9 +53,9 @@ maintains independent bridges for each. Stream/datagram traffic is fanned
 out per client.
 Teardown drains (🎯T73.13): when one side's primary stream ends, the relay
 FINs the other side's primary stream after the last forwarded frame and
-closes both connections only once both primary directions have ended and a
-peer has closed its connection, or 2 s after the first end. A graceful
-close record therefore reaches the peer.
+closes both connections only once both peers have closed theirs, or one has
+and the relay has read the other's primary stream to its end, or 2 s after
+the first end. A graceful close record therefore reaches the peer.
 Max message frame size: 1 MiB.
 CORS: `Access-Control-Allow-Origin: *` on `/health` and `/status` (browser Alt-Svc priming / diagnostics).
 
@@ -215,7 +215,7 @@ func (s *Session) UsingLAN() bool
 func (s *Session) GoAway() error // drain; signalled as a sealed library stream
 func (s *Session) Done() <-chan struct{} // closed when the session ends
 func (s *Session) Err() error            // nil while live; then ErrPeerClosed / ErrSessionLost / ErrSessionAborted-wrapping / ErrSessionClosed
-func (s *Session) Close() error  // sealed close record; waits ≤ 1 s for the peer's; then closes the QUIC connection
+func (s *Session) Close() error  // sealed close record; waits ≤ 1 s (closing first: for the peer's answer; answering: for the relay to close the connection); then closes the QUIC connection
 // On the peer's close record a Session answers with its own close record
 // (the connection stays up until Close), so the closing side's wait is
 // one round trip against a Go peer.
@@ -945,10 +945,12 @@ pigeon_transport *pigeon_ngtcp2_as_transport(pigeon_ngtcp2_transport *t); // inl
 ```
 
 A graceful close lingers (🎯T73.13): when this side has ended its primary
-stream (`pigeon_session_close`) and the peer has not ended its own,
-`pigeon_ngtcp2_transport_close` (and so `pigeon_connect_close`, Swift session
-release and Kotlin `Session.close`) first waits up to 1 s for the peer's end,
-so the relay reads the close record before the CONNECTION_CLOSE.
+stream (`pigeon_session_close`), `pigeon_ngtcp2_transport_close` (and so
+`pigeon_connect_close`, Swift session release and Kotlin `Session.close`)
+first waits up to 1 s: for the peer's end of the primary stream if this side
+ended first, or for the relay to close the connection if this side answered
+the peer's end, so the relay reads the close record before the
+CONNECTION_CLOSE. The transport's stream slot gains `fin_first`.
 
 Also added in v0.21.0: the loopback transport (`c/include/pigeon/loopback.h`) for
 in-process unit tests without a QUIC stack, shared with Go (cwire/), Swift (CPigeon),

@@ -229,6 +229,7 @@ func lanTransport(conn *quic.Conn, primary io.ReadWriteCloser, id string) *trans
 		closer:     quicCloser{conn},
 		instanceID: id,
 		abort:      func() error { return conn.CloseWithError(abortErrorCode, "") },
+		connDone:   conn.Context().Done(),
 	}
 }
 

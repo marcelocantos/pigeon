@@ -118,11 +118,19 @@ func TestSessionCloseIsCleanThroughTheRelay(t *testing.T) {
 				if err := client.Err(); err != nil {
 					t.Fatalf("live session reports %v", err)
 				}
-				if err := client.Close(); err != nil {
-					t.Fatal(err)
-				}
+				closed := make(chan error, 1)
+				go func() { closed <- client.Close() }()
 				if err := awaitEnd(t, backend, 5*time.Second); !errors.Is(err, ErrPeerClosed) {
 					t.Fatalf("run %d: backend saw %v, want ErrPeerClosed", i, err)
+				}
+				// The backend closes as soon as it has seen the close, as
+				// an application would; its answering close record must
+				// still reach the client.
+				if err := backend.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := <-closed; err != nil {
+					t.Fatal(err)
 				}
 				if err := client.Err(); !errors.Is(err, ErrSessionClosed) {
 					t.Fatalf("run %d: closing side reports %v, want ErrSessionClosed", i, err)

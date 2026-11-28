@@ -36,11 +36,15 @@ const (
 	// spin the pool.
 	listenRetryBackoff = 500 * time.Millisecond
 
-	// closeLinger bounds how long Session.Close waits, after sending its
-	// close record, for the peer's close record (or the end of the
-	// primary stream) before it closes the connection. Closing the QUIC
-	// connection at once would discard the close record if it had not
-	// left yet, and the peer would see a lost session.
+	// closeLinger bounds how long Session.Close waits before it closes
+	// the connection, so that its close record is not lost: a QUIC stack
+	// discards stream data its application has not read yet when the
+	// connection closes, so closing at once could leave the relay
+	// without the record, and the peer would see a lost session. The
+	// side that closes first waits for the peer's answering close record
+	// (or the end of the primary stream); the side that answers waits
+	// for the relay to close the connection, which it does once the
+	// first side has gone.
 	closeLinger = time.Second
 
 	// DefaultHandshakeDeadline bounds the session handshake, including
@@ -1071,12 +1075,26 @@ func (s *Session) SetMaxDatagramPayload(n int) error { return s.core.SetMaxDatag
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
 		s.rejectParkedStreams()
+		// Answering: the peer's close record came first (watchClose has
+		// answered it, or is about to).
+		answering := errors.Is(s.Err(), ErrPeerClosed)
 		s.end(ErrSessionClosed)
 		// Best effort: tells the peer it was a clean close.
 		if err := s.core.SendClose(); err == nil {
-			select {
-			case <-s.watched:
-			case <-time.After(closeLinger):
+			var connDone <-chan struct{}
+			if c := s.tr.current(); c != nil {
+				connDone = c.connDone
+			}
+			if answering {
+				select {
+				case <-connDone: // nil: wait out the linger
+				case <-time.After(closeLinger):
+				}
+			} else {
+				select {
+				case <-s.watched:
+				case <-time.After(closeLinger):
+				}
 			}
 		}
 		s.cancel()
