@@ -12,6 +12,7 @@ option(PIGEON_CRYPTO_BACKEND "Crypto backend: libsodium or openssl" "libsodium")
 add_library(pigeon STATIC
     src/pigeon.c
     src/crypto.c
+    src/noise.c
     src/pairingceremony_gen.c
     src/session_gen.c
     src/activation.c

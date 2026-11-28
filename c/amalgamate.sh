@@ -102,6 +102,12 @@ rm -f "$OUTDIR/.wire_fragment.h"
         -e '/^\/\/ SPDX/d' \
         "$SRCDIR/include/pigeon/activation.h"
     echo ""
+    echo "// --- Noise_IKpsk2 handshake (from noise.h) ---"
+    echo ""
+    sed -e '/^\/\/ Copyright/d' \
+        -e '/^\/\/ SPDX/d' \
+        "$SRCDIR/include/pigeon/noise.h"
+    echo ""
     echo "#endif // PIGEON_H_AMALGAMATED_EXTRAS"
 } >> "$OUTDIR/pigeon.h"
 
@@ -167,6 +173,23 @@ HEADER
         -e '/^\/\/ Copyright/d' \
         -e '/^\/\/ SPDX/d' \
         "$SRCDIR/src/crypto.c"
+
+    # Noise_IKpsk2 handshake (🎯T73.2). Its internal header (record-layer
+    # accessor and test hooks) goes into pigeon.c, not pigeon.h.
+    echo ""
+    echo "// --- Noise handshake internals (from noise_internal.h) ---"
+    echo ""
+    sed -e '/^\/\/ Copyright/d' \
+        -e '/^\/\/ SPDX/d' \
+        "$SRCDIR/src/noise_internal.h"
+    echo ""
+    echo "// --- Noise handshake ---"
+    echo ""
+    sed -e '/^#include "pigeon\/noise.h"/d' \
+        -e '/^#include "noise_internal.h"/d' \
+        -e '/^\/\/ Copyright/d' \
+        -e '/^\/\/ SPDX/d' \
+        "$SRCDIR/src/noise.c"
 
     # Wire-format (one-shot) generated implementation. Must appear
     # before pigeon.c (which calls into pigeon_wire_*).

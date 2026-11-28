@@ -154,6 +154,32 @@ test-c-only: $(SODIUM_SENTINEL)
 		dist/pigeon.c c/test/test_pigeon.c $(SODIUM_LDFLAGS) \
 		-o c/test/test_pigeon
 	./c/test/test_pigeon
+	$(MAKE) --no-print-directory test-c-noise
+
+# Noise_IKpsk2 handshake (🎯T73.2): published vectors plus negative
+# tests, built twice from the amalgamation — plain, then under ASan +
+# UBSan (about two seconds). PIGEON_NOISE_TEST_HOOKS compiles in the
+# test-only ephemeral-key hook; shipped builds never define it.
+# LeakSanitizer is unsupported on macOS, so leak checks run elsewhere.
+NOISE_TEST_CFLAGS = -DPIGEON_CRYPTO_LIBSODIUM -DPIGEON_NOISE_TEST_HOOKS \
+	-Idist -Ic/src $(SODIUM_CFLAGS)
+NOISE_ASAN_LEAKS = $(if $(filter Darwin,$(shell uname -s)),0,1)
+
+.PHONY: test-c-noise
+test-c-noise: $(SODIUM_SENTINEL)
+	clang $(NOISE_TEST_CFLAGS) \
+		dist/pigeon.c c/test/test_noise.c $(SODIUM_LDFLAGS) \
+		-o c/test/test_noise
+	./c/test/test_noise c/test/noise_vectors.txt
+	clang -O1 -g -fno-omit-frame-pointer \
+		-fsanitize=address,undefined -fno-sanitize=function \
+		-fno-sanitize-recover=all \
+		$(NOISE_TEST_CFLAGS) \
+		dist/pigeon.c c/test/test_noise.c $(SODIUM_LDFLAGS) \
+		-o c/test/test_noise_asan
+	ASAN_OPTIONS=detect_leaks=$(NOISE_ASAN_LEAKS):abort_on_error=1:halt_on_error=1 \
+		UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+		./c/test/test_noise_asan c/test/noise_vectors.txt
 
 # --- Sanitiser-instrumented C tests ---
 #

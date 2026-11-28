@@ -41,3 +41,6 @@ c/test/test_ngtcp2
 .claude/
 .playwright-mcp/
 /c/test/test_pigeon_asan
+c/test/test_noise
+c/test/test_noise_asan
+c/test/test_noise_asan.dSYM/
