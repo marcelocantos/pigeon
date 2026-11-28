@@ -36,20 +36,46 @@ package csdke2e
 // #cgo LDFLAGS: ${SRCDIR}/../../../c/vendor/build/lib/libsodium.a
 // #cgo LDFLAGS: -lpthread
 //
-// // Forward the resolve-device trampoline that csdke2e_resolve_bridge.go
-// // exports — the C resolver function pointer needs a stable name to
-// // marshal into the pigeon_resolve_device_fn slot.
+// // The record-lookup trampoline (csdke2eLookupTrampoline below) is
+// // exported from Go; the C lookup function pointer needs a stable name.
 // #include <stdlib.h>
 // #include <stdint.h>
 // #include <stddef.h>
 // #include "pigeon.h"
 // #include "pigeon/ngtcp2_transport.h"
 //
-// extern int csdke2eResolveTrampoline(void *userdata, char *device_id, void *out_record);
+// extern int csdke2eLookupTrampoline(void *userdata, uint8_t *peer_static, pigeon_pairing_record *out);
+//
+// // Args built on the C stack: a Go-allocated struct would hold Go
+// // pointers, which cgo forbids.
+// static int csdke2e_register(const char *host, const char *port, const char *instance_id,
+//                             const pigeon_keypair *identity, void *lookup_udata,
+//                             const pigeon_dgchannel_def *dgs, size_t n,
+//                             pigeon_listener **out, char *out_id, size_t out_id_cap) {
+//     pigeon_register_args a = {
+//         .relay_host = host, .relay_port = port, .instance_id = instance_id,
+//         .identity = identity,
+//         .lookup = (pigeon_pairing_lookup_fn)csdke2eLookupTrampoline,
+//         .lookup_userdata = lookup_udata,
+//         .datagrams = dgs, .datagram_count = n,
+//     };
+//     return pigeon_register(&a, out, out_id, out_id_cap);
+// }
+//
+// static int csdke2e_connect(const char *host, const char *port, const pigeon_keypair *identity,
+//                            const pigeon_pairing_record *record, const char *route,
+//                            const pigeon_dgchannel_def *dgs, size_t n, pigeon_connection **out) {
+//     pigeon_connect_args a = {
+//         .relay_host = host, .relay_port = port, .identity = identity,
+//         .record = record, .route = route, .datagrams = dgs, .datagram_count = n,
+//     };
+//     return pigeon_connect(&a, out);
+// }
 import "C"
 
 import (
 	"crypto/ecdh"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,17 +87,20 @@ import (
 	"github.com/marcelocantos/pigeon/crypto"
 )
 
-// --- backend identities (🎯T73.10) ---
+// --- identities (🎯T73.10, 🎯T73.4) ---
 
-// backendKeys maps a backend instance ID to its X25519 keypair so
-// registerBackend can answer the relay's ownership challenge. Populated
-// by newBackendIdentity; crypto.Identity itself never exposes the key.
-var backendKeys sync.Map // string → C.pigeon_keypair
+// identityKeys maps an instance ID to its X25519 keypair, which the C
+// SDK's pigeon_register (relay ownership proof and handshake static key)
+// and pigeon_connect (handshake static key) take. Populated by
+// newIdentity; crypto.Identity itself never exposes the key.
+var identityKeys sync.Map // string → C.pigeon_keypair
 
-// newBackendIdentity creates (or loads) a file identity at path and
-// records its X25519 keypair for registerBackend, which hands it to
-// the C SDK's pigeon_register.
-func newBackendIdentity(path string) (crypto.Identity, error) {
+// newBackendIdentity is newIdentity (the name the backend call sites use).
+func newBackendIdentity(path string) (crypto.Identity, error) { return newIdentity(path) }
+
+// newIdentity creates (or loads) a file identity at path and records its
+// X25519 keypair for the C SDK calls.
+func newIdentity(path string) (crypto.Identity, error) {
 	id, err := crypto.NewFileIdentity(path)
 	if err != nil {
 		return nil, err
@@ -97,19 +126,40 @@ func newBackendIdentity(path string) (crypto.Identity, error) {
 	for i, b := range priv.PublicKey().Bytes() {
 		kp.public_key[i] = C.uint8_t(b)
 	}
-	backendKeys.Store(id.InstanceID(), kp)
+	identityKeys.Store(id.InstanceID(), kp)
 	return id, nil
+}
+
+// recordToC fills a C record (wiped by the caller).
+func recordToC(r *PairingRecord, c *C.pigeon_pairing_record) {
+	c.role = C.uint8_t(r.Role)
+	for i, b := range r.LocalStaticPublic {
+		c.local_static_public[i] = C.uint8_t(b)
+	}
+	for i, b := range r.PeerStaticPublic {
+		c.peer_static_public[i] = C.uint8_t(b)
+	}
+	for i := 0; i < len(r.PeerInstanceID) && i < len(c.peer_instance_id)-1; i++ {
+		c.peer_instance_id[i] = C.char(r.PeerInstanceID[i])
+	}
+	for i, b := range r.PairingSecret {
+		c.pairing_secret[i] = C.uint8_t(b)
+	}
+	for i := 0; i < len(r.RelayURL) && i < len(c.relay_url)-1; i++ {
+		c.relay_url[i] = C.char(r.RelayURL[i])
+	}
 }
 
 // --- pigeon_register ---
 
 // registerBackend brings up a backend listener against the relay at
-// host:port with the given self-assigned instance ID. The resolver
-// is invoked synchronously from pigeon_listener_accept whenever a
-// new client primary arrives.
+// host:port for selfInstanceID (whose keypair newIdentity recorded).
+// The resolver is called synchronously from pigeon_listener_accept with
+// the connecting client's instance ID, computed from its authenticated
+// static key.
 func registerBackend(host, port, selfInstanceID string,
 	datagrams map[string]uint64,
-	resolver func(deviceID string) (*PairingRecord, bool),
+	resolver func(peerInstanceID string) (*PairingRecord, bool),
 ) (*listenerHandle, error) {
 	return registerBackendAs(host, port, selfInstanceID, selfInstanceID, datagrams, resolver)
 }
@@ -119,8 +169,13 @@ func registerBackend(host, port, selfInstanceID string,
 // keyOwnerID models a squatter (🎯T73.10); the relay must refuse it.
 func registerBackendAs(host, port, selfInstanceID, keyOwnerID string,
 	datagrams map[string]uint64,
-	resolver func(deviceID string) (*PairingRecord, bool),
+	resolver func(peerInstanceID string) (*PairingRecord, bool),
 ) (*listenerHandle, error) {
+	v, ok := identityKeys.Load(keyOwnerID)
+	if !ok {
+		return nil, fmt.Errorf("no keypair recorded for %s", keyOwnerID)
+	}
+	kp := v.(C.pigeon_keypair) // pigeon_register copies it
 	cHost := C.CString(host)
 	defer C.free(unsafe.Pointer(cHost))
 	cPort := C.CString(port)
@@ -136,27 +191,16 @@ func registerBackendAs(host, port, selfInstanceID, keyOwnerID string,
 
 	rh := cgo.NewHandle(resolver)
 	// Smuggle the handle through an *opaque* heap-allocated box so the
-	// resolver trampoline can recover it via a regular C pointer
+	// lookup trampoline can recover it via a regular C pointer
 	// dereference (no unsafe.Pointer ↔ uintptr round-trip in C).
 	box := (*resolveBox)(C.malloc(C.size_t(unsafe.Sizeof(resolveBox{}))))
 	box.handle = C.uintptr_t(rh)
 
-	// The relay demands proof of the key behind a requested ID. An ID
-	// with no recorded key registers without one and is refused.
-	var identity *C.pigeon_keypair
-	if v, ok := backendKeys.Load(keyOwnerID); ok {
-		// pigeon_register copies the keypair; it does not retain this pointer.
-		kp := v.(C.pigeon_keypair)
-		identity = &kp
-	}
-
 	var l *C.pigeon_listener
 	var assigned [128]C.char
-	rv := C.pigeon_register(cHost, cPort, cID, identity /*token*/, nil,
-		C.pigeon_resolve_device_fn(C.csdke2eResolveTrampoline),
-		unsafe.Pointer(box),
-		defsPtr, C.size_t(n),
-		&l, &assigned[0], C.size_t(len(assigned)))
+	rv := C.csdke2e_register(cHost, cPort, cID, &kp, unsafe.Pointer(box),
+		defsPtr, C.size_t(n), &l, &assigned[0], C.size_t(len(assigned)))
+	C.pigeon_secure_zero(unsafe.Pointer(&kp), C.sizeof_pigeon_keypair)
 	if rv != 0 {
 		rh.Delete()
 		C.free(unsafe.Pointer(box))
@@ -198,29 +242,45 @@ func (l *listenerHandle) Close() {
 }
 
 // Accept dials a fresh listen connection, waits for the relay to
-// bridge a client onto it, runs activation, and returns the resulting
-// session bound to that pipe (T45 remote-Listen L1). The session is
-// heap-allocated and owned by the caller — release it with Close().
+// bridge a client onto it, runs the session handshake, and returns the
+// resulting session bound to that pipe (T45 remote-Listen L1) once the
+// client's confirm record verified. The session is heap-allocated and
+// owned by the caller — release it with Close().
 func (l *listenerHandle) Accept() (*sessionHandle, error) {
 	var s *C.pigeon_session
 	if rv := C.pigeon_listener_accept(l.c, &s); rv != 0 {
-		return nil, errors.New("pigeon_listener_accept failed")
+		return nil, fmt.Errorf("pigeon_listener_accept failed (%d)", int(rv))
 	}
 	return &sessionHandle{c: s, ownedByCaller: true}, nil
 }
 
 // --- pigeon_connect ---
 
-func connectClient(host, port, peerInstanceID, deviceID string,
+// connectClient dials connect:<rec.PeerInstanceID> with the C SDK and
+// runs the session handshake as clientInstanceID (whose keypair
+// newIdentity recorded), with the default route.
+func connectClient(host, port, peerInstanceID, clientInstanceID string,
 	rec *PairingRecord, datagrams map[string]uint64) (*connectionHandle, error) {
+	return connectClientRoute(host, port, peerInstanceID, clientInstanceID, rec, "", datagrams)
+}
+
+func connectClientRoute(host, port, peerInstanceID, clientInstanceID string,
+	rec *PairingRecord, route string, datagrams map[string]uint64) (*connectionHandle, error) {
+	if rec == nil || rec.PeerInstanceID != peerInstanceID {
+		return nil, errors.New("connectClient: record does not name the peer")
+	}
+	v, ok := identityKeys.Load(clientInstanceID)
+	if !ok {
+		return nil, fmt.Errorf("no keypair recorded for %s", clientInstanceID)
+	}
+	kp := v.(C.pigeon_keypair)
+	defer C.pigeon_secure_zero(unsafe.Pointer(&kp), C.sizeof_pigeon_keypair)
 	cHost := C.CString(host)
 	defer C.free(unsafe.Pointer(cHost))
 	cPort := C.CString(port)
 	defer C.free(unsafe.Pointer(cPort))
-	cPeer := C.CString(peerInstanceID)
-	defer C.free(unsafe.Pointer(cPeer))
-	cDev := C.CString(deviceID)
-	defer C.free(unsafe.Pointer(cDev))
+	cRoute := C.CString(route)
+	defer C.free(unsafe.Pointer(cRoute))
 
 	defs, n := dgDefs(datagrams)
 	var defsPtr *C.pigeon_dgchannel_def
@@ -228,12 +288,15 @@ func connectClient(host, port, peerInstanceID, deviceID string,
 		defsPtr = (*C.pigeon_dgchannel_def)(unsafe.Pointer(&defs[0]))
 	}
 
-	cRec := rec.toC()
+	cRec := (*C.pigeon_pairing_record)(C.calloc(1, C.sizeof_pigeon_pairing_record))
+	defer func() {
+		C.pigeon_pairing_record_wipe(cRec)
+		C.free(unsafe.Pointer(cRec))
+	}()
+	recordToC(rec, cRec)
 	var conn *C.pigeon_connection
-	rv := C.pigeon_connect(cHost, cPort, cPeer, cDev /*token*/, nil,
-		&cRec, defsPtr, C.size_t(n), &conn)
-	if rv != 0 {
-		return nil, errors.New("pigeon_connect failed")
+	if rv := C.csdke2e_connect(cHost, cPort, &kp, cRec, cRoute, defsPtr, C.size_t(n), &conn); rv != 0 {
+		return nil, fmt.Errorf("pigeon_connect failed (%d)", int(rv))
 	}
 	return &connectionHandle{c: conn}, nil
 }
@@ -385,43 +448,6 @@ func (d *datagramHandle) Recv() ([]byte, error) {
 	return buf[:int(n)], nil
 }
 
-// --- PairingRecord conversion ---
-
-// PairingRecord is the cgo-side mirror of pigeon_v1_pairing_record.
-type PairingRecord struct {
-	PeerInstanceID string
-	RelayURL       string
-	LocalPrivKey   [32]byte
-	LocalPubKey    [32]byte
-	PeerPubKey     [32]byte
-}
-
-func (r *PairingRecord) toC() C.pigeon_v1_pairing_record {
-	var c C.pigeon_v1_pairing_record
-	for i, b := range []byte(r.PeerInstanceID) {
-		if i >= len(c.peer_instance_id)-1 {
-			break
-		}
-		c.peer_instance_id[i] = C.char(b)
-	}
-	for i, b := range []byte(r.RelayURL) {
-		if i >= len(c.relay_url)-1 {
-			break
-		}
-		c.relay_url[i] = C.char(b)
-	}
-	for i, b := range r.LocalPrivKey {
-		c.local_private_key[i] = C.uint8_t(b)
-	}
-	for i, b := range r.LocalPubKey {
-		c.local_public_key[i] = C.uint8_t(b)
-	}
-	for i, b := range r.PeerPubKey {
-		c.peer_public_key[i] = C.uint8_t(b)
-	}
-	return c
-}
-
 // dgDefs builds a fixed-size C array of pigeon_dgchannel_def from a Go
 // map. Returns the array and the number of populated entries. The
 // array is heap-allocated by Go so the pointer is stable for the
@@ -445,18 +471,18 @@ func dgDefs(m map[string]uint64) ([16]C.pigeon_dgchannel_def, int) {
 	return defs, i
 }
 
-// --- Resolver trampoline (called from C) ---
+// --- Lookup trampoline (called from C) ---
 
-//export csdke2eResolveTrampoline
-func csdke2eResolveTrampoline(udata unsafe.Pointer, deviceID *C.char,
-	outRecord unsafe.Pointer) C.int {
+//export csdke2eLookupTrampoline
+func csdke2eLookupTrampoline(udata unsafe.Pointer, peerStatic *C.uint8_t, out *C.pigeon_pairing_record) C.int {
 	box := (*resolveBox)(udata)
 	h := cgo.Handle(box.handle)
 	fn := h.Value().(func(string) (*PairingRecord, bool))
-	rec, ok := fn(C.GoString(deviceID))
-	if !ok || rec == nil {
+	peer := C.GoBytes(unsafe.Pointer(peerStatic), 32)
+	rec, ok := fn(crypto.InstanceIDFromPublicKey(peer))
+	if !ok || rec == nil || subtle.ConstantTimeCompare(rec.PeerStaticPublic, peer) != 1 {
 		return -1
 	}
-	*(*C.pigeon_v1_pairing_record)(outRecord) = rec.toC()
+	recordToC(rec, out)
 	return 0
 }

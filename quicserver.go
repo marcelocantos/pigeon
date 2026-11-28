@@ -303,7 +303,8 @@ func (s *QUICServer) handleConnect(conn *quic.Conn, sess *quicSession, instanceI
 		return
 	}
 	slog.Info("client connected", "instance", instanceID, "transport", "quic")
-	bridge(inst, sess, listen)
+	client, backend := s.hub.tapped(sess, listen)
+	bridge(inst, client, backend)
 }
 
 // Close shuts down the QUIC server. It closes the listener and the

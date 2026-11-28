@@ -976,65 +976,6 @@ static void test_cross_language_vectors(void)
     PASS();
 }
 
-// --- PairingRecord serialisation round-trip ---
-
-static void test_pairing_record_roundtrip(void)
-{
-    TEST("pairing record serialize/deserialize round-trip");
-
-    pigeon_v1_pairing_record orig;
-    memset(&orig, 0, sizeof(orig));
-
-    // Fill with recognisable data.
-    strncpy(orig.peer_instance_id, "instance-abc-123", sizeof(orig.peer_instance_id) - 1);
-    strncpy(orig.relay_url, "https://relay.example.com:443", sizeof(orig.relay_url) - 1);
-    for (int i = 0; i < 32; i++) {
-        orig.local_private_key[i] = (uint8_t)(0x10 + i);
-        orig.local_public_key[i]  = (uint8_t)(0x20 + i);
-        orig.peer_public_key[i]   = (uint8_t)(0x30 + i);
-    }
-
-    uint8_t buf[PIGEON_V1_PAIRING_RECORD_SIZE];
-    int written = pigeon_v1_pairing_record_serialize(&orig, buf, sizeof(buf));
-    if (written != PIGEON_V1_PAIRING_RECORD_SIZE) { FAIL("serialize returned wrong size"); return; }
-
-    pigeon_v1_pairing_record decoded;
-    memset(&decoded, 0xff, sizeof(decoded)); // Fill with garbage before decode.
-    int consumed = pigeon_v1_pairing_record_deserialize(&decoded, buf, sizeof(buf));
-    if (consumed != PIGEON_V1_PAIRING_RECORD_SIZE) { FAIL("deserialize returned wrong size"); return; }
-
-    if (memcmp(&orig, &decoded, sizeof(orig)) != 0) { FAIL("round-trip mismatch"); return; }
-
-    // Buffer-too-small rejection.
-    if (pigeon_v1_pairing_record_serialize(&orig, buf, PIGEON_V1_PAIRING_RECORD_SIZE - 1) >= 0) {
-        FAIL("serialize with small buf should return -1"); return;
-    }
-    if (pigeon_v1_pairing_record_deserialize(&decoded, buf, PIGEON_V1_PAIRING_RECORD_SIZE - 1) >= 0) {
-        FAIL("deserialize with small buf should return -1"); return;
-    }
-
-    // Bad magic rejection.
-    buf[0] = 0x00;
-    if (pigeon_v1_pairing_record_serialize(&orig, buf, sizeof(buf)) != PIGEON_V1_PAIRING_RECORD_SIZE) {
-        FAIL("re-serialize failed"); return;
-    }
-    buf[0] = 0xFF; // Corrupt magic.
-    if (pigeon_v1_pairing_record_deserialize(&decoded, buf, sizeof(buf)) >= 0) {
-        FAIL("deserialize with bad magic should return -1"); return;
-    }
-
-    // Bad version rejection.
-    if (pigeon_v1_pairing_record_serialize(&orig, buf, sizeof(buf)) != PIGEON_V1_PAIRING_RECORD_SIZE) {
-        FAIL("re-serialize failed"); return;
-    }
-    buf[3] = 99; // Corrupt version.
-    if (pigeon_v1_pairing_record_deserialize(&decoded, buf, sizeof(buf)) >= 0) {
-        FAIL("deserialize with bad version should return -1"); return;
-    }
-
-    PASS();
-}
-
 // --- Multi-channel wire helpers (post-T22) ---
 
 static void test_uvarint(void)
@@ -1642,224 +1583,444 @@ static void test_session_datagram_roundtrip(void)
     PASS();
 }
 
-// --- Activation handshake driver (T32.1) ---
+// --- Session handshake (protocol v2 section 10, 🎯T73.4) ---
 //
-// Three tests using the in-test loopback transport defined above:
-//   * known device path: backend resolves the device, both machines
-//     reach SessionActive.
-//   * unknown device path: backend's resolve fails, machine takes
-//     the device_unknown branch and ends up at Idle.
-//   * wire roundtrip: encode/decode auth_request and auth_ok across
-//     accepted and rejected variants; byte vectors match the Go
-//     side's TestActivation_WireRoundtrip outputs.
+// These run the reconnect handshake over the in-test loopback. Its
+// receive spins until a message arrives (up to ~5 s) or the peer ends
+// the stream, so single-threaded tests step the two sides in order and
+// threaded tests run each side on its own thread.
 
+// One paired couple: both static key pairs and the record each side
+// would have stored after pairing.
 typedef struct {
-    bool match;          // resolve returns 0 when device_id matches
-    const char *want_id; // expected device ID (NULL = match anything)
-} activation_resolve_ctx;
+    pigeon_keypair         client_kp, backend_kp;
+    pigeon_noise_static_key client_key, backend_key;
+    pigeon_pairing_record  client_rec, backend_rec;
+} paired_couple;
 
-static int activation_resolve(void *ud, const char *device_id, void *out_record)
+static int make_couple(paired_couple *c)
 {
-    activation_resolve_ctx *r = (activation_resolve_ctx *)ud;
-    if (r->want_id == NULL || strcmp(device_id, r->want_id) == 0) {
-        if (r->match) {
-            // Zero out the record — the activation tests don't
-            // exercise it. Real callers fill it from their lookup.
-            (void)out_record;
-            return 0;
-        }
-    }
+    memset(c, 0, sizeof(*c));
+    uint8_t secret[PIGEON_NOISE_PSK_LEN];
+    if (pigeon_generate_keypair(&c->client_kp) != 0) return -1;
+    if (pigeon_generate_keypair(&c->backend_kp) != 0) return -1;
+    pigeon_random_bytes(secret, sizeof(secret));
+    pigeon_noise_static_key_from_keypair(&c->client_key, &c->client_kp);
+    pigeon_noise_static_key_from_keypair(&c->backend_key, &c->backend_kp);
+
+    c->client_rec.role = PIGEON_PAIRING_ROLE_INITIATOR;
+    memcpy(c->client_rec.local_static_public, c->client_kp.public_key, 32);
+    memcpy(c->client_rec.peer_static_public, c->backend_kp.public_key, 32);
+    memcpy(c->client_rec.pairing_secret, secret, sizeof(secret));
+    c->backend_rec.role = PIGEON_PAIRING_ROLE_RESPONDER;
+    memcpy(c->backend_rec.local_static_public, c->backend_kp.public_key, 32);
+    memcpy(c->backend_rec.peer_static_public, c->client_kp.public_key, 32);
+    memcpy(c->backend_rec.pairing_secret, secret, sizeof(secret));
+    if (pigeon_instance_id_from_public_key(c->backend_kp.public_key, c->client_rec.peer_instance_id,
+                                           sizeof(c->client_rec.peer_instance_id)) != 0) return -1;
+    if (pigeon_instance_id_from_public_key(c->client_kp.public_key, c->backend_rec.peer_instance_id,
+                                           sizeof(c->backend_rec.peer_instance_id)) != 0) return -1;
+    pigeon_secure_zero(secret, sizeof(secret));
+    return 0;
+}
+
+// The backend's lookup: its one record, if the key is the record's peer.
+static int couple_lookup(void *ud, const uint8_t peer_static[32], pigeon_pairing_record *out)
+{
+    const paired_couple *c = (const paired_couple *)ud;
+    if (memcmp(c->backend_rec.peer_static_public, peer_static, 32) != 0) return -1;
+    *out = c->backend_rec;
+    return 0;
+}
+
+static int no_lookup(void *ud, const uint8_t peer_static[32], pigeon_pairing_record *out)
+{
+    (void)ud; (void)peer_static; (void)out;
     return -1;
 }
 
-// Spawn a transport pair and a single stream on each side that maps
-// to the peer. Used by both activation tests below.
-static void activation_pair_setup(loopback_endpoint *eb,
-                                  loopback_endpoint *ec,
-                                  pigeon_transport *tb,
-                                  pigeon_transport *tc,
-                                  pigeon_stream_handle **out_backend_stream,
-                                  pigeon_stream_handle **out_client_stream)
+// A lookup that returns a record for a different peer key: the core
+// must refuse it rather than trust the callback.
+static int wrong_peer_lookup(void *ud, const uint8_t peer_static[32], pigeon_pairing_record *out)
 {
-    loopback_endpoint_init(eb, ec);
-    loopback_endpoint_init(ec, eb);
-    loopback_make_transport(tb, eb);
-    loopback_make_transport(tc, ec);
-    // Client opens the activation stream; backend accepts.
-    pigeon_stream_handle *cs = NULL;
-    if (tc->open_stream(tc->userdata, &cs) != 0) {
-        FAIL("activation: open client stream"); return;
-    }
-    pigeon_stream_handle *bs = NULL;
-    if (tb->accept_stream(tb->userdata, &bs) != 0) {
-        FAIL("activation: accept backend stream"); return;
-    }
-    *out_client_stream  = cs;
-    *out_backend_stream = bs;
+    const paired_couple *c = (const paired_couple *)ud;
+    (void)peer_static;
+    *out = c->backend_rec;
+    out->peer_static_public[0] ^= 0x01;
+    return 0;
 }
 
-// Backend-side thread argument bundle. The loopback transport's
-// recv_on_stream returns -1 immediately on empty (no blocking
-// semantics), so the activation tests have to drive backend and
-// client concurrently. The backend runs in its own thread; the
-// main thread runs the client.
-typedef struct {
-    pigeon_transport       *transport;
-    pigeon_stream_handle   *stream;
-    activation_resolve_ctx *rctx;
-    pigeon_backend_machine *machine;
-    char                   *device_id_seen;
-    size_t                  device_id_cap;
-    pigeon_v1_pairing_record  *record;
-    uint8_t                 nonce[PIGEON_AUTH_NONCE_LEN];
-    int                     rc;
-} backend_thread_args;
-
-static void *run_backend_thread(void *p)
+static pigeon_session_handshake_args client_args(paired_couple *c, pigeon_transport *t,
+                                                 pigeon_stream_handle *primary, const char *route)
 {
-    backend_thread_args *a = (backend_thread_args *)p;
-    a->rc = pigeon_run_backend_activation(a->transport, a->stream,
-                                          activation_resolve, a->rctx,
-                                          a->machine,
-                                          a->device_id_seen, a->device_id_cap,
-                                          a->record, a->nonce,
-                                          /*out_route=*/NULL, 0);
-    return NULL;
-}
-
-static void test_activation_known_device(void)
-{
-    TEST("activation: known device → SessionActive on both sides");
-    loopback_endpoint eb, ec;
-    pigeon_transport tb, tc;
-    pigeon_stream_handle *bs = NULL, *cs = NULL;
-    activation_pair_setup(&eb, &ec, &tb, &tc, &bs, &cs);
-    if (cs == NULL || bs == NULL) { loopback_endpoint_drain(&eb); loopback_endpoint_drain(&ec); return; }
-
-    activation_resolve_ctx rctx = { .match = true, .want_id = "device-known-1" };
-
-    pigeon_backend_machine bm;
-    pigeon_client_machine  cm;
-    char device_id_seen[PIGEON_AUTH_MAX_DEVICE_ID + 1];
-    pigeon_v1_pairing_record record;
-
-    backend_thread_args args = {
-        .transport = &tb, .stream = bs, .rctx = &rctx,
-        .machine = &bm,
-        .device_id_seen = device_id_seen, .device_id_cap = sizeof(device_id_seen),
-        .record = &record, .rc = 0,
+    pigeon_session_handshake_args a = {
+        .identity = &c->client_key,
+        .record = &c->client_rec,
+        .route = route,
+        .transport = t,
+        .primary = primary,
     };
-    pthread_t tid;
-    if (pthread_create(&tid, NULL, run_backend_thread, &args) != 0) {
-        FAIL("pthread_create"); return;
+    return a;
+}
+
+static pigeon_session_handshake_args backend_args(paired_couple *c, pigeon_transport *t,
+                                                  pigeon_stream_handle *primary,
+                                                  pigeon_pairing_lookup_fn lookup)
+{
+    pigeon_session_handshake_args a = {
+        .identity = &c->backend_key,
+        .lookup = lookup,
+        .lookup_userdata = c,
+        .transport = t,
+        .primary = primary,
+    };
+    return a;
+}
+
+// A fresh loopback pair with the client's primary stream opened and
+// accepted on the backend side.
+typedef struct {
+    loopback_endpoint     eb, ec;
+    pigeon_transport      tb, tc;
+    pigeon_stream_handle *bs, *cs;
+} handshake_pipe;
+
+static int pipe_setup(handshake_pipe *p)
+{
+    loopback_endpoint_init(&p->eb, &p->ec);
+    loopback_endpoint_init(&p->ec, &p->eb);
+    loopback_make_transport(&p->tb, &p->eb);
+    loopback_make_transport(&p->tc, &p->ec);
+    p->bs = p->cs = NULL;
+    if (p->tc.open_stream(p->tc.userdata, &p->cs) != 0) return -1;
+    if (p->tb.accept_stream(p->tb.userdata, &p->bs) != 0) return -1;
+    return 0;
+}
+
+static void pipe_drain(handshake_pipe *p)
+{
+    loopback_endpoint_drain(&p->eb);
+    loopback_endpoint_drain(&p->ec);
+}
+
+// Runs the whole handshake single-threaded with the step API. Returns 0
+// with both sessions, or -1.
+static int step_handshake(paired_couple *c, handshake_pipe *p, const char *route,
+                          pigeon_session **cs, pigeon_session **bsess)
+{
+    pigeon_session_handshake_args ca = client_args(c, &p->tc, p->cs, route);
+    pigeon_session_handshake_args ba = backend_args(c, &p->tb, p->bs, couple_lookup);
+    pigeon_session_handshake *ih = NULL, *rh = NULL;
+    int rv = -1;
+    if (pigeon_session_handshake_initiator_new(&ca, &ih) == PIGEON_OK &&
+        pigeon_session_handshake_responder_new(&ba, &rh) == PIGEON_OK &&
+        pigeon_session_handshake_write_message1(ih) == PIGEON_OK &&
+        pigeon_session_handshake_read_message1(rh) == PIGEON_OK &&
+        pigeon_session_handshake_read_message2(ih, cs) == PIGEON_OK &&
+        pigeon_session_handshake_read_confirm(rh, bsess) == PIGEON_OK) {
+        rv = 0;
+    }
+    pigeon_session_handshake_free(ih);
+    pigeon_session_handshake_free(rh);
+    return rv;
+}
+
+static void test_session_handshake_roundtrip(void)
+{
+    TEST("session handshake: route, peer IDs and a stream (v2)");
+    paired_couple c;
+    handshake_pipe p;
+    if (make_couple(&c) != 0 || pipe_setup(&p) != 0) { FAIL("setup"); return; }
+    pigeon_session *cs = NULL, *bsess = NULL;
+    if (step_handshake(&c, &p, "game-7", &cs, &bsess) != 0) { FAIL("handshake"); return; }
+
+    if (strcmp(pigeon_session_route(bsess), "game-7") != 0) { FAIL("backend route"); return; }
+    if (strcmp(pigeon_session_route(cs), "game-7") != 0) { FAIL("client route"); return; }
+    // Each side's peer ID is computed from the authenticated static key.
+    if (strcmp(pigeon_session_peer_instance_id(bsess), c.backend_rec.peer_instance_id) != 0 ||
+        strcmp(pigeon_session_peer_instance_id(cs), c.client_rec.peer_instance_id) != 0) {
+        FAIL("peer instance IDs"); return;
+    }
+    uint8_t peer[32];
+    if (pigeon_session_peer_static(bsess, peer) != 0 || memcmp(peer, c.client_kp.public_key, 32) != 0) {
+        FAIL("backend peer static"); return;
     }
 
-    uint8_t cnonce[PIGEON_AUTH_NONCE_LEN];
-    int crc = pigeon_run_client_activation(&tc, cs, "device-known-1", /*route=*/"",
-                                           &cm, NULL, 0, cnonce);
-    pthread_join(tid, NULL);
-
-    if (args.rc != 0) { FAIL("backend activation"); return; }
-    if (crc != 0)     { FAIL("client activation"); return; }
-    if (strcmp(device_id_seen, "device-known-1") != 0) {
-        FAIL("backend received wrong device id"); return;
+    pigeon_stream *a = NULL, *b = NULL;
+    if (pigeon_session_open_stream(cs, "chat", &a) != 0 ||
+        pigeon_stream_send(a, (const uint8_t *)"hello", 5) != 0 ||
+        pigeon_session_accept_incoming_stream(bsess, "chat", &b) != 0) {
+        FAIL("stream"); return;
     }
-    if (bm.state != PIGEON_BACKEND_SESSION_ACTIVE) {
-        FAIL("backend machine not at SessionActive"); return;
+    uint8_t buf[16];
+    if (pigeon_stream_recv(b, buf, sizeof(buf)) != 5 || memcmp(buf, "hello", 5) != 0) {
+        FAIL("recv"); return;
     }
-    if (cm.state != PIGEON_CLIENT_SESSION_ACTIVE) {
-        FAIL("client machine not at SessionActive"); return;
-    }
-    loopback_endpoint_drain(&eb);
-    loopback_endpoint_drain(&ec);
+    pigeon_stream_free(a);
+    pigeon_stream_free(b);
+    pigeon_session_free(cs);
+    pigeon_session_free(bsess);
+    pipe_drain(&p);
     PASS();
 }
 
-static void test_activation_unknown_device(void)
+// Message 1 carries the route only encrypted, and no field names the
+// client: the backend learns who it is from the authenticated key.
+static void test_session_handshake_no_plaintext_route(void)
 {
-    TEST("activation: unknown device → backend at Idle");
-    loopback_endpoint eb, ec;
-    pigeon_transport tb, tc;
-    pigeon_stream_handle *bs = NULL, *cs = NULL;
-    activation_pair_setup(&eb, &ec, &tb, &tc, &bs, &cs);
-    if (cs == NULL || bs == NULL) { loopback_endpoint_drain(&eb); loopback_endpoint_drain(&ec); return; }
-
-    activation_resolve_ctx rctx = { .match = false, .want_id = NULL };
-
-    pigeon_backend_machine bm;
-    pigeon_client_machine  cm;
-    char device_id_seen[PIGEON_AUTH_MAX_DEVICE_ID + 1];
-    pigeon_v1_pairing_record record;
-    char client_reason[PIGEON_AUTH_MAX_REASON];
-
-    backend_thread_args args = {
-        .transport = &tb, .stream = bs, .rctx = &rctx,
-        .machine = &bm,
-        .device_id_seen = device_id_seen, .device_id_cap = sizeof(device_id_seen),
-        .record = &record, .rc = 0,
-    };
-    pthread_t tid;
-    if (pthread_create(&tid, NULL, run_backend_thread, &args) != 0) {
-        FAIL("pthread_create"); return;
+    TEST("session handshake: message 1 has no plaintext route or ID");
+    paired_couple c;
+    handshake_pipe p;
+    if (make_couple(&c) != 0 || pipe_setup(&p) != 0) { FAIL("setup"); return; }
+    pigeon_session_handshake_args ca = client_args(&c, &p.tc, p.cs, "secret-route");
+    pigeon_session_handshake *ih = NULL;
+    if (pigeon_session_handshake_initiator_new(&ca, &ih) != PIGEON_OK ||
+        pigeon_session_handshake_write_message1(ih) != PIGEON_OK) {
+        FAIL("write message 1"); return;
     }
-
-    uint8_t cnonce[PIGEON_AUTH_NONCE_LEN];
-    int crc = pigeon_run_client_activation(&tc, cs, "device-stranger", /*route=*/"",
-                                           &cm, client_reason, sizeof(client_reason), cnonce);
-    pthread_join(tid, NULL);
-
-    if (args.rc != 1) { FAIL("backend should report tri-value 1 (rejected)"); return; }
-    if (crc != -1) { FAIL("client should report rejection (-1)"); return; }
-    if (bm.state != PIGEON_BACKEND_IDLE) {
-        FAIL("backend machine not at Idle after device_unknown branch"); return;
+    uint8_t msg1[512];
+    size_t n = 0;
+    if (p.tb.recv_on_stream(p.tb.userdata, p.bs, msg1, sizeof(msg1), &n) != 0) {
+        FAIL("read message 1"); return;
     }
-    if (strcmp(client_reason, "unknown client") != 0) {
-        FAIL("client reason mismatch"); return;
+    if (n != 96 + 1 + strlen("secret-route")) { FAIL("message 1 length"); return; }
+    if (memmem(msg1, n, "secret-route", strlen("secret-route")) ||
+        memmem(msg1, n, c.backend_rec.peer_instance_id, PIGEON_INSTANCE_ID_LEN) ||
+        memmem(msg1, n, c.client_kp.public_key, 32)) {
+        FAIL("cleartext route, ID or static key in message 1"); return;
     }
-    loopback_endpoint_drain(&eb);
-    loopback_endpoint_drain(&ec);
+    pigeon_session_handshake_free(ih);
+    pipe_drain(&p);
+    PASS();
+}
+
+static void test_session_handshake_unknown_peer(void)
+{
+    TEST("session handshake: no record for the key fails both sides");
+    paired_couple c;
+    handshake_pipe p;
+    if (make_couple(&c) != 0 || pipe_setup(&p) != 0) { FAIL("setup"); return; }
+
+    for (int variant = 0; variant < 2; variant++) {
+        if (variant == 1) {
+            pipe_drain(&p);
+            if (pipe_setup(&p) != 0) { FAIL("setup 2"); return; }
+        }
+        pigeon_session_handshake_args ca = client_args(&c, &p.tc, p.cs, "");
+        pigeon_session_handshake_args ba =
+            backend_args(&c, &p.tb, p.bs, variant == 0 ? no_lookup : wrong_peer_lookup);
+        pigeon_session_handshake *ih = NULL, *rh = NULL;
+        pigeon_session *cs = NULL;
+        if (pigeon_session_handshake_initiator_new(&ca, &ih) != PIGEON_OK ||
+            pigeon_session_handshake_responder_new(&ba, &rh) != PIGEON_OK ||
+            pigeon_session_handshake_write_message1(ih) != PIGEON_OK) {
+            FAIL("start"); return;
+        }
+        if (pigeon_session_handshake_read_message1(rh) != PIGEON_ERR_UNKNOWN_PEER) {
+            FAIL("backend accepted an unknown peer"); return;
+        }
+        // The backend sends nothing and closes; the client fails.
+        p.tb.close_stream(p.tb.userdata, p.bs);
+        if (pigeon_session_handshake_read_message2(ih, &cs) == PIGEON_OK || cs) {
+            FAIL("client built a session"); return;
+        }
+        pigeon_session_handshake_free(ih);
+        pigeon_session_handshake_free(rh);
+    }
+    pipe_drain(&p);
+    PASS();
+}
+
+// The responder checks the exact length before any DH (section 6.7).
+static void test_session_handshake_message_lengths(void)
+{
+    TEST("session handshake: wrong message lengths are refused");
+    paired_couple c;
+    if (make_couple(&c) != 0) { FAIL("setup"); return; }
+    size_t bad_lengths[] = {0, 48, 80, 96, 226, 300};
+    for (size_t i = 0; i < sizeof(bad_lengths) / sizeof(bad_lengths[0]); i++) {
+        handshake_pipe p;
+        if (pipe_setup(&p) != 0) { FAIL("setup"); return; }
+        uint8_t junk[300];
+        pigeon_random_bytes(junk, sizeof(junk));
+        p.tc.send_on_stream(p.tc.userdata, p.cs, junk, bad_lengths[i]);
+        pigeon_session_handshake_args ba = backend_args(&c, &p.tb, p.bs, couple_lookup);
+        pigeon_session_handshake *rh = NULL;
+        if (pigeon_session_handshake_responder_new(&ba, &rh) != PIGEON_OK ||
+            pigeon_session_handshake_read_message1(rh) != PIGEON_ERR_HANDSHAKE) {
+            FAIL("bad message 1 length accepted"); return;
+        }
+        pigeon_session_handshake_free(rh);
+        pipe_drain(&p);
+    }
+    PASS();
+}
+
+// Captures the next frame the client sent on the primary stream (read on
+// the backend side) and puts it back, so the backend still receives it.
+static size_t capture_client_frame(handshake_pipe *p, uint8_t *out, size_t cap)
+{
+    size_t n = 0;
+    if (p->tb.recv_on_stream(p->tb.userdata, p->bs, out, cap, &n) != 0) return 0;
+    if (p->tc.send_on_stream(p->tc.userdata, p->cs, out, n) != 0) return 0;
+    return n;
+}
+
+// 🎯T73.4 / audit H1: everything a relay records from one client
+// session, replayed to the backend, never produces a session.
+static void test_session_replay_rejected(void)
+{
+    TEST("session handshake: replayed message 1 + confirm are refused");
+    paired_couple c;
+    handshake_pipe p;
+    if (make_couple(&c) != 0 || pipe_setup(&p) != 0) { FAIL("setup"); return; }
+
+    // The genuine session, with message 1 and the confirm record captured
+    // at the relay position.
+    pigeon_session_handshake_args ca = client_args(&c, &p.tc, p.cs, "r");
+    pigeon_session_handshake_args ba = backend_args(&c, &p.tb, p.bs, couple_lookup);
+    pigeon_session_handshake *ih = NULL, *rh = NULL;
+    pigeon_session *cs = NULL, *bsess = NULL;
+    uint8_t msg1[256], confirm[64];
+    size_t msg1_len = 0, confirm_len = 0;
+    if (pigeon_session_handshake_initiator_new(&ca, &ih) != PIGEON_OK ||
+        pigeon_session_handshake_responder_new(&ba, &rh) != PIGEON_OK ||
+        pigeon_session_handshake_write_message1(ih) != PIGEON_OK ||
+        (msg1_len = capture_client_frame(&p, msg1, sizeof(msg1))) == 0 ||
+        pigeon_session_handshake_read_message1(rh) != PIGEON_OK ||
+        pigeon_session_handshake_read_message2(ih, &cs) != PIGEON_OK ||
+        (confirm_len = capture_client_frame(&p, confirm, sizeof(confirm))) == 0 ||
+        pigeon_session_handshake_read_confirm(rh, &bsess) != PIGEON_OK) {
+        FAIL("genuine session"); return;
+    }
+    pigeon_session_handshake_free(ih);
+    pigeon_session_handshake_free(rh);
+
+    // The replay: a fresh backend connection fed the recorded bytes.
+    handshake_pipe r;
+    if (pipe_setup(&r) != 0) { FAIL("replay setup"); return; }
+    pigeon_session_handshake_args ra = backend_args(&c, &r.tb, r.bs, couple_lookup);
+    pigeon_session_handshake *replay = NULL;
+    pigeon_session *got = NULL;
+    r.tc.send_on_stream(r.tc.userdata, r.cs, msg1, msg1_len);
+    if (pigeon_session_handshake_responder_new(&ra, &replay) != PIGEON_OK ||
+        pigeon_session_handshake_read_message1(replay) != PIGEON_OK) {
+        // Message 1 alone is accepted: the responder cannot tell it from
+        // a live one (section 7).
+        FAIL("replayed message 1 should get a message 2"); return;
+    }
+    r.tc.send_on_stream(r.tc.userdata, r.cs, confirm, confirm_len);
+    if (pigeon_session_handshake_read_confirm(replay, &got) != PIGEON_ERR_HANDSHAKE || got) {
+        FAIL("replayed confirm produced a session"); return;
+    }
+    pigeon_session_handshake_free(replay);
+    pigeon_session_free(cs);
+    pigeon_session_free(bsess);
+    pipe_drain(&p);
+    pipe_drain(&r);
+    PASS();
+}
+
+// Two sessions from one record share no transport key in either
+// direction: each side contributes a fresh ephemeral (section 10).
+static void test_session_two_sessions_distinct_keys(void)
+{
+    TEST("session handshake: two sessions from one record have distinct keys");
+    paired_couple c;
+    handshake_pipe p1, p2;
+    if (make_couple(&c) != 0 || pipe_setup(&p1) != 0 || pipe_setup(&p2) != 0) { FAIL("setup"); return; }
+    pigeon_session *c1 = NULL, *b1 = NULL, *c2 = NULL, *b2 = NULL;
+    if (step_handshake(&c, &p1, "", &c1, &b1) != 0 || step_handshake(&c, &p2, "", &c2, &b2) != 0) {
+        FAIL("handshakes"); return;
+    }
+    // Sanity: the two ends of one session agree.
+    if (memcmp(c1->send_master, b1->recv_master, 32) != 0 ||
+        memcmp(c1->recv_master, b1->send_master, 32) != 0) {
+        FAIL("one session's two ends disagree"); return;
+    }
+    if (memcmp(c1->send_master, c2->send_master, 32) == 0 ||
+        memcmp(c1->recv_master, c2->recv_master, 32) == 0 ||
+        memcmp(c1->send_master, c1->recv_master, 32) == 0) {
+        FAIL("keys repeat across sessions or directions"); return;
+    }
+    pigeon_session_free(c1);
+    pigeon_session_free(b1);
+    pigeon_session_free(c2);
+    pigeon_session_free(b2);
+    pipe_drain(&p1);
+    pipe_drain(&p2);
+    PASS();
+}
+
+// A relay that rewrites any one byte of message 1 or message 2 makes
+// both sides fail (sections 6 and 7).
+static void test_session_tamper_handshake(void)
+{
+    TEST("session handshake: any one-byte tamper fails both sides");
+    paired_couple c;
+    if (make_couple(&c) != 0) { FAIL("setup"); return; }
+    for (int which = 1; which <= 2; which++) {
+        size_t len = which == 1 ? 96 + 1 + 3 : 48;
+        for (size_t pos = 0; pos < len; pos++) {
+            handshake_pipe p;
+            if (pipe_setup(&p) != 0) { FAIL("setup"); return; }
+            pigeon_session_handshake_args ca = client_args(&c, &p.tc, p.cs, "abc");
+            pigeon_session_handshake_args ba = backend_args(&c, &p.tb, p.bs, couple_lookup);
+            pigeon_session_handshake *ih = NULL, *rh = NULL;
+            pigeon_session *cs = NULL, *bsess = NULL;
+            uint8_t frame[256];
+            size_t n = 0;
+            if (pigeon_session_handshake_initiator_new(&ca, &ih) != PIGEON_OK ||
+                pigeon_session_handshake_responder_new(&ba, &rh) != PIGEON_OK ||
+                pigeon_session_handshake_write_message1(ih) != PIGEON_OK) {
+                FAIL("start"); return;
+            }
+            bool client_ok, backend_ok;
+            if (which == 1) {
+                p.tb.recv_on_stream(p.tb.userdata, p.bs, frame, sizeof(frame), &n);
+                frame[pos] ^= 0x01;
+                p.tc.send_on_stream(p.tc.userdata, p.cs, frame, n);
+                backend_ok = pigeon_session_handshake_read_message1(rh) == PIGEON_OK;
+                if (!backend_ok) p.tb.close_stream(p.tb.userdata, p.bs);
+                client_ok = pigeon_session_handshake_read_message2(ih, &cs) == PIGEON_OK;
+                if (backend_ok) {
+                    if (!client_ok) p.tc.close_stream(p.tc.userdata, p.cs);
+                    backend_ok = pigeon_session_handshake_read_confirm(rh, &bsess) == PIGEON_OK;
+                }
+            } else {
+                if (pigeon_session_handshake_read_message1(rh) != PIGEON_OK) { FAIL("message 1"); return; }
+                p.tc.recv_on_stream(p.tc.userdata, p.cs, frame, sizeof(frame), &n);
+                frame[pos] ^= 0x01;
+                p.tb.send_on_stream(p.tb.userdata, p.bs, frame, n);
+                client_ok = pigeon_session_handshake_read_message2(ih, &cs) == PIGEON_OK;
+                if (!client_ok) p.tc.close_stream(p.tc.userdata, p.cs);
+                backend_ok = pigeon_session_handshake_read_confirm(rh, &bsess) == PIGEON_OK;
+            }
+            if (n != len) { FAIL("unexpected message length"); return; }
+            if (client_ok || backend_ok || cs || bsess) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "message %d byte %zu tampered: a side succeeded", which, pos);
+                FAIL(msg);
+                return;
+            }
+            pigeon_session_handshake_free(ih);
+            pigeon_session_handshake_free(rh);
+            pipe_drain(&p);
+        }
+    }
     PASS();
 }
 
 // --- Multi-client listener (T45 remote-Listen L1) ---
 //
-// Under T45 each accepted client rides its OWN end-to-end pipe. The
-// listener holds a register control connection plus a dial-listen
-// callback that yields a fresh bridged listen connection per accept.
-// These tests wire a loopback dialer: each accept pops a pre-staged
-// loopback pair, the dialer returns the backend side, and a client
-// thread drives the matching client side through activation.
+// Each accepted client rides its OWN end-to-end pipe. The listener holds
+// a register control connection plus a dial-listen callback that yields
+// a fresh bridged listen connection per accept. These tests wire a
+// loopback dialer: each accept pops a pre-staged loopback pair, the
+// dialer returns the backend side, and a client thread drives the
+// matching client side through the session handshake.
 
-// Listener resolver: accept any device id matching one of two
-// expected values. PairingRecord uses a real generated keypair so
-// make_session can run X25519 ECDH (libsodium's crypto_scalarmult
-// rejects all-zero inputs). The listener test exercises the dial +
-// activation flow, not the AEAD round-trip — the keys just have to
-// be a valid curve point pair.
-typedef struct {
-    const char     *want_id_1;
-    const char     *want_id_2;
-    pigeon_keypair  kp;
-} listener_resolve_ctx;
-
-static int listener_resolve(void *ud, const char *device_id, void *out_record)
-{
-    listener_resolve_ctx *r = (listener_resolve_ctx *)ud;
-    if (strcmp(device_id, r->want_id_1) != 0
-            && strcmp(device_id, r->want_id_2) != 0) {
-        return -1;
-    }
-    pigeon_v1_pairing_record *rec = (pigeon_v1_pairing_record *)out_record;
-    memset(rec, 0, sizeof(*rec));
-    memcpy(rec->local_private_key, r->kp.private_key, 32);
-    memcpy(rec->local_public_key,  r->kp.public_key,  32);
-    memcpy(rec->peer_public_key,   r->kp.public_key,  32);
-    return 0;
-}
-
-// One staged per-client pipe: a loopback pair whose backend side the
-// dialer hands to the listener and whose client side a client thread
-// drives.
+// One staged per-client pipe.
 #define LISTENER_TEST_MAX_PIPES 4
 typedef struct {
     loopback_endpoint backend_ep;
@@ -1868,17 +2029,12 @@ typedef struct {
     bool              in_use;
 } listener_test_pipe;
 
-// Dialer context: a fixed pool of staged pipes; each accept consumes
-// the next one.
 typedef struct {
     listener_test_pipe pipes[LISTENER_TEST_MAX_PIPES];
     int                next;
     int                count;
 } listener_dial_ctx;
 
-// pigeon_listen_dialer: hand the backend side of the next staged pipe
-// to the listener. The owner cookie is the pipe pointer (no teardown
-// needed — the pipes live on the test's stack).
 static int listener_test_dial(void *userdata,
                               pigeon_transport *out_transport,
                               pigeon_stream_handle **out_primary,
@@ -1887,8 +2043,8 @@ static int listener_test_dial(void *userdata,
     listener_dial_ctx *d = (listener_dial_ctx *)userdata;
     if (d->next >= d->count) return -1;
     listener_test_pipe *p = &d->pipes[d->next++];
-    // The client opened the primary stream before we dial; accept it on
-    // the backend side to recover the bridged primary handle.
+    // The client opens the primary stream; accept it on the backend side
+    // to recover the bridged primary handle.
     pigeon_stream_handle *primary = NULL;
     if (p->backend_ep.peer == NULL) return -1;
     pigeon_transport tb;
@@ -1903,13 +2059,11 @@ static int listener_test_dial(void *userdata,
 static void listener_test_owner_noop(void *owner) { (void)owner; }
 
 // Drive one client over its own pipe: open the primary stream and run
-// pigeon_connect_on_transport (v1 activation, then the v2 session and
-// its confirm record). The record mirrors listener_resolve's: one key
-// pair on both sides, so both derive the same masters.
+// pigeon_session_connect.
 typedef struct {
     pigeon_transport *transport;
-    const char       *device_id;
-    const pigeon_keypair *kp;
+    paired_couple    *couple;
+    const char       *route;
     pigeon_session   *session;
     int               rc;
 } listener_client_args;
@@ -1922,17 +2076,11 @@ static void *run_listener_client(void *p)
         a->rc = -1;
         return NULL;
     }
-    pigeon_v1_pairing_record rec;
-    memset(&rec, 0, sizeof(rec));
-    memcpy(rec.local_private_key, a->kp->private_key, 32);
-    memcpy(rec.local_public_key,  a->kp->public_key,  32);
-    memcpy(rec.peer_public_key,   a->kp->public_key,  32);
-    a->rc = pigeon_connect_on_transport(a->transport, h, "backend-instance",
-                                        a->device_id, &rec, NULL, 0, &a->session);
+    pigeon_session_handshake_args ca = client_args(a->couple, a->transport, h, a->route);
+    a->rc = pigeon_session_connect(&ca, &a->session);
     return NULL;
 }
 
-// Stage `n` pipes in the dial context and fill the client transports.
 static void stage_pipes(listener_dial_ctx *d, int n)
 {
     memset(d, 0, sizeof(*d));
@@ -1955,68 +2103,90 @@ static void drain_pipes(listener_dial_ctx *d)
     }
 }
 
+// Two clients paired with one backend: the lookup knows both.
+typedef struct {
+    paired_couple a, b;
+} two_couples;
+
+static int two_couples_lookup(void *ud, const uint8_t peer_static[32], pigeon_pairing_record *out)
+{
+    two_couples *t = (two_couples *)ud;
+    if (couple_lookup(&t->a, peer_static, out) == 0) return 0;
+    return couple_lookup(&t->b, peer_static, out);
+}
+
+// Couple b shares couple a's backend key, as two clients paired with one
+// backend would.
+static int make_two_couples(two_couples *t)
+{
+    if (make_couple(&t->a) != 0 || make_couple(&t->b) != 0) return -1;
+    t->b.backend_kp = t->a.backend_kp;
+    pigeon_noise_static_key_from_keypair(&t->b.backend_key, &t->b.backend_kp);
+    memcpy(t->b.client_rec.peer_static_public, t->a.backend_kp.public_key, 32);
+    memcpy(t->b.backend_rec.local_static_public, t->a.backend_kp.public_key, 32);
+    return pigeon_instance_id_from_public_key(t->a.backend_kp.public_key, t->b.client_rec.peer_instance_id,
+                                              sizeof(t->b.client_rec.peer_instance_id));
+}
+
 static void test_listener_two_clients(void)
 {
     TEST("listener: two clients, each on its own bridged pipe (T45)");
 
-    // Register control connection (held open; no traffic). A plain
-    // loopback endpoint pair stands in for it.
     loopback_endpoint ctrl_a, ctrl_b;
     loopback_endpoint_init(&ctrl_a, &ctrl_b);
     loopback_endpoint_init(&ctrl_b, &ctrl_a);
     pigeon_transport ctrl_tr;
     loopback_make_transport(&ctrl_tr, &ctrl_a);
 
-    listener_resolve_ctx rctx = {
-        .want_id_1 = "device-a",
-        .want_id_2 = "device-b",
-    };
-    if (pigeon_generate_keypair(&rctx.kp) != 0) { FAIL("keypair"); return; }
+    two_couples t;
+    if (make_two_couples(&t) != 0) { FAIL("keys"); return; }
 
     listener_dial_ctx dctx;
     stage_pipes(&dctx, 2);
 
+    pigeon_listener_args la = {
+        .control = &ctrl_tr,
+        .identity = &t.a.backend_key,
+        .dial_listen = listener_test_dial,
+        .dial_userdata = &dctx,
+        .owner_close = listener_test_owner_noop,
+        .owner_free = listener_test_owner_noop,
+        .lookup = two_couples_lookup,
+        .lookup_userdata = &t,
+    };
     pigeon_listener *l = NULL;
-    if (pigeon_listener_init(&l, &ctrl_tr, "backend-instance",
-                             listener_test_dial, &dctx,
-                             listener_test_owner_noop, listener_test_owner_noop,
-                             listener_resolve, &rctx,
-                             NULL, 0) != 0) {
-        FAIL("listener_init"); return;
-    }
-    if (strcmp(pigeon_listener_instance_id(l), "backend-instance") != 0) {
-        FAIL("instance id mismatch"); return;
+    if (pigeon_listener_init(&la, &l) != 0) { FAIL("listener_init"); return; }
+    if (strcmp(pigeon_listener_instance_id(l), t.a.client_rec.peer_instance_id) != 0) {
+        FAIL("listener serves InstanceID(identity)"); return;
     }
 
-    // Drive both clients concurrently; the listener accepts them one at
-    // a time (one per staged pipe) on this thread.
-    listener_client_args ca = { &dctx.pipes[0].client_tr, "device-a", &rctx.kp, NULL, 0 };
-    listener_client_args cb = { &dctx.pipes[1].client_tr, "device-b", &rctx.kp, NULL, 0 };
+    listener_client_args ca = { &dctx.pipes[0].client_tr, &t.a, "svc-a", NULL, 0 };
+    listener_client_args cb = { &dctx.pipes[1].client_tr, &t.b, "svc-b", NULL, 0 };
     pthread_t tid_a, tid_b;
-    if (pthread_create(&tid_a, NULL, run_listener_client, &ca) != 0) {
-        FAIL("pthread_create A"); return;
-    }
-    if (pthread_create(&tid_b, NULL, run_listener_client, &cb) != 0) {
-        FAIL("pthread_create B"); return;
-    }
+    if (pthread_create(&tid_a, NULL, run_listener_client, &ca) != 0) { FAIL("pthread_create A"); return; }
+    if (pthread_create(&tid_b, NULL, run_listener_client, &cb) != 0) { FAIL("pthread_create B"); return; }
 
     pigeon_session *sessions[2] = { NULL, NULL };
-    if (pigeon_listener_accept(l, &sessions[0]) != 0) { FAIL("accept 0"); return; }
-    if (pigeon_listener_accept(l, &sessions[1]) != 0) { FAIL("accept 1"); return; }
-
+    int r0 = pigeon_listener_accept(l, &sessions[0]);
+    int r1 = pigeon_listener_accept(l, &sessions[1]);
     pthread_join(tid_a, NULL);
     pthread_join(tid_b, NULL);
-
-    if (ca.rc != 0)   { FAIL("client A activation failed"); return; }
-    if (cb.rc != 0)   { FAIL("client B activation failed"); return; }
-    if (!sessions[0] || !sessions[1]) { FAIL("missing session"); return; }
-    if (sessions[0] == sessions[1])    { FAIL("same session twice"); return; }
-
-    // Each session rides its own transport — no shared demux. Confirm
-    // the two sessions bind to different (backend-side) endpoints.
+    if (r0 != 0 || r1 != 0) { FAIL("accept"); return; }
+    if (ca.rc != 0 || cb.rc != 0) { FAIL("client handshake failed"); return; }
+    if (!sessions[0] || !sessions[1] || sessions[0] == sessions[1]) { FAIL("sessions"); return; }
     if (sessions[0]->transport.userdata == sessions[1]->transport.userdata) {
         FAIL("sessions share a transport"); return;
     }
+    // Each session names its own client, from the authenticated key.
+    bool ids_ok = true;
+    for (int i = 0; i < 2; i++) {
+        const char *peer = pigeon_session_peer_instance_id(sessions[i]);
+        const char *route = pigeon_session_route(sessions[i]);
+        bool is_a = strcmp(peer, t.a.backend_rec.peer_instance_id) == 0 && strcmp(route, "svc-a") == 0;
+        bool is_b = strcmp(peer, t.b.backend_rec.peer_instance_id) == 0 && strcmp(route, "svc-b") == 0;
+        ids_ok = ids_ok && (is_a || is_b);
+    }
+    if (!ids_ok) { FAIL("peer IDs / routes"); return; }
 
     pigeon_session_free(sessions[0]);
     pigeon_session_free(sessions[1]);
@@ -2029,12 +2199,9 @@ static void test_listener_two_clients(void)
     PASS();
 }
 
-// Verify a peer-opened sub-stream on a session's own pipe is delivered
-// by pigeon_session_accept_incoming_stream (which now reads directly
-// from the session's transport — no listener demux).
-static void test_listener_substream_demux(void)
+static void test_listener_unknown_client(void)
 {
-    TEST("listener: sub-stream on a session's own pipe is delivered (T45)");
+    TEST("listener: a client with no record gets no session");
 
     loopback_endpoint ctrl_a, ctrl_b;
     loopback_endpoint_init(&ctrl_a, &ctrl_b);
@@ -2042,54 +2209,32 @@ static void test_listener_substream_demux(void)
     pigeon_transport ctrl_tr;
     loopback_make_transport(&ctrl_tr, &ctrl_a);
 
-    listener_resolve_ctx rctx = {
-        .want_id_1 = "device-first",
-        .want_id_2 = "device-second",
-    };
-    if (pigeon_generate_keypair(&rctx.kp) != 0) { FAIL("keypair"); return; }
-
+    paired_couple c;
+    if (make_couple(&c) != 0) { FAIL("keys"); return; }
     listener_dial_ctx dctx;
     stage_pipes(&dctx, 1);
-
+    pigeon_listener_args la = {
+        .control = &ctrl_tr,
+        .identity = &c.backend_key,
+        .dial_listen = listener_test_dial,
+        .dial_userdata = &dctx,
+        .owner_close = listener_test_owner_noop,
+        .owner_free = listener_test_owner_noop,
+        .lookup = no_lookup,
+    };
     pigeon_listener *l = NULL;
-    if (pigeon_listener_init(&l, &ctrl_tr, "demux-listener",
-                             listener_test_dial, &dctx,
-                             listener_test_owner_noop, listener_test_owner_noop,
-                             listener_resolve, &rctx,
-                             NULL, 0) != 0) {
-        FAIL("listener_init"); return;
-    }
+    if (pigeon_listener_init(&la, &l) != 0) { FAIL("listener_init"); return; }
 
-    // Client A connects and activates.
-    listener_client_args ca = { &dctx.pipes[0].client_tr, "device-first", &rctx.kp, NULL, 0 };
-    pthread_t tid_a;
-    if (pthread_create(&tid_a, NULL, run_listener_client, &ca) != 0) {
-        FAIL("pthread_create A"); return;
-    }
-    pigeon_session *sess = NULL;
-    if (pigeon_listener_accept(l, &sess) != 0) { FAIL("accept"); return; }
-    pthread_join(tid_a, NULL);
-    if (ca.rc != 0) { FAIL("client A activation"); return; }
-    if (!sess)      { FAIL("missing session"); return; }
-
-    // The client opens a "logs" sub-stream on its own pipe; the session
-    // should surface it via accept_incoming_stream.
-    pigeon_stream *sub = NULL;
-    if (pigeon_session_open_stream(ca.session, "logs", &sub) != 0) {
-        FAIL("open sub"); return;
-    }
-    pigeon_stream *out_stream = NULL;
-    if (pigeon_session_accept_incoming_stream(sess, "logs", &out_stream) != 0) {
-        FAIL("sub-stream not delivered"); return;
-    }
-    if (strcmp(pigeon_stream_name(out_stream), "logs") != 0) {
-        FAIL("sub-stream wrong name"); return;
-    }
-
-    pigeon_stream_free(sub);
-    pigeon_stream_free(out_stream);
-    pigeon_session_free(ca.session);
-    pigeon_session_free(sess);
+    listener_client_args ca = { &dctx.pipes[0].client_tr, &c, "", NULL, 0 };
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, run_listener_client, &ca) != 0) { FAIL("pthread_create"); return; }
+    pigeon_session *s = NULL;
+    int rv = pigeon_listener_accept(l, &s);
+    // The listener sends nothing; ending the stream releases the client.
+    loop_close_stream(&dctx.pipes[0].backend_ep, (pigeon_stream_handle *)&dctx.pipes[0].backend_ep.streams[0]);
+    pthread_join(tid, NULL);
+    if (rv != PIGEON_ERR_UNKNOWN_PEER || s) { FAIL("unknown client accepted"); return; }
+    if (ca.rc == 0 || ca.session) { FAIL("client built a session"); return; }
     pigeon_listener_close(l);
     drain_pipes(&dctx);
     loopback_endpoint_drain(&ctrl_a);
@@ -2097,270 +2242,32 @@ static void test_listener_substream_demux(void)
     PASS();
 }
 
-// --- pigeon_connect_on_transport (T32.3) ---
-//
-// Fake-backend in-process loopback test: pair two loopback endpoints,
-// the client opens the primary stream, the backend accepts. A backend
-// thread runs pigeon_run_backend_activation, derives the v1 keys and
-// builds its v2 session (which waits for the client's confirm record);
-// the main thread runs pigeon_connect_on_transport. Then a sub-stream
-// carries one sealed message end to end.
-
-typedef struct {
-    pigeon_transport       *transport;
-    pigeon_stream_handle   *stream;
-    activation_resolve_ctx *rctx;
-    pigeon_backend_machine *machine;
-    char                   *device_id_seen;
-    size_t                  device_id_cap;
-    pigeon_v1_pairing_record  *record;
-    const pigeon_dgchannel_def *datagrams;
-    size_t                  datagram_count;
-    uint8_t                 nonce[PIGEON_AUTH_NONCE_LEN];
-    pigeon_session         *session;
-    int                     rc;
-} backend_connect_thread_args;
-
-// The backend half of v1 activation, mirroring c/src/listener.c.
-static int backend_v1_session(backend_connect_thread_args *a)
+// The v1 pairing pipe (Swift / Kotlin until 🎯T73.7 / 🎯T73.8) is a
+// separate object from a session and carries ceremony bytes verbatim.
+static void test_pairing_pipe_is_separate(void)
 {
-    uint8_t send_info[15 + PIGEON_AUTH_NONCE_LEN];
-    uint8_t recv_info[15 + PIGEON_AUTH_NONCE_LEN];
-    memcpy(send_info, "backend->client", 15);
-    memcpy(send_info + 15, a->nonce, PIGEON_AUTH_NONCE_LEN);
-    memcpy(recv_info, "client->backend", 15);
-    memcpy(recv_info + 15, a->nonce, PIGEON_AUTH_NONCE_LEN);
-    uint8_t send_key[32], recv_key[32];
-    if (pigeon_derive_session_key(a->record->local_private_key, a->record->peer_public_key,
-                                  send_info, sizeof(send_info), send_key) != 0) return -1;
-    if (pigeon_derive_session_key(a->record->local_private_key, a->record->peer_public_key,
-                                  recv_info, sizeof(recv_info), recv_key) != 0) return -1;
-    pigeon_session_masters_args m = {
-        .role = PIGEON_RECORD_ROLE_RESPONDER,
-        .send_master = send_key,
-        .recv_master = recv_key,
-        .transport = a->transport,
-        .primary = a->stream,
-        .datagrams = a->datagrams,
-        .datagram_count = a->datagram_count,
-    };
-    return pigeon_session_new_from_masters(&m, &a->session);
-}
-
-static void *run_backend_connect_thread(void *p)
-{
-    backend_connect_thread_args *a = (backend_connect_thread_args *)p;
-
-    // Under T45 activation mode writes no primary header — the client's
-    // auth_request is the first message on the bridged pipe.
-    a->rc = pigeon_run_backend_activation(a->transport, a->stream,
-                                          activation_resolve, a->rctx,
-                                          a->machine,
-                                          a->device_id_seen, a->device_id_cap,
-                                          a->record, a->nonce,
-                                          /*out_route=*/NULL, 0);
-    if (a->rc == 0) a->rc = backend_v1_session(a);
-    return NULL;
-}
-
-// Build a pigeon_v1_pairing_record pair (backend + client) with matching
-// X25519 keys so both sides derive the same keys. Returns 0 on success.
-static int build_paired_records(pigeon_v1_pairing_record *backend_rec,
-                                pigeon_v1_pairing_record *client_rec)
-{
-    memset(backend_rec, 0, sizeof(*backend_rec));
-    memset(client_rec,  0, sizeof(*client_rec));
-    pigeon_keypair kb, kc;
-    if (pigeon_generate_keypair(&kb) != 0) return -1;
-    if (pigeon_generate_keypair(&kc) != 0) return -1;
-    memcpy(backend_rec->local_private_key, kb.private_key, 32);
-    memcpy(backend_rec->local_public_key,  kb.public_key,  32);
-    memcpy(backend_rec->peer_public_key,   kc.public_key,  32);
-    memcpy(client_rec->local_private_key,  kc.private_key, 32);
-    memcpy(client_rec->local_public_key,   kc.public_key,  32);
-    memcpy(client_rec->peer_public_key,    kb.public_key,  32);
-    snprintf(backend_rec->peer_instance_id, sizeof(backend_rec->peer_instance_id),
-             "client-device-1");
-    snprintf(client_rec->peer_instance_id,  sizeof(client_rec->peer_instance_id),
-             "backend-1");
-    snprintf(backend_rec->relay_url, sizeof(backend_rec->relay_url), "test://relay");
-    snprintf(client_rec->relay_url,  sizeof(client_rec->relay_url),  "test://relay");
-    return 0;
-}
-
-static void test_pigeon_connect_loopback(void)
-{
-    TEST("pigeon_connect_on_transport: client ↔ fake-backend round-trip");
-
-    loopback_endpoint eb, ec;
-    pigeon_transport tb, tc;
-    pigeon_stream_handle *bs = NULL, *cs = NULL;
-    activation_pair_setup(&eb, &ec, &tb, &tc, &bs, &cs);
-    if (cs == NULL || bs == NULL) { loopback_endpoint_drain(&eb); loopback_endpoint_drain(&ec); return; }
-
-    pigeon_v1_pairing_record backend_rec, client_rec;
-    if (build_paired_records(&backend_rec, &client_rec) != 0) {
-        FAIL("build paired records"); return;
-    }
-
-    activation_resolve_ctx rctx = { .match = true, .want_id = "client-device-1" };
-    pigeon_backend_machine bm;
-    char device_id_seen[PIGEON_AUTH_MAX_DEVICE_ID + 1] = {0};
-    pigeon_dgchannel_def dgs[] = { { "ping", 1 } };
-
-    backend_connect_thread_args bargs = {
-        .transport      = &tb,
-        .stream         = bs,
-        .rctx           = &rctx,
-        .machine        = &bm,
-        .device_id_seen = device_id_seen,
-        .device_id_cap  = sizeof(device_id_seen),
-        .record         = &backend_rec,
-        .datagrams      = dgs,
-        .datagram_count = 1,
-        .rc             = 0,
-    };
-    pthread_t tid;
-    if (pthread_create(&tid, NULL, run_backend_connect_thread, &bargs) != 0) {
-        FAIL("pthread_create"); return;
-    }
-
-    pigeon_session *csess = NULL;
-    int crc = pigeon_connect_on_transport(&tc, cs,
-                                          /*peer_instance_id=*/"backend-1",
-                                          /*device_id=*/"client-device-1",
-                                          &client_rec,
-                                          dgs, 1,
-                                          &csess);
-    pthread_join(tid, NULL);
-
-    if (bargs.rc != 0)          { FAIL("backend: activation or confirm"); return; }
-    if (crc != 0 || !csess)     { FAIL("client: pigeon_connect_on_transport"); return; }
-    if (strcmp(device_id_seen, "client-device-1") != 0) {
-        FAIL("backend: wrong device id seen"); return;
-    }
-
-    pigeon_stream *chat = NULL, *b_chat = NULL;
-    if (pigeon_session_open_stream(csess, "chat", &chat) != 0) { FAIL("open chat"); return; }
-    if (pigeon_stream_send(chat, (const uint8_t *)"hello", 5) != 0) {
-        FAIL("client chat send"); return;
-    }
-    if (pigeon_session_accept_incoming_stream(bargs.session, "chat", &b_chat) != 0) {
-        FAIL("backend accept chat"); return;
-    }
-    uint8_t buf[32];
-    int got = pigeon_stream_recv(b_chat, buf, sizeof(buf));
-    if (got != 5 || memcmp(buf, "hello", 5) != 0) { FAIL("backend chat recv"); return; }
-
-    pigeon_stream_close(chat);
-    pigeon_stream_free(chat);
-    pigeon_stream_free(b_chat);
-    pigeon_session_free(csess);
-    pigeon_session_free(bargs.session);
-
-    loopback_endpoint_drain(&eb);
-    loopback_endpoint_drain(&ec);
-    PASS();
-}
-
-static void test_pigeon_connect_pairing_mode(void)
-{
-    TEST("pairing: no key-less session; the pairing pipe is separate");
-
-    loopback_endpoint eb, ec;
-    pigeon_transport tb, tc;
-    pigeon_stream_handle *bs = NULL, *cs = NULL;
-    activation_pair_setup(&eb, &ec, &tb, &tc, &bs, &cs);
-    if (cs == NULL || bs == NULL) { loopback_endpoint_drain(&eb); loopback_endpoint_drain(&ec); return; }
-
-    // A session without a record (the old plaintext pairing mode) is
-    // refused, and nothing is sent.
-    pigeon_session *csess = NULL;
-    if (pigeon_connect_on_transport(&tc, cs, "backend-1", NULL, NULL, NULL, 0, &csess) == 0 ||
-        csess != NULL) {
-        FAIL("record-less connect must fail"); return;
-    }
-
-    // The pairing pipe sends the empty v1 arrival marker, then carries
-    // ceremony messages verbatim (the ceremony does its own crypto).
+    TEST("pairing pipe: separate from sessions, carries bytes verbatim");
+    handshake_pipe p;
+    if (pipe_setup(&p) != 0) { FAIL("setup"); return; }
     pigeon_pairing_pipe pipe;
-    if (pigeon_pairing_pipe_connect(&pipe, &tc, cs) != 0) { FAIL("pipe connect"); return; }
+    if (pigeon_pairing_pipe_connect(&pipe, &p.tc, p.cs) != 0) { FAIL("pipe connect"); return; }
     uint8_t hdr[16]; size_t hn = 0;
-    if (tb.recv_on_stream(tb.userdata, bs, hdr, sizeof(hdr), &hn) != 0) {
-        FAIL("backend read arrival marker"); return;
+    if (p.tb.recv_on_stream(p.tb.userdata, p.bs, hdr, sizeof(hdr), &hn) != 0 || hn != 0) {
+        FAIL("arrival marker"); return;
     }
-    if (hn != 0) { FAIL("arrival marker should be empty"); return; }
-    if (pigeon_pairing_pipe_send(&pipe, (const uint8_t *)"hi", 2) != 0) {
-        FAIL("pipe send"); return;
-    }
+    if (pigeon_pairing_pipe_send(&pipe, (const uint8_t *)"hi", 2) != 0) { FAIL("pipe send"); return; }
     uint8_t buf[32]; size_t got = 0;
-    if (tb.recv_on_stream(tb.userdata, bs, buf, sizeof(buf), &got) != 0) {
-        FAIL("backend raw recv on primary"); return;
+    if (p.tb.recv_on_stream(p.tb.userdata, p.bs, buf, sizeof(buf), &got) != 0 ||
+        got != 2 || memcmp(buf, "hi", 2) != 0) {
+        FAIL("pipe message mismatch"); return;
     }
-    if (got != 2 || memcmp(buf, "hi", 2) != 0) { FAIL("pipe message mismatch"); return; }
-    if (tb.send_on_stream(tb.userdata, bs, (const uint8_t *)"yo", 2) != 0) {
-        FAIL("backend send"); return;
-    }
-    if (pigeon_pairing_pipe_recv(&pipe, buf, sizeof(buf)) != 2 || memcmp(buf, "yo", 2) != 0) {
+    if (p.tb.send_on_stream(p.tb.userdata, p.bs, (const uint8_t *)"yo", 2) != 0 ||
+        pigeon_pairing_pipe_recv(&pipe, buf, sizeof(buf)) != 2 || memcmp(buf, "yo", 2) != 0) {
         FAIL("pipe recv"); return;
     }
-
-    loopback_endpoint_drain(&eb);
-    loopback_endpoint_drain(&ec);
+    pipe_drain(&p);
     PASS();
 }
-
-static void test_activation_wire_roundtrip(void)
-{
-    TEST("activation: wire roundtrip (auth_request + auth_ok variants)");
-    uint8_t buf[256];
-
-    // auth_request: tag 0x01, varint(len), device-id, 16-byte nonce.
-    uint8_t nonce_in[PIGEON_AUTH_NONCE_LEN];
-    for (size_t i = 0; i < PIGEON_AUTH_NONCE_LEN; i++) nonce_in[i] = (uint8_t)(i + 1);
-    int n = pigeon_encode_auth_request("device-wire-1", nonce_in, "gs-42", buf, sizeof(buf));
-    if (n < 0) { FAIL("encode auth_request"); return; }
-    char id_out[64];
-    uint8_t nonce_out[PIGEON_AUTH_NONCE_LEN];
-    char route_out[PIGEON_AUTH_MAX_ROUTE + 1];
-    if (pigeon_decode_auth_request(buf, (size_t)n, id_out, sizeof(id_out), nonce_out,
-                                   route_out, sizeof(route_out)) != 0) {
-        FAIL("decode auth_request"); return;
-    }
-    if (strcmp(id_out, "device-wire-1") != 0) {
-        FAIL("auth_request roundtrip mismatch"); return;
-    }
-    if (memcmp(nonce_in, nonce_out, PIGEON_AUTH_NONCE_LEN) != 0) {
-        FAIL("auth_request nonce roundtrip mismatch"); return;
-    }
-    if (strcmp(route_out, "gs-42") != 0) {
-        FAIL("auth_request route roundtrip mismatch"); return;
-    }
-
-    // auth_ok accepted: tag 0x02, 0x01.
-    n = pigeon_encode_auth_ok(true, NULL, buf, sizeof(buf));
-    if (n != 2 || buf[0] != 0x02 || buf[1] != 0x01) {
-        FAIL("encode auth_ok accepted"); return;
-    }
-    bool got_ok = false;
-    char reason[64];
-    if (pigeon_decode_auth_ok(buf, (size_t)n, &got_ok, reason, sizeof(reason)) != 0) {
-        FAIL("decode auth_ok accepted"); return;
-    }
-    if (!got_ok || reason[0] != '\0') { FAIL("decoded accepted: wrong fields"); return; }
-
-    // auth_ok rejected: tag 0x02, 0x00, varint, reason.
-    n = pigeon_encode_auth_ok(false, "unknown client", buf, sizeof(buf));
-    if (n < 0) { FAIL("encode auth_ok rejected"); return; }
-    if (pigeon_decode_auth_ok(buf, (size_t)n, &got_ok, reason, sizeof(reason)) != 0) {
-        FAIL("decode auth_ok rejected"); return;
-    }
-    if (got_ok || strcmp(reason, "unknown client") != 0) {
-        FAIL("decoded rejected: wrong fields"); return;
-    }
-    PASS();
-}
-
 
 static void test_pairing_driver_fsm_conformance(void)
 {
@@ -2396,7 +2303,6 @@ int main(void)
     test_buffer_too_small();
     test_state_machine_transitions();
     test_cross_language_vectors();
-    test_pairing_record_roundtrip();
     test_uvarint();
     test_stream_header();
     test_datagram_framing();
@@ -2408,13 +2314,16 @@ int main(void)
     test_send_recv_encrypted();
     test_send_recv_datagram_unencrypted();
     test_send_recv_datagram_encrypted();
-    test_activation_wire_roundtrip();
-    test_activation_known_device();
-    test_activation_unknown_device();
+    test_session_handshake_roundtrip();
+    test_session_handshake_no_plaintext_route();
+    test_session_handshake_unknown_peer();
+    test_session_handshake_message_lengths();
+    test_session_replay_rejected();
+    test_session_two_sessions_distinct_keys();
+    test_session_tamper_handshake();
     test_listener_two_clients();
-    test_listener_substream_demux();
-    test_pigeon_connect_loopback();
-    test_pigeon_connect_pairing_mode();
+    test_listener_unknown_client();
+    test_pairing_pipe_is_separate();
     test_pairing_driver_fsm_conformance();
 
     printf("\n%d/%d tests passed\n", tests_passed, tests_run);

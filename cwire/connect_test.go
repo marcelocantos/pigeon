@@ -5,32 +5,37 @@ package cwire_test
 
 import (
 	"bytes"
+	"crypto/rand"
 	"errors"
+	"io"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"unsafe"
 
+	"github.com/marcelocantos/pigeon/crypto"
 	"github.com/marcelocantos/pigeon/cwire"
 )
 
 // bpipeWire is a blocking in-memory wire shared by two bpipeTransport
 // endpoints. Unlike pipeTransport (which returns "empty" immediately),
-// each channel blocks until a message is enqueued. This is needed for
-// the activation handshake which requires true bidirectional blocking I/O:
-// the client sends auth_request then blocks waiting for auth_ok, while
-// the backend reads auth_request then sends auth_ok.
+// each channel blocks until a message is enqueued, as the session
+// handshake's two sides need: each blocks reading the other's message.
 type bpipeWire struct {
 	// streams is indexed by the same handle pointer used by the sender.
 	// Each map value is a buffered channel of byte slices.
 	mu      sync.Mutex
 	streams map[unsafe.Pointer]chan []byte // per-stream message queue
-	accept  chan unsafe.Pointer            // stream accept queue
-	dgs     chan []byte                    // datagram queue
+	closed  map[unsafe.Pointer]bool
+	accept  chan unsafe.Pointer // stream accept queue
+	dgs     chan []byte         // datagram queue
 }
 
 func newBpipeWire() *bpipeWire {
 	return &bpipeWire{
 		streams: make(map[unsafe.Pointer]chan []byte),
+		closed:  make(map[unsafe.Pointer]bool),
 		accept:  make(chan unsafe.Pointer, 64),
 		dgs:     make(chan []byte, 64),
 	}
@@ -79,6 +84,12 @@ func (t *bpipeTransport) AcceptStream() (unsafe.Pointer, error) {
 func (t *bpipeTransport) SendOnStream(handle unsafe.Pointer, msg []byte) error {
 	cp := make([]byte, len(msg))
 	copy(cp, msg)
+	t.out.mu.Lock()
+	closed := t.out.closed[handle]
+	t.out.mu.Unlock()
+	if closed {
+		return errors.New("bpipe: stream closed")
+	}
 	t.out.streamChan(handle) <- cp
 	return nil
 }
@@ -86,14 +97,24 @@ func (t *bpipeTransport) SendOnStream(handle unsafe.Pointer, msg []byte) error {
 func (t *bpipeTransport) RecvOnStream(handle unsafe.Pointer) ([]byte, error) {
 	msg, ok := <-t.in.streamChan(handle)
 	if !ok {
-		return nil, errors.New("bpipe: stream closed")
+		return nil, io.EOF
 	}
 	return msg, nil
 }
 
+// CloseStream ends this side's direction: the peer's reads return EOF.
 func (t *bpipeTransport) CloseStream(handle unsafe.Pointer) error {
+	ch := t.out.streamChan(handle)
+	t.out.mu.Lock()
+	defer t.out.mu.Unlock()
+	if !t.out.closed[handle] {
+		t.out.closed[handle] = true
+		close(ch)
+	}
 	return nil
 }
+
+func (t *bpipeTransport) ResetStream(handle unsafe.Pointer) error { return t.CloseStream(handle) }
 
 func (t *bpipeTransport) SendDatagram(payload []byte) error {
 	cp := make([]byte, len(payload))
@@ -110,222 +131,199 @@ func (t *bpipeTransport) RecvDatagram() ([]byte, error) {
 	return d, nil
 }
 
-// TestConnectActivationRoundTrip runs pigeon_connect_on_transport (client) and
-// pigeon_v1_accept_on_transport (backend) against each other over the blocking
-// in-memory transport pair, then verifies stream and datagram round-trips on
-// the resulting v2 sessions.
-//
-// Topology:
-//
-//	client side:  ta (bpipeTransport) → refA → Connect
-//	backend side: tb (bpipeTransport) → refB → AcceptOnTransport
-//
-// Both activation functions perform blocking I/O so they run concurrently.
-func TestConnectActivationRoundTrip(t *testing.T) {
-	// Generate real X25519 key pairs so ECDH produces a real shared secret.
-	// The HKDF used by pigeon_connect_on_transport and DeriveSessionChannel
-	// is keyed from DH(client_priv, backend_pub) == DH(backend_priv, client_pub),
-	// so both sides derive the same session keys when they hold the correct
-	// peer public key.
-	clientKP, err := cwire.GenerateKeypair()
+// pairedIdentities returns a client and a backend identity and the two
+// records a pairing between them would have stored.
+func pairedIdentities(t *testing.T) (client, backend crypto.Identity, crec, brec *crypto.PairingRecord) {
+	t.Helper()
+	dir := t.TempDir()
+	client, err := crypto.NewFileIdentity(filepath.Join(dir, "client.json"))
 	if err != nil {
-		t.Fatalf("GenerateKeypair (client): %v", err)
+		t.Fatal(err)
 	}
-	backendKP, err := cwire.GenerateKeypair()
+	backend, err = crypto.NewFileIdentity(filepath.Join(dir, "backend.json"))
 	if err != nil {
-		t.Fatalf("GenerateKeypair (backend): %v", err)
+		t.Fatal(err)
 	}
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		t.Fatal(err)
+	}
+	crec = &crypto.PairingRecord{
+		Role: crypto.RoleInitiator, LocalStaticPublic: client.PublicKey(),
+		PeerStaticPublic: backend.PublicKey(), PeerInstanceID: backend.InstanceID(),
+		PairingSecret: secret, RelayURL: "https://relay.example",
+	}
+	brec = &crypto.PairingRecord{
+		Role: crypto.RoleResponder, LocalStaticPublic: backend.PublicKey(),
+		PeerStaticPublic: client.PublicKey(), PeerInstanceID: client.InstanceID(),
+		PairingSecret: append([]byte(nil), secret...),
+	}
+	return client, backend, crec, brec
+}
 
-	// Client's PairingRecord: local = client keys, peer = backend pubkey.
-	clientRec := &cwire.PairingRecordV1{
-		PeerInstanceID: "backend-001",
-		LocalPrivKey:   clientKP.PrivKey,
-		LocalPubKey:    clientKP.PubKey,
-		PeerPubKey:     backendKP.PubKey,
-	}
-	// Backend's PairingRecord: local = backend keys, peer = client pubkey.
-	backendRec := &cwire.PairingRecordV1{
-		PeerInstanceID: "client-001",
-		LocalPrivKey:   backendKP.PrivKey,
-		LocalPubKey:    backendKP.PubKey,
-		PeerPubKey:     clientKP.PubKey,
-	}
+type handshakeResult struct {
+	client, backend       *cwire.Session
+	clientErr, backendErr error
+}
 
+// runHandshake runs Connect and Accept concurrently over a blocking
+// in-memory transport pair.
+func runHandshake(t *testing.T, client, backend crypto.Identity, crec *crypto.PairingRecord,
+	lookup func([]byte) (*crypto.PairingRecord, bool), route string, dgs []cwire.DatagramChannel) handshakeResult {
+	t.Helper()
 	ta, tb := newBpipeTransportPair()
-
-	refA := cwire.NewGoTransportRef(ta)
-	defer refA.Close()
-	refB := cwire.NewGoTransportRef(tb)
-	defer refB.Close()
-
-	const deviceID = "device-abc123"
-	const peerIID = "backend-001"
-
-	dgs := []cwire.DatagramChannel{{Name: "events", ID: 5}}
-
-	var (
-		clientSess  *cwire.Session
-		backendSess *cwire.Session
-		backendDev  string
-		wg          sync.WaitGroup
-		clientErr   error
-		backendErr  error
-	)
-
+	refA, refB := cwire.NewGoTransportRef(ta), cwire.NewGoTransportRef(tb)
+	var r handshakeResult
+	var wg sync.WaitGroup
 	wg.Add(2)
-
 	go func() {
 		defer wg.Done()
-		primary, err := ta.OpenStream()
-		if err != nil {
-			clientErr = err
-			return
-		}
-		clientSess, clientErr = cwire.Connect(&cwire.ConnectArgs{
-			Ref:            refA,
-			Primary:        primary,
-			PeerInstanceID: peerIID,
-			DeviceID:       deviceID,
-			Record:         clientRec,
-			Datagrams:      dgs,
+		primary, _ := ta.OpenStream()
+		r.client, r.clientErr = cwire.Connect(&cwire.ConnectArgs{
+			Ref: refA, Primary: primary, Identity: client, Record: crec, Route: route, Datagrams: dgs,
 		})
+		if r.clientErr != nil {
+			_ = ta.CloseStream(primary) // releases a backend waiting for the confirm
+		}
 	}()
-
 	go func() {
 		defer wg.Done()
-		stream, err := tb.AcceptStream()
-		if err != nil {
-			backendErr = err
-			return
-		}
-		backendSess, backendDev, _, backendErr = cwire.AcceptOnTransport(&cwire.AcceptOnTransportArgs{
-			Ref:     refB,
-			Primary: stream,
-			// Under T45 activation mode writes no primary header — the
-			// client's auth_request is the first message on the pipe.
-			ResolveFn: func(id string) (*cwire.PairingRecordV1, bool) {
-				if id == deviceID {
-					return backendRec, true
-				}
-				return nil, false
-			},
-			Datagrams: dgs,
+		primary, _ := tb.AcceptStream()
+		r.backend, r.backendErr = cwire.Accept(&cwire.AcceptArgs{
+			Ref: refB, Primary: primary, Identity: backend, Lookup: lookup, Datagrams: dgs,
 		})
+		if r.backendErr != nil {
+			_ = tb.CloseStream(primary) // the abort: the client's read ends
+		}
 	}()
-
 	wg.Wait()
+	t.Cleanup(func() {
+		r.client.Close()
+		r.backend.Close()
+		refA.Close()
+		refB.Close()
+	})
+	return r
+}
 
-	if clientErr != nil {
-		t.Fatalf("Connect: %v", clientErr)
+// TestConnectAcceptRoundTrip runs the v2 session handshake (Connect as
+// the initiator, Accept as the responder) over a blocking in-memory
+// transport, then a stream and a datagram on the resulting sessions.
+func TestConnectAcceptRoundTrip(t *testing.T) {
+	client, backend, crec, brec := pairedIdentities(t)
+	dgs := []cwire.DatagramChannel{{Name: "events", ID: 5}}
+	var lookedUp []byte
+	r := runHandshake(t, client, backend, crec, func(peer []byte) (*crypto.PairingRecord, bool) {
+		lookedUp = append([]byte(nil), peer...)
+		return brec, true
+	}, "game-7", dgs)
+	if r.clientErr != nil || r.backendErr != nil {
+		t.Fatalf("handshake: client %v, backend %v", r.clientErr, r.backendErr)
 	}
-	if backendErr != nil {
-		t.Fatalf("AcceptOnTransport: %v", backendErr)
+	// The backend found the record by the client's authenticated key.
+	if !bytes.Equal(lookedUp, client.PublicKey()) {
+		t.Fatal("lookup was not keyed by the client's static key")
 	}
-	if backendDev != deviceID {
-		t.Fatalf("backend: got device_id %q, want %q", backendDev, deviceID)
+	if r.backend.PeerInstanceID() != client.InstanceID() || r.client.PeerInstanceID() != backend.InstanceID() {
+		t.Fatalf("peer IDs: backend sees %q, client sees %q", r.backend.PeerInstanceID(), r.client.PeerInstanceID())
+	}
+	if r.backend.Route() != "game-7" {
+		t.Fatalf("route: %q", r.backend.Route())
 	}
 
-	defer clientSess.Close()
-	defer backendSess.Close()
-
-	// Client opens a named stream; backend accepts it by name.
-	cStream, err := clientSess.OpenStream("chat")
+	st, err := r.client.OpenStream("chat")
 	if err != nil {
-		t.Fatalf("client OpenStream: %v", err)
+		t.Fatal(err)
 	}
-	defer cStream.Free()
-
-	bStream, err := backendSess.AcceptIncomingStream("chat")
+	if err := st.Send([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	bst, err := r.backend.AcceptIncomingStream("chat")
 	if err != nil {
-		t.Fatalf("backend AcceptIncomingStream: %v", err)
+		t.Fatal(err)
 	}
-	defer bStream.Free()
-	if bStream.Name() != "chat" {
-		t.Fatalf("stream name: got %q, want %q", bStream.Name(), "chat")
+	if got, err := bst.Recv(); err != nil || !bytes.Equal(got, []byte("hello")) {
+		t.Fatalf("recv: %q %v", got, err)
 	}
-
-	// Stream round-trip: client → backend.
-	if err := cStream.Send([]byte("hello from client")); err != nil {
-		t.Fatalf("client Send: %v", err)
-	}
-	got, err := bStream.Recv()
+	d, err := r.client.Datagram("events")
 	if err != nil {
-		t.Fatalf("backend Recv: %v", err)
+		t.Fatal(err)
 	}
-	if !bytes.Equal(got, []byte("hello from client")) {
-		t.Fatalf("backend Recv: got %q", got)
+	if err := d.Send([]byte("e1")); err != nil {
+		t.Fatal(err)
 	}
-
-	// Stream round-trip: backend → client.
-	if err := bStream.Send([]byte("hi from backend")); err != nil {
-		t.Fatalf("backend Send: %v", err)
-	}
-	got, err = cStream.Recv()
-	if err != nil {
-		t.Fatalf("client Recv: %v", err)
-	}
-	if !bytes.Equal(got, []byte("hi from backend")) {
-		t.Fatalf("client Recv: got %q", got)
-	}
-
-	// Datagram round-trip: client → backend.
-	cDg, err := clientSess.Datagram("events")
-	if err != nil {
-		t.Fatalf("client Datagram: %v", err)
-	}
-	bDg, err := backendSess.Datagram("events")
-	if err != nil {
-		t.Fatalf("backend Datagram: %v", err)
-	}
-
-	if err := cDg.Send([]byte("event-1")); err != nil {
-		t.Fatalf("client dg Send: %v", err)
-	}
-	got, err = bDg.Recv()
-	if err != nil {
-		t.Fatalf("backend dg Recv: %v", err)
-	}
-	if !bytes.Equal(got, []byte("event-1")) {
-		t.Fatalf("backend dg Recv: got %q", got)
-	}
-
-	// Datagram round-trip: backend → client.
-	if err := bDg.Send([]byte("ack-1")); err != nil {
-		t.Fatalf("backend dg Send: %v", err)
-	}
-	got, err = cDg.Recv()
-	if err != nil {
-		t.Fatalf("client dg Recv: %v", err)
-	}
-	if !bytes.Equal(got, []byte("ack-1")) {
-		t.Fatalf("client dg Recv: got %q", got)
+	payload, part, err := r.backend.RecvDatagram()
+	if err != nil || string(payload) != "e1" || part.ChannelID != 5 || part.Total != 1 {
+		t.Fatalf("datagram: %q %+v %v", payload, part, err)
 	}
 }
 
-// TestConnectRequiresRecord verifies that the old plaintext pairing mode
-// is gone: Connect without a PairingRecord fails and sends nothing (pairing
-// runs on a pairing pipe, not a session).
-func TestConnectRequiresRecord(t *testing.T) {
-	ta, _ := newBpipeTransportPair()
-
-	refA := cwire.NewGoTransportRef(ta)
-	defer refA.Close()
-
-	primary, err := ta.OpenStream()
-	if err != nil {
-		t.Fatalf("OpenStream: %v", err)
+func TestAcceptUnknownPeer(t *testing.T) {
+	client, backend, crec, _ := pairedIdentities(t)
+	r := runHandshake(t, client, backend, crec, func([]byte) (*crypto.PairingRecord, bool) {
+		return nil, false
+	}, "", nil)
+	if !errors.Is(r.backendErr, cwire.ErrUnknownPeer) || r.backend != nil {
+		t.Fatalf("backend: %v, want ErrUnknownPeer", r.backendErr)
 	}
+	if !errors.Is(r.clientErr, cwire.ErrHandshake) || r.client != nil {
+		t.Fatalf("client: %v, want ErrHandshake", r.clientErr)
+	}
+}
 
-	sess, err := cwire.Connect(&cwire.ConnectArgs{
-		Ref:            refA,
-		Primary:        primary,
-		PeerInstanceID: "backend-002",
-		DeviceID:       "",
-		Record:         nil,
-		Datagrams:      nil,
-	})
-	if err == nil {
-		sess.Close()
-		t.Fatal("Connect without a Record must fail: there is no key-less session")
+// A lookup that returns a record for another peer, or a non-responder
+// record, is refused: the record must belong to the authenticated key.
+func TestAcceptRefusesMismatchedRecord(t *testing.T) {
+	client, backend, crec, brec := pairedIdentities(t)
+	for name, bad := range map[string]*crypto.PairingRecord{
+		"wrong peer": func() *crypto.PairingRecord {
+			r := *brec
+			r.PeerStaticPublic = append([]byte(nil), brec.PeerStaticPublic...)
+			r.PeerStaticPublic[0] ^= 1
+			return &r
+		}(),
+		"initiator record": crec,
+	} {
+		r := runHandshake(t, client, backend, crec, func([]byte) (*crypto.PairingRecord, bool) {
+			return bad, true
+		}, "", nil)
+		if r.backend != nil || r.client != nil || !errors.Is(r.backendErr, cwire.ErrUnknownPeer) {
+			t.Fatalf("%s: backend %v, client %v", name, r.backendErr, r.clientErr)
+		}
+	}
+}
+
+// The wrong pairing secret fails the handshake on both sides.
+func TestWrongPairingSecretFails(t *testing.T) {
+	client, backend, crec, brec := pairedIdentities(t)
+	other := *brec
+	other.PairingSecret = make([]byte, 32)
+	r := runHandshake(t, client, backend, crec, func([]byte) (*crypto.PairingRecord, bool) {
+		return &other, true
+	}, "", nil)
+	if r.client != nil || r.backend != nil {
+		t.Fatal("a session was built with mismatched pairing secrets")
+	}
+	if !errors.Is(r.clientErr, cwire.ErrHandshake) || !errors.Is(r.backendErr, cwire.ErrHandshake) {
+		t.Fatalf("client %v, backend %v", r.clientErr, r.backendErr)
+	}
+}
+
+func TestConnectRejectsBadArguments(t *testing.T) {
+	client, _, crec, brec := pairedIdentities(t)
+	ta, _ := newBpipeTransportPair()
+	ref := cwire.NewGoTransportRef(ta)
+	defer ref.Close()
+	primary, _ := ta.OpenStream()
+	for name, args := range map[string]*cwire.ConnectArgs{
+		"responder record": {Ref: ref, Primary: primary, Identity: client, Record: brec},
+		"long route":       {Ref: ref, Primary: primary, Identity: client, Record: crec, Route: strings.Repeat("r", cwire.MaxRoute+1)},
+		"NUL in route":     {Ref: ref, Primary: primary, Identity: client, Record: crec, Route: "a\x00b"},
+		"no identity":      {Ref: ref, Primary: primary, Record: crec},
+	} {
+		if s, err := cwire.Connect(args); err == nil {
+			s.Close()
+			t.Fatalf("%s: Connect succeeded", name)
+		}
 	}
 }

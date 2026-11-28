@@ -15,7 +15,7 @@ const contractDoc = "../docs/formal-verification-architecture-contract.md"
 var sessionEnrollmentInvariants = []string{
 	"NoTokenReuse",
 	"AuthRequiresCompletedPairing",
-	"NoNonceReuse",
+	"SessionRequiresKeyConfirmation",
 	"DeviceSecretSecrecy",
 	"MitMPrevented",
 }
@@ -94,95 +94,65 @@ func TestT55_1SessionMachineCfgTransportOnly(t *testing.T) {
 	}
 }
 
-func TestT55_1NoNonceReusePropertyPresentInYAML(t *testing.T) {
+// Protocol v2 (🎯T73.4): reconnect has no auth nonces. The backend's
+// session exists only after the confirm record verifies under this
+// handshake's keys, so replay protection is key confirmation, not a
+// nonce set.
+func TestSessionRequiresKeyConfirmationPropertyPresentInYAML(t *testing.T) {
 	p, err := LoadYAML("session.yaml")
 	if err != nil {
 		t.Fatalf("LoadYAML: %v", err)
 	}
-	for _, prop := range p.Properties {
-		if prop.Name == "NoNonceReuse" {
-			if strings.TrimSpace(prop.Expr) == "" {
-				t.Fatal("NoNonceReuse property has empty expr")
-			}
-			return
+	expr := propertyExpr(p, "SessionRequiresKeyConfirmation")
+	if strings.TrimSpace(expr) == "" {
+		t.Fatal("SessionRequiresKeyConfirmation property missing from session.yaml")
+	}
+	// Non-vacuous: it must tie SessionActive to this handshake's fresh
+	// responder ephemeral.
+	for _, needle := range []string{"backend_SessionActive", "backend_session_eph", "confirmed_session_key"} {
+		if !strings.Contains(expr, needle) {
+			t.Fatalf("SessionRequiresKeyConfirmation does not mention %s: %s", needle, expr)
 		}
 	}
-	t.Fatal("NoNonceReuse property missing from session.yaml")
 }
 
-// Once nonce_fresh guards AuthCheck→SessionActive verify, NoNonceReuse must be checkable (§5.1).
-func TestT55_1NonceFreshGuardImpliesCheckableNoNonceReuse(t *testing.T) {
+// The backend reaches SessionActive only from AwaitConfirm, on the
+// confirm record, under the confirm_valid guard (section 7), and the
+// v1 auth_request / auth_ok activation is gone.
+func TestSessionActiveRequiresConfirmGuard(t *testing.T) {
 	p, err := LoadYAML("session.yaml")
 	if err != nil {
 		t.Fatalf("LoadYAML: %v", err)
 	}
-	if !authCheckVerifyNonceFreshLive(p) {
-		return
+	for _, m := range p.Messages {
+		if m.Type == "auth_request" || m.Type == "auth_ok" {
+			t.Fatalf("v1 activation message %q still in session.yaml", m.Type)
+		}
 	}
-	expr := noNonceReuseExpr(p)
-	if expr == "" {
-		t.Fatal("nonce_fresh live but NoNonceReuse property missing")
-	}
-	if strings.Contains(expr, `\ {received_auth_nonce}`) {
-		t.Fatal("nonce_fresh live but NoNonceReuse expr is still tautological (contract §5.1)")
-	}
-	enrollmentTLA := filepath.Join("..", "formal", "SessionEnrollment.tla")
-	if _, err := os.Stat(enrollmentTLA); err != nil {
-		return
-	}
-	if _, err := os.Stat(filepath.Join("..", "formal", "SessionEnrollmentOracleBroken.tla")); err != nil {
-		t.Fatal("nonce_fresh live with SessionEnrollment module present but SessionEnrollmentOracleBroken.tla missing")
-	}
-}
-
-func authCheckVerifyNonceFreshLive(p *Protocol) bool {
+	found := false
 	for _, a := range p.Actors {
 		if a.Name != "backend" {
 			continue
 		}
 		for _, tr := range a.FlattenedTransitions() {
-			if tr.From != "AuthCheck" || tr.To != "SessionActive" {
+			if tr.To != "SessionActive" {
 				continue
 			}
-			if tr.On.Kind != TriggerInternal || tr.On.Desc != "verify" {
-				continue
+			if tr.From != "AwaitConfirm" || tr.On.Kind != TriggerRecv || tr.On.Msg != "session_confirm" ||
+				tr.Guard != "confirm_valid" {
+				t.Fatalf("backend reaches SessionActive by %+v, want AwaitConfirm on session_confirm [confirm_valid]", tr)
 			}
-			switch tr.Guard {
-			case "nonce_fresh":
-				return true
-			case "device_known":
-				return false
-			default:
-				return guardExprEnforcesNonceFreshness(p, tr.Guard)
-			}
+			found = true
 		}
 	}
-	return false
+	if !found {
+		t.Fatal("backend has no transition to SessionActive")
+	}
 }
 
-func guardExprEnforcesNonceFreshness(p *Protocol, id GuardID) bool {
-	if id == "" {
-		return false
-	}
-	for _, g := range p.Guards {
-		if g.ID != id {
-			continue
-		}
-		expr := g.Expr
-		if strings.Contains(expr, "nonce_fresh") {
-			return true
-		}
-		if strings.Contains(expr, "auth_nonces_used") && strings.Contains(expr, "received_auth_nonce") {
-			return !strings.Contains(expr, `\ {received_auth_nonce}`)
-		}
-		return false
-	}
-	return false
-}
-
-func noNonceReuseExpr(p *Protocol) string {
+func propertyExpr(p *Protocol, name string) string {
 	for _, prop := range p.Properties {
-		if prop.Name == "NoNonceReuse" {
+		if prop.Name == name {
 			return prop.Expr
 		}
 	}

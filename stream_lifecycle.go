@@ -5,10 +5,11 @@ package pigeon
 
 import (
 	"errors"
-	"io"
 	"log/slog"
 	"sync/atomic"
 	"time"
+
+	"github.com/marcelocantos/pigeon/cwire"
 )
 
 // Default L4 stream-open policy (🎯T63.1 / 🎯T63.2).
@@ -22,8 +23,10 @@ const (
 	DefaultMaxBufferedStreams = 1
 )
 
-// goAwayStreamName is the reserved control stream that carries a
-// session go-away. It is not surfaced to AcceptStream.
+// goAwayStreamName is the reserved library stream that carries a
+// session go-away (docs/protocol-v2.md section 11.5). Its name travels
+// only inside the sealed open record, so the signal is authenticated.
+// It is not surfaced to AcceptStream.
 const goAwayStreamName = "\x00pigeon.goaway"
 
 // ErrSessionDraining is returned by OpenStream after GoAway.
@@ -31,9 +34,9 @@ var ErrSessionDraining = errors.New("pigeon: session is draining")
 
 // streamWaiter is one AcceptStream rendezvous slot. done is set by
 // either the waiter (cancel) or deliverIncomingStream so a cancelled
-// AcceptStream cannot leak the delivered rwc (Fable F10).
+// AcceptStream cannot leak the delivered stream (Fable F10).
 type streamWaiter struct {
-	ch   chan io.ReadWriteCloser
+	ch   chan *cwire.Stream
 	done atomic.Bool
 }
 
@@ -77,9 +80,6 @@ func (s *Session) isDraining() bool {
 }
 
 func nameAllowed(allowed map[string]struct{}, name string) bool {
-	if reservedStreamName(name) {
-		return true
-	}
 	if allowed == nil {
 		return true
 	}
@@ -87,17 +87,17 @@ func nameAllowed(allowed map[string]struct{}, name string) bool {
 	return ok
 }
 
-func (s *Session) expireBuffered(name string, rwc io.ReadWriteCloser) {
+func (s *Session) expireBuffered(name string, st *cwire.Stream) {
 	s.streamMu.Lock()
 	q := s.bufferedStreams[name]
 	for i, r := range q {
-		if r == rwc {
+		if r == st {
 			s.bufferedStreams[name] = append(q[:i], q[i+1:]...)
 			if len(s.bufferedStreams[name]) == 0 {
 				delete(s.bufferedStreams, name)
 			}
 			s.streamMu.Unlock()
-			_ = resetStream(rwc)
+			_ = st.Reset()
 			return
 		}
 	}
@@ -107,11 +107,11 @@ func (s *Session) expireBuffered(name string, rwc io.ReadWriteCloser) {
 func (s *Session) rejectParkedStreams() {
 	s.streamMu.Lock()
 	buf := s.bufferedStreams
-	s.bufferedStreams = make(map[string][]io.ReadWriteCloser)
+	s.bufferedStreams = make(map[string][]*cwire.Stream)
 	s.streamMu.Unlock()
 	for _, q := range buf {
-		for _, rwc := range q {
-			_ = resetStream(rwc)
+		for _, st := range q {
+			_ = st.Reset()
 		}
 	}
 }
@@ -127,11 +127,11 @@ func (s *Session) enterDrain() {
 	s.rejectParkedStreams()
 }
 
-// GoAway enters a draining state: local OpenStream fails (except
-// reserved control names), new peer-opened application streams are
-// reset, and in-flight streams are left alone so the application can
-// finish them. Session.Close remains the abort path. A go-away is
-// signalled to the peer on the reserved control stream.
+// GoAway enters a draining state: local OpenStream fails, new
+// peer-opened application streams are reset, and in-flight streams are
+// left alone so the application can finish them. Session.Close ends the
+// session. The go-away reaches the peer as a library stream whose name
+// is inside the sealed open record, so a relay cannot forge it.
 func (s *Session) GoAway() error {
 	if s.isDraining() {
 		return nil
@@ -142,21 +142,12 @@ func (s *Session) GoAway() error {
 }
 
 func (s *Session) sendGoAway() {
-	tr := s.currentTransport()
-	if tr == nil {
-		return
-	}
-	rwc, err := tr.OpenStream()
+	st, err := s.openLibraryStream(goAwayStreamName)
 	if err != nil {
 		slog.Debug("session: go-away open", "err", err)
 		return
 	}
-	if err := writeMessage(rwc, EncodeStreamHeader(goAwayStreamName)); err != nil {
-		_ = resetStream(rwc)
-		slog.Debug("session: go-away header", "err", err)
-		return
-	}
-	_ = closeWrite(rwc)
+	_ = st.CloseWrite()
 }
 
 func (s *Session) bufferedStreamCount() int {

@@ -27,15 +27,15 @@ type RouteEntry struct {
 }
 
 // Enumerate asks the peer node for the routes visible to this client and
-// returns a snapshot (🎯T44.3). It opens the reserved, AEAD-encrypted
-// discovery stream, sends an enumerate request, and decodes the reply. The
-// peer must have been configured with RegisterArgs.Discover; otherwise the
-// request is never answered and this blocks until ctx expires.
+// returns a snapshot (🎯T44.3). It opens the reserved discovery library
+// stream (its name sealed inside the open record), sends an enumerate
+// request, and decodes the reply. A peer without RegisterArgs.Discover
+// resets the stream, and Enumerate returns ErrStreamReset.
 //
 // Discovery is a snapshot, not a subscription: call Enumerate again to
 // refresh. The relay never sees the exchange (it rides an encrypted stream).
 func (s *Session) Enumerate(ctx context.Context) ([]RouteEntry, error) {
-	st, err := s.OpenStream(ctx, discoveryStreamName)
+	st, err := s.openLibraryStream(discoveryStreamName)
 	if err != nil {
 		return nil, fmt.Errorf("enumerate: open: %w", err)
 	}

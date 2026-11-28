@@ -9,8 +9,8 @@
 //     (PIGEON_ROLE_LISTEN) into pigeon_listener_init. Each accepted
 //     client rides its own bridged listen connection.
 //   * pigeon_connect:  spins up PIGEON_ROLE_CONNECT, binds the primary
-//     QUIC stream as a multi-channel slot, and hands it to
-//     pigeon_connect_on_transport.
+//     QUIC stream as a multi-channel slot, and runs the v2 session
+//     handshake on it (pigeon_session_connect).
 //
 // Lives in its own compilation unit because both wrappers depend on
 // pigeon_ngtcp2_transport (which links against ngtcp2 + quictls /
@@ -25,6 +25,9 @@
 
 #include "pigeon/ngtcp2_transport.h"
 #include "pigeon/pigeon.h"
+#include "pigeon/noise.h"
+#include "pigeon/pairing.h"
+#include "pigeon/connect.h"
 
 #include <openssl/crypto.h>
 
@@ -71,13 +74,10 @@ typedef struct {
     char token[128];
     bool have_token;
 
-    // Ownership proof for each listen dial (🎯T73.10): the identity for
-    // a key-derived ID, or the register ack's capability for a
-    // relay-assigned one. Wiped by listen_dial_ctx_free.
+    // Ownership proof for each listen dial (🎯T73.10) and the session
+    // handshake's static key. Wiped by listen_dial_ctx_free.
     pigeon_keypair identity;
     bool           have_identity;
-    uint8_t        listen_capability[PIGEON_LISTEN_CAPABILITY_LEN];
-    bool           have_listen_capability;
 } listen_dial_ctx;
 
 static void listen_dial_ctx_free(void *p)
@@ -112,8 +112,6 @@ static int ngtcp2_dial_listen(void *userdata,
         .role         = PIGEON_ROLE_LISTEN,
         .token        = ctx->have_token ? ctx->token : NULL,
         .identity     = ctx->have_identity ? &ctx->identity : NULL,
-        .listen_capability =
-            ctx->have_listen_capability ? ctx->listen_capability : NULL,
     };
     if (pigeon_ngtcp2_transport_init(tr, &cfg) != 0) {
         free(tr);
@@ -134,40 +132,39 @@ static int ngtcp2_dial_listen(void *userdata,
     return 0;
 }
 
-int pigeon_register(const char *relay_host,
-                    const char *relay_port,
-                    const char *self_instance_id,
-                    const pigeon_keypair *identity,
-                    const char *token,
-                    pigeon_resolve_device_fn pairing,
-                    void *pairing_userdata,
-                    const pigeon_dgchannel_def *datagrams,
-                    size_t datagram_count,
+int pigeon_register(const pigeon_register_args *a,
                     pigeon_listener **out_listener,
                     char *out_instance_id, size_t out_instance_id_cap)
 {
-    if (!relay_host || !relay_port || !pairing || !out_listener) return -1;
-    // A requested instance ID must be proven with its keypair.
-    bool requested_id = self_instance_id != NULL && self_instance_id[0] != '\0';
-    if (requested_id && identity == NULL) return -1;
+    if (!out_listener) return -1;
+    *out_listener = NULL;
+    if (!a || !a->relay_host || !a->relay_port || !a->identity || !a->lookup) return -1;
 
-    // 1. Dial the register control connection. The relay echoes back
-    //    the assigned instance ID (into ctrl->instance_id) and holds
-    //    the connection open for the instance's lifetime.
+    // The instance a session listener serves is the one derived from its
+    // static key: the session prologue binds InstanceID(identity).
+    char own_id[PIGEON_INSTANCE_ID_LEN + 1];
+    if (pigeon_instance_id_from_public_key(a->identity->public_key, own_id, sizeof(own_id)) != 0) {
+        return -1;
+    }
+    const char *instance_id = (a->instance_id && a->instance_id[0] != '\0') ? a->instance_id : own_id;
+
+    // 1. Dial the register control connection. The relay demands proof
+    //    of the key behind the ID and holds the connection open for the
+    //    instance's lifetime.
     pigeon_ngtcp2_transport *ctrl =
         (pigeon_ngtcp2_transport *)calloc(1, sizeof(*ctrl));
     if (!ctrl) return -1;
 
     pigeon_ngtcp2_config ctrl_cfg = {
-        .host        = relay_host,
-        .port        = relay_port,
-        .instance_id = self_instance_id, // may be NULL/""
+        .host        = a->relay_host,
+        .port        = a->relay_port,
+        .instance_id = instance_id,
         .verify_peer = 0,
         .ca_cert_file = NULL,
         .timeout_ms  = 0,
         .role        = PIGEON_ROLE_REGISTER,
-        .token       = token,
-        .identity    = identity,
+        .token       = a->token,
+        .identity    = a->identity,
     };
     if (pigeon_ngtcp2_transport_init(ctrl, &ctrl_cfg) != 0) {
         free(ctrl);
@@ -181,41 +178,40 @@ int pigeon_register(const char *relay_host,
         out_instance_id[n] = '\0';
     }
 
-    // 2. Build the listen-dialer context. Listen dials target the
-    //    relay-assigned instance ID, not the (possibly empty) requested
-    //    one.
+    // 2. The listen-dialer context. It keeps the identity for the listen
+    //    dials' ownership proofs and as the handshake's static key.
     listen_dial_ctx *dctx = (listen_dial_ctx *)calloc(1, sizeof(*dctx));
     if (!dctx) {
         pigeon_ngtcp2_transport_close(ctrl);
         free(ctrl);
         return -1;
     }
-    snprintf(dctx->host, sizeof(dctx->host), "%s", relay_host);
-    snprintf(dctx->port, sizeof(dctx->port), "%s", relay_port);
-    snprintf(dctx->instance_id, sizeof(dctx->instance_id), "%s",
-             ctrl->instance_id);
-    if (token && token[0] != '\0') {
-        snprintf(dctx->token, sizeof(dctx->token), "%s", token);
+    snprintf(dctx->host, sizeof(dctx->host), "%s", a->relay_host);
+    snprintf(dctx->port, sizeof(dctx->port), "%s", a->relay_port);
+    snprintf(dctx->instance_id, sizeof(dctx->instance_id), "%s", ctrl->instance_id);
+    if (a->token && a->token[0] != '\0') {
+        snprintf(dctx->token, sizeof(dctx->token), "%s", a->token);
         dctx->have_token = true;
     }
-    if (ctrl->has_listen_capability) {
-        memcpy(dctx->listen_capability, ctrl->listen_capability,
-               PIGEON_LISTEN_CAPABILITY_LEN);
-        dctx->have_listen_capability = true;
-    } else if (identity != NULL) {
-        dctx->identity = *identity;
-        dctx->have_identity = true;
-    }
+    dctx->identity = *a->identity;
+    dctx->have_identity = true;
 
-    // 3. Build the listener around the control transport + listen-dialer.
-    if (pigeon_listener_init(out_listener,
-                             pigeon_ngtcp2_as_transport(ctrl),
-                             ctrl->instance_id,
-                             ngtcp2_dial_listen, dctx,
-                             ngtcp2_close_trampoline,
-                             ngtcp2_free_trampoline,
-                             pairing, pairing_userdata,
-                             datagrams, datagram_count) != 0) {
+    // 3. The listener around the control transport and listen-dialer.
+    pigeon_noise_static_key key;
+    pigeon_noise_static_key_from_keypair(&key, &dctx->identity);
+    pigeon_listener_args la = {
+        .control = pigeon_ngtcp2_as_transport(ctrl),
+        .identity = &key,
+        .dial_listen = ngtcp2_dial_listen,
+        .dial_userdata = dctx,
+        .owner_close = ngtcp2_close_trampoline,
+        .owner_free = ngtcp2_free_trampoline,
+        .lookup = a->lookup,
+        .lookup_userdata = a->lookup_userdata,
+        .datagrams = a->datagrams,
+        .datagram_count = a->datagram_count,
+    };
+    if (pigeon_listener_init(&la, out_listener) != 0) {
         listen_dial_ctx_free(dctx);
         pigeon_ngtcp2_transport_close(ctrl);
         free(ctrl);
@@ -234,80 +230,73 @@ int pigeon_register(const char *relay_host,
 
 // --- pigeon_connect (T32.4) ---
 //
-// Fused client-side bring-up: spin up PIGEON_ROLE_CONNECT, bind the
-// primary stream as a multi-channel slot, and run the activation
-// handshake (v1; `record` and `device_id` are required) via
-// pigeon_connect_on_transport. The returned pigeon_connection owns the
-// underlying ngtcp2 transport; pigeon_connect_close tears everything
-// down.
-//
-// The session struct returned via _connect_session() shares lifetime
-// with the connection — the connection's _close frees both.
+// Fused client-side bring-up: spin up PIGEON_ROLE_CONNECT to the
+// record's peer instance, bind the primary stream as a multi-channel
+// slot, and run the session handshake as the initiator. The returned
+// pigeon_connection owns the ngtcp2 transport and the session;
+// pigeon_connect_close tears both down.
 
 struct pigeon_connection {
     pigeon_ngtcp2_transport *transport;
     pigeon_session          *session;
+    pigeon_keypair           identity; // the handshake's static key; wiped on close
 };
 
-int pigeon_connect(const char *relay_host,
-                   const char *relay_port,
-                   const char *peer_instance_id,
-                   const char *device_id,
-                   const char *token,
-                   const pigeon_v1_pairing_record *record,
-                   const pigeon_dgchannel_def *datagrams,
-                   size_t datagram_count,
-                   pigeon_connection **out_conn)
+int pigeon_connect(const pigeon_connect_args *a, pigeon_connection **out_conn)
 {
-    if (!relay_host || !relay_port || !peer_instance_id || !out_conn) return -1;
+    if (!out_conn) return -1;
+    *out_conn = NULL;
+    if (!a || !a->relay_host || !a->relay_port || !a->identity || !a->record) return -1;
 
     pigeon_connection *c = (pigeon_connection *)calloc(1, sizeof(*c));
     if (!c) return -1;
-
+    c->identity = *a->identity;
     c->transport = (pigeon_ngtcp2_transport *)calloc(1, sizeof(*c->transport));
-    if (!c->transport) { free(c); return -1; }
+    if (!c->transport) {
+        OPENSSL_cleanse(c, sizeof(*c));
+        free(c);
+        return -1;
+    }
 
+    // connect:<peer instance ID>, the ID computed from the record's peer
+    // key (the record decoder checks the stored ID against it).
     pigeon_ngtcp2_config cfg = {
-        .host         = relay_host,
-        .port         = relay_port,
-        .instance_id  = peer_instance_id,
+        .host         = a->relay_host,
+        .port         = a->relay_port,
+        .instance_id  = a->record->peer_instance_id,
         .verify_peer  = 0,
         .ca_cert_file = NULL,
         .timeout_ms   = 0,
         .role         = PIGEON_ROLE_CONNECT,
-        .token        = token,
+        .token        = a->token,
     };
     if (pigeon_ngtcp2_transport_init(c->transport, &cfg) != 0) {
         free(c->transport);
+        OPENSSL_cleanse(c, sizeof(*c));
         free(c);
         return -1;
     }
 
-    // Promote the primary QUIC stream into the multi-channel slot
-    // table so pigeon_connect_on_transport can run client activation
-    // against it via
-    // send_on_stream / recv_on_stream.
-    pigeon_stream_handle *primary =
-        pigeon_ngtcp2_transport_primary_handle(c->transport);
-    if (primary == NULL) {
+    pigeon_stream_handle *primary = pigeon_ngtcp2_transport_primary_handle(c->transport);
+    pigeon_noise_static_key key;
+    pigeon_noise_static_key_from_keypair(&key, &c->identity);
+    pigeon_session_handshake_args ha = {
+        .identity = &key,
+        .record = a->record,
+        .route = a->route,
+        .transport = pigeon_ngtcp2_as_transport(c->transport),
+        .primary = primary,
+        .datagrams = a->datagrams,
+        .datagram_count = a->datagram_count,
+    };
+    int rv = primary ? pigeon_session_connect(&ha, &c->session) : -1;
+    if (rv != PIGEON_OK) {
         pigeon_ngtcp2_transport_close(c->transport);
         free(c->transport);
+        OPENSSL_cleanse(c, sizeof(*c));
         free(c);
-        return -1;
+        return rv;
     }
-
-    if (pigeon_connect_on_transport(pigeon_ngtcp2_as_transport(c->transport),
-                                    primary,
-                                    peer_instance_id, device_id,
-                                    record,
-                                    datagrams, datagram_count,
-                                    &c->session) != 0) {
-        pigeon_ngtcp2_transport_close(c->transport);
-        free(c->transport);
-        free(c);
-        return -1;
-    }
-
     *out_conn = c;
     return 0;
 }
@@ -333,5 +322,6 @@ void pigeon_connect_close(pigeon_connection *c)
         free(c->transport);
         c->transport = NULL;
     }
+    OPENSSL_cleanse(c, sizeof(*c));
     free(c);
 }

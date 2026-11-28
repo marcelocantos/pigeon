@@ -10,6 +10,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import org.junit.jupiter.api.Assumptions
+import org.junit.jupiter.api.Disabled
 
 /**
  * End-to-end integration tests against the live pigeon relay.
@@ -19,7 +20,12 @@ import org.junit.jupiter.api.Assumptions
  * via stdin/stdout using the same length-prefixed framing.
  *
  * Requires PIGEON_TOKEN env var. Tests are skipped when not set.
+ *
+ * Disabled: cmd/pigeon-bridge bridged bytes over the v1 plaintext
+ * pairing-mode session, which protocol v2 removed (🎯T73.6). The Kotlin
+ * v2 SDK lands with 🎯T73.8.
  */
+@Disabled("cmd/pigeon-bridge (v1 plaintext pairing-mode session) removed by T73.6 — re-enabled by T73.8")
 class PigeonConnLiveE2ETest {
 
     private val token: String? = System.getenv("PIGEON_TOKEN")

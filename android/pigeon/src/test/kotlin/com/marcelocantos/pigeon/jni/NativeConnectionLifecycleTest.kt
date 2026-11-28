@@ -93,11 +93,11 @@ class NativeConnectionLifecycleTest {
         error("fixture control port unavailable: ${text(log)}")
     }
 
-    // The Go fixture's pairing ceremony runs on a named plaintext stream
-    // and its Session frames v1 records, while the native client now speaks
-    // the v2 record layer with no key-less session. Re-enabled by 🎯T73.4
-    // (Go on the v2 record layer and handshake) with 🎯T73.8 (Kotlin pairing).
-    @Disabled("C sessions speak the v2 record layer; the Go fixture still speaks v1 — re-enabled by T73.4 (with T73.8 for Kotlin pairing)")
+    // The Go fixture now pairs (v2, 🎯T73.5) and reconnects (v2 session
+    // handshake, 🎯T73.4), but this client still runs the v1 JSON pairing
+    // (pairInitiator) and v1 activation (connectionActivate, which now
+    // always throws). Both move to v2 with 🎯T73.8.
+    @Disabled("Kotlin pairing and reconnect are still v1 (connectionActivate removed by T73.4) — re-enabled by T73.8")
     @Test fun failedConnectLiveOwnershipAndRecvFirstReply() = runBlocking {
         val repo = root()
         val tmp = Files.createTempDirectory("pigeon-jni-lifecycle-")

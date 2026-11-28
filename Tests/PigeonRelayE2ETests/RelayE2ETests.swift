@@ -192,6 +192,12 @@ final class RelayE2ETests: XCTestCase {
     ///     the primary stream. The pairing pipe is not a session: the
     ///     v1 ceremony does its own crypto (🎯T73.5 replaces it).
     func testCrossLanguageConfirmationCode() async throws {
+        // The Go side of this test (cmd/crypto-peer) ran the v1 plaintext
+        // pairing-mode session that protocol v2 removed (🎯T73.4 /
+        // 🎯T73.6). The Swift v1 ceremony it talks to moves to v2 pairing
+        // with 🎯T73.7.
+        throw XCTSkip("v1 pairing-mode Go peer removed (🎯T73.6) — re-enabled by T73.7")
+
         // T45: the C Ngtcp2Transport (dist/pigeon.c) is ported to the
         // remote-Listen wire — its `connect` greeting consumes the relay's
         // "ok" ack, and the pairing pipe writes the empty arrival marker

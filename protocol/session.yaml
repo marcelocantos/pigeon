@@ -4,9 +4,15 @@
 # initial pairing through transport path switching. Three actors:
 # backend, client, relay.
 #
-# Phase 1 — Pairing: ECDH key exchange, confirmation code verification,
-# device secret establishment. The "cli" actor from the original pairing
-# spec is folded into backend as local actions (user input, not protocol).
+# Phase 1 — Pairing and reconnect. The pairing half is an abstract v1-era
+# sketch kept for the enrollment slice (the v2 ceremony is specified and
+# model-checked in protocol/pairing.yaml). The reconnect half is the
+# protocol v2 session handshake (docs/protocol-v2.md section 10):
+# Noise_IKpsk2 message 1 (initiator static key and route encrypted),
+# message 2 (fresh responder ephemeral; psk = pairing secret), then the
+# confirm record, which the backend must verify before SessionActive
+# (key confirmation, section 7). The "cli" actor from the original
+# pairing spec is folded into backend as local actions.
 #
 # Phase 2 — Transport: relay (permanent baseline) + alt-pair candidates (e.g. LAN host, future STUN srflx).
 # Health monitoring, exponential backoff, resource lifecycle management.
@@ -93,14 +99,18 @@ messages:
     from: backend
     to: client
     desc: encrypted device secret
-  auth_request:
+  session_message1:
     from: client
     to: backend
-    desc: encrypted auth with nonce
-  auth_ok:
+    desc: 'v2 handshake message 1: fresh initiator ephemeral; initiator static key and route encrypted (no plaintext device ID or route)'
+  session_message2:
     from: backend
     to: client
-    desc: session established
+    desc: 'v2 handshake message 2: fresh responder ephemeral; keys mix both ephemerals and the pairing secret'
+  session_confirm:
+    from: client
+    to: backend
+    desc: 'confirm record: the first sealed record after message 2, under keys from this handshake'
 
   # --- Phase 2: Transport ---
   candidates:
@@ -298,32 +308,56 @@ actors:
               secret: '"dev_secret_1"'
         updates:
           device_secret: '"dev_secret_1"'
-          paired_devices: 'paired_devices \union {"device_1"}'
+          paired_devices: 'paired_devices \union {"client_static"}'
           active_tokens: 'active_tokens \ {current_token}'
           used_tokens: 'used_tokens \union {current_token}'
 
+      # Reconnect (protocol v2 section 10). The backend learns the
+      # client's static key only by decrypting message 1, and finds the
+      # pairing record by that key.
       - from: Paired
-        to: AuthCheck
-        on: recv auth_request
+        to: LookupRecord
+        on: recv session_message1
         updates:
-          received_device_id: recv_msg.device_id
-          received_auth_nonce: recv_msg.nonce
+          received_peer_static: recv_msg.static
+          received_client_eph: recv_msg.eph
 
-      - from: AuthCheck
-        to: SessionActive
-        on: verify
-        guard: device_known
-        do: verify_device
+      - from: LookupRecord
+        to: AwaitConfirm
+        on: lookup
+        guard: record_known
+        do: write_message2
         sends:
           - to: client
-            msg: auth_ok
+            msg: session_message2
+            fields:
+              eph: '"backend_eph"'
         updates:
-          auth_nonces_used: 'auth_nonces_used \union {received_auth_nonce}'
+          backend_session_eph: '"backend_eph"'
 
-      - from: AuthCheck
+      # No record for the key: abort silently (section 14).
+      - from: LookupRecord
         to: Idle
-        on: verify
-        guard: device_unknown
+        on: lookup
+        guard: record_unknown
+
+      # Key confirmation (section 7): only a confirm sealed under keys
+      # from both of this handshake's ephemerals establishes the session.
+      - from: AwaitConfirm
+        to: SessionActive
+        on: recv session_confirm
+        guard: confirm_valid
+        updates:
+          confirmed_session_key: recv_msg.key
+
+      - from: AwaitConfirm
+        to: Idle
+        on: recv session_confirm
+        guard: confirm_invalid
+
+      - from: AwaitConfirm
+        to: Idle
+        on: handshake_deadline
 
       # ============================================================
       # Phase 1 → Phase 2 bridge
@@ -643,20 +677,23 @@ actors:
         on: app_launch
 
       - from: Reconnect
-        to: SendAuth
+        to: AwaitMessage2
         on: relay_connected
         sends:
           - to: backend
-            msg: auth_request
+            msg: session_message1
             fields:
-              device_id: '"device_1"'
-              secret: device_secret
-              nonce: '"nonce_1"'
-              key: client_shared_key
+              static: '"client_static"'
+              eph: '"client_eph"'
 
-      - from: SendAuth
+      - from: AwaitMessage2
         to: SessionActive
-        on: recv auth_ok
+        on: recv session_message2
+        sends:
+          - to: backend
+            msg: session_confirm
+            fields:
+              key: 'SessionKey("client_eph", recv_msg.eph)'
 
       # ============================================================
       # Phase 1 → Phase 2 bridge
@@ -972,19 +1009,23 @@ vars:
   paired_devices:
     type: set<string>
     initial: '{}'
-    desc: device IDs that completed pairing
-  received_device_id:
+    desc: static keys of devices that completed pairing (the backend holds a record for each)
+  received_peer_static:
     type: string
     initial: '"none"'
-    desc: device_id from auth_request
-  auth_nonces_used:
-    type: set<string>
-    initial: '{}'
-    desc: set of consumed auth nonces
-  received_auth_nonce:
+    desc: initiator static key decrypted from session_message1
+  received_client_eph:
     type: string
     initial: '"none"'
-    desc: nonce from auth_request
+    desc: initiator ephemeral from session_message1
+  backend_session_eph:
+    type: string
+    initial: '"none"'
+    desc: the backend's fresh ephemeral for this handshake (session_message2)
+  confirmed_session_key:
+    type: string
+    initial: '<<"none">>'
+    desc: key the accepted confirm record was sealed under
   secret_published:
     type: bool
     initial: 'FALSE'
@@ -1104,9 +1145,10 @@ guards:
   token_invalid: 'recv_msg.token \notin active_tokens'
   code_correct: received_code = backend_code
   code_wrong: received_code /= backend_code
-  device_known: 'received_device_id \in paired_devices'
-  device_unknown: 'received_device_id \notin paired_devices'
-  nonce_fresh: 'received_auth_nonce \notin auth_nonces_used'
+  record_known: 'received_peer_static \in paired_devices'
+  record_unknown: 'received_peer_static \notin paired_devices'
+  confirm_valid: 'recv_msg.key = SessionKey(received_client_eph, backend_session_eph)'
+  confirm_invalid: 'recv_msg.key /= SessionKey(received_client_eph, backend_session_eph)'
   # Phase 2
   challenge_valid: 'received_pair_check_challenge = local_pair_check_challenge'
   challenge_invalid: 'received_pair_check_challenge /= local_pair_check_challenge'
@@ -1133,10 +1175,18 @@ operators:
     params: a, b
     expr: 'IF a < b THEN a ELSE b'
     desc: minimum of two values
+  SessionKey:
+    params: ie, re
+    expr: '<<"session", ie, re>>'
+    desc: 'Symbolic transport key of one session handshake: a function of both ephemerals (ee, se) and the pairing secret, so a fresh responder ephemeral gives a fresh key (section 10).'
+  InstanceIDOf:
+    params: k
+    expr: '<<"instance_id", k>>'
+    desc: 'InstanceID(S) = base64url-nopad(HASH(S)[0:16]) (section 3): a function of the static key alone.'
   ValidPairingRecord:
     params: r
-    expr: 'r.peer_instance_id /= "none" /\ r.peer_eph_pub /= "none"'
-    desc: 'Interface contract with PairingCeremony.tla: a PairingRecord is well-formed iff it carries a non-default peer instance ID and ephemeral pubkey. SessionMachine treats this as an axiom over its initial state — the session begins with a record that PairingCeremony.tla''s PairingProducesValidRecord postcondition has already established.'
+    expr: 'r.peer_static_pub /= "none" /\ r.pairing_secret /= "none" /\ r.peer_instance_id = InstanceIDOf(r.peer_static_pub)'
+    desc: 'Interface contract with PairingCeremony.tla (protocol/pairing.yaml, same definition): a v2 PairingRecord carries the peer''s authenticated static key, the pairing secret (the session psk), and a peer instance ID computed from that key (sections 3 and 9). SessionMachine treats this as an axiom over its initial state — the session begins with a record that PairingCeremony.tla''s PairingProducesValidRecord postcondition has already established.'
 
 # Phases group states for hierarchical diagramming and TLA+ splitting.
 # The names here become PlantUML superstates. For TLA+ export, each
@@ -1155,7 +1205,8 @@ phases:
       - ValidateCode
       - StorePaired
       - Paired
-      - AuthCheck
+      - LookupRecord
+      - AwaitConfirm
       - SessionActive
       # Client pairing states
       - ObtainBackchannelSecret
@@ -1166,7 +1217,7 @@ phases:
       - ShowCode
       - WaitPairComplete
       - Reconnect
-      - SendAuth
+      - AwaitMessage2
     vars:
       - current_token
       - active_tokens
@@ -1183,9 +1234,10 @@ phases:
       - code_attempts
       - device_secret
       - paired_devices
-      - received_device_id
-      - auth_nonces_used
-      - received_auth_nonce
+      - received_peer_static
+      - received_client_eph
+      - backend_session_eph
+      - confirmed_session_key
       - secret_published
       - recv_msg
       - adversary_keys
@@ -1276,11 +1328,11 @@ adversary:
       await backend_state = backend_WaitingForCode;
       cli_entered_code := <<"guess", "000000">>;
   - name: session_replay
-    desc: replay captured auth_request with stale nonce
+    desc: replay a recorded session_message1 or session_confirm (audit H1)
     code: |
       await Len(chan_client_backend) < 3;
-      await \E m \in adversary_knowledge : m.type = MSG_auth_request;
-      with msg \in {m \in adversary_knowledge : m.type = MSG_auth_request} do
+      await \E m \in adversary_knowledge : m.type \in {MSG_session_message1, MSG_session_confirm};
+      with msg \in {m \in adversary_knowledge : m.type \in {MSG_session_message1, MSG_session_confirm}} do
         chan_client_backend := Append(chan_client_backend, msg);
       end with;
 
@@ -1302,16 +1354,16 @@ properties:
     desc: MitM produces mismatched codes
   - name: MitMPrevented
     kind: invariant
-    expr: 'backend_shared_key \in adversary_keys => backend_state \notin {backend_StorePaired, backend_Paired, backend_AuthCheck, backend_SessionActive}'
+    expr: 'backend_shared_key \in adversary_keys => backend_state \notin {backend_StorePaired, backend_Paired, backend_LookupRecord, backend_AwaitConfirm, backend_SessionActive}'
     desc: Compromised key prevents pairing completion
   - name: AuthRequiresCompletedPairing
     kind: invariant
-    expr: 'backend_state = backend_SessionActive => received_device_id \in paired_devices'
-    desc: Session requires completed pairing
-  - name: NoNonceReuse
+    expr: 'backend_state = backend_SessionActive => received_peer_static \in paired_devices'
+    desc: A session exists only for a static key the backend holds a pairing record for
+  - name: SessionRequiresKeyConfirmation
     kind: invariant
-    expr: 'backend_state = backend_SessionActive => received_auth_nonce \notin (auth_nonces_used \ {received_auth_nonce})'
-    desc: Each auth nonce accepted at most once
+    expr: 'backend_state = backend_SessionActive => (backend_session_eph /= "none" /\ confirmed_session_key = SessionKey(received_client_eph, backend_session_eph))'
+    desc: 'The backend reaches SessionActive only on a confirm sealed under this handshake''s keys (fresh responder ephemeral), so a replayed message 1 or confirm never establishes a session (section 7; audit H1)'
   - name: DeviceSecretSecrecy
     kind: invariant
     expr: '\A m \in adversary_knowledge : "type" \in DOMAIN m => m.type /= "plaintext_secret"'

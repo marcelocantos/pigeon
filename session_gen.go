@@ -51,7 +51,8 @@ const (
 	SessionProtocolBackendValidateCode         State = "ValidateCode"
 	SessionProtocolBackendStorePaired          State = "StorePaired"
 	SessionProtocolBackendPaired               State = "Paired"
-	SessionProtocolBackendAuthCheck            State = "AuthCheck"
+	SessionProtocolBackendLookupRecord         State = "LookupRecord"
+	SessionProtocolBackendAwaitConfirm         State = "AwaitConfirm"
 	SessionProtocolBackendSessionActive        State = "SessionActive"
 	SessionProtocolBackendRelayConnected       State = "RelayConnected"
 	SessionProtocolBackendCandidatesAdvertised State = "CandidatesAdvertised"
@@ -72,7 +73,7 @@ const (
 	SessionProtocolClientWaitPairComplete        State = "WaitPairComplete"
 	SessionProtocolClientPaired                  State = "Paired"
 	SessionProtocolClientReconnect               State = "Reconnect"
-	SessionProtocolClientSendAuth                State = "SendAuth"
+	SessionProtocolClientAwaitMessage2           State = "AwaitMessage2"
 	SessionProtocolClientSessionActive           State = "SessionActive"
 	SessionProtocolClientRelayConnected          State = "RelayConnected"
 	SessionProtocolClientPairDialing             State = "PairDialing"
@@ -90,17 +91,18 @@ const (
 
 // SessionProtocol message types.
 const (
-	SessionProtocolMsgPairHello    MsgType = "pair_hello"
-	SessionProtocolMsgPairHelloAck MsgType = "pair_hello_ack"
-	SessionProtocolMsgPairConfirm  MsgType = "pair_confirm"
-	SessionProtocolMsgPairComplete MsgType = "pair_complete"
-	SessionProtocolMsgAuthRequest  MsgType = "auth_request"
-	SessionProtocolMsgAuthOk       MsgType = "auth_ok"
-	SessionProtocolMsgCandidates   MsgType = "candidates"
-	SessionProtocolMsgPairCheck    MsgType = "pair_check"
-	SessionProtocolMsgPairCheckAck MsgType = "pair_check_ack"
-	SessionProtocolMsgPathPing     MsgType = "path_ping"
-	SessionProtocolMsgPathPong     MsgType = "path_pong"
+	SessionProtocolMsgPairHello       MsgType = "pair_hello"
+	SessionProtocolMsgPairHelloAck    MsgType = "pair_hello_ack"
+	SessionProtocolMsgPairConfirm     MsgType = "pair_confirm"
+	SessionProtocolMsgPairComplete    MsgType = "pair_complete"
+	SessionProtocolMsgSessionMessage1 MsgType = "session_message1"
+	SessionProtocolMsgSessionMessage2 MsgType = "session_message2"
+	SessionProtocolMsgSessionConfirm  MsgType = "session_confirm"
+	SessionProtocolMsgCandidates      MsgType = "candidates"
+	SessionProtocolMsgPairCheck       MsgType = "pair_check"
+	SessionProtocolMsgPairCheckAck    MsgType = "pair_check_ack"
+	SessionProtocolMsgPathPing        MsgType = "path_ping"
+	SessionProtocolMsgPathPong        MsgType = "path_pong"
 )
 
 // SessionProtocol guards.
@@ -109,9 +111,10 @@ const (
 	SessionProtocolGuardTokenInvalid             GuardID = "token_invalid"
 	SessionProtocolGuardCodeCorrect              GuardID = "code_correct"
 	SessionProtocolGuardCodeWrong                GuardID = "code_wrong"
-	SessionProtocolGuardDeviceKnown              GuardID = "device_known"
-	SessionProtocolGuardDeviceUnknown            GuardID = "device_unknown"
-	SessionProtocolGuardNonceFresh               GuardID = "nonce_fresh"
+	SessionProtocolGuardRecordKnown              GuardID = "record_known"
+	SessionProtocolGuardRecordUnknown            GuardID = "record_unknown"
+	SessionProtocolGuardConfirmValid             GuardID = "confirm_valid"
+	SessionProtocolGuardConfirmInvalid           GuardID = "confirm_invalid"
 	SessionProtocolGuardChallengeValid           GuardID = "challenge_valid"
 	SessionProtocolGuardChallengeInvalid         GuardID = "challenge_invalid"
 	SessionProtocolGuardAltEnabled               GuardID = "alt_enabled"
@@ -135,7 +138,7 @@ const (
 	SessionProtocolActionStoreDevice     ActionID = "store_device"
 	SessionProtocolActionStoreSecret     ActionID = "store_secret"
 	SessionProtocolActionUnbridge        ActionID = "unbridge"
-	SessionProtocolActionVerifyDevice    ActionID = "verify_device"
+	SessionProtocolActionWriteMessage2   ActionID = "write_message2"
 )
 
 // SessionProtocol events.
@@ -170,12 +173,12 @@ const (
 	SessionProtocolEventDisconnect            EventID = "disconnect"
 	SessionProtocolEventEcdhComplete          EventID = "ecdh_complete"
 	SessionProtocolEventFinalise              EventID = "finalise"
+	SessionProtocolEventHandshakeDeadline     EventID = "handshake_deadline"
 	SessionProtocolEventKeyPairGenerated      EventID = "key_pair_generated"
+	SessionProtocolEventLookup                EventID = "lookup"
 	SessionProtocolEventPairCheckOk           EventID = "pair_check_ok"
 	SessionProtocolEventPingTick              EventID = "ping_tick"
 	SessionProtocolEventPingTimeout           EventID = "ping_timeout"
-	SessionProtocolEventRecvAuthOk            EventID = "recv_auth_ok"
-	SessionProtocolEventRecvAuthRequest       EventID = "recv_auth_request"
 	SessionProtocolEventRecvCandidates        EventID = "recv_candidates"
 	SessionProtocolEventRecvPairCheck         EventID = "recv_pair_check"
 	SessionProtocolEventRecvPairCheckAck      EventID = "recv_pair_check_ack"
@@ -185,6 +188,9 @@ const (
 	SessionProtocolEventRecvPairHelloAck      EventID = "recv_pair_hello_ack"
 	SessionProtocolEventRecvPathPing          EventID = "recv_path_ping"
 	SessionProtocolEventRecvPathPong          EventID = "recv_path_pong"
+	SessionProtocolEventRecvSessionConfirm    EventID = "recv_session_confirm"
+	SessionProtocolEventRecvSessionMessage1   EventID = "recv_session_message1"
+	SessionProtocolEventRecvSessionMessage2   EventID = "recv_session_message2"
 	SessionProtocolEventRelayConnected        EventID = "relay_connected"
 	SessionProtocolEventRelayDatagram         EventID = "relay_datagram"
 	SessionProtocolEventRelayOk               EventID = "relay_ok"
@@ -195,7 +201,6 @@ const (
 	SessionProtocolEventSessionEstablished    EventID = "session_established"
 	SessionProtocolEventSignalCodeDisplay     EventID = "signal_code_display"
 	SessionProtocolEventTokenCreated          EventID = "token_created"
-	SessionProtocolEventVerify                EventID = "verify"
 	SessionProtocolEventVerifyTimeout         EventID = "verify_timeout"
 )
 
@@ -299,10 +304,13 @@ func SessionProtocol() *Protocol {
 				{From: "WaitingForCode", To: "ValidateCode", On: Internal("cli_code_entered"), Updates: []VarUpdate{{Var: "received_code", Expr: "cli_entered_code"}}},
 				{From: "ValidateCode", To: "StorePaired", On: Internal("check_code"), Guard: "code_correct"},
 				{From: "ValidateCode", To: "Idle", On: Internal("check_code"), Guard: "code_wrong", Updates: []VarUpdate{{Var: "code_attempts", Expr: "code_attempts + 1"}}},
-				{From: "StorePaired", To: "Paired", On: Internal("finalise"), Do: "store_device", Sends: []Send{{To: "client", Msg: "pair_complete", Fields: map[string]string{"key": "backend_shared_key", "secret": "\"dev_secret_1\""}}}, Updates: []VarUpdate{{Var: "device_secret", Expr: "\"dev_secret_1\""}, {Var: "paired_devices", Expr: "paired_devices \\union {\"device_1\"}"}, {Var: "active_tokens", Expr: "active_tokens \\ {current_token}"}, {Var: "used_tokens", Expr: "used_tokens \\union {current_token}"}}},
-				{From: "Paired", To: "AuthCheck", On: Recv("auth_request"), Updates: []VarUpdate{{Var: "received_device_id", Expr: "recv_msg.device_id"}, {Var: "received_auth_nonce", Expr: "recv_msg.nonce"}}},
-				{From: "AuthCheck", To: "SessionActive", On: Internal("verify"), Guard: "device_known", Do: "verify_device", Sends: []Send{{To: "client", Msg: "auth_ok"}}, Updates: []VarUpdate{{Var: "auth_nonces_used", Expr: "auth_nonces_used \\union {received_auth_nonce}"}}},
-				{From: "AuthCheck", To: "Idle", On: Internal("verify"), Guard: "device_unknown"},
+				{From: "StorePaired", To: "Paired", On: Internal("finalise"), Do: "store_device", Sends: []Send{{To: "client", Msg: "pair_complete", Fields: map[string]string{"key": "backend_shared_key", "secret": "\"dev_secret_1\""}}}, Updates: []VarUpdate{{Var: "device_secret", Expr: "\"dev_secret_1\""}, {Var: "paired_devices", Expr: "paired_devices \\union {\"client_static\"}"}, {Var: "active_tokens", Expr: "active_tokens \\ {current_token}"}, {Var: "used_tokens", Expr: "used_tokens \\union {current_token}"}}},
+				{From: "Paired", To: "LookupRecord", On: Recv("session_message1"), Updates: []VarUpdate{{Var: "received_peer_static", Expr: "recv_msg.static"}, {Var: "received_client_eph", Expr: "recv_msg.eph"}}},
+				{From: "LookupRecord", To: "AwaitConfirm", On: Internal("lookup"), Guard: "record_known", Do: "write_message2", Sends: []Send{{To: "client", Msg: "session_message2", Fields: map[string]string{"eph": "\"backend_eph\""}}}, Updates: []VarUpdate{{Var: "backend_session_eph", Expr: "\"backend_eph\""}}},
+				{From: "LookupRecord", To: "Idle", On: Internal("lookup"), Guard: "record_unknown"},
+				{From: "AwaitConfirm", To: "SessionActive", On: Recv("session_confirm"), Guard: "confirm_valid", Updates: []VarUpdate{{Var: "confirmed_session_key", Expr: "recv_msg.key"}}},
+				{From: "AwaitConfirm", To: "Idle", On: Recv("session_confirm"), Guard: "confirm_invalid"},
+				{From: "AwaitConfirm", To: "Idle", On: Internal("handshake_deadline")},
 				{From: "SessionActive", To: "RelayConnected", On: Internal("session_established")},
 				{From: "RelayConnected", To: "CandidatesAdvertised", On: Internal("candidates_gathered"), Sends: []Send{{To: "client", Msg: "candidates", Fields: map[string]string{"challenge": "local_pair_check_challenge", "set": "local_candidates"}}}},
 				{From: "CandidatesAdvertised", To: "AltActive", On: Recv("pair_check"), Guard: "challenge_valid", Do: "activate_lan", Sends: []Send{{To: "client", Msg: "pair_check_ack"}}, Updates: []VarUpdate{{Var: "ping_failures", Expr: "0"}, {Var: "backoff_level", Expr: "0"}, {Var: "b_active_path", Expr: "\"alt\""}, {Var: "b_dispatcher_path", Expr: "\"alt\""}, {Var: "monitor_target", Expr: "\"alt\""}, {Var: "alt_signal", Expr: "\"ready\""}}},
@@ -363,8 +371,8 @@ func SessionProtocol() *Protocol {
 				{From: "ShowCode", To: "WaitPairComplete", On: Internal("code_displayed")},
 				{From: "WaitPairComplete", To: "Paired", On: Recv("pair_complete"), Do: "store_secret"},
 				{From: "Paired", To: "Reconnect", On: Internal("app_launch")},
-				{From: "Reconnect", To: "SendAuth", On: Internal("relay_connected"), Sends: []Send{{To: "backend", Msg: "auth_request", Fields: map[string]string{"device_id": "\"device_1\"", "key": "client_shared_key", "nonce": "\"nonce_1\"", "secret": "device_secret"}}}},
-				{From: "SendAuth", To: "SessionActive", On: Recv("auth_ok")},
+				{From: "Reconnect", To: "AwaitMessage2", On: Internal("relay_connected"), Sends: []Send{{To: "backend", Msg: "session_message1", Fields: map[string]string{"eph": "\"client_eph\"", "static": "\"client_static\""}}}},
+				{From: "AwaitMessage2", To: "SessionActive", On: Recv("session_message2"), Sends: []Send{{To: "backend", Msg: "session_confirm", Fields: map[string]string{"key": "SessionKey(\"client_eph\", recv_msg.eph)"}}}},
 				{From: "SessionActive", To: "RelayConnected", On: Internal("session_established")},
 				{From: "RelayConnected", To: "PairDialing", On: Recv("candidates"), Guard: "alt_enabled", Do: "dial_candidate"},
 				{From: "RelayConnected", To: "RelayConnected", On: Recv("candidates"), Guard: "alt_disabled"},
@@ -421,8 +429,9 @@ func SessionProtocol() *Protocol {
 			{Type: "pair_hello_ack", From: "backend", To: "client", Desc: "ECDH pubkey"},
 			{Type: "pair_confirm", From: "backend", To: "client", Desc: "signal to compute and display code"},
 			{Type: "pair_complete", From: "backend", To: "client", Desc: "encrypted device secret"},
-			{Type: "auth_request", From: "client", To: "backend", Desc: "encrypted auth with nonce"},
-			{Type: "auth_ok", From: "backend", To: "client", Desc: "session established"},
+			{Type: "session_message1", From: "client", To: "backend", Desc: "v2 handshake message 1: fresh initiator ephemeral; initiator static key and route encrypted (no plaintext device ID or route)"},
+			{Type: "session_message2", From: "backend", To: "client", Desc: "v2 handshake message 2: fresh responder ephemeral; keys mix both ephemerals and the pairing secret"},
+			{Type: "session_confirm", From: "client", To: "backend", Desc: "confirm record: the first sealed record after message 2, under keys from this handshake"},
 			{Type: "candidates", From: "backend", To: "client", Desc: "set of local candidates (host, srflx, ...) + a per-candidate pair_check challenge (sent via relay)"},
 			{Type: "pair_check", From: "client", To: "backend", Desc: "challenge echo + instance ID + pair_id under test (sent on the candidate-pair pipe)"},
 			{Type: "pair_check_ack", From: "backend", To: "client", Desc: "pair_check accepted; this candidate-pair is nominated as the active path (sent on the candidate-pair pipe)"},
@@ -444,10 +453,11 @@ func SessionProtocol() *Protocol {
 			{Name: "cli_entered_code", Initial: "<<\"none\">>", Desc: "staging for CLI code input"},
 			{Name: "code_attempts", Initial: "0", Desc: "failed code submission attempts"},
 			{Name: "device_secret", Initial: "\"none\"", Desc: "persistent device secret"},
-			{Name: "paired_devices", Initial: "{}", Desc: "device IDs that completed pairing"},
-			{Name: "received_device_id", Initial: "\"none\"", Desc: "device_id from auth_request"},
-			{Name: "auth_nonces_used", Initial: "{}", Desc: "set of consumed auth nonces"},
-			{Name: "received_auth_nonce", Initial: "\"none\"", Desc: "nonce from auth_request"},
+			{Name: "paired_devices", Initial: "{}", Desc: "static keys of devices that completed pairing (the backend holds a record for each)"},
+			{Name: "received_peer_static", Initial: "\"none\"", Desc: "initiator static key decrypted from session_message1"},
+			{Name: "received_client_eph", Initial: "\"none\"", Desc: "initiator ephemeral from session_message1"},
+			{Name: "backend_session_eph", Initial: "\"none\"", Desc: "the backend's fresh ephemeral for this handshake (session_message2)"},
+			{Name: "confirmed_session_key", Initial: "<<\"none\">>", Desc: "key the accepted confirm record was sealed under"},
 			{Name: "secret_published", Initial: "FALSE", Desc: "whether token has been published via backchannel"},
 			{Name: "recv_msg", Initial: "[type |-> \"none\"]", Desc: "last received message (staging)"},
 			{Name: "adversary_keys", Initial: "{}", Desc: "encryption keys the adversary knows"},
@@ -479,9 +489,10 @@ func SessionProtocol() *Protocol {
 			{ID: "token_invalid", Expr: "recv_msg.token \\notin active_tokens"},
 			{ID: "code_correct", Expr: "received_code = backend_code"},
 			{ID: "code_wrong", Expr: "received_code /= backend_code"},
-			{ID: "device_known", Expr: "received_device_id \\in paired_devices"},
-			{ID: "device_unknown", Expr: "received_device_id \\notin paired_devices"},
-			{ID: "nonce_fresh", Expr: "received_auth_nonce \\notin auth_nonces_used"},
+			{ID: "record_known", Expr: "received_peer_static \\in paired_devices"},
+			{ID: "record_unknown", Expr: "received_peer_static \\notin paired_devices"},
+			{ID: "confirm_valid", Expr: "recv_msg.key = SessionKey(received_client_eph, backend_session_eph)"},
+			{ID: "confirm_invalid", Expr: "recv_msg.key /= SessionKey(received_client_eph, backend_session_eph)"},
 			{ID: "challenge_valid", Expr: "received_pair_check_challenge = local_pair_check_challenge"},
 			{ID: "challenge_invalid", Expr: "received_pair_check_challenge /= local_pair_check_challenge"},
 			{ID: "alt_enabled", Expr: "TRUE"},
@@ -495,7 +506,9 @@ func SessionProtocol() *Protocol {
 			{Name: "DeriveKey", Params: "a, b", Expr: "IF KeyRank(a) <= KeyRank(b) THEN <<\"ecdh\", a, b>> ELSE <<\"ecdh\", b, a>>", Desc: "symbolic ECDH"},
 			{Name: "DeriveCode", Params: "a, b", Expr: "IF KeyRank(a) <= KeyRank(b) THEN <<\"code\", a, b>> ELSE <<\"code\", b, a>>", Desc: "confirmation code from pubkeys"},
 			{Name: "Min", Params: "a, b", Expr: "IF a < b THEN a ELSE b", Desc: "minimum of two values"},
-			{Name: "ValidPairingRecord", Params: "r", Expr: "r.peer_instance_id /= \"none\" /\\ r.peer_eph_pub /= \"none\"", Desc: "Interface contract with PairingCeremony.tla: a PairingRecord is well-formed iff it carries a non-default peer instance ID and ephemeral pubkey. SessionMachine treats this as an axiom over its initial state — the session begins with a record that PairingCeremony.tla's PairingProducesValidRecord postcondition has already established."},
+			{Name: "SessionKey", Params: "ie, re", Expr: "<<\"session\", ie, re>>", Desc: "Symbolic transport key of one session handshake: a function of both ephemerals (ee, se) and the pairing secret, so a fresh responder ephemeral gives a fresh key (section 10)."},
+			{Name: "InstanceIDOf", Params: "k", Expr: "<<\"instance_id\", k>>", Desc: "InstanceID(S) = base64url-nopad(HASH(S)[0:16]) (section 3): a function of the static key alone."},
+			{Name: "ValidPairingRecord", Params: "r", Expr: "r.peer_static_pub /= \"none\" /\\ r.pairing_secret /= \"none\" /\\ r.peer_instance_id = InstanceIDOf(r.peer_static_pub)", Desc: "Interface contract with PairingCeremony.tla (protocol/pairing.yaml, same definition): a v2 PairingRecord carries the peer's authenticated static key, the pairing secret (the session psk), and a peer instance ID computed from that key (sections 3 and 9). SessionMachine treats this as an axiom over its initial state — the session begins with a record that PairingCeremony.tla's PairingProducesValidRecord postcondition has already established."},
 		},
 		AdvActions: []AdvAction{
 			{Name: "QR_shoulder_surf", Desc: "observe QR code content", Code: "      await current_token /= \"none\";\n      adversary_knowledge := adversary_knowledge \\union {[type |-> \"qr_token\", token |-> current_token]};"},
@@ -505,14 +518,14 @@ func SessionProtocol() *Protocol {
 			{Name: "concurrent_pair", Desc: "race a forged pair_hello using shoulder-surfed token", Code: "      await \\E m \\in adversary_knowledge : m = [type |-> \"qr_token\", token |-> current_token];\n      await Len(chan_client_backend) < 3;\n      chan_client_backend := Append(chan_client_backend, [type |-> MSG_pair_hello, token |-> current_token, pubkey |-> adv_ecdh_pub]);"},
 			{Name: "token_bruteforce", Desc: "send pair_hello with fabricated token", Code: "      await Len(chan_client_backend) < 3;\n      chan_client_backend := Append(chan_client_backend, [type |-> MSG_pair_hello, token |-> \"fake_token\", pubkey |-> adv_ecdh_pub]);"},
 			{Name: "code_guess", Desc: "submit fabricated confirmation code", Code: "      await backend_state = backend_WaitingForCode;\n      cli_entered_code := <<\"guess\", \"000000\">>;"},
-			{Name: "session_replay", Desc: "replay captured auth_request with stale nonce", Code: "      await Len(chan_client_backend) < 3;\n      await \\E m \\in adversary_knowledge : m.type = MSG_auth_request;\n      with msg \\in {m \\in adversary_knowledge : m.type = MSG_auth_request} do\n        chan_client_backend := Append(chan_client_backend, msg);\n      end with;"},
+			{Name: "session_replay", Desc: "replay a recorded session_message1 or session_confirm (audit H1)", Code: "      await Len(chan_client_backend) < 3;\n      await \\E m \\in adversary_knowledge : m.type \\in {MSG_session_message1, MSG_session_confirm};\n      with msg \\in {m \\in adversary_knowledge : m.type \\in {MSG_session_message1, MSG_session_confirm}} do\n        chan_client_backend := Append(chan_client_backend, msg);\n      end with;"},
 		},
 		Properties: []Property{
 			{Name: "NoTokenReuse", Kind: Invariant, Expr: "used_tokens \\intersect active_tokens = {}", Desc: "A revoked pairing token is never accepted again"},
 			{Name: "MitMDetectedByCodeMismatch", Kind: Invariant, Expr: "(backend_shared_key \\in adversary_keys /\\ backend_code /= <<\"none\">> /\\ client_code /= <<\"none\">>) => backend_code /= client_code", Desc: "MitM produces mismatched codes"},
-			{Name: "MitMPrevented", Kind: Invariant, Expr: "backend_shared_key \\in adversary_keys => backend_state \\notin {backend_StorePaired, backend_Paired, backend_AuthCheck, backend_SessionActive}", Desc: "Compromised key prevents pairing completion"},
-			{Name: "AuthRequiresCompletedPairing", Kind: Invariant, Expr: "backend_state = backend_SessionActive => received_device_id \\in paired_devices", Desc: "Session requires completed pairing"},
-			{Name: "NoNonceReuse", Kind: Invariant, Expr: "backend_state = backend_SessionActive => received_auth_nonce \\notin (auth_nonces_used \\ {received_auth_nonce})", Desc: "Each auth nonce accepted at most once"},
+			{Name: "MitMPrevented", Kind: Invariant, Expr: "backend_shared_key \\in adversary_keys => backend_state \\notin {backend_StorePaired, backend_Paired, backend_LookupRecord, backend_AwaitConfirm, backend_SessionActive}", Desc: "Compromised key prevents pairing completion"},
+			{Name: "AuthRequiresCompletedPairing", Kind: Invariant, Expr: "backend_state = backend_SessionActive => received_peer_static \\in paired_devices", Desc: "A session exists only for a static key the backend holds a pairing record for"},
+			{Name: "SessionRequiresKeyConfirmation", Kind: Invariant, Expr: "backend_state = backend_SessionActive => (backend_session_eph /= \"none\" /\\ confirmed_session_key = SessionKey(received_client_eph, backend_session_eph))", Desc: "The backend reaches SessionActive only on a confirm sealed under this handshake's keys (fresh responder ephemeral), so a replayed message 1 or confirm never establishes a session (section 7; audit H1)"},
 			{Name: "DeviceSecretSecrecy", Kind: Invariant, Expr: "\\A m \\in adversary_knowledge : \"type\" \\in DOMAIN m => m.type /= \"plaintext_secret\"", Desc: "Adversary never learns device secret"},
 			{Name: "PathConsistency", Kind: Invariant, Expr: "b_active_path \\in {\"relay\", \"alt\"} /\\ c_active_path \\in {\"relay\", \"alt\"}", Desc: "Paths are always valid"},
 			{Name: "BackoffBounded", Kind: Invariant, Expr: "backoff_level <= max_backoff_level", Desc: "Backoff never exceeds cap"},
@@ -563,28 +576,29 @@ type Candidate struct {
 
 // SessionProtocolBackendMachine is the generated state machine for the backend actor.
 type SessionProtocolBackendMachine struct {
-	State             State
-	CurrentToken      string             // pairing token currently in play
-	ActiveTokens      frozen.Set[string] // set of valid (non-revoked) tokens
-	UsedTokens        frozen.Set[string] // set of revoked tokens
-	BackendEcdhPub    string             // backend ECDH public key
-	ReceivedClientPub string             // pubkey backend received in pair_hello
-	BackendSharedKey  string             // ECDH key derived by backend
-	BackendCode       string             // code computed by backend
-	ReceivedCode      string             // code entered via CLI
-	CodeAttempts      int                // failed code submission attempts
-	DeviceSecret      string             // persistent device secret
-	PairedDevices     frozen.Set[string] // device IDs that completed pairing
-	ReceivedDeviceId  string             // device_id from auth_request
-	AuthNoncesUsed    frozen.Set[string] // set of consumed auth nonces
-	ReceivedAuthNonce string             // nonce from auth_request
-	SecretPublished   bool               // whether token has been published via backchannel
-	PingFailures      int                // consecutive failed pings
-	BackoffLevel      int                // exponential backoff level
-	BActivePath       string             // backend active path
-	BDispatcherPath   string             // backend datagram dispatcher binding
-	MonitorTarget     string             // health monitor target
-	AltSignal         string             // AltReady notification state
+	State               State
+	CurrentToken        string             // pairing token currently in play
+	ActiveTokens        frozen.Set[string] // set of valid (non-revoked) tokens
+	UsedTokens          frozen.Set[string] // set of revoked tokens
+	BackendEcdhPub      string             // backend ECDH public key
+	ReceivedClientPub   string             // pubkey backend received in pair_hello
+	BackendSharedKey    string             // ECDH key derived by backend
+	BackendCode         string             // code computed by backend
+	ReceivedCode        string             // code entered via CLI
+	CodeAttempts        int                // failed code submission attempts
+	DeviceSecret        string             // persistent device secret
+	PairedDevices       frozen.Set[string] // static keys of devices that completed pairing (the backend holds a record for each)
+	ReceivedPeerStatic  string             // initiator static key decrypted from session_message1
+	ReceivedClientEph   string             // initiator ephemeral from session_message1
+	BackendSessionEph   string             // the backend's fresh ephemeral for this handshake (session_message2)
+	ConfirmedSessionKey string             // key the accepted confirm record was sealed under
+	SecretPublished     bool               // whether token has been published via backchannel
+	PingFailures        int                // consecutive failed pings
+	BackoffLevel        int                // exponential backoff level
+	BActivePath         string             // backend active path
+	BDispatcherPath     string             // backend datagram dispatcher binding
+	MonitorTarget       string             // health monitor target
+	AltSignal           string             // AltReady notification state
 
 	Guards   map[GuardID]func() bool
 	Actions  map[ActionID]func() error
@@ -593,26 +607,28 @@ type SessionProtocolBackendMachine struct {
 
 func NewSessionProtocolBackendMachine() *SessionProtocolBackendMachine {
 	return &SessionProtocolBackendMachine{
-		State:             SessionProtocolBackendIdle,
-		CurrentToken:      "none",
-		BackendEcdhPub:    "none",
-		ReceivedClientPub: "none",
-		BackendSharedKey:  "",
-		BackendCode:       "",
-		ReceivedCode:      "",
-		CodeAttempts:      0,
-		DeviceSecret:      "none",
-		ReceivedDeviceId:  "none",
-		ReceivedAuthNonce: "none",
-		SecretPublished:   false,
-		PingFailures:      0,
-		BackoffLevel:      0,
-		BActivePath:       "relay",
-		BDispatcherPath:   "relay",
-		MonitorTarget:     "none",
-		AltSignal:         "pending",
-		Guards:            make(map[GuardID]func() bool),
-		Actions:           make(map[ActionID]func() error),
+		State:               SessionProtocolBackendIdle,
+		CurrentToken:        "none",
+		BackendEcdhPub:      "none",
+		ReceivedClientPub:   "none",
+		BackendSharedKey:    "",
+		BackendCode:         "",
+		ReceivedCode:        "",
+		CodeAttempts:        0,
+		DeviceSecret:        "none",
+		ReceivedPeerStatic:  "none",
+		ReceivedClientEph:   "none",
+		BackendSessionEph:   "none",
+		ConfirmedSessionKey: "",
+		SecretPublished:     false,
+		PingFailures:        0,
+		BackoffLevel:        0,
+		BActivePath:         "relay",
+		BDispatcherPath:     "relay",
+		MonitorTarget:       "none",
+		AltSignal:           "pending",
+		Guards:              make(map[GuardID]func() bool),
+		Actions:             make(map[ActionID]func() error),
 	}
 }
 
@@ -636,10 +652,17 @@ func (m *SessionProtocolBackendMachine) HandleMessage(msg MsgType) (bool, error)
 	case m.State == SessionProtocolBackendWaitingForClient && msg == SessionProtocolMsgPairHello && m.Guards[SessionProtocolGuardTokenInvalid] != nil && m.Guards[SessionProtocolGuardTokenInvalid]():
 		m.State = SessionProtocolBackendIdle
 		return true, nil
-	case m.State == SessionProtocolBackendPaired && msg == SessionProtocolMsgAuthRequest:
-		// received_device_id: recv_msg.device_id (set by action)
-		// received_auth_nonce: recv_msg.nonce (set by action)
-		m.State = SessionProtocolBackendAuthCheck
+	case m.State == SessionProtocolBackendPaired && msg == SessionProtocolMsgSessionMessage1:
+		// received_peer_static: recv_msg.static (set by action)
+		// received_client_eph: recv_msg.eph (set by action)
+		m.State = SessionProtocolBackendLookupRecord
+		return true, nil
+	case m.State == SessionProtocolBackendAwaitConfirm && msg == SessionProtocolMsgSessionConfirm && m.Guards[SessionProtocolGuardConfirmValid] != nil && m.Guards[SessionProtocolGuardConfirmValid]():
+		// confirmed_session_key: recv_msg.key (set by action)
+		m.State = SessionProtocolBackendSessionActive
+		return true, nil
+	case m.State == SessionProtocolBackendAwaitConfirm && msg == SessionProtocolMsgSessionConfirm && m.Guards[SessionProtocolGuardConfirmInvalid] != nil && m.Guards[SessionProtocolGuardConfirmInvalid]():
+		m.State = SessionProtocolBackendIdle
 		return true, nil
 	case m.State == SessionProtocolBackendCandidatesAdvertised && msg == SessionProtocolMsgPairCheck && m.Guards[SessionProtocolGuardChallengeValid] != nil && m.Guards[SessionProtocolGuardChallengeValid]():
 		if fn := m.Actions[SessionProtocolActionActivateLan]; fn != nil {
@@ -752,21 +775,27 @@ func (m *SessionProtocolBackendMachine) Step(event EventID) (bool, error) {
 		if m.OnChange != nil {
 			m.OnChange("device_secret")
 		}
-		// paired_devices: paired_devices \union {"device_1"} (set by action)
+		// paired_devices: paired_devices \union {"client_static"} (set by action)
 		// active_tokens: active_tokens \ {current_token} (set by action)
 		// used_tokens: used_tokens \union {current_token} (set by action)
 		m.State = SessionProtocolBackendPaired
 		return true, nil
-	case m.State == SessionProtocolBackendAuthCheck && event == SessionProtocolEventVerify && m.Guards[SessionProtocolGuardDeviceKnown] != nil && m.Guards[SessionProtocolGuardDeviceKnown]():
-		if fn := m.Actions[SessionProtocolActionVerifyDevice]; fn != nil {
+	case m.State == SessionProtocolBackendLookupRecord && event == SessionProtocolEventLookup && m.Guards[SessionProtocolGuardRecordKnown] != nil && m.Guards[SessionProtocolGuardRecordKnown]():
+		if fn := m.Actions[SessionProtocolActionWriteMessage2]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
 			}
 		}
-		// auth_nonces_used: auth_nonces_used \union {received_auth_nonce} (set by action)
-		m.State = SessionProtocolBackendSessionActive
+		m.BackendSessionEph = "backend_eph"
+		if m.OnChange != nil {
+			m.OnChange("backend_session_eph")
+		}
+		m.State = SessionProtocolBackendAwaitConfirm
 		return true, nil
-	case m.State == SessionProtocolBackendAuthCheck && event == SessionProtocolEventVerify && m.Guards[SessionProtocolGuardDeviceUnknown] != nil && m.Guards[SessionProtocolGuardDeviceUnknown]():
+	case m.State == SessionProtocolBackendLookupRecord && event == SessionProtocolEventLookup && m.Guards[SessionProtocolGuardRecordUnknown] != nil && m.Guards[SessionProtocolGuardRecordUnknown]():
+		m.State = SessionProtocolBackendIdle
+		return true, nil
+	case m.State == SessionProtocolBackendAwaitConfirm && event == SessionProtocolEventHandshakeDeadline:
 		m.State = SessionProtocolBackendIdle
 		return true, nil
 	case m.State == SessionProtocolBackendSessionActive && event == SessionProtocolEventSessionEstablished:
@@ -1140,26 +1169,39 @@ func (m *SessionProtocolBackendMachine) HandleEvent(ev EventID) ([]CmdID, error)
 		if m.OnChange != nil {
 			m.OnChange("device_secret")
 		}
-		// paired_devices: paired_devices \union {"device_1"} (set by action)
+		// paired_devices: paired_devices \union {"client_static"} (set by action)
 		// active_tokens: active_tokens \ {current_token} (set by action)
 		// used_tokens: used_tokens \union {current_token} (set by action)
 		m.State = SessionProtocolBackendPaired
 		return nil, nil
-	case m.State == SessionProtocolBackendPaired && ev == SessionProtocolEventRecvAuthRequest:
-		// received_device_id: recv_msg.device_id (set by action)
-		// received_auth_nonce: recv_msg.nonce (set by action)
-		m.State = SessionProtocolBackendAuthCheck
+	case m.State == SessionProtocolBackendPaired && ev == SessionProtocolEventRecvSessionMessage1:
+		// received_peer_static: recv_msg.static (set by action)
+		// received_client_eph: recv_msg.eph (set by action)
+		m.State = SessionProtocolBackendLookupRecord
 		return nil, nil
-	case m.State == SessionProtocolBackendAuthCheck && ev == SessionProtocolEventVerify && m.Guards[SessionProtocolGuardDeviceKnown] != nil && m.Guards[SessionProtocolGuardDeviceKnown]():
-		if fn := m.Actions[SessionProtocolActionVerifyDevice]; fn != nil {
+	case m.State == SessionProtocolBackendLookupRecord && ev == SessionProtocolEventLookup && m.Guards[SessionProtocolGuardRecordKnown] != nil && m.Guards[SessionProtocolGuardRecordKnown]():
+		if fn := m.Actions[SessionProtocolActionWriteMessage2]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
 			}
 		}
-		// auth_nonces_used: auth_nonces_used \union {received_auth_nonce} (set by action)
+		m.BackendSessionEph = "backend_eph"
+		if m.OnChange != nil {
+			m.OnChange("backend_session_eph")
+		}
+		m.State = SessionProtocolBackendAwaitConfirm
+		return nil, nil
+	case m.State == SessionProtocolBackendLookupRecord && ev == SessionProtocolEventLookup && m.Guards[SessionProtocolGuardRecordUnknown] != nil && m.Guards[SessionProtocolGuardRecordUnknown]():
+		m.State = SessionProtocolBackendIdle
+		return nil, nil
+	case m.State == SessionProtocolBackendAwaitConfirm && ev == SessionProtocolEventRecvSessionConfirm && m.Guards[SessionProtocolGuardConfirmValid] != nil && m.Guards[SessionProtocolGuardConfirmValid]():
+		// confirmed_session_key: recv_msg.key (set by action)
 		m.State = SessionProtocolBackendSessionActive
 		return nil, nil
-	case m.State == SessionProtocolBackendAuthCheck && ev == SessionProtocolEventVerify && m.Guards[SessionProtocolGuardDeviceUnknown] != nil && m.Guards[SessionProtocolGuardDeviceUnknown]():
+	case m.State == SessionProtocolBackendAwaitConfirm && ev == SessionProtocolEventRecvSessionConfirm && m.Guards[SessionProtocolGuardConfirmInvalid] != nil && m.Guards[SessionProtocolGuardConfirmInvalid]():
+		m.State = SessionProtocolBackendIdle
+		return nil, nil
+	case m.State == SessionProtocolBackendAwaitConfirm && ev == SessionProtocolEventHandshakeDeadline:
 		m.State = SessionProtocolBackendIdle
 		return nil, nil
 	case m.State == SessionProtocolBackendSessionActive && ev == SessionProtocolEventSessionEstablished:
@@ -1555,7 +1597,7 @@ func (m *SessionProtocolClientMachine) HandleMessage(msg MsgType) (bool, error) 
 		}
 		m.State = SessionProtocolClientPaired
 		return true, nil
-	case m.State == SessionProtocolClientSendAuth && msg == SessionProtocolMsgAuthOk:
+	case m.State == SessionProtocolClientAwaitMessage2 && msg == SessionProtocolMsgSessionMessage2:
 		m.State = SessionProtocolClientSessionActive
 		return true, nil
 	case m.State == SessionProtocolClientRelayConnected && msg == SessionProtocolMsgCandidates && m.Guards[SessionProtocolGuardAltEnabled] != nil && m.Guards[SessionProtocolGuardAltEnabled]():
@@ -1630,7 +1672,7 @@ func (m *SessionProtocolClientMachine) Step(event EventID) (bool, error) {
 		m.State = SessionProtocolClientReconnect
 		return true, nil
 	case m.State == SessionProtocolClientReconnect && event == SessionProtocolEventRelayConnected:
-		m.State = SessionProtocolClientSendAuth
+		m.State = SessionProtocolClientAwaitMessage2
 		return true, nil
 	case m.State == SessionProtocolClientSessionActive && event == SessionProtocolEventSessionEstablished:
 		m.State = SessionProtocolClientRelayConnected
@@ -1857,9 +1899,9 @@ func (m *SessionProtocolClientMachine) HandleEvent(ev EventID) ([]CmdID, error) 
 		m.State = SessionProtocolClientReconnect
 		return nil, nil
 	case m.State == SessionProtocolClientReconnect && ev == SessionProtocolEventRelayConnected:
-		m.State = SessionProtocolClientSendAuth
+		m.State = SessionProtocolClientAwaitMessage2
 		return nil, nil
-	case m.State == SessionProtocolClientSendAuth && ev == SessionProtocolEventRecvAuthOk:
+	case m.State == SessionProtocolClientAwaitMessage2 && ev == SessionProtocolEventRecvSessionMessage2:
 		m.State = SessionProtocolClientSessionActive
 		return nil, nil
 	case m.State == SessionProtocolClientSessionActive && ev == SessionProtocolEventSessionEstablished:

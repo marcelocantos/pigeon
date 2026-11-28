@@ -9,7 +9,6 @@ package csdke2e
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -76,27 +75,13 @@ func TestRelayRecvFirstRequestReply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	backendKP, err := crypto.GenerateKeyPair()
+	backendRecord, clientRecord, err := mintRecords(backend, client, relayURL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientKP, err := crypto.GenerateKeyPair()
-	if err != nil {
-		t.Fatal(err)
-	}
-	clientPub, err := ecdh.X25519().NewPublicKey(clientKP.Public.Bytes())
-	if err != nil {
-		t.Fatal(err)
-	}
-	backendPub, err := ecdh.X25519().NewPublicKey(backendKP.Public.Bytes())
-	if err != nil {
-		t.Fatal(err)
-	}
-	backendRecord := crypto.NewPairingRecordV1(client.InstanceID(), relayURL, backendKP, clientPub)
-	clientRecord := crypto.NewPairingRecordV1(backend.InstanceID(), relayURL, clientKP, backendPub)
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: backend, Relay: relayURL, TLS: tlsClient,
-		Pairing: func(id string) (*crypto.PairingRecordV1, error) {
+		Pairing: func(id string) (*crypto.PairingRecord, error) {
 			if id != client.InstanceID() {
 				return nil, fmt.Errorf("unexpected client %q", id)
 			}
@@ -151,7 +136,7 @@ func TestRelayRecvFirstRequestReply(t *testing.T) {
 		done <- nil
 	}()
 	session, err := pigeon.Connect(ctx, &pigeon.ConnectArgs{
-		InstanceID: backend.InstanceID(), Record: clientRecord, Identity: client,
+		Record: clientRecord, Identity: client,
 		Relay: relayURL, TLS: tlsClient,
 	})
 	if err != nil {

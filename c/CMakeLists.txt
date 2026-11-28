@@ -19,7 +19,7 @@ add_library(pigeon STATIC
     src/loopback.c
     src/pairingceremony_gen.c
     src/session_gen.c
-    src/activation.c
+    src/session_handshake.c
     src/listener.c
     src/pairing.c
     src/pairing_driver_fsm.c

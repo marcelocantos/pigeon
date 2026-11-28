@@ -4,14 +4,18 @@
 package pigeon
 
 import (
+	"bytes"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/marcelocantos/pigeon/crypto"
@@ -22,36 +26,75 @@ const (
 	// listenPoolSize is how many listen connections the backend keeps
 	// parked at the relay (see docs/DESIGN.md §3 L1). Each is an idle
 	// QUIC connection awaiting a client; the pool bounds how many
-	// clients can be mid-handshake concurrently. Activation is
-	// sub-second, so a small pool serves typical connect rates without
-	// making clients wait — when all slots are busy, the relay simply
-	// blocks the next client until a worker frees up and re-parks.
+	// clients can be mid-handshake concurrently. When all slots are
+	// busy, the relay blocks the next client until a worker frees up
+	// and re-parks.
 	listenPoolSize = 4
 
 	// listenRetryBackoff paces re-dials after a transient listen dial
 	// failure (relay briefly unavailable) so a flapping relay doesn't
 	// spin the pool.
 	listenRetryBackoff = 500 * time.Millisecond
+
+	// DefaultHandshakeDeadline bounds the session handshake, including
+	// the confirm record (docs/protocol-v2.md section 14): on the
+	// backend from the first byte of message 1, on the client from the
+	// relay's "ok".
+	DefaultHandshakeDeadline = 10 * time.Second
+
+	// MaxRouteLen is the longest ConnectArgs.Route, in bytes.
+	MaxRouteLen = cwire.MaxRoute
+
+	// MaxStreamNameLen is the longest stream name, in bytes.
+	MaxStreamNameLen = 64
+)
+
+// handshakeDeadlineNs is the handshake deadline in nanoseconds:
+// DefaultHandshakeDeadline unless a test shortens it.
+var handshakeDeadlineNs atomic.Int64
+
+func init() { handshakeDeadlineNs.Store(int64(DefaultHandshakeDeadline)) }
+
+func handshakeDeadline() time.Duration { return time.Duration(handshakeDeadlineNs.Load()) }
+
+// Errors of the session layer. A verified close record ends a stream
+// with io.EOF; every other ending is one of the errors below.
+var (
+	// ErrHandshake: the session handshake failed. The peer is told
+	// nothing (section 14).
+	ErrHandshake = cwire.ErrHandshake
+	// ErrUnknownPeer (backend): no pairing record for the client.
+	ErrUnknownPeer = cwire.ErrUnknownPeer
+	// ErrStreamTruncated: the stream ended without a close record.
+	ErrStreamTruncated = cwire.ErrStreamTruncated
+	// ErrStreamReset: the stream was reset by the peer or the relay.
+	ErrStreamReset = cwire.ErrStreamReset
+	// ErrSessionAborted: a record failed authentication or broke the
+	// protocol, and the session aborted (section 14).
+	ErrSessionAborted = cwire.ErrSessionAborted
+	// ErrStreamName: the name is not 1..64 bytes of UTF-8 without 0x00.
+	ErrStreamName = cwire.ErrStreamName
 )
 
 // RegisterArgs configures a backend's listener.
 type RegisterArgs struct {
-	// Identity is the backend's long-term keypair. The InstanceID this
-	// backend advertises is derived from Identity.PublicKey().
+	// Identity is the backend's long-term static key. The instance ID
+	// this backend serves is derived from Identity.PublicKey(), and the
+	// session handshake proves it holds the private key.
 	Identity crypto.Identity
 
-	// Pairing resolves an incoming client's stable identifier to its
-	// PairingRecord. Returning (nil, err) rejects the connection.
-	Pairing func(clientID string) (*crypto.PairingRecordV1, error)
+	// Pairing returns the stored pairing record for a connecting client.
+	// peerInstanceID is InstanceID of the client's static key, which the
+	// handshake has authenticated; it is never read from the wire.
+	// Return (nil, err) to refuse the client. The record must be a
+	// responder record for that client (its PeerStaticPublic is checked
+	// against the authenticated key).
+	Pairing func(peerInstanceID string) (*crypto.PairingRecord, error)
 
 	// Discover, if set, makes this node answer route-enumeration requests
 	// (Session.Enumerate) from accepted clients (🎯T44.3). It returns the
 	// routes visible to the given client — the node's discovery policy.
-	// clientID is the peer's stable identifier (as resolved by Pairing).
-	// The list may differ per client (per-peer visibility) and is
-	// independent of connectability: a route may be listed but a Connect
-	// to it rejected, or unlisted but reachable by a client that knows it.
-	// nil disables discovery (enumerate requests go unanswered).
+	// clientID is the peer's instance ID. nil disables discovery.
 	Discover func(clientID string) ([]RouteEntry, error)
 
 	// Relay is the relay URL (e.g. "https://relay.example.com").
@@ -65,24 +108,25 @@ type RegisterArgs struct {
 	Token string
 
 	// Datagrams declares the named datagram channels available on each
-	// accepted Session, mapped to their pre-agreed varint channel IDs.
-	// Both peers must declare the same map. Channel ID 0 is reserved.
+	// accepted Session, mapped to their pre-agreed channel IDs. Both
+	// peers must declare the same map. Channel ID 0 is reserved; at most
+	// 16 channels, names 1..63 bytes.
 	Datagrams map[string]uint64
 
 	// Streams, if non-empty, is the allowlist of application stream
 	// names this Session will AcceptStream. A peer OpenStream of an
 	// undeclared name is reset immediately (no rendezvous window).
-	// Reserved control names (discovery, LAN, go-away) are always
-	// admitted. Empty means any name may rendezvous, subject to the
-	// per-name buffer cap (DefaultMaxBufferedStreams) and timeout
+	// Library streams (discovery, LAN, go-away) are handled internally.
+	// Empty means any name may rendezvous, subject to the per-name
+	// buffer cap (DefaultMaxBufferedStreams) and timeout
 	// (DefaultStreamRendezvous). See STABILITY.md.
 	Streams []string
 
 	// LAN, if set, makes each accepted Session advertise a direct-path
-	// offer after activation (🎯T48). Clients that set ConnectArgs.PreferLAN
-	// dial NewLANServer, verify via challenge/response, and the Session
-	// transparently swaps its carrier from the relay to the LAN connection.
-	// nil disables LAN advertisement (relay-only).
+	// offer after the handshake (🎯T48). Clients that set
+	// ConnectArgs.PreferLAN dial NewLANServer, verify via
+	// challenge/response, and the Session swaps its carrier from the
+	// relay to the LAN connection. nil disables LAN advertisement.
 	LAN *LANServer
 
 	// WebTransport forces WebTransport (HTTP/3) instead of raw QUIC
@@ -93,26 +137,24 @@ type RegisterArgs struct {
 
 // ConnectArgs configures a client-side connection to a paired backend.
 type ConnectArgs struct {
-	// InstanceID is the backend's stable identifier (carried in
-	// PairingRecord.PeerInstanceID after pairing).
-	InstanceID string
+	// Record is the pairing record stored after pairing with the backend
+	// (role initiator). Connect dials connect:<Record.PeerInstanceID>.
+	Record *crypto.PairingRecord
 
-	// Route is an optional sub-address selecting a service under a
-	// multi-service backend node (🎯T44.2). Empty selects the node's
-	// default service. The relay never sees it — it rides the end-to-end
-	// activation handshake. The accepted backend Session exposes it via
-	// Session.Route(), so the node can dispatch each session to the right
-	// service. Multiple Connect calls with the same Record but different
-	// routes yield independent concurrent Sessions.
-	Route string
-
-	// Record is the PairingRecord persisted from the pairing ceremony.
-	Record *crypto.PairingRecordV1
-
-	// Identity is the client's long-term keypair.
+	// Identity is the client's long-term static key: the one the record
+	// was made for (Record.LocalStaticPublic).
 	Identity crypto.Identity
 
-	// Relay is the relay URL.
+	// Route is an optional sub-address selecting a service under a
+	// multi-service backend node (🎯T44.2): 0..128 bytes of UTF-8 with no
+	// 0x00. Empty selects the node's default service. It travels only
+	// inside the encrypted handshake, so the relay never sees it. The
+	// accepted backend Session exposes it via Session.Route(). Multiple
+	// Connect calls with one Record and different routes yield
+	// independent concurrent Sessions.
+	Route string
+
+	// Relay is the relay URL. Empty ⇒ Record.RelayURL.
 	Relay string
 
 	// TLS overrides the default TLS configuration.
@@ -129,14 +171,15 @@ type ConnectArgs struct {
 
 	// PreferLAN opts into automatic LAN upgrade (🎯T48). When the backend
 	// advertises a LAN address over the encrypted control stream, the
-	// client dials NewLANServer, verifies the challenge, and swaps the
-	// Session carrier to the direct path. No-op if the backend did not
-	// set RegisterArgs.LAN or the dial fails (session stays on the relay).
+	// client dials it, checks the advertised certificate hash, answers
+	// the challenge, and swaps the Session carrier to the direct path.
+	// No-op if the backend did not set RegisterArgs.LAN or the dial fails
+	// (the session stays on the relay).
 	PreferLAN bool
 
-	// LANTLS is the TLS config for the direct LAN dial when PreferLAN is
-	// true. nil ⇒ InsecureSkipVerify (typical for self-signed NewLANServer
-	// certs in development).
+	// LANTLS is the TLS config for the direct LAN dial. nil ⇒ the
+	// server's self-signed certificate is accepted only if its SHA-256
+	// matches the hash in the backend's (end-to-end encrypted) offer.
 	LANTLS *tls.Config
 
 	// WebTransport forces WebTransport (HTTP/3) instead of raw QUIC
@@ -149,8 +192,7 @@ type ConnectArgs struct {
 // control connection open for the instance's lifetime and keeps a pool
 // of listen connections parked at the relay. The relay matches each
 // arriving client to a parked listen and bridges the two QUIC
-// connections end-to-end, so every accepted Session rides its own pipe —
-// there is no shared connection or per-client tag demux.
+// connections end-to-end, so every accepted Session rides its own pipe.
 type Listener struct {
 	args       *RegisterArgs
 	control    *transport
@@ -176,20 +218,12 @@ type acceptResult struct {
 }
 
 // Register publishes a backend on the relay and returns a Listener that
-// yields one Session per accepted client. Two modes, distinguished by
-// whether args.Pairing is supplied:
-//
-//   - **Activation mode** (args.Pairing != nil): each accepted client
-//     runs the auth_request / auth_ok handshake against args.Pairing
-//     to resolve its PairingRecord, and the returned Session carries
-//     an AEAD channel derived from that record. This is the normal
-//     post-pairing operating mode.
-//   - **Pairing mode** (args.Pairing == nil): activation is skipped.
-//     Each accepted client is handed back as a raw Session with no
-//     AEAD channel — pairing.go uses this mode to run the pairing
-//     ceremony, which has its own crypto and emits a fresh
-//     PairingRecord on completion. Per docs/DESIGN.md §3 L2, this is
-//     the no-PairingRecord entry condition that pairing-mode selects.
+// yields one Session per accepted client. Each client runs the protocol
+// v2 session handshake (docs/protocol-v2.md section 10): the backend
+// finds its pairing record by the client's authenticated static key,
+// and the Session exists only after the client's confirm record
+// verifies. Pairing new devices is a separate ceremony on a pairing
+// pipe (package pairing).
 func Register(ctx context.Context, args *RegisterArgs) (*Listener, string, error) {
 	if args == nil {
 		return nil, "", fmt.Errorf("pigeon.Register: args is nil")
@@ -197,9 +231,8 @@ func Register(ctx context.Context, args *RegisterArgs) (*Listener, string, error
 	if args.Relay == "" {
 		return nil, "", fmt.Errorf("pigeon.Register: Relay is required")
 	}
-	pairingMode := args.Pairing == nil
-	if !pairingMode && args.Identity == nil {
-		return nil, "", fmt.Errorf("pigeon.Register: Identity is required in activation mode (Pairing supplied)")
+	if args.Identity == nil || args.Pairing == nil {
+		return nil, "", fmt.Errorf("pigeon.Register: Identity and Pairing are required")
 	}
 	if err := validateDatagrams(args.Datagrams); err != nil {
 		return nil, "", fmt.Errorf("pigeon.Register: %w", err)
@@ -213,25 +246,16 @@ func Register(ctx context.Context, args *RegisterArgs) (*Listener, string, error
 		TLS:          tlsCfg,
 		Token:        args.Token,
 		WebTransport: args.WebTransport,
+		InstanceID:   args.Identity.InstanceID(),
 	}
-	// In activation mode, the backend's stable instance ID identifies
-	// the long-lived listener, and Identity proves ownership of it to
-	// the relay. In pairing mode, each ceremony wants a fresh random ID
-	// that goes into the QR token — let the relay assign one, along with
-	// the listen capability that binds listen dials to this registrant.
-	var cred relayCredential
-	if !pairingMode {
-		cfg.InstanceID = args.Identity.InstanceID()
-		cred.identity = args.Identity
-	}
+	// The backend's instance ID is derived from its static key; Identity
+	// proves ownership of it to the relay.
+	cred := relayCredential{identity: args.Identity}
 	control, err := dialRegister(ctx, args.Relay, cfg, cred.identity)
 	if err != nil {
 		return nil, "", fmt.Errorf("relay register: %w", err)
 	}
-	// Subsequent listen dials reuse the assigned ID, not the requested
-	// one (which is empty in pairing mode).
 	cfg.InstanceID = control.instanceID
-	cred.listenCapability = control.listenCapability
 
 	lctx, cancel := context.WithCancel(ctx)
 	l := &Listener{
@@ -255,7 +279,9 @@ func Register(ctx context.Context, args *RegisterArgs) (*Listener, string, error
 // ID returns the stable instance ID this Listener advertises.
 func (l *Listener) ID() string { return l.instanceID }
 
-// Accept blocks until the next paired client connects.
+// Accept blocks until the next paired client has completed the session
+// handshake. A client whose handshake failed is reported as an error
+// (wrapping ErrHandshake or ErrUnknownPeer); keep calling Accept.
 func (l *Listener) Accept(ctx context.Context) (*Session, error) {
 	select {
 	case r, ok := <-l.accepted:
@@ -272,8 +298,6 @@ func (l *Listener) Accept(ctx context.Context) (*Session, error) {
 
 // Close releases the Listener: it tears down the register control
 // connection and every idle listen connection still parked at the relay.
-// Already-accepted Sessions are independently owned and are not affected
-// — close them via Session.Close.
 func (l *Listener) Close() error {
 	l.closeOnce.Do(func() {
 		l.cancel()
@@ -289,9 +313,11 @@ func (l *Listener) Close() error {
 }
 
 // acceptWorker maintains one slot in the listen pool: it dials a listen
-// connection, parks it at the relay, runs the L2 handshake once a client
-// is bridged onto it, hands the resulting Session to Accept, then loops
-// to re-park a fresh listen. listenPoolSize of these run concurrently.
+// connection, parks it at the relay, runs the session handshake once a
+// client is bridged onto it, hands the resulting Session to Accept, then
+// loops to re-park a fresh listen. listenPoolSize of these run
+// concurrently. A failed handshake (deadline, tampering, unknown client)
+// frees the slot at once.
 func (l *Listener) acceptWorker() {
 	for l.ctx.Err() == nil {
 		tr, err := dialListen(l.ctx, l.relay, l.instanceID, l.cfg, l.cred)
@@ -309,13 +335,12 @@ func (l *Listener) acceptWorker() {
 		}
 		l.trackListen(tr)
 		sess, err := l.activate(tr)
+		l.untrackListen(tr) // the Session owns tr from here, or it is closed
 		if err != nil {
-			l.untrackListen(tr)
-			_ = tr.Close()
 			if l.ctx.Err() != nil {
 				return
 			}
-			slog.Warn("listener: activation", "err", err)
+			slog.Debug("listener: session handshake", "err", err)
 			select {
 			case l.accepted <- acceptResult{err: err}:
 			case <-l.ctx.Done():
@@ -323,7 +348,6 @@ func (l *Listener) acceptWorker() {
 			}
 			continue
 		}
-		l.untrackListen(tr) // Session owns tr from here.
 		select {
 		case l.accepted <- acceptResult{session: sess}:
 		case <-l.ctx.Done():
@@ -356,129 +380,171 @@ func (l *Listener) ParkedListenCount() int {
 	return len(l.parked)
 }
 
-// activate runs the L2 handshake on a freshly-bridged listen connection
-// and builds the resulting Session. In activation mode (l.args.Pairing
-// != nil) it drives the auth_request / auth_ok exchange in libpigeon via
-// cwire against args.Pairing's lookup, deriving an AEAD channel from the
-// matched record. In pairing mode (l.args.Pairing == nil) the handshake
-// is skipped and the bridged primary is wrapped as a no-AEAD Session for
-// the pairing ceremony to use directly. See docs/DESIGN.md §3 L2.
+// lookupRecord is the backend's record lookup for the C core: by the
+// client's authenticated static key, through args.Pairing.
+func (l *Listener) lookupRecord(peerStatic []byte) (*crypto.PairingRecord, bool) {
+	peerID := crypto.InstanceIDFromPublicKey(peerStatic)
+	rec, err := l.args.Pairing(peerID)
+	if err != nil || rec == nil {
+		return nil, false
+	}
+	if rec.Role != crypto.RoleResponder ||
+		subtle.ConstantTimeCompare(rec.PeerStaticPublic, peerStatic) != 1 ||
+		subtle.ConstantTimeCompare(rec.LocalStaticPublic, l.args.Identity.PublicKey()) != 1 {
+		return nil, false
+	}
+	return rec, true
+}
+
+// activate runs the session handshake on a freshly parked listen
+// connection and builds the resulting Session. The relay does not signal
+// a match, so it waits without a deadline for the first byte of message
+// 1; from then the whole handshake, confirm record included, must finish
+// within the handshake deadline (section 14). On any failure the
+// connection is aborted (application error 0x1).
 func (l *Listener) activate(tr *transport) (*Session, error) {
-	if l.args.Pairing == nil {
-		// Pairing mode has no activation handshake to block on, so wait
-		// for the client's arrival marker on the bridged primary before
-		// producing a Session — otherwise a worker would hand back a
-		// Session for a listen the relay hasn't matched to any client
-		// yet. (Activation mode gets this gating for free: its first
-		// primary read is the client's auth_request.) See Connect.
-		if _, err := readMessage(tr.primary); err != nil {
-			return nil, fmt.Errorf("await client: %w", err)
-		}
-		sess := newSession(l.ctx, tr, nil, "", l.args.Datagrams, true)
-		sess.applyStreamPolicy(l.args.Streams)
-		sess.ownsTransport = true
-		sess.bindPrimary(tr.primary)
-		go sess.acceptLoop()
-		go sess.datagramLoop()
-		return sess, nil
+	primary, err := awaitFirstByte(l.ctx, tr)
+	if err != nil {
+		_ = tr.Close()
+		return nil, fmt.Errorf("await client: %w", err)
 	}
-
-	// Each accepted client has its own end-to-end QUIC connection, so —
-	// exactly like the client side in Connect — activation runs over a
-	// per-connection cwire adapter/ref that loops back to tr.primary
-	// through writeMessage/readMessage.
-	adapter := newGoTransportAdapter(l.ctx, tr)
-	ref := cwire.NewGoTransportRef(adapter)
-	cwirePrimary := adapter.adoptPrimary(tr.primary)
-
-	var rec *crypto.PairingRecordV1
-	result, err := cwire.RunBackendActivation(&cwire.RunBackendActivationArgs{
-		Ref:    ref,
-		Stream: cwirePrimary,
-		// Translate the public Pairing func ([id] → *crypto.PairingRecordV1, error)
-		// to the cwire resolver shape ([id] → *cwire.PairingRecordV1, bool) and
-		// capture the matched *crypto.PairingRecordV1 for Go-side channel
-		// derivation below.
-		ResolveFn: func(deviceID string) (*cwire.PairingRecordV1, bool) {
-			r, err := l.args.Pairing(deviceID)
-			if err != nil || r == nil {
-				return nil, false
-			}
-			rec = r
-			return pairingRecordToCwire(r), true
-		},
+	if err := setStreamDeadline(primary, time.Now().Add(handshakeDeadline())); err != nil {
+		_ = tr.Close()
+		return nil, err
+	}
+	sctx, cancel := context.WithCancel(l.ctx)
+	st := newSessionTransport(sctx, tr)
+	ref := cwire.NewGoTransportRef(st)
+	primaryH := st.adopt(primary)
+	stop := context.AfterFunc(l.ctx, func() { _ = tr.Close() })
+	core, err := cwire.Accept(&cwire.AcceptArgs{
+		Ref:       ref,
+		Primary:   primaryH,
+		Identity:  l.args.Identity,
+		Lookup:    l.lookupRecord,
+		Datagrams: datagramList(l.args.Datagrams),
 	})
+	stop()
+	if err == nil {
+		err = setStreamDeadline(primary, time.Time{})
+		if err != nil {
+			core.Close()
+		}
+	}
 	if err != nil {
-		removeStream(cwirePrimary)
+		cancel()
+		_ = tr.abortConn()
+		st.waitPumps()
+		st.ReleaseStream(primaryH)
 		ref.Close()
-		return nil, fmt.Errorf("activation: %w", err)
-	}
-	if !result.Accepted {
-		removeStream(cwirePrimary)
-		ref.Close()
-		return nil, fmt.Errorf("activation rejected device %q", result.DeviceID)
-	}
-	if rec == nil {
-		removeStream(cwirePrimary)
-		ref.Close()
-		return nil, errors.New("activation succeeded but no record captured")
-	}
-	mat, err := cwire.DeriveSessionMaterial(pairingRecordToCwire(rec), true, result.Nonce)
-	if err != nil {
-		removeStream(cwirePrimary)
-		ref.Close()
-		return nil, fmt.Errorf("derive session material: %w", err)
+		return nil, fmt.Errorf("session handshake: %w", err)
 	}
 
-	sess := newSession(l.ctx, tr, mat, result.DeviceID, l.args.Datagrams, true)
+	sess := newSession(sctx, cancel, st, core, true)
 	sess.applyStreamPolicy(l.args.Streams)
-	sess.route = result.Route
 	sess.discover = l.args.Discover
-	sess.ownsTransport = true
-	sess.cwireRef = ref
-	sess.cwirePrimary = cwirePrimary
-	sess.bindPrimary(tr.primary)
+	sess.primaryHandle = primaryH
+	sess.dgConfig = cloneDatagrams(l.args.Datagrams)
 	if l.args.LAN != nil {
 		sess.lanServer = l.args.LAN
 		sess.lanReady = make(chan struct{})
 	}
-	go sess.acceptLoop()
-	go sess.datagramLoop()
+	sess.start()
 	if sess.lanServer != nil {
 		go sess.offerLAN()
 	}
 	return sess, nil
 }
 
-// Connect dials the backend identified by args.InstanceID and returns a
-// Session ready for OpenStream / Datagram. Two modes, distinguished by
-// whether args.Record is supplied:
-//
-//   - **Activation mode** (args.Record != nil): the client identifies
-//     itself to the backend via the auth_request / auth_ok exchange
-//     and the resulting Session carries an AEAD channel derived from
-//     the supplied PairingRecord.
-//   - **Pairing mode** (args.Record == nil, args.Identity == nil):
-//     activation is skipped and the Session is returned with no AEAD
-//     channel — the pairing ceremony uses this mode to obtain a raw
-//     bidirectional bytes pipe to the acceptor and runs its own
-//     crypto over it. Per docs/DESIGN.md §3 L2.
+// awaitFirstByte reads the first byte the bridged client sends on the
+// primary stream (message 1 starts with its length prefix) and returns
+// the primary stream with that byte put back. Cancelling ctx closes the
+// transport, which ends the wait.
+func awaitFirstByte(ctx context.Context, tr *transport) (io.ReadWriteCloser, error) {
+	first := make([]byte, 1)
+	stop := context.AfterFunc(ctx, func() { _ = tr.Close() })
+	_, err := io.ReadFull(tr.primary, first)
+	stop()
+	if err != nil {
+		return nil, err
+	}
+	return &prefixedStream{r: io.MultiReader(bytes.NewReader(first), tr.primary), stream: tr.primary}, nil
+}
+
+// prefixedStream is a stream whose first bytes were already read; reads
+// replay them before the stream's own. Writes, close, reset and
+// deadlines go to the stream.
+type prefixedStream struct {
+	r      io.Reader
+	stream io.ReadWriteCloser
+}
+
+func (p *prefixedStream) Read(b []byte) (int, error)  { return p.r.Read(b) }
+func (p *prefixedStream) Write(b []byte) (int, error) { return p.stream.Write(b) }
+func (p *prefixedStream) Close() error                { return p.stream.Close() }
+func (p *prefixedStream) CloseWrite() error           { return closeWrite(p.stream) }
+func (p *prefixedStream) Reset() error                { return resetStream(p.stream) }
+
+func (p *prefixedStream) SetReadDeadline(t time.Time) error {
+	if d, ok := p.stream.(deadliner); ok {
+		return d.SetReadDeadline(t)
+	}
+	return errors.New("pigeon: stream has no deadlines")
+}
+
+func (p *prefixedStream) SetWriteDeadline(t time.Time) error {
+	if d, ok := p.stream.(deadliner); ok {
+		return d.SetWriteDeadline(t)
+	}
+	return errors.New("pigeon: stream has no deadlines")
+}
+
+// setStreamDeadline bounds every read and write on rwc until t; the zero
+// time clears it.
+func setStreamDeadline(rwc io.ReadWriteCloser, t time.Time) error {
+	d, ok := rwc.(deadliner)
+	if !ok {
+		return errors.New("pigeon: primary stream has no deadlines")
+	}
+	if err := d.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return d.SetWriteDeadline(t)
+}
+
+// Connect dials the backend named by args.Record and runs the protocol
+// v2 session handshake as the initiator (docs/protocol-v2.md section
+// 10). It returns once message 2 has decrypted and the confirm record is
+// sent; the Session is then ready for OpenStream and Datagram.
 func Connect(ctx context.Context, args *ConnectArgs) (*Session, error) {
 	if args == nil {
 		return nil, fmt.Errorf("pigeon.Connect: args is nil")
 	}
-	if args.InstanceID == "" {
-		return nil, fmt.Errorf("pigeon.Connect: InstanceID is required")
+	if args.Record == nil || args.Identity == nil {
+		return nil, fmt.Errorf("pigeon.Connect: Record and Identity are required")
 	}
-	if args.Relay == "" {
-		return nil, fmt.Errorf("pigeon.Connect: Relay is required")
+	rec := args.Record
+	if rec.Role != crypto.RoleInitiator {
+		return nil, fmt.Errorf("pigeon.Connect: Record is not an initiator record")
 	}
-	pairingMode := args.Record == nil
-	if !pairingMode && args.Identity == nil {
-		return nil, fmt.Errorf("pigeon.Connect: Identity is required in activation mode (Record supplied)")
+	if subtle.ConstantTimeCompare(rec.LocalStaticPublic, args.Identity.PublicKey()) != 1 {
+		return nil, fmt.Errorf("pigeon.Connect: Record was made for another identity")
+	}
+	if rec.PeerInstanceID != crypto.InstanceIDFromPublicKey(rec.PeerStaticPublic) {
+		return nil, fmt.Errorf("pigeon.Connect: %w", crypto.ErrInvalidPairingRecord)
+	}
+	if err := validateRoute(args.Route); err != nil {
+		return nil, fmt.Errorf("pigeon.Connect: %w", err)
 	}
 	if err := validateDatagrams(args.Datagrams); err != nil {
 		return nil, fmt.Errorf("pigeon.Connect: %w", err)
+	}
+	relay := args.Relay
+	if relay == "" {
+		relay = rec.RelayURL
+	}
+	if relay == "" {
+		return nil, fmt.Errorf("pigeon.Connect: Relay is required (the record has none)")
 	}
 
 	tlsCfg := args.TLS
@@ -486,75 +552,79 @@ func Connect(ctx context.Context, args *ConnectArgs) (*Session, error) {
 		tlsCfg = &tls.Config{InsecureSkipVerify: true}
 	}
 	cfg := Config{TLS: tlsCfg, Token: args.Token, WebTransport: args.WebTransport}
-	tr, err := dialInitiator(ctx, args.Relay, args.InstanceID, cfg)
+	tr, err := dialInitiator(ctx, relay, rec.PeerInstanceID, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("relay connect: %w", err)
 	}
 
-	// The dial's "ok" ack means the relay has bridged this connection
-	// end-to-end onto a backend listen, so tr.primary is now a clean
-	// pipe straight to the backend — no relay-level framing. Activation
-	// (or, in pairing mode, the ceremony) is the first thing on it.
-	if pairingMode {
-		// Pairing mode has no activation handshake; send an empty arrival
-		// marker so the backend's accept worker knows a client is bridged
-		// onto its listen and produces the Session (see Listener.activate).
-		if err := writeMessage(tr.primary, nil); err != nil {
-			_ = tr.Close()
-			return nil, fmt.Errorf("relay connect: ready: %w", err)
+	// The relay's "ok" means this connection is bridged end to end onto a
+	// backend listen; message 1 is the first frame on the primary stream.
+	if err := setStreamDeadline(tr.primary, time.Now().Add(handshakeDeadline())); err != nil {
+		_ = tr.Close()
+		return nil, err
+	}
+	sctx, cancel := context.WithCancel(ctx)
+	st := newSessionTransport(sctx, tr)
+	ref := cwire.NewGoTransportRef(st)
+	primaryH := st.adopt(tr.primary)
+	stop := context.AfterFunc(ctx, func() { _ = tr.abortConn() })
+	core, err := cwire.Connect(&cwire.ConnectArgs{
+		Ref:       ref,
+		Primary:   primaryH,
+		Identity:  args.Identity,
+		Record:    rec,
+		Route:     args.Route,
+		Datagrams: datagramList(args.Datagrams),
+	})
+	stop()
+	if err == nil {
+		err = setStreamDeadline(tr.primary, time.Time{})
+		if err != nil {
+			core.Close()
 		}
 	}
-	var (
-		mat          *cwire.SessionMaterial
-		cwireRef     *cwire.GoTransportRef
-		cwirePrimary unsafe.Pointer
-	)
-	if !pairingMode {
-		// Activation runs in libpigeon via cwire — it speaks the auth_request /
-		// auth_ok wire exchange over the adapter, which loops back to tr.primary
-		// through writeMessage/readMessage.
-		adapter := newGoTransportAdapter(ctx, tr)
-		cwireRef = cwire.NewGoTransportRef(adapter)
-		cwirePrimary = adapter.adoptPrimary(tr.primary)
-		sessionNonce, actErr := cwire.RunClientActivation(cwireRef, cwirePrimary, args.Identity.InstanceID(), args.Route)
-		if actErr != nil {
-			removeStream(cwirePrimary)
-			cwireRef.Close()
-			_ = tr.Close()
-			return nil, fmt.Errorf("client activation: %w", actErr)
-		}
-		mat, err = cwire.DeriveSessionMaterial(pairingRecordToCwire(args.Record), false, sessionNonce)
-		if err != nil {
-			removeStream(cwirePrimary)
-			cwireRef.Close()
-			_ = tr.Close()
-			return nil, fmt.Errorf("derive session material: %w", err)
-		}
+	if err != nil {
+		cancel()
+		_ = tr.abortConn()
+		st.waitPumps()
+		st.ReleaseStream(primaryH)
+		ref.Close()
+		return nil, fmt.Errorf("session handshake: %w", err)
 	}
 
-	sess := newSession(ctx, tr, mat, args.InstanceID, args.Datagrams, false)
+	sess := newSession(sctx, cancel, st, core, false)
 	sess.applyStreamPolicy(args.Streams)
-	sess.route = args.Route
-	sess.ownsTransport = true
-	sess.cwireRef = cwireRef
-	sess.cwirePrimary = cwirePrimary
-	sess.bindPrimary(tr.primary)
-	if args.PreferLAN && !pairingMode && args.Identity != nil {
+	sess.primaryHandle = primaryH
+	sess.dgConfig = cloneDatagrams(args.Datagrams)
+	if args.PreferLAN {
 		sess.preferLAN = true
 		sess.lanTLS = args.LANTLS
 		sess.localID = args.Identity.InstanceID()
 		sess.lanReady = make(chan struct{})
 	}
-	go sess.acceptLoop()
-	go sess.datagramLoop()
+	sess.start()
 	return sess, nil
 }
 
-// validateDatagrams checks the Datagrams map: no duplicate channel IDs,
-// channel ID 0 reserved.
+// validateRoute checks a route: 0..128 bytes of UTF-8 with no 0x00.
+func validateRoute(route string) error {
+	if len(route) > MaxRouteLen || !utf8.ValidString(route) || bytes.IndexByte([]byte(route), 0) >= 0 {
+		return fmt.Errorf("route must be 0..%d bytes of UTF-8 without 0x00", MaxRouteLen)
+	}
+	return nil
+}
+
+// validateDatagrams checks the Datagrams map: at most 16 channels, names
+// of 1..63 bytes, no duplicate channel IDs, channel ID 0 reserved.
 func validateDatagrams(m map[string]uint64) error {
+	if len(m) > cwire.MaxDatagramChannels {
+		return fmt.Errorf("at most %d datagram channels", cwire.MaxDatagramChannels)
+	}
 	seen := make(map[uint64]string, len(m))
 	for name, id := range m {
+		if name == "" || len(name) > cwire.MaxDatagramNameLen || bytes.IndexByte([]byte(name), 0) >= 0 {
+			return fmt.Errorf("datagram channel name %q must be 1..%d bytes without 0x00", name, cwire.MaxDatagramNameLen)
+		}
 		if id == 0 {
 			return fmt.Errorf("datagram channel %q: id 0 is reserved", name)
 		}
@@ -566,61 +636,57 @@ func validateDatagrams(m map[string]uint64) error {
 	return nil
 }
 
+func datagramList(m map[string]uint64) []cwire.DatagramChannel {
+	out := make([]cwire.DatagramChannel, 0, len(m))
+	for name, id := range m {
+		out = append(out, cwire.DatagramChannel{Name: name, ID: id})
+	}
+	return out
+}
+
+func cloneDatagrams(m map[string]uint64) map[string]uint64 {
+	out := make(map[string]uint64, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
 // Session is an end-to-end encrypted session between two paired peers,
-// scoped to a single client. It carries one or more named, reliable
-// stream channels (OpenStream) and pre-agreed datagram channels (Datagram).
+// scoped to a single client. It carries named, reliable stream channels
+// (OpenStream) and pre-agreed datagram channels (Datagram).
 //
-// Each Session owns its own end-to-end QUIC connection to the peer
-// (bridged opaquely by the relay), so both sides run a symmetric
-// sub-stream accept loop and datagram pump over that connection — there
-// is no relay-assigned client tag or shared-connection demux.
+// Every record — streams, datagrams, the go-away and other library
+// signals, the session close — is sealed and opened by the C core's v2
+// record layer (docs/protocol-v2.md sections 11-13). There is no
+// unencrypted mode. Each Session owns its own end-to-end QUIC connection
+// to the peer (bridged opaquely by the relay).
 type Session struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	transportMu sync.RWMutex
-	transport   *transport
-	onLAN       bool
+	core          *cwire.Session
+	tr            *sessionTransport
+	primaryHandle unsafe.Pointer
 
-	// material is the post-activation ECDH key material (nil in pairing
-	// mode). Stream and datagram AEAD channels are forked from it so
-	// each path has an independent (key, counter) — 🎯T53.
-	material  *cwire.SessionMaterial
-	dgChannel *cwire.Channel // ModeDatagrams; nil in pairing mode
-
-	streamChMu  sync.Mutex
-	streamChans map[string]*cwire.Channel // ModeStrict per stream name
-
-	peerID        string
-	localID       string // this side's InstanceID (client, for LAN verify)
-	route         string
-	isBackend     bool
-	ownsTransport bool
-
-	primary io.ReadWriteCloser
-
-	// cwireRef pins the goTransportAdapter against the cgo handle table
-	// for the lifetime of the session. Owned per-connection on both
-	// sides (activation mode); nil on pairing-mode sessions.
-	cwireRef *cwire.GoTransportRef
-
-	// cwirePrimary is the opaque stream handle adopted by the adapter
-	// during activation. Released when the session closes.
-	cwirePrimary unsafe.Pointer
+	peerID    string
+	localID   string // this side's InstanceID (client, for LAN verify)
+	route     string
+	isBackend bool
 
 	// Stream rendezvous: pendingOpens map name → waiter; bufferedStreams
 	// holds streams that arrived before a local AcceptStream caller.
 	// Unmatched names expire after rendezvousWindow and are reset (🎯T63.1).
 	streamMu           sync.Mutex
 	pendingOpens       map[string][]*streamWaiter
-	bufferedStreams    map[string][]io.ReadWriteCloser
+	bufferedStreams    map[string][]*cwire.Stream
 	allowedStreams     map[string]struct{} // nil = any application name
 	rendezvousWindow   time.Duration
 	maxBufferedPerName int
 	draining           bool
 	deliverAfterPop    func() // test hook: runs after waiter pop, before send
 
-	// Datagrams are pre-declared by name → channel-id at construction.
+	// Datagrams are pre-declared by name → channel ID at construction.
 	dgConfig  map[string]uint64
 	datagrams map[uint64]*Datagram
 
@@ -634,44 +700,33 @@ type Session struct {
 	lanTLS       *tls.Config
 	lanReady     chan struct{} // closed on successful upgrade; nil if not configured
 	lanReadyOnce sync.Once
+	onLANMu      sync.Mutex
+	onLAN        bool
 
-	// maxDgPayload is the max QUIC datagram size used when deciding to
-	// split Send into parts (🎯T59). Tests may shrink it.
-	maxDgPayload int
-
+	loops     sync.WaitGroup // acceptLoop and datagramLoop
 	closeOnce sync.Once
 }
 
-func newSession(ctx context.Context, tr *transport, mat *cwire.SessionMaterial, peerID string, dgConfig map[string]uint64, isBackend bool) *Session {
-	sCtx, cancel := context.WithCancel(ctx)
-	s := &Session{
-		ctx:                sCtx,
+func newSession(ctx context.Context, cancel context.CancelFunc, tr *sessionTransport, core *cwire.Session, isBackend bool) *Session {
+	return &Session{
+		ctx:                ctx,
 		cancel:             cancel,
-		transport:          tr,
-		material:           mat,
-		streamChans:        make(map[string]*cwire.Channel),
-		peerID:             peerID,
+		core:               core,
+		tr:                 tr,
+		peerID:             core.PeerInstanceID(),
+		route:              core.Route(),
 		isBackend:          isBackend,
 		pendingOpens:       make(map[string][]*streamWaiter),
-		bufferedStreams:    make(map[string][]io.ReadWriteCloser),
+		bufferedStreams:    make(map[string][]*cwire.Stream),
 		rendezvousWindow:   DefaultStreamRendezvous,
 		maxBufferedPerName: DefaultMaxBufferedStreams,
-		dgConfig:           make(map[string]uint64, len(dgConfig)),
-		datagrams:          make(map[uint64]*Datagram, len(dgConfig)),
-		maxDgPayload:       MaxDatagramPayload,
+		datagrams:          make(map[uint64]*Datagram),
 	}
-	if mat != nil {
-		dg, err := mat.DatagramChannel()
-		if err != nil {
-			// Programmer/crypto error at construction; panic is worse
-			// than a dead session — leave dgChannel nil and log on use.
-			slog.Error("session: derive datagram channel", "err", err)
-		} else {
-			s.dgChannel = dg
-		}
-	}
-	for name, id := range dgConfig {
-		s.dgConfig[name] = id
+}
+
+// start declares the datagram channels and starts the receive loops.
+func (s *Session) start() {
+	for name, id := range s.dgConfig {
 		s.datagrams[id] = &Datagram{
 			name:    name,
 			id:      id,
@@ -679,96 +734,102 @@ func newSession(ctx context.Context, tr *transport, mat *cwire.SessionMaterial, 
 			rx:      make(chan DatagramPart, 64),
 		}
 	}
-	return s
+	s.core.DeliverLibraryStreams()
+	s.loops.Add(2)
+	go s.acceptLoop()
+	go s.datagramLoop()
 }
 
-// streamChannel returns the ModeStrict AEAD for a named stream, creating
-// it lazily from session material. nil in pairing mode (no AEAD).
-func (s *Session) streamChannel(name string) *cwire.Channel {
-	if s.material == nil {
-		return nil
-	}
-	s.streamChMu.Lock()
-	defer s.streamChMu.Unlock()
-	if ch, ok := s.streamChans[name]; ok {
-		return ch
-	}
-	ch, err := s.material.StreamChannel(name)
-	if err != nil {
-		slog.Error("session: derive stream channel", "name", name, "err", err)
-		return nil
-	}
-	s.streamChans[name] = ch
-	return ch
-}
-
-func (s *Session) bindPrimary(stream io.ReadWriteCloser) {
-	s.primary = stream
-}
-
-// PeerID returns the InstanceID of the remote peer.
+// PeerID returns the InstanceID of the remote peer, computed from its
+// authenticated static key.
 func (s *Session) PeerID() string { return s.peerID }
 
-// Route returns the sub-address this session was established on (🎯T44.2).
-// On the backend it is the route the client requested during activation; on
-// the client it is ConnectArgs.Route. Empty for the default service and for
-// pairing-mode sessions. A multi-service node dispatches on this.
+// Route returns the sub-address this session was established on (🎯T44.2):
+// on the backend the route the client selected in the handshake, on the
+// client ConnectArgs.Route. Empty for the default service.
 func (s *Session) Route() string { return s.route }
 
-// OpenStream opens a fresh, reliable, ordered, message-framed channel
-// identified by `name`. Both peers must call OpenStream/AcceptStream with
-// the same name; the matching call on the peer unblocks when the name
-// binds. The stream is a new QUIC stream on this session's connection;
-// the relay forwards it opaquely to the peer.
-func (s *Session) OpenStream(ctx context.Context, name string) (*Stream, error) {
-	if name == "" {
-		return nil, errors.New("OpenStream: name must be non-empty")
+// abortConn closes the connection with the v2 abort code after the core
+// has aborted (a forged or malformed record; section 14).
+func (s *Session) abortIfAborted(err error) {
+	if err == nil || !s.core.Aborted() {
+		return
 	}
-	if s.isDraining() && !reservedStreamName(name) {
+	if c := s.tr.current(); c != nil {
+		_ = c.abortConn()
+	}
+}
+
+// validStreamName reports whether name is an application stream name:
+// 1..64 bytes of UTF-8 without 0x00 (section 11.5).
+func validStreamName(name string) bool {
+	return name != "" && len(name) <= MaxStreamNameLen && utf8.ValidString(name) &&
+		bytes.IndexByte([]byte(name), 0) < 0
+}
+
+// OpenStream opens a fresh, reliable, ordered, message-framed stream
+// named `name` (1..64 bytes of UTF-8 without 0x00). The peer receives it
+// from AcceptStream with the same name. The name travels only inside the
+// stream's sealed open record.
+func (s *Session) OpenStream(ctx context.Context, name string) (*Stream, error) {
+	if !validStreamName(name) {
+		return nil, fmt.Errorf("OpenStream: %w", ErrStreamName)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.isDraining() {
 		return nil, ErrSessionDraining
 	}
-	tr := s.currentTransport()
-	if tr == nil {
-		return nil, io.ErrClosedPipe
-	}
-	rwc, err := tr.OpenStream()
+	core, err := s.core.OpenStream(name)
 	if err != nil {
-		return nil, fmt.Errorf("open quic stream: %w", err)
+		s.abortIfAborted(err)
+		return nil, fmt.Errorf("open stream: %w", err)
 	}
-	if err := writeMessage(rwc, EncodeStreamHeader(name)); err != nil {
-		_ = rwc.Close()
-		return nil, fmt.Errorf("write stream header: %w", err)
+	return s.wrapStream(core), nil
+}
+
+// openLibraryStream opens a stream with a reserved library name.
+func (s *Session) openLibraryStream(name string) (*Stream, error) {
+	core, err := s.core.OpenLibraryStream(name)
+	if err != nil {
+		s.abortIfAborted(err)
+		return nil, fmt.Errorf("open stream: %w", err)
 	}
-	return &Stream{name: name, rwc: rwc, channel: s.streamChannel(name)}, nil
+	return s.wrapStream(core), nil
+}
+
+func (s *Session) wrapStream(core *cwire.Stream) *Stream {
+	return &Stream{name: core.Name(), session: s, core: core, recvSem: make(chan struct{}, 1)}
 }
 
 // AcceptStream blocks until the peer opens a stream with the given name.
 // Streams that arrive before the local AcceptStream call are parked
 // for DefaultStreamRendezvous (or the session's window) and delivered
 // when the matching name is later requested. After the window they are
-// reset. A cancelled AcceptStream closes a stream that races in
+// reset. A cancelled AcceptStream resets a stream that races in
 // (Fable F10).
 func (s *Session) AcceptStream(ctx context.Context, name string) (*Stream, error) {
-	if name == "" {
-		return nil, errors.New("AcceptStream: name must be non-empty")
+	if !validStreamName(name) {
+		return nil, fmt.Errorf("AcceptStream: %w", ErrStreamName)
 	}
 	s.streamMu.Lock()
 	if buf := s.bufferedStreams[name]; len(buf) > 0 {
-		rwc := buf[0]
+		core := buf[0]
 		s.bufferedStreams[name] = buf[1:]
 		if len(s.bufferedStreams[name]) == 0 {
 			delete(s.bufferedStreams, name)
 		}
 		s.streamMu.Unlock()
-		return &Stream{name: name, rwc: rwc, channel: s.streamChannel(name)}, nil
+		return s.wrapStream(core), nil
 	}
-	w := &streamWaiter{ch: make(chan io.ReadWriteCloser, 1)}
+	w := &streamWaiter{ch: make(chan *cwire.Stream, 1)}
 	s.pendingOpens[name] = append(s.pendingOpens[name], w)
 	s.streamMu.Unlock()
 
 	select {
-	case rwc := <-w.ch:
-		return &Stream{name: name, rwc: rwc, channel: s.streamChannel(name)}, nil
+	case core := <-w.ch:
+		return s.wrapStream(core), nil
 	case <-ctx.Done():
 		s.removePending(name, w)
 		s.abandonWaiter(w)
@@ -792,24 +853,25 @@ func (s *Session) removePending(name string, w *streamWaiter) {
 	}
 }
 
-// abandonWaiter marks the waiter cancelled and resets an rwc that
+// abandonWaiter marks the waiter cancelled and resets a stream that
 // deliverIncomingStream already (or is about to) place on ch.
 func (s *Session) abandonWaiter(w *streamWaiter) {
 	w.done.Store(true)
 	select {
-	case rwc := <-w.ch:
-		_ = resetStream(rwc)
+	case core := <-w.ch:
+		_ = core.Reset()
 	default:
 	}
 }
 
-// deliverIncomingStream is called by acceptLoop when a new peer-opened
-// stream's name handshake has been read.
-func (s *Session) deliverIncomingStream(name string, rwc io.ReadWriteCloser) {
+// deliverIncomingStream hands a peer-opened application stream to its
+// AcceptStream waiter, or parks it for the rendezvous window, or resets
+// it (not admitted, draining, or over the per-name cap).
+func (s *Session) deliverIncomingStream(name string, core *cwire.Stream) {
 	s.streamMu.Lock()
-	if (s.draining || (s.allowedStreams != nil && !nameAllowed(s.allowedStreams, name))) && !reservedStreamName(name) {
+	if s.draining || (s.allowedStreams != nil && !nameAllowed(s.allowedStreams, name)) {
 		s.streamMu.Unlock()
-		_ = resetStream(rwc)
+		_ = core.Reset()
 		return
 	}
 	if q := s.pendingOpens[name]; len(q) > 0 {
@@ -819,11 +881,11 @@ func (s *Session) deliverIncomingStream(name string, rwc io.ReadWriteCloser) {
 		if s.deliverAfterPop != nil {
 			s.deliverAfterPop()
 		}
-		w.ch <- rwc
+		w.ch <- core
 		if w.done.Load() {
 			select {
 			case leaked := <-w.ch:
-				_ = resetStream(leaked)
+				_ = leaked.Reset()
 			default:
 			}
 		}
@@ -831,107 +893,77 @@ func (s *Session) deliverIncomingStream(name string, rwc io.ReadWriteCloser) {
 	}
 	if len(s.bufferedStreams[name]) >= s.bufferedCap() {
 		s.streamMu.Unlock()
-		_ = resetStream(rwc)
+		_ = core.Reset()
 		return
 	}
-	s.bufferedStreams[name] = append(s.bufferedStreams[name], rwc)
+	s.bufferedStreams[name] = append(s.bufferedStreams[name], core)
 	s.streamMu.Unlock()
 	time.AfterFunc(s.rendezvousTimeout(), func() {
-		s.expireBuffered(name, rwc)
+		s.expireBuffered(name, core)
 	})
 }
 
-// acceptLoop reads each sub-stream the peer opens on this session's
-// connection, reads its name header, and delivers it by name. Runs on
-// both sides — each session owns its own connection, so there is no
-// shared-connection demux. The primary stream is consumed by activation
-// (or used directly in pairing mode) and is never delivered here.
+// acceptLoop receives each stream the peer opens (the C core verifies
+// its number and opens its sealed name) and dispatches it by name.
+// Library streams (discovery, LAN offer, go-away) are handled here;
+// application streams go to AcceptStream.
 func (s *Session) acceptLoop() {
-	// Pin the carrier this loop serves. On LAN upgrade a new loop is
-	// started for the new carrier; this one exits when its transport
-	// closes (or the session context is cancelled).
-	tr := s.currentTransport()
-	if tr == nil {
-		return
-	}
+	defer s.loops.Done()
 	for {
-		rwc, err := tr.AcceptStream(s.ctx)
+		core, err := s.core.AcceptNextStream()
 		if err != nil {
 			if s.ctx.Err() == nil {
 				slog.Debug("session: accept stream", "err", err)
 			}
+			s.abortIfAborted(err)
 			return
 		}
-		header, err := readMessage(rwc)
-		if err != nil {
-			slog.Warn("session: read sub-stream header", "err", err)
-			_ = rwc.Close()
-			continue
-		}
-		name, err := DecodeStreamHeader(header)
-		if err != nil {
-			slog.Warn("session: parse sub-stream header", "err", err)
-			_ = rwc.Close()
-			continue
-		}
-		if name == discoveryStreamName && s.discover != nil {
-			// 🎯T44.3: answer route enumeration internally instead of
-			// surfacing the reserved stream to the application.
-			go s.handleEnumerate(&Stream{name: name, rwc: rwc, channel: s.streamChannel(name)})
-			continue
-		}
-		if name == lanControlStreamName {
-			// 🎯T48: LAN offer control stream. Only the PreferLAN client
-			// handles it; backend never receives this (it opens the offer).
-			if s.preferLAN {
-				go s.handleLANOffer(rwc)
-			} else {
-				_ = rwc.Close()
-			}
-			continue
-		}
-		if name == goAwayStreamName {
+		name := core.Name()
+		switch {
+		case name == discoveryStreamName && s.discover != nil:
+			// 🎯T44.3: answer route enumeration internally.
+			go s.handleEnumerate(s.wrapStream(core))
+		case name == lanControlStreamName && s.preferLAN:
+			// 🎯T48: only the PreferLAN client handles a LAN offer.
+			go s.handleLANOffer(s.wrapStream(core))
+		case name == goAwayStreamName:
 			s.enterDrain()
-			_ = closeWrite(rwc)
-			continue
+			_ = core.Close()
+			core.Free()
+		case reservedStreamName(name) || !validStreamName(name):
+			// A library signal this side has no handler for.
+			_ = core.Reset()
+		default:
+			s.deliverIncomingStream(name, core)
 		}
-		s.deliverIncomingStream(name, rwc)
 	}
 }
 
-// datagramLoop pumps incoming datagrams into the right Datagram by
-// channel-id. Runs on both sides; each datagram is the AEAD ciphertext
-// the peer sent, with no relay framing.
+// datagramLoop receives each datagram part (the C core checks its
+// replay window, tag and plaintext) and delivers it to its channel. No
+// reassembly: lost parts simply never arrive (🎯T59).
 func (s *Session) datagramLoop() {
-	// Pin the carrier this loop serves (see acceptLoop).
-	tr := s.currentTransport()
-	if tr == nil {
-		return
-	}
+	defer s.loops.Done()
 	for {
-		data, err := tr.ReceiveDatagram(s.ctx)
+		payload, part, err := s.core.RecvDatagram()
 		if err != nil {
 			if s.ctx.Err() == nil {
 				slog.Debug("session: receive datagram", "err", err)
 			}
 			return
 		}
-		s.deliverIncomingDatagram(data)
+		dg, ok := s.datagrams[part.ChannelID]
+		if !ok {
+			continue // the core drops undeclared IDs; defensive
+		}
+		select {
+		case dg.rx <- DatagramPart{MsgID: part.MsgID, Index: part.Index, Total: part.Total, Payload: payload}:
+		case <-s.ctx.Done():
+			return
+		default:
+			slog.Warn("session: datagram queue full, dropping", "channel", dg.name)
+		}
 	}
-}
-
-// Primary returns the primary stream wrapped as a *Stream. Meaningful
-// in pairing-mode where the activation handshake is skipped and the
-// primary is otherwise unused — pairing.go and the cross-language
-// crypto-peer / pigeon-bridge fixtures use this to talk on the
-// primary without opening a sub-stream (the modern client side might
-// not support multi-stream QUIC, e.g. Swift NWConnection).
-//
-// In activation-mode the primary is consumed by activation on Session
-// construction; reading from it after activation will block. Primary()
-// is safe to call regardless, but only useful in pairing-mode.
-func (s *Session) Primary() *Stream {
-	return &Stream{name: "", rwc: s.primary, channel: s.streamChannel("")}
 }
 
 // Datagram returns the pre-configured datagram channel by name.
@@ -944,144 +976,83 @@ func (s *Session) Datagram(name string) *Datagram {
 	return s.datagrams[id]
 }
 
-// deliverIncomingDatagram deframes one QUIC datagram (🎯T59), decrypts
-// its AEAD body, and immediately delivers a DatagramPart to the matching
-// channel — no reassembly. Lost parts simply never arrive.
-//
-// Why not the executor's chan-datagram surface (T39.4 deferred):
-// docs/session-protocol.md §Boundaries puts datagram I/O *through*
-// the machine's event loop, which would mean threading every inbound
-// datagram through HandleEvent(SessionProtocolEventRelayDatagram) and
-// dispatching CmdDeliverRecvDatagram via per-channel waiters
-// (executor.chanDgWaiters/chanDgBuffers). That migration is non-
-// trivial: the executor today is instantiated by Conn with a full
-// path-management/relay-reader/lan-reader scaffold that doesn't
-// apply to relay-only Session, and Session's per-name Datagram(name)
-// returns a *Datagram with a buffered rx channel — a different shape
-// from the executor's blocking recvDatagram(ctx) waiter. Standing up
-// a Session-shaped executor is its own work item; until then the rx
-// channel form below preserves correct demux behaviour without
-// pretending the machine drives it.
-func (s *Session) deliverIncomingDatagram(payload []byte) {
-	if s.dgChannel == nil {
-		// Pairing-mode session: datagrams aren't expected. Drop
-		// rather than NPE-ing on Decrypt.
-		slog.Debug("session: datagram on pairing-mode session, dropping", "peer", s.peerID, "len", len(payload))
-		return
-	}
-	msgID, index, total, ct, ok := decodePartWire(payload)
-	if !ok || len(ct) == 0 {
-		return
-	}
-	plain, err := s.dgChannel.Decrypt(ct)
-	if err != nil {
-		slog.Debug("session: datagram decrypt", "peer", s.peerID, "err", err)
-		return
-	}
-	id, body, err := DecodeDatagramPlaintext(plain)
-	if err != nil {
-		slog.Debug("session: datagram channel id parse", "err", err)
-		return
-	}
-	dg, ok := s.datagrams[id]
-	if !ok {
-		slog.Debug("session: datagram for unknown channel id", "id", id)
-		return
-	}
-	cp := make([]byte, len(body))
-	copy(cp, body)
-	part := DatagramPart{MsgID: msgID, Index: index, Total: total, Payload: cp}
-	select {
-	case dg.rx <- part:
-	case <-s.ctx.Done():
-	default:
-		slog.Warn("session: datagram queue full, dropping", "channel", dg.name)
-	}
-}
+// SetMaxDatagramPayload sets the largest QUIC datagram the carrier
+// takes (default MaxDatagramPayload); Datagram.Send splits larger
+// payloads into parts sized from it.
+func (s *Session) SetMaxDatagramPayload(n int) error { return s.core.SetMaxDatagramPayload(n) }
 
-// Close tears down the Session and its underlying QUIC connection.
+// Close ends the Session: it sends the session's close record (section
+// 13), closes the QUIC connection, waits for the receive loops and every
+// call in progress, then wipes the session's keys.
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
-		s.cancel()
 		s.rejectParkedStreams()
-		if s.primary != nil {
-			_ = s.primary.Close()
+		_ = s.core.SendClose() // best effort: tells the peer it was a clean close
+		s.cancel()
+		if c := s.tr.current(); c != nil {
+			_ = c.Close()
 		}
-		if s.cwirePrimary != nil {
-			removeStream(s.cwirePrimary)
-			s.cwirePrimary = nil
-		}
-		if s.cwireRef != nil {
-			s.cwireRef.Close()
-			s.cwireRef = nil
-		}
-		s.transportMu.Lock()
-		tr := s.transport
-		owns := s.ownsTransport
-		s.transport = nil
-		s.transportMu.Unlock()
-		if owns && tr != nil {
-			_ = tr.Close()
-		}
+		s.loops.Wait()
+		s.tr.waitPumps()
+		s.core.Close()
 		// Unblock any LANReady waiters if upgrade never completed.
 		s.signalLANReady()
 	})
 	return nil
 }
 
-// Stream is a reliable, ordered, message-framed channel encrypted with
-// the Session's AEAD channel.
+// Stream is a reliable, ordered, message-framed channel. Each message is
+// one record of the C core's v2 record layer.
 type Stream struct {
 	name    string
-	rwc     io.ReadWriteCloser
-	channel *cwire.Channel
+	session *Session
+	core    *cwire.Stream
 
-	sendMu sync.Mutex
+	// recvSem admits one Recv at a time; pending is the read in
+	// progress, kept across a cancelled Recv so no message is lost and
+	// no second reader starts (July audit F11).
+	recvSem chan struct{}
+	pending chan recvResult
 }
 
-// Send writes one message on the stream. In activation-mode sessions
-// (s.channel != nil) the message is AEAD-encrypted before going on the
-// wire; in pairing-mode sessions (s.channel == nil) the message is sent
-// as plaintext — pairing's ceremony does its own crypto and the Session
-// is just a bytes pipe. See docs/DESIGN.md §3 L2 for why pairing-mode
-// has no AEAD context.
+type recvResult struct {
+	data []byte
+	err  error
+}
+
+// Send writes one message on the stream (at most
+// cwire.MaxRecordPlaintext bytes).
 func (s *Stream) Send(msg []byte) error {
-	payload := msg
-	if s.channel != nil {
-		ct, err := s.channel.Encrypt(msg)
-		if err != nil {
-			return fmt.Errorf("stream: encrypt: %w", err)
-		}
-		payload = ct
-	}
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
-	return writeMessage(s.rwc, payload)
+	err := s.core.Send(msg)
+	s.session.abortIfAborted(err)
+	return err
 }
 
-// Recv reads the next message from the stream. Pairing-mode mirror of
-// Send: bytes are returned plaintext when s.channel is nil.
+// Recv reads the next message. It returns io.EOF after the peer's
+// verified close record, ErrStreamTruncated if the stream ended without
+// one, and ErrStreamReset for a reset. A Recv cancelled by ctx leaves
+// its read in place: the next Recv returns that read's result, so a
+// message is never lost and the stream never has two readers. Only one
+// Recv runs at a time; others wait for it.
 func (s *Stream) Recv(ctx context.Context) ([]byte, error) {
-	type result struct {
-		data []byte
-		err  error
-	}
-	ch := make(chan result, 1)
-	go func() {
-		raw, err := readMessage(s.rwc)
-		if err != nil {
-			ch <- result{err: err}
-			return
-		}
-		if s.channel == nil {
-			ch <- result{data: raw}
-			return
-		}
-		plain, err := s.channel.Decrypt(raw)
-		ch <- result{data: plain, err: err}
-	}()
 	select {
-	case r := <-ch:
+	case s.recvSem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-s.recvSem }()
+	if s.pending == nil {
+		ch := make(chan recvResult, 1)
+		s.pending = ch
+		go func() {
+			data, err := s.core.Recv()
+			ch <- recvResult{data: data, err: err}
+		}()
+	}
+	select {
+	case r := <-s.pending:
+		s.pending = nil
+		s.session.abortIfAborted(r.err)
 		return r.data, r.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -1091,36 +1062,20 @@ func (s *Stream) Recv(ctx context.Context) ([]byte, error) {
 // Name returns the channel name supplied to OpenStream.
 func (s *Stream) Name() string { return s.name }
 
-// CloseWrite half-closes the write side (QUIC STREAM FIN). The peer's
-// Recv returns after queued messages, typically with io.EOF. This is
-// the RPC-shaped "I am done sending" signal.
-func (s *Stream) CloseWrite() error { return closeWrite(s.rwc) }
+// CloseWrite ends this side's direction: a close record, then QUIC
+// STREAM FIN. The peer's Recv returns io.EOF after queued messages. This
+// is the RPC-shaped "I am done sending" signal.
+func (s *Stream) CloseWrite() error { return s.core.Close() }
 
-// Reset aborts the stream (QUIC RESET_STREAM + STOP_SENDING). The
-// peer's Recv returns an error without waiting for a clean FIN.
-func (s *Stream) Reset() error { return resetStream(s.rwc) }
+// Reset aborts the stream (QUIC RESET_STREAM + STOP_SENDING). The peer's
+// Recv returns ErrStreamReset.
+func (s *Stream) Reset() error { return s.core.Reset() }
 
-// Close is write-side FIN — the same as CloseWrite. Use Reset to abort.
+// Close is CloseWrite. Use Reset to abort.
 func (s *Stream) Close() error { return s.CloseWrite() }
 
-// UnderlyingPairingRWC returns the raw bidirectional byte pipe behind a
-// pairing-mode stream (one where the Session has no AEAD channel yet,
-// because the pairing ceremony itself is what derives the channel). The
-// pairing package uses this to hand the stream to libpigeon's
-// pigeon_pair_acceptor / pigeon_pair_initiator via a single-stream
-// cwire.GoTransport adapter.
-//
-// Returns nil if the stream is in activation-mode (s.channel != nil), so
-// callers can't accidentally bypass AEAD on a live session.
-func (s *Stream) UnderlyingPairingRWC() io.ReadWriteCloser {
-	if s.channel != nil {
-		return nil
-	}
-	return s.rwc
-}
-
 // Datagram is an unreliable, unordered message channel keyed by a
-// pre-agreed varint channel ID.
+// pre-agreed channel ID.
 type Datagram struct {
 	name    string
 	id      uint64
@@ -1128,67 +1083,16 @@ type Datagram struct {
 	rx      chan DatagramPart
 }
 
-// Send transmits a logical message on this channel. Small payloads go
-// as one whole part (0x00). Larger payloads are split into independently
-// AEAD'd parts (0x40 + metadata) so each can be delivered as it arrives
-// (🎯T59). The relay forwards each QUIC datagram opaquely.
+// Send transmits a logical message on this channel. A payload larger
+// than one datagram is split into independently sealed parts (at most
+// 65535) that the peer receives as they arrive (🎯T59). The channel ID
+// and part header travel inside the ciphertext (section 12.3).
 func (d *Datagram) Send(payload []byte) error {
-	if d.session.dgChannel == nil {
-		return errors.New("datagram: no AEAD channel (pairing-mode session)")
+	err := d.session.core.SendDatagram(d.name, payload)
+	if errors.Is(err, cwire.ErrTooLarge) {
+		return fmt.Errorf("%w: %w", ErrDatagramTooLarge, err)
 	}
-	tr := d.session.currentTransport()
-	if tr == nil {
-		return io.ErrClosedPipe
-	}
-	maxP := d.session.maxDgPayload
-	if maxP <= 0 {
-		maxP = MaxDatagramPayload
-	}
-
-	// Whole-message budget: 1-byte prefix + AEAD(cid||payload).
-	// Use a conservative 10-byte varint allowance for channel-id sizing.
-	wholeBudget := maxAppChunk(maxP, 1, 10)
-	if len(payload) <= wholeBudget {
-		plain := EncodeDatagramPlaintext(d.id, payload)
-		ct, err := d.session.dgChannel.Encrypt(plain)
-		if err != nil {
-			return fmt.Errorf("datagram: encrypt: %w", err)
-		}
-		return tr.SendDatagram(encodePartWire(0, 0, 1, ct))
-	}
-
-	// Multi-part: each part has 1+8 outer overhead.
-	chunkBudget := maxAppChunk(maxP, 1+FragHeaderSize, 10)
-	if chunkBudget < 1 {
-		return ErrDatagramTooLarge
-	}
-	total := (len(payload) + chunkBudget - 1) / chunkBudget
-	if total > 65535 {
-		return ErrDatagramTooLarge
-	}
-	if total < 2 {
-		total = 2
-	}
-	msgID := nextFragMsgID.Add(1)
-	for i := 0; i < total; i++ {
-		start := i * chunkBudget
-		end := start + chunkBudget
-		if end > len(payload) {
-			end = len(payload)
-		}
-		// Last empty slice only if payload empty multi-path — skip.
-		chunk := payload[start:end]
-		plain := EncodeDatagramPlaintext(d.id, chunk)
-		ct, err := d.session.dgChannel.Encrypt(plain)
-		if err != nil {
-			return fmt.Errorf("datagram: encrypt part %d: %w", i, err)
-		}
-		wire := encodePartWire(msgID, uint16(i), uint16(total), ct)
-		if err := tr.SendDatagram(wire); err != nil {
-			return err
-		}
-	}
-	return nil
+	return err
 }
 
 // Recv blocks until the next part arrives on this channel. Each call
@@ -1210,9 +1114,3 @@ func (d *Datagram) Recv(ctx context.Context) (DatagramPart, error) {
 
 // Name returns the channel name supplied to Args.Datagrams.
 func (d *Datagram) Name() string { return d.name }
-
-// Wire helpers are protogen-generated in wire_gen.go from
-// protocol/wireformats.yaml — EncodeStreamHeader, DecodeStreamHeader,
-// EncodeDatagramPlaintext, DecodeDatagramPlaintext,
-// EncodeRelayGreetingConnect/Register/Listen, DecodeRelayGreeting. Do
-// not add hand-rolled equivalents here — extend the YAML instead.

@@ -22,9 +22,12 @@ state "backend" as B {
     B_ValidateCode --> B_StorePaired : check_code\n[code_correct]
     B_ValidateCode --> B_Idle : check_code\n[code_wrong]
     B_StorePaired --> B_Paired : finalise\nstore_device
-    B_Paired --> B_AuthCheck : recv auth_request
-    B_AuthCheck --> B_SessionActive : verify\n[device_known]\nverify_device
-    B_AuthCheck --> B_Idle : verify\n[device_unknown]
+    B_Paired --> B_LookupRecord : recv session_message1
+    B_LookupRecord --> B_AwaitConfirm : lookup\n[record_known]\nwrite_message2
+    B_LookupRecord --> B_Idle : lookup\n[record_unknown]
+    B_AwaitConfirm --> B_SessionActive : recv session_confirm\n[confirm_valid]
+    B_AwaitConfirm --> B_Idle : recv session_confirm\n[confirm_invalid]
+    B_AwaitConfirm --> B_Idle : handshake_deadline
   }
 
   state "Transport" as B_Transport {
@@ -66,8 +69,8 @@ state "client" as C {
     C_ShowCode --> C_WaitPairComplete : code_displayed
     C_WaitPairComplete --> C_Paired : recv pair_complete\nstore_secret
     C_Paired --> C_Reconnect : app_launch
-    C_Reconnect --> C_SendAuth : relay_connected
-    C_SendAuth --> C_SessionActive : recv auth_ok
+    C_Reconnect --> C_AwaitMessage2 : relay_connected
+    C_AwaitMessage2 --> C_SessionActive : recv session_message2
   }
 
   state "Transport" as C_Transport {
@@ -98,7 +101,7 @@ state "client" as C {
 B_DeriveSecret -[#888,dashed]-> C_WaitAck : pair_hello_ack\n{pubkey}
 B_SendAck -[#888,dashed]-> C_E2EReady : pair_confirm
 B_StorePaired -[#888,dashed]-> C_WaitPairComplete : pair_complete\n{key, secret}
-B_AuthCheck -[#888,dashed]-> C_SendAuth : auth_ok
+B_LookupRecord -[#888,dashed]-> C_AwaitMessage2 : session_message2\n{eph}
 B_RelayConnected -[#888,dashed]-> C_RelayConnected : candidates\n{challenge, set}
 B_CandidatesAdvertised -[#888,dashed]-> C_PairChecking : pair_check_ack
 B_AltActive -[#888,dashed]-> C_AltActive : path_ping
@@ -107,7 +110,8 @@ B_RelayBackoff -[#888,dashed]-> C_RelayConnected : candidates\n{challenge, set}
 B_RelayBackoff -[#888,dashed]-> C_RelayConnected : candidates\n{challenge, set}
 B_RelayConnected -[#888,dashed]-> C_RelayConnected : candidates\n{challenge, set}
 C_GenKeyPair -[#888,dashed]-> B_WaitingForClient : pair_hello\n{pubkey, token}
-C_Reconnect -[#888,dashed]-> B_Paired : auth_request\n{device_id, key, nonce, secret}
+C_Reconnect -[#888,dashed]-> B_Paired : session_message1\n{eph, static}
+C_AwaitMessage2 -[#888,dashed]-> B_AwaitConfirm : session_confirm\n{key}
 C_PairDialing -[#888,dashed]-> B_CandidatesAdvertised : pair_check\n{challenge, instance_id}
 C_AltActive -[#888,dashed]-> B_AltDegraded : path_pong
 

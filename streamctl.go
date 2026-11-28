@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 
+	"github.com/marcelocantos/pigeon/cwire"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/webtransport-go"
 )
@@ -58,11 +59,15 @@ func resetStream(rwc io.ReadWriteCloser) error {
 	}
 }
 
-// IsStreamReset reports whether err is a QUIC/WebTransport stream reset
-// (RESET_STREAM), as opposed to a clean FIN/EOF.
+// IsStreamReset reports whether err is a stream reset (ErrStreamReset
+// from a Stream, or a QUIC/WebTransport RESET_STREAM), as opposed to a
+// clean end (io.EOF) or a truncation.
 func IsStreamReset(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, cwire.ErrStreamReset) {
+		return true
 	}
 	var qe *quic.StreamError
 	if errors.As(err, &qe) {

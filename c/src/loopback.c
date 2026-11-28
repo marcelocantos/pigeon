@@ -3,6 +3,8 @@
 
 #include "pigeon/loopback.h"
 #include "pigeon/noise.h"
+#include "pigeon/pairing.h"
+#include "pigeon/connect.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -231,83 +233,28 @@ void pigeon_loopback_free(pigeon_loopback_endpoint *e)
 
 // --- In-memory session handshake (tests only) ---
 
-// Session purpose, message 1: RL = 0 selects the default route
-// (docs/protocol-v2.md section 6.7). Message 2 is empty.
-#define TEST_PAIR_PAYLOAD1_LEN 1
-#define TEST_PAIR_MESSAGE1_LEN (PIGEON_NOISE_MESSAGE1_OVERHEAD + TEST_PAIR_PAYLOAD1_LEN)
-#define TEST_PAIR_MESSAGE2_LEN PIGEON_NOISE_MESSAGE2_OVERHEAD
-
-static const char k_test_pair_prologue_version[] = "pigeon/v2";
-static const char k_test_pair_prologue_purpose[] = "session";
-#define TEST_PAIR_PROLOGUE_LEN \
-    (sizeof(k_test_pair_prologue_version) - 1 + sizeof(k_test_pair_prologue_purpose) - 1 + \
-     PIGEON_INSTANCE_ID_LEN)
-
-// Runs messages 1 and 2 over the transports and finishes both sides.
-static int test_pair_handshake(const pigeon_test_session_pair_args *a,
-                               const pigeon_keypair *ini, const pigeon_keypair *res,
-                               const uint8_t psk[PIGEON_NOISE_PSK_LEN],
-                               pigeon_stream_handle **ini_primary,
-                               pigeon_stream_handle **res_primary,
-                               pigeon_noise_result **ini_result,
-                               pigeon_noise_result **res_result)
+// The responder's record lookup: the one record this pair holds.
+static int test_pair_lookup(void *userdata, const uint8_t peer_static[PIGEON_NOISE_KEY_LEN],
+                            pigeon_pairing_record *out)
 {
-    // Prologue (section 6.3): "pigeon/v2" || purpose || relay instance ID.
-    uint8_t prologue[TEST_PAIR_PROLOGUE_LEN];
-    char instance_id[PIGEON_INSTANCE_ID_LEN + 1];
-    if (pigeon_instance_id_from_public_key(res->public_key, instance_id, sizeof(instance_id)) != 0) {
-        return -1;
-    }
-    size_t off = 0;
-    memcpy(prologue + off, k_test_pair_prologue_version, sizeof(k_test_pair_prologue_version) - 1);
-    off += sizeof(k_test_pair_prologue_version) - 1;
-    memcpy(prologue + off, k_test_pair_prologue_purpose, sizeof(k_test_pair_prologue_purpose) - 1);
-    off += sizeof(k_test_pair_prologue_purpose) - 1;
-    memcpy(prologue + off, instance_id, PIGEON_INSTANCE_ID_LEN);
+    const pigeon_pairing_record *rec = (const pigeon_pairing_record *)userdata;
+    if (memcmp(rec->peer_static_public, peer_static, PIGEON_NOISE_KEY_LEN) != 0) return -1;
+    *out = *rec;
+    return 0;
+}
 
-    pigeon_noise_handshake *ih = NULL;
-    pigeon_noise_handshake *rh = NULL;
-    int rv = -1;
-    uint8_t msg1[TEST_PAIR_MESSAGE1_LEN];
-    uint8_t msg2[TEST_PAIR_MESSAGE2_LEN];
-    uint8_t payload[TEST_PAIR_PAYLOAD1_LEN] = {0};
-    uint8_t rx[TEST_PAIR_MESSAGE1_LEN];
-    size_t n = 0;
-    size_t payload_len = 0;
-    const pigeon_transport *it = a->initiator;
-    const pigeon_transport *rt = a->responder;
-
-    if (pigeon_noise_initiator_new(&ih, ini->private_key, res->public_key,
-                                   prologue, sizeof(prologue)) != PIGEON_NOISE_OK) goto out;
-    if (pigeon_noise_responder_new(&rh, res->private_key,
-                                   prologue, sizeof(prologue)) != PIGEON_NOISE_OK) goto out;
-
-    // The initiator's first stream is the primary stream (section 4).
-    if (it->open_stream(it->userdata, ini_primary) != 0) goto out;
-    if (pigeon_noise_write_message1(ih, payload, sizeof(payload),
-                                    msg1, sizeof(msg1), &n) != PIGEON_NOISE_OK) goto out;
-    if (it->send_on_stream(it->userdata, *ini_primary, msg1, n) != 0) goto out;
-
-    if (rt->accept_stream(rt->userdata, res_primary) != 0) goto out;
-    if (rt->recv_on_stream(rt->userdata, *res_primary, rx, sizeof(rx), &n) != 0) goto out;
-    if (n != TEST_PAIR_MESSAGE1_LEN) goto out;
-    if (pigeon_noise_read_message1(rh, rx, n, payload, sizeof(payload),
-                                   &payload_len) != PIGEON_NOISE_OK) goto out;
-    if (payload_len != TEST_PAIR_PAYLOAD1_LEN || payload[0] != 0) goto out;
-    if (pigeon_noise_write_message2(rh, psk, NULL, 0, msg2, sizeof(msg2), &n) != PIGEON_NOISE_OK) goto out;
-    if (rt->send_on_stream(rt->userdata, *res_primary, msg2, n) != 0) goto out;
-
-    if (it->recv_on_stream(it->userdata, *ini_primary, rx, sizeof(rx), &n) != 0) goto out;
-    if (n != TEST_PAIR_MESSAGE2_LEN) goto out;
-    if (pigeon_noise_read_message2(ih, psk, rx, n, NULL, 0, &payload_len) != PIGEON_NOISE_OK) goto out;
-
-    if (pigeon_noise_handshake_finish(ih, ini_result) != PIGEON_NOISE_OK) goto out;
-    if (pigeon_noise_handshake_finish(rh, res_result) != PIGEON_NOISE_OK) goto out;
-    rv = 0;
-out:
-    pigeon_noise_handshake_free(ih);
-    pigeon_noise_handshake_free(rh);
-    return rv;
+// Fills the record one side of a pairing would store (section 9).
+static int test_pair_record(pigeon_pairing_record *r, uint8_t role,
+                            const pigeon_keypair *local, const pigeon_keypair *peer,
+                            const uint8_t secret[PIGEON_NOISE_PSK_LEN])
+{
+    memset(r, 0, sizeof(*r));
+    r->role = role;
+    memcpy(r->local_static_public, local->public_key, PIGEON_NOISE_KEY_LEN);
+    memcpy(r->peer_static_public, peer->public_key, PIGEON_NOISE_KEY_LEN);
+    memcpy(r->pairing_secret, secret, PIGEON_NOISE_PSK_LEN);
+    return pigeon_instance_id_from_public_key(peer->public_key, r->peer_instance_id,
+                                              sizeof(r->peer_instance_id));
 }
 
 int pigeon_test_session_pair(const pigeon_test_session_pair_args *args,
@@ -326,46 +273,68 @@ int pigeon_test_session_pair(const pigeon_test_session_pair_args *args,
         return -1;
     }
 
-    // Fresh static keys and a fresh psk: no key is ever supplied.
+    // Fresh static keys and a fresh pairing secret: no key is ever
+    // supplied. The two records are what a pairing would have stored.
     pigeon_keypair ini, res;
-    uint8_t psk[PIGEON_NOISE_PSK_LEN];
-    pigeon_stream_handle *ini_primary = NULL;
-    pigeon_stream_handle *res_primary = NULL;
-    pigeon_noise_result *ini_result = NULL;
-    pigeon_noise_result *res_result = NULL;
+    uint8_t secret[PIGEON_NOISE_PSK_LEN];
+    pigeon_pairing_record ini_rec, res_rec;
+    pigeon_session_handshake *ih = NULL;
+    pigeon_session_handshake *rh = NULL;
     int rv = -1;
     if (pigeon_generate_keypair(&ini) != 0 || pigeon_generate_keypair(&res) != 0) goto out;
-    pigeon_random_bytes(psk, sizeof(psk));
-    if (test_pair_handshake(args, &ini, &res, psk, &ini_primary, &res_primary,
-                            &ini_result, &res_result) != 0) {
+    pigeon_random_bytes(secret, sizeof(secret));
+    if (test_pair_record(&ini_rec, PIGEON_PAIRING_ROLE_INITIATOR, &ini, &res, secret) != 0 ||
+        test_pair_record(&res_rec, PIGEON_PAIRING_ROLE_RESPONDER, &res, &ini, secret) != 0) {
         goto out;
     }
 
-    // The initiator sends its confirm record first; the responder's
-    // session exists only once that record verifies (section 7).
-    pigeon_session_args ia = {
-        .handshake = ini_result,
+    // The initiator's first stream is the primary stream (section 4).
+    pigeon_stream_handle *ini_primary = NULL;
+    pigeon_stream_handle *res_primary = NULL;
+    pigeon_noise_static_key ini_key, res_key;
+    pigeon_noise_static_key_from_keypair(&ini_key, &ini);
+    pigeon_noise_static_key_from_keypair(&res_key, &res);
+    if (it->open_stream(it->userdata, &ini_primary) != 0) goto out;
+    pigeon_session_handshake_args ia = {
+        .identity = &ini_key,
+        .record = &ini_rec,
         .transport = it,
         .primary = ini_primary,
         .datagrams = args->datagrams,
         .datagram_count = args->datagram_count,
     };
-    pigeon_session_args ra = ia;
-    ra.handshake = res_result;
-    ra.transport = rt;
-    ra.primary = res_primary;
-    if (pigeon_session_new(&ia, out_initiator) != PIGEON_OK) goto out;
-    if (pigeon_session_new(&ra, out_responder) != PIGEON_OK) {
+    if (pigeon_session_handshake_initiator_new(&ia, &ih) != PIGEON_OK) goto out;
+    if (pigeon_session_handshake_write_message1(ih) != PIGEON_OK) goto out;
+
+    if (rt->accept_stream(rt->userdata, &res_primary) != 0) goto out;
+    pigeon_session_handshake_args ra = {
+        .identity = &res_key,
+        .lookup = test_pair_lookup,
+        .lookup_userdata = &res_rec,
+        .transport = rt,
+        .primary = res_primary,
+        .datagrams = args->datagrams,
+        .datagram_count = args->datagram_count,
+    };
+    if (pigeon_session_handshake_responder_new(&ra, &rh) != PIGEON_OK) goto out;
+    if (pigeon_session_handshake_read_message1(rh) != PIGEON_OK) goto out;
+
+    // The initiator sends its confirm record first; the responder's
+    // session exists only once that record verifies (section 7).
+    if (pigeon_session_handshake_read_message2(ih, out_initiator) != PIGEON_OK) goto out;
+    if (pigeon_session_handshake_read_confirm(rh, out_responder) != PIGEON_OK) {
         pigeon_session_free(*out_initiator);
         *out_initiator = NULL;
         goto out;
     }
     rv = 0;
 out:
-    pigeon_noise_result_free(ini_result);
-    pigeon_noise_result_free(res_result);
+    pigeon_session_handshake_free(ih);
+    pigeon_session_handshake_free(rh);
+    pigeon_pairing_record_wipe(&ini_rec);
+    pigeon_pairing_record_wipe(&res_rec);
     pigeon_secure_zero(&ini, sizeof(ini));
     pigeon_secure_zero(&res, sizeof(res));
-    pigeon_secure_zero(psk, sizeof(psk));
+    pigeon_secure_zero(secret, sizeof(secret));
     return rv;
 }

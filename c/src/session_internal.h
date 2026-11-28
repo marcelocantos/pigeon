@@ -20,7 +20,10 @@
 struct pigeon_stream {
     pigeon_session       *session;
     pigeon_stream_handle *handle;
+    // The name from the open body. A reserved library name starts with
+    // 0x00, so name_len, not the NUL terminator, gives its length.
     char                  name[PIGEON_MAX_STREAM_NAME_LEN + 1]; // NUL-terminated
+    size_t                name_len;
     uint8_t               opener_role;
     uint64_t              number;
 
@@ -41,6 +44,18 @@ struct pigeon_session {
     uint8_t               role;      // PIGEON_RECORD_ROLE_*
     uint8_t               peer_role;
     atomic_bool           aborted;
+
+    // The peer, from the handshake (section 3), and the route the
+    // initiator selected (section 6.7). Set before the session is handed
+    // to any caller, then read-only.
+    uint8_t               peer_static[PIGEON_RECORD_STATIC_KEY_LEN];
+    char                  peer_instance_id[PIGEON_INSTANCE_ID_LEN + 1];
+    char                  route[PIGEON_RECORD_ROUTE_MAX + 1];
+
+    // When set, peer-opened streams with a reserved library name
+    // (section 11.5) are delivered by pigeon_session_accept_next_stream
+    // instead of being reset. Set before any accept; read-only after.
+    bool                  deliver_library_streams;
 
     // Split() masters (section 6.8). Read only while deriving stream
     // ciphers, under masters_mu; wiped on abort and free.
@@ -107,11 +122,51 @@ typedef struct {
 // directional master keys and runs key confirmation (section 7). The
 // caller wipes its copies of the masters.
 //
-// Its only other callers are the v1 activation paths
-// (pigeon_connect_on_transport, c/src/listener.c), which derive the
-// masters from a v1 pairing record until 🎯T73.4 replaces them with
-// the session handshake.
+// Its only other callers are the C tests, which build sessions from
+// chosen masters to check the record layer.
 int pigeon_session_new_from_masters(const pigeon_session_masters_args *args,
                                     pigeon_session **out);
+
+// Records the route the initiator selected (section 6.7). Called by the
+// session handshake before the session is handed to any caller. The
+// route must already be valid (at most PIGEON_RECORD_ROUTE_MAX bytes).
+void pigeon_session_set_route(pigeon_session *s, const char *route, size_t route_len);
+
+// --- Library streams (section 11.5) ---
+//
+// The reserved names 0x00 || "pigeon.enumerate", 0x00 || "pigeon.lan"
+// and 0x00 || "pigeon.goaway" carry library signals (route discovery,
+// the LAN offer, go-away) inside the sealed open record. A language
+// binding that implements them opts in here; without it the core resets
+// such streams (its local stream policy admits none of them).
+
+// Deliver reserved-name streams from pigeon_session_accept_next_stream.
+void pigeon_session_set_deliver_library_streams(pigeon_session *s, bool deliver);
+
+// Open a stream with a reserved library name (name_len bytes, first byte
+// 0x00). PIGEON_ERR_NAME for any other name. Otherwise as
+// pigeon_session_open_stream.
+int pigeon_session_open_library_stream(pigeon_session *s,
+                                       const uint8_t *name, size_t name_len,
+                                       pigeon_stream **out_stream);
+
+// The stream's name bytes and length (a library name starts with 0x00).
+const uint8_t *pigeon_stream_name_bytes(const pigeon_stream *st, size_t *out_len);
+
+// The transport handle the stream runs on (for bindings that track
+// their own per-handle state and must release it after
+// pigeon_stream_free).
+pigeon_stream_handle *pigeon_stream_transport_handle(const pigeon_stream *st);
+
+// Receive the next valid datagram on any declared channel. Datagrams
+// that fail the replay window, the tag or plaintext checks, or name an
+// undeclared channel, are dropped and counted. Returns the chunk length
+// and fills *channel_id and *part, PIGEON_ERR_TOO_LARGE when buf cannot
+// hold the chunk (the datagram is consumed), or an error from the
+// transport.
+int pigeon_session_datagram_recv_any(pigeon_session *s,
+                                     uint8_t *buf, size_t buf_len,
+                                     uint64_t *channel_id,
+                                     pigeon_datagram_part *part);
 
 #endif // PIGEON_SESSION_INTERNAL_H

@@ -77,6 +77,16 @@ func (t *transport) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 	return t.dg.ReceiveDatagram(ctx)
 }
 
+// abortConn closes the connection with the v2 abort code (application
+// error 0x1, empty reason; section 14), or plainly when the carrier has
+// no abort.
+func (t *transport) abortConn() error {
+	if t.abort != nil {
+		return t.abort()
+	}
+	return t.Close()
+}
+
 func (t *transport) Close() error {
 	if t.primary != nil {
 		_ = t.primary.Close()

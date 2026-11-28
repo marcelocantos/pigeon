@@ -117,35 +117,14 @@ func mintBond(t *testing.T, tmp, relayURL, suffix string) *bond {
 	if err != nil {
 		t.Fatalf("backend identity: %v", err)
 	}
-	cid, err := crypto.NewFileIdentity(tmp + "/client-" + suffix + ".json")
+	cid, err := newIdentity(tmp + "/client-" + suffix + ".json")
 	if err != nil {
 		t.Fatalf("client identity: %v", err)
 	}
-	bkp, err := crypto.GenerateKeyPair()
+	bv, cv, err := mintRecords(bid, cid, relayURL)
 	if err != nil {
-		t.Fatalf("backend kp: %v", err)
+		t.Fatal(err)
 	}
-	ckp, err := crypto.GenerateKeyPair()
-	if err != nil {
-		t.Fatalf("client kp: %v", err)
-	}
-
-	bv := &PairingRecord{
-		PeerInstanceID: cid.InstanceID(),
-		RelayURL:       relayURL,
-	}
-	copy(bv.LocalPrivKey[:], bkp.Private.Bytes())
-	copy(bv.LocalPubKey[:], bkp.Public.Bytes())
-	copy(bv.PeerPubKey[:], ckp.Public.Bytes())
-
-	cv := &PairingRecord{
-		PeerInstanceID: bid.InstanceID(),
-		RelayURL:       relayURL,
-	}
-	copy(cv.LocalPrivKey[:], ckp.Private.Bytes())
-	copy(cv.LocalPubKey[:], ckp.Public.Bytes())
-	copy(cv.PeerPubKey[:], bkp.Public.Bytes())
-
 	return &bond{backendID: bid, clientID: cid, backendView: bv, clientView: cv}
 }
 
@@ -503,11 +482,6 @@ func TestCSDKTwoConcurrentClients(t *testing.T) {
 	if err != nil {
 		t.Fatalf("backend id: %v", err)
 	}
-	bkp, err := crypto.GenerateKeyPair()
-	if err != nil {
-		t.Fatalf("backend kp: %v", err)
-	}
-
 	type clientBond struct {
 		id     crypto.Identity
 		client *PairingRecord
@@ -516,30 +490,14 @@ func TestCSDKTwoConcurrentClients(t *testing.T) {
 	resolveTable := map[string]*PairingRecord{}
 
 	for i := range numClients {
-		ci, err := crypto.NewFileIdentity(fmt.Sprintf("%s/client-%d.json", tmp, i))
+		ci, err := newIdentity(fmt.Sprintf("%s/client-%d.json", tmp, i))
 		if err != nil {
 			t.Fatalf("client %d id: %v", i, err)
 		}
-		ckp, err := crypto.GenerateKeyPair()
+		bv, cv, err := mintRecords(bid, ci, relay.url)
 		if err != nil {
-			t.Fatalf("client %d kp: %v", i, err)
+			t.Fatal(err)
 		}
-		bv := &PairingRecord{
-			PeerInstanceID: ci.InstanceID(),
-			RelayURL:       relay.url,
-		}
-		copy(bv.LocalPrivKey[:], bkp.Private.Bytes())
-		copy(bv.LocalPubKey[:], bkp.Public.Bytes())
-		copy(bv.PeerPubKey[:], ckp.Public.Bytes())
-
-		cv := &PairingRecord{
-			PeerInstanceID: bid.InstanceID(),
-			RelayURL:       relay.url,
-		}
-		copy(cv.LocalPrivKey[:], ckp.Private.Bytes())
-		copy(cv.LocalPubKey[:], ckp.Public.Bytes())
-		copy(cv.PeerPubKey[:], bkp.Public.Bytes())
-
 		clients[i] = clientBond{id: ci, client: cv}
 		resolveTable[ci.InstanceID()] = bv
 	}
@@ -908,7 +866,6 @@ func TestCSDKTransportCloseWakesBlockedRecv(t *testing.T) {
 // wrong signal fails the test.
 
 func TestCSDKCloseWriteIsStreamFIN(t *testing.T) {
-	t.Skip("C SDK sessions speak the v2 record layer; the Go Session still frames v1 records until it moves onto the C session — re-enabled by T73.4")
 	relay := startRelay(t)
 	defer relay.stop()
 	p := mintInteropBond(t, t.TempDir(), relay.url, "c-fin")
@@ -919,7 +876,7 @@ func TestCSDKCloseWriteIsStreamFIN(t *testing.T) {
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: p.backendID,
-		Pairing: func(id string) (*crypto.PairingRecordV1, error) {
+		Pairing: func(id string) (*crypto.PairingRecord, error) {
 			if id != p.clientID.InstanceID() {
 				return nil, fmt.Errorf("unknown client %q", id)
 			}
@@ -1008,7 +965,6 @@ func TestCSDKCloseWriteIsStreamFIN(t *testing.T) {
 }
 
 func TestCSDKResetIsRESETSTREAM(t *testing.T) {
-	t.Skip("C SDK sessions speak the v2 record layer; the Go Session still frames v1 records until it moves onto the C session — re-enabled by T73.4")
 	relay := startRelay(t)
 	defer relay.stop()
 	p := mintInteropBond(t, t.TempDir(), relay.url, "c-rst")
@@ -1019,7 +975,7 @@ func TestCSDKResetIsRESETSTREAM(t *testing.T) {
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: p.backendID,
-		Pairing: func(id string) (*crypto.PairingRecordV1, error) {
+		Pairing: func(id string) (*crypto.PairingRecord, error) {
 			if id != p.clientID.InstanceID() {
 				return nil, fmt.Errorf("unknown client %q", id)
 			}

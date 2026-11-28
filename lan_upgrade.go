@@ -6,8 +6,12 @@ package pigeon
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,11 +24,15 @@ import (
 // challenge/response after an offer is sent or received.
 const lanUpgradeTimeout = 10 * time.Second
 
-// offerLAN runs on the backend after activation when RegisterArgs.LAN is
-// set. It registers a challenge with the LANServer, opens the reserved
-// control stream over the relay, sends the encrypted lanOffer, and on
-// successful client verification swaps the Session transport to the
-// direct QUIC connection.
+// lanSwapGrace lets in-flight writes on the old carrier finish before it
+// is closed.
+const lanSwapGrace = 50 * time.Millisecond
+
+// offerLAN runs on the backend after the handshake when RegisterArgs.LAN
+// is set. It registers a challenge with the LANServer, opens the LAN
+// library stream (its name and the offer are sealed by the record
+// layer), sends the offer, and on successful client verification swaps
+// the Session's carrier to the direct QUIC connection.
 func (s *Session) offerLAN() {
 	if s.lanServer == nil || s.peerID == "" {
 		return
@@ -35,11 +43,16 @@ func (s *Session) offerLAN() {
 		return
 	}
 
-	verified := make(chan *transport, 1)
+	type verifiedLAN struct {
+		tr      *transport
+		control io.ReadWriteCloser
+	}
+	verified := make(chan verifiedLAN, 1)
 	s.lanServer.RegisterPending(s.peerID, challenge, func(stream io.ReadWriteCloser, conn *quic.Conn) {
 		select {
-		case verified <- lanTransport(conn, stream, s.peerID):
+		case verified <- verifiedLAN{tr: lanTransport(conn, stream, s.peerID), control: stream}:
 		default:
+			conn.CloseWithError(abortErrorCode, "")
 		}
 	})
 	defer s.lanServer.UnregisterPending(s.peerID)
@@ -47,7 +60,7 @@ func (s *Session) offerLAN() {
 	ctx, cancel := context.WithTimeout(s.ctx, lanUpgradeTimeout)
 	defer cancel()
 
-	st, err := s.OpenStream(ctx, lanControlStreamName)
+	st, err := s.openLibraryStream(lanControlStreamName)
 	if err != nil {
 		slog.Debug("session: open LAN control stream", "err", err)
 		return
@@ -71,24 +84,20 @@ func (s *Session) offerLAN() {
 	}
 
 	select {
-	case tr := <-verified:
-		s.swapTransport(tr)
+	case v := <-verified:
+		s.swapTransport(v.tr, v.control)
 		slog.Info("session: backend upgraded to LAN", "peer", s.peerID, "addr", s.lanServer.Addr())
 	case <-ctx.Done():
 		slog.Debug("session: LAN upgrade timed out (backend)", "peer", s.peerID)
 	}
 }
 
-// handleLANOffer runs on the client when PreferLAN is set and the
-// reserved LAN control stream arrives. It dials the advertised address,
-// completes the challenge/response, and swaps the Session transport.
-func (s *Session) handleLANOffer(rwc io.ReadWriteCloser) {
-	defer rwc.Close()
-	st := &Stream{
-		name:    lanControlStreamName,
-		rwc:     rwc,
-		channel: s.streamChannel(lanControlStreamName),
-	}
+// handleLANOffer runs on the client when PreferLAN is set and the LAN
+// library stream arrives. It dials the advertised address, checks the
+// server certificate against the offered hash, completes the
+// challenge/response, and swaps the Session's carrier.
+func (s *Session) handleLANOffer(st *Stream) {
+	defer st.Close()
 
 	ctx, cancel := context.WithTimeout(s.ctx, lanUpgradeTimeout)
 	defer cancel()
@@ -107,29 +116,62 @@ func (s *Session) handleLANOffer(rwc io.ReadWriteCloser) {
 		return
 	}
 
-	tr, err := dialLAN(ctx, offer, s.localID, s.lanTLS)
+	tr, control, err := dialLAN(ctx, offer, s.localID, s.lanTLS)
 	if err != nil {
 		slog.Debug("session: LAN dial", "addr", offer.Addr, "err", err)
 		return
 	}
-	s.swapTransport(tr)
+	s.swapTransport(tr, control)
 	slog.Info("session: client upgraded to LAN", "addr", offer.Addr)
 }
 
-// dialLAN connects to the backend's LANServer, sends lanVerify, and
-// returns a transport wrapping the verified connection.
-func dialLAN(ctx context.Context, offer lanOffer, clientID string, lanTLS *tls.Config) (*transport, error) {
-	tlsConfig := lanTLS
-	if tlsConfig == nil {
-		tlsConfig = &tls.Config{
-			InsecureSkipVerify: true,
-			NextProtos:         []string{"pigeon-lan"},
-		}
+// lanTLSConfig returns the TLS config for the direct dial. The server's
+// certificate must hash (SHA-256 of the DER leaf) to the value in the
+// offer, which arrived sealed by the record layer: that pins the LAN
+// server to the backend that made the offer. With no hash in the offer
+// the dial is allowed only with an application LANTLS that verifies the
+// server itself.
+func lanTLSConfig(offer lanOffer, lanTLS *tls.Config) (*tls.Config, error) {
+	var cfg *tls.Config
+	if lanTLS != nil {
+		cfg = lanTLS.Clone()
 	} else {
-		tlsConfig = tlsConfig.Clone()
-		tlsConfig.NextProtos = []string{"pigeon-lan"}
+		if len(offer.CertHash) != sha256.Size {
+			return nil, errors.New("LAN offer has no certificate hash")
+		}
+		// The self-signed certificate is checked by hash below.
+		cfg = &tls.Config{InsecureSkipVerify: true}
 	}
+	cfg.NextProtos = []string{"pigeon-lan"}
+	if len(offer.CertHash) == 0 {
+		return cfg, nil
+	}
+	want := append([]byte(nil), offer.CertHash...)
+	appVerify := cfg.VerifyPeerCertificate
+	cfg.VerifyPeerCertificate = func(rawCerts [][]byte, chains [][]*x509.Certificate) error {
+		if len(rawCerts) == 0 {
+			return errors.New("LAN server sent no certificate")
+		}
+		got := sha256.Sum256(rawCerts[0])
+		if subtle.ConstantTimeCompare(got[:], want) != 1 {
+			return errors.New("LAN server certificate does not match the offer")
+		}
+		if appVerify != nil {
+			return appVerify(rawCerts, chains)
+		}
+		return nil
+	}
+	return cfg, nil
+}
 
+// dialLAN connects to the backend's LANServer, sends lanVerify, and
+// returns a transport wrapping the verified connection and its control
+// stream (the session's primary stream from then on).
+func dialLAN(ctx context.Context, offer lanOffer, clientID string, lanTLS *tls.Config) (*transport, io.ReadWriteCloser, error) {
+	tlsConfig, err := lanTLSConfig(offer, lanTLS)
+	if err != nil {
+		return nil, nil, err
+	}
 	conn, err := quic.DialAddr(ctx, offer.Addr, tlsConfig, &quic.Config{
 		EnableDatagrams:      true,
 		MaxIdleTimeout:       60 * time.Second,
@@ -137,13 +179,13 @@ func dialLAN(ctx context.Context, offer lanOffer, clientID string, lanTLS *tls.C
 		HandshakeIdleTimeout: 10 * time.Second,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("dial: %w", err)
+		return nil, nil, fmt.Errorf("dial: %w", err)
 	}
 
 	stream, err := conn.OpenStream()
 	if err != nil {
-		conn.CloseWithError(1, "open stream failed")
-		return nil, fmt.Errorf("open stream: %w", err)
+		conn.CloseWithError(abortErrorCode, "")
+		return nil, nil, fmt.Errorf("open stream: %w", err)
 	}
 
 	verify := lanVerify{
@@ -152,29 +194,30 @@ func dialLAN(ctx context.Context, offer lanOffer, clientID string, lanTLS *tls.C
 	}
 	data, err := json.Marshal(verify)
 	if err != nil {
-		conn.CloseWithError(1, "marshal verify")
-		return nil, err
+		conn.CloseWithError(abortErrorCode, "")
+		return nil, nil, err
 	}
 	if err := writeMessage(stream, data); err != nil {
-		conn.CloseWithError(1, "write verify failed")
-		return nil, fmt.Errorf("write verify: %w", err)
+		conn.CloseWithError(abortErrorCode, "")
+		return nil, nil, fmt.Errorf("write verify: %w", err)
 	}
 
 	resp, err := readMessage(stream)
 	if err != nil || string(resp) != "ok" {
-		conn.CloseWithError(1, "verify rejected")
+		conn.CloseWithError(abortErrorCode, "")
 		if err != nil {
-			return nil, fmt.Errorf("read confirm: %w", err)
+			return nil, nil, fmt.Errorf("read confirm: %w", err)
 		}
-		return nil, fmt.Errorf("verify rejected")
+		return nil, nil, fmt.Errorf("verify rejected")
 	}
 
-	return lanTransport(conn, stream, clientID), nil
+	return lanTransport(conn, stream, clientID), stream, nil
 }
 
 // lanTransport wraps a verified direct QUIC connection as a Session carrier.
-// primary is the handshake stream (already consumed for lanVerify); app
-// traffic uses additional OpenStream/AcceptStream/datagrams on conn.
+// primary is the handshake stream (already consumed for lanVerify); after
+// the swap it carries the session's close record, and app traffic uses
+// additional streams and datagrams on conn.
 func lanTransport(conn *quic.Conn, primary io.ReadWriteCloser, id string) *transport {
 	return &transport{
 		primary:    primary,
@@ -183,43 +226,34 @@ func lanTransport(conn *quic.Conn, primary io.ReadWriteCloser, id string) *trans
 		dg:         conn,
 		closer:     quicCloser{conn},
 		instanceID: id,
+		abort:      func() error { return conn.CloseWithError(abortErrorCode, "") },
 	}
 }
 
-// swapTransport replaces the Session's carrier with a direct LAN
-// connection while preserving AEAD material, stream channels, and
-// datagram demux state. Existing sub-streams on the old carrier keep
-// their rwc handles until the old connection is closed; new
-// OpenStream/AcceptStream/Datagram traffic uses the LAN path.
-func (s *Session) swapTransport(tr *transport) {
+// swapTransport makes the direct LAN connection the Session's carrier.
+// The C session's keys, stream numbers and datagram sequence carry on
+// unchanged (they are per session, not per carrier); new streams and
+// datagrams use the LAN path, and the primary stream's handle moves to
+// control. Streams already open on the relay carrier end when it closes.
+func (s *Session) swapTransport(tr *transport, control io.ReadWriteCloser) {
 	if tr == nil {
 		return
 	}
-
-	s.transportMu.Lock()
-	if s.onLAN {
-		s.transportMu.Unlock()
+	s.onLANMu.Lock()
+	if s.onLAN || s.ctx.Err() != nil {
+		s.onLANMu.Unlock()
 		_ = tr.Close()
 		return
 	}
-	old := s.transport
-	s.transport = tr
-	s.ownsTransport = true
 	s.onLAN = true
-	s.transportMu.Unlock()
-
-	// Accept and datagram loops on the new carrier. The old loops exit
-	// when old.Close() returns AcceptStream/ReceiveDatagram errors.
-	go s.acceptLoop()
-	go s.datagramLoop()
+	old := s.tr.swapCarrier(tr, s.primaryHandle, control)
+	s.onLANMu.Unlock()
 
 	s.signalLANReady()
 
 	if old != nil {
-		// Brief grace so any in-flight write on the old path can finish
-		// before the relay bridge is torn down.
 		go func() {
-			time.Sleep(50 * time.Millisecond)
+			time.Sleep(lanSwapGrace)
 			_ = old.Close()
 		}()
 	}
@@ -231,13 +265,6 @@ func (s *Session) signalLANReady() {
 			close(s.lanReady)
 		}
 	})
-}
-
-// currentTransport returns the active carrier under the transport lock.
-func (s *Session) currentTransport() *transport {
-	s.transportMu.RLock()
-	defer s.transportMu.RUnlock()
-	return s.transport
 }
 
 // LANReady returns a channel that is closed when this Session has
@@ -255,7 +282,7 @@ func (s *Session) LANReady() <-chan struct{} {
 // UsingLAN reports whether the Session's active carrier is the direct
 // LAN path (post-upgrade).
 func (s *Session) UsingLAN() bool {
-	s.transportMu.RLock()
-	defer s.transportMu.RUnlock()
+	s.onLANMu.Lock()
+	defer s.onLANMu.Unlock()
 	return s.onLAN
 }

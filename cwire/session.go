@@ -4,13 +4,12 @@
 package cwire
 
 // #include <stdlib.h>
+// #include <string.h>
 // #include "pigeon.h"
 // #include "loopback.h"
-// #include "v1_internal.h"
+// #include "record_internal.h"
+// #include "session_internal.h"
 //
-// // Defined in cwire_pigeon.c — a heap allocator that dodges cgo's
-// // sometimes-flaky parsing of `calloc(1, sizeof(struct))`.
-// extern void *cwire_calloc_channel(void);
 // extern int cwire_test_session_pair(const pigeon_transport *initiator,
 //                                    const pigeon_transport *responder,
 //                                    const pigeon_dgchannel_def *datagrams,
@@ -27,6 +26,63 @@ import (
 	"sync"
 	"unsafe"
 )
+
+// Errors of the record layer (docs/protocol-v2.md sections 11-14). A
+// verified close record is io.EOF; everything else is one of these.
+var (
+	// ErrStreamTruncated: the stream ended (FIN) without a close record.
+	ErrStreamTruncated = errors.New("pigeon: stream truncated (ended without a close record)")
+	// ErrStreamReset: the stream was reset, or its transport failed.
+	ErrStreamReset = errors.New("pigeon: stream reset")
+	// ErrAuthentication: a record failed authentication; the session aborted.
+	ErrAuthentication = errors.New("pigeon: record authentication failed (session aborted)")
+	// ErrProtocol: the peer broke the record protocol; the session aborted.
+	ErrProtocol = errors.New("pigeon: record protocol error (session aborted)")
+	// ErrSessionAborted: the session aborted earlier.
+	ErrSessionAborted = errors.New("pigeon: session aborted")
+	// ErrExhausted: a counter would reach 2^64-1; reconnect.
+	ErrExhausted = errors.New("pigeon: record counter exhausted")
+	// ErrStreamName: the stream name is not 1..64 bytes of UTF-8 without 0x00.
+	ErrStreamName = errors.New("pigeon: invalid stream name")
+	// ErrTooLarge: the message is over the record or datagram limit.
+	ErrTooLarge = errors.New("pigeon: message too large")
+	// ErrClosed: the session or stream was freed.
+	ErrClosed = errors.New("pigeon: session closed")
+	// ErrWrongChannel: Datagram.Recv read a datagram of another declared
+	// channel (it is consumed).
+	ErrWrongChannel = errors.New("pigeon: datagram for another channel")
+)
+
+// recordError maps a pigeon_* status code to a Go error. op names the
+// call for the message.
+func recordError(op string, rv C.int) error {
+	var base error
+	switch rv {
+	case C.PIGEON_ERR_EOF:
+		return io.EOF
+	case C.PIGEON_ERR_TRUNCATED:
+		base = ErrStreamTruncated
+	case C.PIGEON_ERR_RESET:
+		base = ErrStreamReset
+	case C.PIGEON_ERR_AUTH:
+		base = ErrAuthentication
+	case C.PIGEON_ERR_PROTOCOL:
+		base = ErrProtocol
+	case C.PIGEON_ERR_ABORTED:
+		base = ErrSessionAborted
+	case C.PIGEON_ERR_EXHAUSTED:
+		base = ErrExhausted
+	case C.PIGEON_ERR_NAME:
+		base = ErrStreamName
+	case C.PIGEON_ERR_TOO_LARGE:
+		base = ErrTooLarge
+	case C.PIGEON_ERR_WRONG_CHANNEL:
+		base = ErrWrongChannel
+	default:
+		return fmt.Errorf("cwire: %s failed (%d)", op, int(rv))
+	}
+	return fmt.Errorf("cwire: %s: %w", op, base)
+}
 
 // Loopback is a paired in-process transport endpoint. Two endpoints
 // route streams and datagrams to each other via the C-side loopback
@@ -58,139 +114,88 @@ func (l *Loopback) Close() {
 	runtime.SetFinalizer(l, nil)
 }
 
-// Channel is a thin wrapper around the protocol v1 pigeon_channel (C-backed
-// AES-GCM). It backs the Go pigeon.Session data path until that moves onto
-// the C v2 session (🎯T73.4 / 🎯T73.6): 🎯T53 gives each named stream its
-// own ModeStrict Channel via streamChans, plus one ModeDatagrams dgChannel —
-// see api.go streamChannel and newSession. The raw-key v1 entry points are
-// internal to libpigeon (c/src/v1_internal.h), so a Channel can only be made
-// inside this package, from v1 session material.
-//
-// The C struct is heap-allocated via C.calloc so it can be passed
-// across cgo without tripping Go's "Go pointer to Go pointer" rule.
-//
-// Concurrent Encrypt/Decrypt on the *same* Channel races pigeon_channel's
-// non-atomic send_seq/recv_seq updates in C. mu serialises those mutations
-// per Channel so every message on that AEAD context gets a distinct nonce.
-// Distinct stream/datagram paths use distinct Channel instances with
-// independent keys and counters (cwire/t53_channel_isolation_test.go).
-type Channel struct {
-	mu sync.Mutex
-	c  *C.pigeon_channel
-}
-
-// newChannel constructs a v1 Channel with separate send/recv keys (each
-// 32 bytes). Mode is one of "stream" (PIGEON_MODE_STRICT) or
-// "datagram" (PIGEON_MODE_DATAGRAMS). Unexported: no public API takes raw
-// keys (🎯T73 decision 7).
-func newChannel(sendKey, recvKey []byte, mode string) (*Channel, error) {
-	if len(sendKey) != 32 || len(recvKey) != 32 {
-		return nil, errors.New("cwire: channel keys must be 32 bytes")
-	}
-	var cmode C.pigeon_channel_mode = C.PIGEON_MODE_STRICT
-	if mode == "datagram" {
-		cmode = C.PIGEON_MODE_DATAGRAMS
-	}
-	ch := &Channel{
-		c: (*C.pigeon_channel)(C.cwire_calloc_channel()),
-	}
-	C.pigeon_channel_init(ch.c,
-		(*C.uint8_t)(unsafe.Pointer(&sendKey[0])),
-		(*C.uint8_t)(unsafe.Pointer(&recvKey[0])),
-		cmode)
-	runtime.SetFinalizer(ch, func(ch *Channel) {
-		if ch.c != nil {
-			C.free(unsafe.Pointer(ch.c))
-			ch.c = nil
-		}
-	})
-	return ch, nil
-}
-
-// Encrypt AEAD-seals plaintext and returns [8-byte seq LE][ciphertext+tag].
-// Mirrors crypto.Channel.Encrypt's wire format so the two are interchangeable
-// over an existing session.
-func (ch *Channel) Encrypt(plaintext []byte) ([]byte, error) {
-	if ch == nil || ch.c == nil {
-		return nil, errors.New("cwire: Channel.Encrypt: nil channel")
-	}
-	// Serialise the non-atomic C send_seq++ so concurrent senders on a
-	// shared channel never collide on a (key, nonce) pair.
-	ch.mu.Lock()
-	defer ch.mu.Unlock()
-	// Output is 8 bytes of seq + plaintext + 16-byte GCM tag.
-	out := make([]byte, 8+len(plaintext)+16)
-	var pPtr *C.uint8_t
-	if len(plaintext) > 0 {
-		pPtr = (*C.uint8_t)(unsafe.Pointer(&plaintext[0]))
-	}
-	n := C.pigeon_channel_encrypt(ch.c,
-		pPtr, C.size_t(len(plaintext)),
-		(*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)))
-	if n < 0 {
-		return nil, errors.New("cwire: pigeon_channel_encrypt failed")
-	}
-	return out[:n], nil
-}
-
-// Decrypt AEAD-opens [8-byte seq LE][ciphertext+tag] and returns the plaintext.
-// Sequence-number checking respects the mode the Channel was constructed with
-// (strict for streams, gap-tolerant for datagrams).
-func (ch *Channel) Decrypt(data []byte) ([]byte, error) {
-	if ch == nil || ch.c == nil {
-		return nil, errors.New("cwire: Channel.Decrypt: nil channel")
-	}
-	if len(data) < 8+16 {
-		return nil, errors.New("cwire: Channel.Decrypt: input too short")
-	}
-	// Serialise the non-atomic C recv_seq update against concurrent
-	// Decrypt callers (stream + datagram recv pumps share one channel).
-	ch.mu.Lock()
-	defer ch.mu.Unlock()
-	// Plaintext is at most len(data) - 8 (seq) - 16 (tag) bytes.
-	out := make([]byte, len(data))
-	n := C.pigeon_channel_decrypt(ch.c,
-		(*C.uint8_t)(unsafe.Pointer(&data[0])), C.size_t(len(data)),
-		(*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)))
-	if n < 0 {
-		return nil, errors.New("cwire: pigeon_channel_decrypt failed")
-	}
-	return out[:n], nil
-}
-
 // Session wraps a v2 pigeon_session. It exists only after a completed
-// handshake: NewLoopbackSessionPair and NewGoSessionPair run a real
-// in-memory Noise handshake, and Connect / AcceptOnTransport run v1
-// activation. No constructor takes key material.
+// handshake (Connect, Accept, or the in-memory test pairs); no
+// constructor takes key material, and there is no unencrypted mode.
+//
+// A Session is safe for concurrent use. Every call holds a read lock on
+// its lifetime; Close takes the write lock, so Close waits for calls in
+// progress. Before Close, end the transport (close the QUIC connection)
+// so that calls blocked in it return.
 type Session struct {
-	c *C.pigeon_session
+	life sync.RWMutex
+	c    *C.pigeon_session
+
+	// ref and transport: the Go transport the session runs on, when it
+	// owns one (Connect, Accept). Streams' handles are released through
+	// transport (when it implements StreamReleaser) after they are freed.
+	ref       *GoTransportRef
+	transport GoTransport
+	primary   unsafe.Pointer
+
 	// lb is the loopback endpoint this session rides, when the session
 	// owns it (NewLoopbackSessionPair); freed after the session.
 	lb *Loopback
+
+	peerStatic []byte
+	peerID     string
+	route      string
+
+	streamsMu sync.Mutex
+	streams   map[*Stream]struct{}
+
+	dgMu sync.Mutex
+	dgs  map[string]*C.pigeon_datagram
 }
 
-// DatagramChannel describes a pre-agreed name → varint id mapping.
+func newSession(c *C.pigeon_session) *Session {
+	s := &Session{c: c, streams: make(map[*Stream]struct{}), dgs: make(map[string]*C.pigeon_datagram)}
+	peer := make([]byte, staticKeyLen)
+	C.pigeon_session_peer_static(c, (*C.uint8_t)(unsafe.Pointer(&peer[0])))
+	s.peerStatic = peer
+	s.peerID = C.GoString(C.pigeon_session_peer_instance_id(c))
+	s.route = C.GoString(C.pigeon_session_route(c))
+	return s
+}
+
+// enter takes the lifetime read lock; false if the session is closed.
+func (s *Session) enter() bool {
+	if s == nil {
+		return false
+	}
+	s.life.RLock()
+	if s.c == nil {
+		s.life.RUnlock()
+		return false
+	}
+	return true
+}
+
+func (s *Session) leave() { s.life.RUnlock() }
+
+// DatagramChannel describes a pre-agreed name → channel ID mapping.
 // Both peers must declare an identical list.
 type DatagramChannel struct {
 	Name string
 	ID   uint64
 }
 
-// maxDatagramChannels must equal PIGEON_MAX_DATAGRAM_CHANNELS.
-const maxDatagramChannels = 16
+// MaxDatagramChannels must equal PIGEON_MAX_DATAGRAM_CHANNELS.
+const MaxDatagramChannels = 16
 
-// maxDatagramNameLen must equal PIGEON_MAX_NAME_LEN (including the NUL).
-const maxDatagramNameLen = 64
+// MaxDatagramNameLen is the longest datagram channel name (bytes);
+// PIGEON_MAX_NAME_LEN includes the NUL.
+const MaxDatagramNameLen = C.PIGEON_MAX_NAME_LEN - 1
 
 // datagramDefs marshals the (name, id) list into the C array layout.
-func datagramDefs(datagrams []DatagramChannel) ([maxDatagramChannels]C.pigeon_dgchannel_def, error) {
-	var defs [maxDatagramChannels]C.pigeon_dgchannel_def
-	if len(datagrams) > maxDatagramChannels {
+func datagramDefs(datagrams []DatagramChannel) ([MaxDatagramChannels]C.pigeon_dgchannel_def, error) {
+	var defs [MaxDatagramChannels]C.pigeon_dgchannel_def
+	if len(datagrams) > MaxDatagramChannels {
 		return defs, errors.New("cwire: too many datagram channels")
 	}
 	for i, dc := range datagrams {
-		if len(dc.Name) >= maxDatagramNameLen {
-			return defs, errors.New("cwire: datagram channel name too long")
+		if dc.Name == "" || len(dc.Name) > MaxDatagramNameLen {
+			return defs, errors.New("cwire: datagram channel name must be 1..63 bytes")
 		}
 		for j := 0; j < len(dc.Name); j++ {
 			defs[i].name[j] = C.char(dc.Name[j])
@@ -215,12 +220,12 @@ func newSessionPair(ti, tr *C.pigeon_transport, datagrams []DatagramChannel) (*S
 	if C.cwire_test_session_pair(ti, tr, defsPtr, C.size_t(len(datagrams)), &ci, &cr) != 0 {
 		return nil, nil, errors.New("cwire: in-memory session handshake failed")
 	}
-	return &Session{c: ci}, &Session{c: cr}, nil
+	return newSession(ci), newSession(cr), nil
 }
 
 // NewLoopbackSessionPair runs a full in-memory Noise_IKpsk2 session
-// handshake (fresh static keys and psk) between two paired loopback
-// endpoints and returns the initiator's and the responder's v2
+// handshake (fresh static keys and pairing secret) between two paired
+// loopback endpoints and returns the initiator's and the responder's v2
 // sessions. The sessions own the endpoints. Tests only.
 func NewLoopbackSessionPair(datagrams []DatagramChannel) (initiator, responder *Session, err error) {
 	la, lb := NewLoopbackPair()
@@ -237,181 +242,503 @@ func NewLoopbackSessionPair(datagrams []DatagramChannel) (initiator, responder *
 	return si, sr, nil
 }
 
-// Close frees the session (wiping its keys), then any loopback endpoint
-// it owns. Free its streams first. Safe to call more than once.
+// PeerStatic is the peer's authenticated static public key.
+func (s *Session) PeerStatic() []byte { return append([]byte(nil), s.peerStatic...) }
+
+// PeerInstanceID is InstanceID(PeerStatic()), computed from the
+// authenticated key.
+func (s *Session) PeerInstanceID() string { return s.peerID }
+
+// Route is the route the initiator selected in message 1.
+func (s *Session) Route() string { return s.route }
+
+// Aborted reports whether the session aborted (a forged or malformed
+// record; docs/protocol-v2.md section 14) or was closed.
+func (s *Session) Aborted() bool {
+	if !s.enter() {
+		return true
+	}
+	defer s.leave()
+	return bool(C.pigeon_session_aborted(s.c))
+}
+
+// DatagramsDropped counts datagrams dropped by the replay window, the
+// tag check, plaintext validation or an undeclared channel ID.
+func (s *Session) DatagramsDropped() uint64 {
+	if !s.enter() {
+		return 0
+	}
+	defer s.leave()
+	return uint64(C.pigeon_session_datagrams_dropped(s.c))
+}
+
+// SetMaxDatagramPayload sets the largest QUIC datagram the transport
+// carries (default 1200); sends split payloads into parts sized from it.
+func (s *Session) SetMaxDatagramPayload(n int) error {
+	if !s.enter() {
+		return ErrClosed
+	}
+	defer s.leave()
+	if n <= 0 || C.pigeon_session_set_max_datagram_payload(s.c, C.size_t(n)) != 0 {
+		return errors.New("cwire: max datagram payload too small")
+	}
+	return nil
+}
+
+// SendClose sends the close record on the primary stream and ends it
+// (docs/protocol-v2.md section 13). Idempotent.
+func (s *Session) SendClose() error {
+	if !s.enter() {
+		return ErrClosed
+	}
+	defer s.leave()
+	if rv := C.pigeon_session_close(s.c); rv != 0 {
+		return recordError("session close", rv)
+	}
+	return nil
+}
+
+// Close frees every stream of the session, wipes the session's keys and
+// frees it, then releases its transport bridge and any loopback
+// endpoint it owns. It waits for calls in progress: end the transport
+// first. Safe to call more than once.
 func (s *Session) Close() {
-	if s == nil || s.c == nil {
+	if s == nil {
 		return
 	}
+	s.life.Lock()
+	if s.c == nil {
+		s.life.Unlock()
+		return
+	}
+	s.streamsMu.Lock()
+	streams := s.streams
+	s.streams = make(map[*Stream]struct{})
+	s.streamsMu.Unlock()
+	for st := range streams {
+		// No call is in progress (they hold the session read lock).
+		if st.c != nil {
+			C.pigeon_stream_free(st.c)
+			st.c = nil
+			s.releaseHandle(st.handle)
+		}
+	}
+	s.dgMu.Lock()
+	for name, d := range s.dgs {
+		C.free(unsafe.Pointer(d))
+		delete(s.dgs, name)
+	}
+	s.dgMu.Unlock()
 	C.pigeon_session_free(s.c)
 	s.c = nil
+	s.releaseHandle(s.primary)
+	s.primary = nil
+	ref := s.ref
+	s.ref = nil
+	s.life.Unlock()
+	if ref != nil {
+		ref.Close()
+	}
 	if s.lb != nil {
 		s.lb.Close()
 		s.lb = nil
 	}
 }
 
-// Aborted reports whether the session aborted (a forged or malformed
-// record; docs/protocol-v2.md section 14).
-func (s *Session) Aborted() bool {
-	return s == nil || s.c == nil || bool(C.pigeon_session_aborted(s.c))
-}
-
-// Stream wraps a pigeon_stream.
-type Stream struct {
-	c       *C.pigeon_stream
-	session *Session
-}
-
-// streamError maps a pigeon_stream_* status code to a Go error. A
-// verified close record is io.EOF; anything else is an error.
-func streamError(op string, rv C.int) error {
-	switch rv {
-	case C.PIGEON_ERR_EOF:
-		return io.EOF
-	case C.PIGEON_ERR_TRUNCATED:
-		return fmt.Errorf("cwire: %s: stream truncated (ended without a close record)", op)
-	case C.PIGEON_ERR_RESET:
-		return fmt.Errorf("cwire: %s: stream reset", op)
-	case C.PIGEON_ERR_AUTH:
-		return fmt.Errorf("cwire: %s: authentication failure (session aborted)", op)
-	case C.PIGEON_ERR_PROTOCOL:
-		return fmt.Errorf("cwire: %s: protocol error (session aborted)", op)
-	case C.PIGEON_ERR_ABORTED:
-		return fmt.Errorf("cwire: %s: session aborted", op)
-	case C.PIGEON_ERR_EXHAUSTED:
-		return fmt.Errorf("cwire: %s: counter exhausted", op)
-	case C.PIGEON_ERR_NAME:
-		return fmt.Errorf("cwire: %s: invalid stream name", op)
-	default:
-		return fmt.Errorf("cwire: %s failed (%d)", op, int(rv))
+func (s *Session) releaseHandle(h unsafe.Pointer) {
+	if h == nil {
+		return
+	}
+	if r, ok := s.transport.(StreamReleaser); ok {
+		r.ReleaseStream(h)
 	}
 }
 
-// OpenStream opens a fresh named stream on the session.
+// Stream wraps a pigeon_stream. Send may run concurrently with Recv;
+// the session's caller serialises receives on one stream.
+//
+// The C stream is freed once both of its directions have ended (this
+// side closed or reset it, and a receive returned the end), or when the
+// session closes. Calls after that return the stream's final error.
+type Stream struct {
+	session *Session
+	name    string
+	handle  unsafe.Pointer
+
+	life sync.RWMutex
+	c    *C.pigeon_stream
+
+	mu       sync.Mutex
+	sendDone bool
+	recvErr  error // the terminal receive result, once one happened
+}
+
+func (s *Session) trackStream(c *C.pigeon_stream) *Stream {
+	var n C.size_t
+	b := C.pigeon_stream_name_bytes(c, &n)
+	st := &Stream{
+		session: s,
+		c:       c,
+		name:    C.GoStringN((*C.char)(unsafe.Pointer(b)), C.int(n)),
+		handle:  unsafe.Pointer(C.pigeon_stream_transport_handle(c)),
+	}
+	s.streamsMu.Lock()
+	s.streams[st] = struct{}{}
+	s.streamsMu.Unlock()
+	return st
+}
+
+// OpenStream opens a fresh application stream: the name (1..64 bytes
+// of UTF-8 without 0x00) travels only in the sealed open record.
 func (s *Session) OpenStream(name string) (*Stream, error) {
+	if !s.enter() {
+		return nil, ErrClosed
+	}
+	defer s.leave()
 	cName := C.CString(name)
 	defer C.free(unsafe.Pointer(cName))
-	st := &Stream{session: s}
-	if rv := C.pigeon_session_open_stream(s.c, cName, &st.c); rv != 0 {
-		return nil, streamError("open stream", rv)
+	if len(name) == 0 || C.strlen(cName) != C.size_t(len(name)) {
+		return nil, fmt.Errorf("cwire: open stream: %w", ErrStreamName)
 	}
-	return st, nil
+	var c *C.pigeon_stream
+	if rv := C.pigeon_session_open_stream(s.c, cName, &c); rv != 0 {
+		return nil, recordError("open stream", rv)
+	}
+	return s.trackStream(c), nil
 }
 
-// Name returns the stream's name.
-func (st *Stream) Name() string {
-	return C.GoString(C.pigeon_stream_name(st.c))
+// OpenLibraryStream opens a stream with a reserved library name (first
+// byte 0x00; docs/protocol-v2.md section 11.5).
+func (s *Session) OpenLibraryStream(name string) (*Stream, error) {
+	if !s.enter() {
+		return nil, ErrClosed
+	}
+	defer s.leave()
+	if len(name) == 0 || name[0] != 0 {
+		return nil, fmt.Errorf("cwire: open library stream: %w", ErrStreamName)
+	}
+	b := C.CBytes([]byte(name))
+	defer C.free(b)
+	var c *C.pigeon_stream
+	if rv := C.pigeon_session_open_library_stream(s.c, (*C.uint8_t)(b), C.size_t(len(name)), &c); rv != 0 {
+		return nil, recordError("open library stream", rv)
+	}
+	return s.trackStream(c), nil
 }
 
-// Send seals and writes a message on the stream.
+// DeliverLibraryStreams makes AcceptNextStream return peer-opened
+// streams with reserved library names instead of resetting them. Call
+// before the first accept.
+func (s *Session) DeliverLibraryStreams() {
+	if !s.enter() {
+		return
+	}
+	defer s.leave()
+	C.pigeon_session_set_deliver_library_streams(s.c, true)
+}
+
+// AcceptIncomingStream pulls the next peer-opened stream with the given
+// name. Streams that arrive with another name are buffered (in C) for
+// a later matching call.
+func (s *Session) AcceptIncomingStream(name string) (*Stream, error) {
+	if !s.enter() {
+		return nil, ErrClosed
+	}
+	defer s.leave()
+	cName := C.CString(name)
+	defer C.free(unsafe.Pointer(cName))
+	var c *C.pigeon_stream
+	if rv := C.pigeon_session_accept_incoming_stream(s.c, cName, &c); rv != 0 {
+		return nil, recordError("accept stream", rv)
+	}
+	return s.trackStream(c), nil
+}
+
+// AcceptNextStream pulls the next peer-opened stream whatever its name.
+// A first frame with a seen, zero or too-old stream number, a bad tag or
+// an invalid name aborts the session (section 11.6).
+func (s *Session) AcceptNextStream() (*Stream, error) {
+	if !s.enter() {
+		return nil, ErrClosed
+	}
+	defer s.leave()
+	var c *C.pigeon_stream
+	if rv := C.pigeon_session_accept_next_stream(s.c, &c); rv != 0 {
+		return nil, recordError("accept stream", rv)
+	}
+	return s.trackStream(c), nil
+}
+
+// enter takes the session's and the stream's lifetime read locks; false
+// once the stream (or its session) is freed.
+func (st *Stream) enter() bool {
+	if st == nil || !st.session.enter() {
+		return false
+	}
+	st.life.RLock()
+	if st.c == nil {
+		st.life.RUnlock()
+		st.session.leave()
+		return false
+	}
+	return true
+}
+
+func (st *Stream) leave() {
+	st.life.RUnlock()
+	st.session.leave()
+}
+
+// Name returns the stream's name (a library name starts with 0x00).
+func (st *Stream) Name() string { return st.name }
+
+// Send seals and writes one message (at most MaxRecordPlaintext bytes).
 func (st *Stream) Send(msg []byte) error {
+	if !st.enter() {
+		return ErrClosed
+	}
+	defer st.leave()
 	var p *C.uint8_t
 	if len(msg) > 0 {
 		p = (*C.uint8_t)(unsafe.Pointer(&msg[0]))
 	}
 	if rv := C.pigeon_stream_send(st.c, p, C.size_t(len(msg))); rv != 0 {
-		return streamError("stream send", rv)
+		return recordError("stream send", rv)
 	}
 	return nil
 }
 
-// maxRecordPlaintext must equal PIGEON_MAX_RECORD_PLAINTEXT.
-const maxRecordPlaintext = 1<<20 - 17
+// MaxRecordPlaintext must equal PIGEON_MAX_RECORD_PLAINTEXT.
+const MaxRecordPlaintext = C.PIGEON_MAX_RECORD_PLAINTEXT
 
-// Recv reads and opens the next message on the stream. It returns
-// io.EOF after the peer's verified close record, and a distinct error
-// for a truncated or reset stream.
+// Recv reads and opens the next message. It returns io.EOF after the
+// peer's verified close record, ErrStreamTruncated if the stream ended
+// without one, and ErrStreamReset for a reset. Do not run two Recv calls
+// on one stream at once.
 func (st *Stream) Recv() ([]byte, error) {
-	out := make([]byte, maxRecordPlaintext)
-	n := C.pigeon_stream_recv(st.c,
-		(*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)))
-	if n < 0 {
-		return nil, streamError("stream recv", n)
+	st.mu.Lock()
+	if err := st.recvErr; err != nil {
+		st.mu.Unlock()
+		return nil, err
 	}
-	res := make([]byte, int(n))
-	copy(res, out[:int(n)])
-	return res, nil
+	st.mu.Unlock()
+	if !st.enter() {
+		return nil, ErrClosed
+	}
+	out := make([]byte, MaxRecordPlaintext)
+	n := C.pigeon_stream_recv(st.c, (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)))
+	st.leave()
+	if n >= 0 {
+		return append([]byte(nil), out[:int(n)]...), nil
+	}
+	// Every failure ends this side's receive direction.
+	err := recordError("stream recv", n)
+	st.mu.Lock()
+	st.recvErr = err
+	done := st.sendDone
+	st.mu.Unlock()
+	if done {
+		st.free()
+	}
+	return nil, err
 }
 
 // Close ends this side's direction with a close record and FIN.
 func (st *Stream) Close() error {
-	if st == nil || st.c == nil {
+	if !st.enter() {
 		return nil
 	}
-	if rv := C.pigeon_stream_close_write(st.c); rv != 0 {
-		return streamError("stream close", rv)
+	rv := C.pigeon_stream_close_write(st.c)
+	st.leave()
+	st.endSend()
+	if rv != 0 {
+		return recordError("stream close", rv)
 	}
 	return nil
 }
 
-// Reset aborts the stream (RESET_STREAM).
+// Reset aborts the stream (RESET_STREAM) in both directions.
 func (st *Stream) Reset() error {
-	if rv := C.pigeon_stream_reset(st.c); rv != 0 {
-		return streamError("stream reset", rv)
+	if !st.enter() {
+		return nil
+	}
+	rv := C.pigeon_stream_reset(st.c)
+	st.leave()
+	st.mu.Lock()
+	if st.recvErr == nil {
+		st.recvErr = fmt.Errorf("cwire: stream recv: %w", ErrStreamReset)
+	}
+	st.mu.Unlock()
+	st.endSend()
+	if rv != 0 {
+		return recordError("stream reset", rv)
 	}
 	return nil
 }
 
-// Free wipes the stream's keys and frees it; it does not touch the
-// transport stream. Call before closing the session. Safe to call more
-// than once.
+// endSend records that this side's direction ended, and frees the
+// stream if its receive direction ended too.
+func (st *Stream) endSend() {
+	st.mu.Lock()
+	st.sendDone = true
+	done := st.recvErr != nil
+	st.mu.Unlock()
+	if done {
+		st.free()
+	}
+}
+
+// free wipes the stream's keys and frees it. It waits for calls on this
+// stream in progress (a reset or the end of the stream unblocks them).
+func (st *Stream) free() {
+	s := st.session
+	if !s.enter() {
+		return // the session's Close freed it
+	}
+	st.life.Lock()
+	c := st.c
+	st.c = nil
+	st.life.Unlock()
+	if c != nil {
+		C.pigeon_stream_free(c)
+		s.releaseHandle(st.handle)
+	}
+	s.streamsMu.Lock()
+	delete(s.streams, st)
+	s.streamsMu.Unlock()
+	s.leave()
+}
+
+// Free frees the stream now, whatever its state: wipes its keys and
+// releases its transport handle. Reset or close it first. Safe to call
+// more than once.
 func (st *Stream) Free() {
-	if st == nil || st.c == nil {
+	if st == nil {
 		return
 	}
-	C.pigeon_stream_free(st.c)
-	st.c = nil
+	st.free()
 }
 
-// Datagram wraps a pigeon_datagram on a session's pre-declared channel.
-type Datagram struct {
-	c C.pigeon_datagram
+// DatagramPart is one received datagram part's metadata (section 12.3).
+type DatagramPart struct {
+	ChannelID uint64
+	MsgID     uint32
+	Index     uint16
+	Total     uint16
 }
 
-// Datagram looks up a pre-declared datagram channel by name.
-func (s *Session) Datagram(name string) (*Datagram, error) {
-	cName := C.CString(name)
-	defer C.free(unsafe.Pointer(cName))
-	d := &Datagram{}
-	rv := C.pigeon_session_get_datagram(s.c, cName, &d.c)
-	if rv != 0 {
-		return nil, errors.New("cwire: pigeon_session_get_datagram failed")
+// datagramMaxRecv bounds one received datagram chunk; QUIC and
+// WebTransport datagrams are far smaller.
+const datagramMaxRecv = 1 << 16
+
+// SendDatagram seals and sends payload on the declared channel name,
+// split into parts when it does not fit one datagram (section 12).
+func (s *Session) SendDatagram(name string, payload []byte) error {
+	if !s.enter() {
+		return ErrClosed
 	}
-	return d, nil
-}
-
-// Send transmits a datagram payload on this channel.
-func (d *Datagram) Send(payload []byte) error {
+	defer s.leave()
+	d, err := s.datagramLocked(name)
+	if err != nil {
+		return err
+	}
 	var p *C.uint8_t
 	if len(payload) > 0 {
 		p = (*C.uint8_t)(unsafe.Pointer(&payload[0]))
 	}
-	if rv := C.pigeon_datagram_send(&d.c, p, C.size_t(len(payload))); rv != 0 {
-		return streamError("datagram send", rv)
+	if rv := C.pigeon_datagram_send(d, p, C.size_t(len(payload))); rv != 0 {
+		return recordError("datagram send", rv)
 	}
 	return nil
 }
 
-// ErrWrongChannel is returned by Datagram.Recv when the next valid
-// datagram belongs to another declared channel (it is consumed).
-var ErrWrongChannel = errors.New("cwire: wrong channel")
-
-// Recv reads the next datagram part on this channel (🎯T59). Datagrams
-// that fail the replay window, the tag or the plaintext checks are
-// dropped and counted by the session.
-func (d *Datagram) Recv() ([]byte, error) {
-	out := make([]byte, 1<<20)
-	var part C.pigeon_datagram_part
-	n := C.pigeon_datagram_recv(&d.c,
-		(*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)), &part)
-	switch {
-	case n == C.PIGEON_ERR_WRONG_CHANNEL:
-		return nil, ErrWrongChannel
-	case n < 0:
-		return nil, streamError("datagram recv", n)
+// datagramLocked returns the C channel handle for name. The caller holds
+// the session read lock.
+func (s *Session) datagramLocked(name string) (*C.pigeon_datagram, error) {
+	s.dgMu.Lock()
+	defer s.dgMu.Unlock()
+	if d, ok := s.dgs[name]; ok {
+		return d, nil
 	}
-	res := make([]byte, int(n))
-	copy(res, out[:int(n)])
-	return res, nil
+	cName := C.CString(name)
+	defer C.free(unsafe.Pointer(cName))
+	d := (*C.pigeon_datagram)(C.calloc(1, C.sizeof_pigeon_datagram))
+	if C.pigeon_session_get_datagram(s.c, cName, d) != 0 {
+		C.free(unsafe.Pointer(d))
+		return nil, fmt.Errorf("cwire: datagram channel %q not declared", name)
+	}
+	s.dgs[name] = d
+	return d, nil
+}
+
+// RecvDatagram reads the next valid datagram part on any declared
+// channel. Invalid datagrams are dropped and counted (DatagramsDropped).
+func (s *Session) RecvDatagram() ([]byte, DatagramPart, error) {
+	for {
+		if !s.enter() {
+			return nil, DatagramPart{}, ErrClosed
+		}
+		buf := make([]byte, datagramMaxRecv)
+		var cid C.uint64_t
+		var part C.pigeon_datagram_part
+		n := C.pigeon_session_datagram_recv_any(s.c, (*C.uint8_t)(unsafe.Pointer(&buf[0])),
+			C.size_t(len(buf)), &cid, &part)
+		s.leave()
+		if n == C.PIGEON_ERR_TOO_LARGE {
+			continue // consumed; a datagram this large is not ours to deliver
+		}
+		if n < 0 {
+			return nil, DatagramPart{}, recordError("datagram recv", n)
+		}
+		return buf[:int(n):int(n)], DatagramPart{
+			ChannelID: uint64(cid),
+			MsgID:     uint32(part.msg_id),
+			Index:     uint16(part.index),
+			Total:     uint16(part.total),
+		}, nil
+	}
+}
+
+// Datagram is one declared channel of a session, for callers that read
+// per channel.
+type Datagram struct {
+	session *Session
+	name    string
+}
+
+// Datagram looks up a pre-declared datagram channel by name.
+func (s *Session) Datagram(name string) (*Datagram, error) {
+	if !s.enter() {
+		return nil, ErrClosed
+	}
+	defer s.leave()
+	if _, err := s.datagramLocked(name); err != nil {
+		return nil, err
+	}
+	return &Datagram{session: s, name: name}, nil
+}
+
+// Send transmits a payload on this channel.
+func (d *Datagram) Send(payload []byte) error { return d.session.SendDatagram(d.name, payload) }
+
+// Recv reads the next datagram part on this channel; ErrWrongChannel if
+// the next valid datagram belongs to another declared channel (it is
+// consumed).
+func (d *Datagram) Recv() ([]byte, error) {
+	s := d.session
+	if !s.enter() {
+		return nil, ErrClosed
+	}
+	defer s.leave()
+	c, err := s.datagramLocked(d.name)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, datagramMaxRecv)
+	var part C.pigeon_datagram_part
+	n := C.pigeon_datagram_recv(c, (*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)), &part)
+	if n < 0 {
+		return nil, recordError("datagram recv", n)
+	}
+	return buf[:int(n):int(n)], nil
 }

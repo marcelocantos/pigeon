@@ -15,7 +15,8 @@ export enum SessionBackendState {
     ValidateCode = "ValidateCode",
     StorePaired = "StorePaired",
     Paired = "Paired",
-    AuthCheck = "AuthCheck",
+    LookupRecord = "LookupRecord",
+    AwaitConfirm = "AwaitConfirm",
     SessionActive = "SessionActive",
     RelayConnected = "RelayConnected",
     CandidatesAdvertised = "CandidatesAdvertised",
@@ -35,7 +36,7 @@ export enum SessionClientState {
     WaitPairComplete = "WaitPairComplete",
     Paired = "Paired",
     Reconnect = "Reconnect",
-    SendAuth = "SendAuth",
+    AwaitMessage2 = "AwaitMessage2",
     SessionActive = "SessionActive",
     RelayConnected = "RelayConnected",
     PairDialing = "PairDialing",
@@ -58,8 +59,9 @@ export namespace SessionProtocol {
         PairHelloAck = "pair_hello_ack",
         PairConfirm = "pair_confirm",
         PairComplete = "pair_complete",
-        AuthRequest = "auth_request",
-        AuthOk = "auth_ok",
+        SessionMessage1 = "session_message1",
+        SessionMessage2 = "session_message2",
+        SessionConfirm = "session_confirm",
         Candidates = "candidates",
         PairCheck = "pair_check",
         PairCheckAck = "pair_check_ack",
@@ -72,9 +74,10 @@ export namespace SessionProtocol {
         TokenInvalid = "token_invalid",
         CodeCorrect = "code_correct",
         CodeWrong = "code_wrong",
-        DeviceKnown = "device_known",
-        DeviceUnknown = "device_unknown",
-        NonceFresh = "nonce_fresh",
+        RecordKnown = "record_known",
+        RecordUnknown = "record_unknown",
+        ConfirmValid = "confirm_valid",
+        ConfirmInvalid = "confirm_invalid",
         ChallengeValid = "challenge_valid",
         ChallengeInvalid = "challenge_invalid",
         AltEnabled = "alt_enabled",
@@ -89,7 +92,7 @@ export namespace SessionProtocol {
         RegisterRelay = "register_relay",
         DeriveSecret = "derive_secret",
         StoreDevice = "store_device",
-        VerifyDevice = "verify_device",
+        WriteMessage2 = "write_message2",
         ActivateLan = "activate_lan",
         FallbackToRelay = "fallback_to_relay",
         ResetFailures = "reset_failures",
@@ -128,7 +131,8 @@ export namespace SessionProtocol {
         CliCodeEntered = "cli_code_entered",
         CheckCode = "check_code",
         Finalise = "finalise",
-        Verify = "verify",
+        Lookup = "lookup",
+        HandshakeDeadline = "handshake_deadline",
         SessionEstablished = "session_established",
         CandidatesGathered = "candidates_gathered",
         CandidatesChanged = "candidates_changed",
@@ -148,13 +152,14 @@ export namespace SessionProtocol {
         ClientDisconnect = "client_disconnect",
         BackendDisconnect = "backend_disconnect",
         RecvPairHello = "recv_pair_hello",
-        RecvAuthRequest = "recv_auth_request",
+        RecvSessionMessage1 = "recv_session_message1",
+        RecvSessionConfirm = "recv_session_confirm",
         RecvPairCheck = "recv_pair_check",
         RecvPathPong = "recv_path_pong",
         RecvPairHelloAck = "recv_pair_hello_ack",
         RecvPairConfirm = "recv_pair_confirm",
         RecvPairComplete = "recv_pair_complete",
-        RecvAuthOk = "recv_auth_ok",
+        RecvSessionMessage2 = "recv_session_message2",
         RecvCandidates = "recv_candidates",
         RecvPairCheckAck = "recv_pair_check_ack",
         RecvPathPing = "recv_path_ping",
@@ -249,9 +254,12 @@ export namespace SessionProtocol {
             { from: "ValidateCode", to: "StorePaired", on: "check_code", onKind: "internal", guard: "code_correct" },
             { from: "ValidateCode", to: "Idle", on: "check_code", onKind: "internal", guard: "code_wrong" },
             { from: "StorePaired", to: "Paired", on: "finalise", onKind: "internal", action: "store_device", sends: [{ to: "client", msg: "pair_complete" }] },
-            { from: "Paired", to: "AuthCheck", on: "auth_request", onKind: "recv" },
-            { from: "AuthCheck", to: "SessionActive", on: "verify", onKind: "internal", guard: "device_known", action: "verify_device", sends: [{ to: "client", msg: "auth_ok" }] },
-            { from: "AuthCheck", to: "Idle", on: "verify", onKind: "internal", guard: "device_unknown" },
+            { from: "Paired", to: "LookupRecord", on: "session_message1", onKind: "recv" },
+            { from: "LookupRecord", to: "AwaitConfirm", on: "lookup", onKind: "internal", guard: "record_known", action: "write_message2", sends: [{ to: "client", msg: "session_message2" }] },
+            { from: "LookupRecord", to: "Idle", on: "lookup", onKind: "internal", guard: "record_unknown" },
+            { from: "AwaitConfirm", to: "SessionActive", on: "session_confirm", onKind: "recv", guard: "confirm_valid" },
+            { from: "AwaitConfirm", to: "Idle", on: "session_confirm", onKind: "recv", guard: "confirm_invalid" },
+            { from: "AwaitConfirm", to: "Idle", on: "handshake_deadline", onKind: "internal" },
             { from: "SessionActive", to: "RelayConnected", on: "session_established", onKind: "internal" },
             { from: "RelayConnected", to: "CandidatesAdvertised", on: "candidates_gathered", onKind: "internal", sends: [{ to: "client", msg: "candidates" }] },
             { from: "CandidatesAdvertised", to: "AltActive", on: "pair_check", onKind: "recv", guard: "challenge_valid", action: "activate_lan", sends: [{ to: "client", msg: "pair_check_ack" }] },
@@ -317,8 +325,8 @@ export namespace SessionProtocol {
             { from: "ShowCode", to: "WaitPairComplete", on: "code_displayed", onKind: "internal" },
             { from: "WaitPairComplete", to: "Paired", on: "pair_complete", onKind: "recv", action: "store_secret" },
             { from: "Paired", to: "Reconnect", on: "app_launch", onKind: "internal" },
-            { from: "Reconnect", to: "SendAuth", on: "relay_connected", onKind: "internal", sends: [{ to: "backend", msg: "auth_request" }] },
-            { from: "SendAuth", to: "SessionActive", on: "auth_ok", onKind: "recv" },
+            { from: "Reconnect", to: "AwaitMessage2", on: "relay_connected", onKind: "internal", sends: [{ to: "backend", msg: "session_message1" }] },
+            { from: "AwaitMessage2", to: "SessionActive", on: "session_message2", onKind: "recv", sends: [{ to: "backend", msg: "session_confirm" }] },
             { from: "SessionActive", to: "RelayConnected", on: "session_established", onKind: "internal" },
             { from: "RelayConnected", to: "PairDialing", on: "candidates", onKind: "recv", guard: "alt_enabled", action: "dial_candidate" },
             { from: "RelayConnected", to: "RelayConnected", on: "candidates", onKind: "recv", guard: "alt_disabled" },
@@ -392,10 +400,11 @@ export class SessionBackendMachine {
     receivedCode: string = ""; // code entered via CLI
     codeAttempts: number = 0; // failed code submission attempts
     deviceSecret: string = "none"; // persistent device secret
-    pairedDevices: Set<string> = new Set(); // device IDs that completed pairing
-    receivedDeviceId: string = "none"; // device_id from auth_request
-    authNoncesUsed: Set<string> = new Set(); // set of consumed auth nonces
-    receivedAuthNonce: string = "none"; // nonce from auth_request
+    pairedDevices: Set<string> = new Set(); // static keys of devices that completed pairing (the backend holds a record for each)
+    receivedPeerStatic: string = "none"; // initiator static key decrypted from session_message1
+    receivedClientEph: string = "none"; // initiator ephemeral from session_message1
+    backendSessionEph: string = "none"; // the backend's fresh ephemeral for this handshake (session_message2)
+    confirmedSessionKey: string = ""; // key the accepted confirm record was sealed under
     secretPublished: boolean = false; // whether token has been published via backchannel
     pingFailures: number = 0; // consecutive failed pings
     backoffLevel: number = 0; // exponential backoff level
@@ -467,25 +476,38 @@ export class SessionBackendMachine {
             case this.state === SessionBackendState.StorePaired && ev === SessionProtocol.EventID.Finalise: {
                 this.actions.get(SessionProtocol.ActionID.StoreDevice)?.();
                 this.deviceSecret = "dev_secret_1";
-                // paired_devices: paired_devices \union {"device_1"} (set by action)
+                // paired_devices: paired_devices \union {"client_static"} (set by action)
                 // active_tokens: active_tokens \ {current_token} (set by action)
                 // used_tokens: used_tokens \union {current_token} (set by action)
                 this.state = SessionBackendState.Paired;
                 return [];
             }
-            case this.state === SessionBackendState.Paired && ev === SessionProtocol.EventID.RecvAuthRequest: {
-                // received_device_id: recv_msg.device_id (set by action)
-                // received_auth_nonce: recv_msg.nonce (set by action)
-                this.state = SessionBackendState.AuthCheck;
+            case this.state === SessionBackendState.Paired && ev === SessionProtocol.EventID.RecvSessionMessage1: {
+                // received_peer_static: recv_msg.static (set by action)
+                // received_client_eph: recv_msg.eph (set by action)
+                this.state = SessionBackendState.LookupRecord;
                 return [];
             }
-            case this.state === SessionBackendState.AuthCheck && ev === SessionProtocol.EventID.Verify && this.guards.get(SessionProtocol.GuardID.DeviceKnown)?.() === true: {
-                this.actions.get(SessionProtocol.ActionID.VerifyDevice)?.();
-                // auth_nonces_used: auth_nonces_used \union {received_auth_nonce} (set by action)
+            case this.state === SessionBackendState.LookupRecord && ev === SessionProtocol.EventID.Lookup && this.guards.get(SessionProtocol.GuardID.RecordKnown)?.() === true: {
+                this.actions.get(SessionProtocol.ActionID.WriteMessage2)?.();
+                this.backendSessionEph = "backend_eph";
+                this.state = SessionBackendState.AwaitConfirm;
+                return [];
+            }
+            case this.state === SessionBackendState.LookupRecord && ev === SessionProtocol.EventID.Lookup && this.guards.get(SessionProtocol.GuardID.RecordUnknown)?.() === true: {
+                this.state = SessionBackendState.Idle;
+                return [];
+            }
+            case this.state === SessionBackendState.AwaitConfirm && ev === SessionProtocol.EventID.RecvSessionConfirm && this.guards.get(SessionProtocol.GuardID.ConfirmValid)?.() === true: {
+                // confirmed_session_key: recv_msg.key (set by action)
                 this.state = SessionBackendState.SessionActive;
                 return [];
             }
-            case this.state === SessionBackendState.AuthCheck && ev === SessionProtocol.EventID.Verify && this.guards.get(SessionProtocol.GuardID.DeviceUnknown)?.() === true: {
+            case this.state === SessionBackendState.AwaitConfirm && ev === SessionProtocol.EventID.RecvSessionConfirm && this.guards.get(SessionProtocol.GuardID.ConfirmInvalid)?.() === true: {
+                this.state = SessionBackendState.Idle;
+                return [];
+            }
+            case this.state === SessionBackendState.AwaitConfirm && ev === SessionProtocol.EventID.HandshakeDeadline: {
                 this.state = SessionBackendState.Idle;
                 return [];
             }
@@ -802,10 +824,10 @@ export class SessionClientMachine {
                 return [];
             }
             case this.state === SessionClientState.Reconnect && ev === SessionProtocol.EventID.RelayConnected: {
-                this.state = SessionClientState.SendAuth;
+                this.state = SessionClientState.AwaitMessage2;
                 return [];
             }
-            case this.state === SessionClientState.SendAuth && ev === SessionProtocol.EventID.RecvAuthOk: {
+            case this.state === SessionClientState.AwaitMessage2 && ev === SessionProtocol.EventID.RecvSessionMessage2: {
                 this.state = SessionClientState.SessionActive;
                 return [];
             }

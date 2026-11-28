@@ -136,13 +136,11 @@ const char *pigeon_stream_name(const pigeon_stream *st)
     return st ? st->name : NULL;
 }
 
-int pigeon_session_open_stream(pigeon_session *s, const char *name,
-                               pigeon_stream **out_stream)
+// Opens stream N = the next number with the given (already validated)
+// name and writes its first frame (section 11.5).
+static int session_open(pigeon_session *s, const uint8_t *name, size_t name_len,
+                        pigeon_stream **out_stream)
 {
-    if (!s || !name || !out_stream) return PIGEON_ERR;
-    *out_stream = NULL;
-    size_t name_len = bounded_name_len(name);
-    if (!pigeon_record_app_name_valid((const uint8_t *)name, name_len)) return PIGEON_ERR_NAME;
     if (!s->transport.open_stream || !s->transport.send_on_stream) return PIGEON_ERR;
     if (session_is_aborted(s)) return PIGEON_ERR_ABORTED;
 
@@ -165,13 +163,13 @@ int pigeon_session_open_stream(pigeon_session *s, const char *name,
     s->next_stream_number++;
     memcpy(st->name, name, name_len);
     st->name[name_len] = '\0';
+    st->name_len = name_len;
 
     int rv = stream_derive(s, st);
     uint8_t frame[PIGEON_RECORD_OPEN_FRAME_MAX];
     size_t frame_len = 0;
     if (rv == PIGEON_OK &&
-        pigeon_record_open_frame_seal(&st->send, st->number,
-                                      (const uint8_t *)name, name_len,
+        pigeon_record_open_frame_seal(&st->send, st->number, name, name_len,
                                       frame, sizeof(frame), &frame_len) != PIGEON_RECORD_OK) {
         rv = PIGEON_ERR;
     }
@@ -188,6 +186,46 @@ int pigeon_session_open_stream(pigeon_session *s, const char *name,
     }
     *out_stream = st;
     return PIGEON_OK;
+}
+
+int pigeon_session_open_stream(pigeon_session *s, const char *name,
+                               pigeon_stream **out_stream)
+{
+    if (!s || !name || !out_stream) return PIGEON_ERR;
+    *out_stream = NULL;
+    size_t name_len = bounded_name_len(name);
+    if (!pigeon_record_app_name_valid((const uint8_t *)name, name_len)) return PIGEON_ERR_NAME;
+    return session_open(s, (const uint8_t *)name, name_len, out_stream);
+}
+
+int pigeon_session_open_library_stream(pigeon_session *s,
+                                       const uint8_t *name, size_t name_len,
+                                       pigeon_stream **out_stream)
+{
+    if (!s || !name || !out_stream) return PIGEON_ERR;
+    *out_stream = NULL;
+    if (!pigeon_record_reserved_name(name, name_len)) return PIGEON_ERR_NAME;
+    return session_open(s, name, name_len, out_stream);
+}
+
+const uint8_t *pigeon_stream_name_bytes(const pigeon_stream *st, size_t *out_len)
+{
+    if (!st) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
+    if (out_len) *out_len = st->name_len;
+    return (const uint8_t *)st->name;
+}
+
+pigeon_stream_handle *pigeon_stream_transport_handle(const pigeon_stream *st)
+{
+    return st ? st->handle : NULL;
+}
+
+void pigeon_session_set_deliver_library_streams(pigeon_session *s, bool deliver)
+{
+    if (s) s->deliver_library_streams = deliver;
 }
 
 // Outcome of reading one peer-opened stream's first frame.
@@ -233,14 +271,15 @@ static int accept_first_frame(pigeon_session *s, pigeon_stream_handle *h,
         stream_destroy(st);
         return stream_failure_code(rec);
     }
-    if (pigeon_record_reserved_name(name, name_len)) {
-        // A valid library name this C core has no handler for: refused
-        // by local stream policy with a reset (section 11.5).
+    if (pigeon_record_reserved_name(name, name_len) && !s->deliver_library_streams) {
+        // A valid library name with no handler here: refused by local
+        // stream policy with a reset (section 11.5).
         stream_destroy(st);
         return PIGEON_OK;
     }
     memcpy(st->name, name, name_len);
     st->name[name_len] = '\0';
+    st->name_len = name_len;
     *outcome = FIRST_FRAME_OK;
     *out = st;
     return PIGEON_OK;
@@ -252,7 +291,8 @@ static pigeon_stream *take_buffered(pigeon_session *s, const char *name)
     pigeon_stream *found = NULL;
     pthread_mutex_lock(&s->accept_mu);
     for (size_t i = 0; i < PIGEON_SESSION_MAX_INCOMING; i++) {
-        if (s->incoming[i] && (!name || strcmp(s->incoming[i]->name, name) == 0)) {
+        if (s->incoming[i] && (!name || (s->incoming[i]->name[0] != '\0' &&
+                                         strcmp(s->incoming[i]->name, name) == 0))) {
             found = s->incoming[i];
             s->incoming[i] = NULL;
             break;
@@ -316,7 +356,7 @@ static int session_accept(pigeon_session *s, const char *name, pigeon_stream **o
             transport_reset(s, h);
             continue;
         }
-        if (!name || strcmp(in->name, name) == 0) {
+        if (!name || (in->name[0] != '\0' && strcmp(in->name, name) == 0)) {
             *out_stream = in;
             break;
         }
@@ -719,7 +759,18 @@ int pigeon_session_new(const pigeon_session_args *args, pigeon_session **out)
         .datagrams = args->datagrams,
         .datagram_count = args->datagram_count,
     };
-    int rv = pigeon_session_new_from_masters(&m, out);
+    uint8_t peer_static[PIGEON_RECORD_STATIC_KEY_LEN];
+    char peer_id[PIGEON_INSTANCE_ID_LEN + 1];
+    int rv = PIGEON_ERR;
+    if (pigeon_noise_result_remote_static(args->handshake, peer_static) == PIGEON_NOISE_OK &&
+        pigeon_instance_id_from_public_key(peer_static, peer_id, sizeof(peer_id)) == 0) {
+        rv = pigeon_session_new_from_masters(&m, out);
+    }
+    if (rv == PIGEON_OK) {
+        // Computed from the authenticated static key (section 3).
+        memcpy((*out)->peer_static, peer_static, sizeof(peer_static));
+        memcpy((*out)->peer_instance_id, peer_id, sizeof(peer_id));
+    }
     sodium_memzero(send_master, sizeof(send_master));
     sodium_memzero(recv_master, sizeof(recv_master));
     return rv;
@@ -746,6 +797,30 @@ void pigeon_session_free(pigeon_session *s)
 bool pigeon_session_aborted(const pigeon_session *s)
 {
     return s ? session_is_aborted(s) : true;
+}
+
+int pigeon_session_peer_static(const pigeon_session *s, uint8_t out[32])
+{
+    if (!s || !out) return PIGEON_ERR;
+    memcpy(out, s->peer_static, sizeof(s->peer_static));
+    return PIGEON_OK;
+}
+
+const char *pigeon_session_peer_instance_id(const pigeon_session *s)
+{
+    return s ? s->peer_instance_id : NULL;
+}
+
+const char *pigeon_session_route(const pigeon_session *s)
+{
+    return s ? s->route : NULL;
+}
+
+void pigeon_session_set_route(pigeon_session *s, const char *route, size_t route_len)
+{
+    if (!s || route_len > PIGEON_RECORD_ROUTE_MAX || (route_len > 0 && !route)) return;
+    if (route_len > 0) memcpy(s->route, route, route_len);
+    s->route[route_len] = '\0';
 }
 
 uint64_t pigeon_session_datagrams_dropped(const pigeon_session *s)
@@ -850,13 +925,12 @@ int pigeon_datagram_send(pigeon_datagram *d, const uint8_t *payload, size_t payl
     return rv;
 }
 
-int pigeon_datagram_recv(pigeon_datagram *d, uint8_t *buf, size_t buf_len,
-                         pigeon_datagram_part *part)
+// Reads datagrams until one passes every check (section 12.5), then
+// returns its chunk length and header.
+static int session_datagram_recv(pigeon_session *s, uint8_t *buf, size_t buf_len,
+                                 pigeon_record_datagram_header *hdr)
 {
-    if (!d || !d->session || !part || (buf_len > 0 && !buf)) return PIGEON_ERR;
-    pigeon_session *s = d->session;
     if (!s->transport.recv_datagram) return PIGEON_ERR;
-
     uint8_t *in = (uint8_t *)malloc(SESSION_DATAGRAM_CAP);
     if (!in) return PIGEON_ERR;
     int rv = PIGEON_ERR;
@@ -866,27 +940,52 @@ int pigeon_datagram_recv(pigeon_datagram *d, uint8_t *buf, size_t buf_len,
             rv = PIGEON_ERR;
             break;
         }
-        pigeon_record_datagram_header hdr;
         size_t chunk_len = 0;
         pthread_mutex_lock(&s->dg_recv_mu);
         bool aborted = session_is_aborted(s);
         int r = aborted ? PIGEON_RECORD_ERR_ARGUMENT
                         : pigeon_record_datagram_open(s->dg_recv_key, &s->dg_window, in, got,
-                                                      &hdr, buf, buf_len, &chunk_len);
+                                                      hdr, buf, buf_len, &chunk_len);
         pthread_mutex_unlock(&s->dg_recv_mu);
         if (aborted) { rv = PIGEON_ERR_ABORTED; break; }
         if (r == PIGEON_RECORD_ERR_ARGUMENT) { rv = PIGEON_ERR_TOO_LARGE; break; }
-        if (r != PIGEON_RECORD_OK || !datagram_channel_declared(s, hdr.channel_id)) {
+        if (r != PIGEON_RECORD_OK || !datagram_channel_declared(s, hdr->channel_id)) {
             atomic_fetch_add(&s->dg_dropped, 1);
             continue; // dropped silently and counted (section 12.5)
         }
-        if (hdr.channel_id != d->channel_id) { rv = PIGEON_ERR_WRONG_CHANNEL; break; }
-        part->msg_id = hdr.msg_id;
-        part->index = hdr.index;
-        part->total = hdr.total;
         rv = (int)chunk_len;
         break;
     }
     free(in);
+    return rv;
+}
+
+int pigeon_datagram_recv(pigeon_datagram *d, uint8_t *buf, size_t buf_len,
+                         pigeon_datagram_part *part)
+{
+    if (!d || !d->session || !part || (buf_len > 0 && !buf)) return PIGEON_ERR;
+    pigeon_record_datagram_header hdr;
+    int rv = session_datagram_recv(d->session, buf, buf_len, &hdr);
+    if (rv < 0) return rv;
+    if (hdr.channel_id != d->channel_id) return PIGEON_ERR_WRONG_CHANNEL;
+    part->msg_id = hdr.msg_id;
+    part->index = hdr.index;
+    part->total = hdr.total;
+    return rv;
+}
+
+int pigeon_session_datagram_recv_any(pigeon_session *s,
+                                     uint8_t *buf, size_t buf_len,
+                                     uint64_t *channel_id,
+                                     pigeon_datagram_part *part)
+{
+    if (!s || !channel_id || !part || (buf_len > 0 && !buf)) return PIGEON_ERR;
+    pigeon_record_datagram_header hdr;
+    int rv = session_datagram_recv(s, buf, buf_len, &hdr);
+    if (rv < 0) return rv;
+    *channel_id = hdr.channel_id;
+    part->msg_id = hdr.msg_id;
+    part->index = hdr.index;
+    part->total = hdr.total;
     return rv;
 }

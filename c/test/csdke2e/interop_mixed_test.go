@@ -35,7 +35,6 @@ package csdke2e
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/tls"
 	"fmt"
 	"sync"
@@ -47,17 +46,16 @@ import (
 	"github.com/marcelocantos/pigeon/crypto"
 )
 
-// pairingPairFor builds matching backend and client crypto.PairingRecordV1
-// views plus a csdke2e.PairingRecord view of each, for use by the C side.
-// All four records describe the same ECDH bond — pigeon.Register/Connect
-// and connectClient/registerBackend derive identical AEAD keys from them.
+// interopBond is one pairing between a backend and a client: the v2
+// records each side stored. Go (pigeon.Register / pigeon.Connect) and C
+// (registerBackend / connectClient) use the same records.
 type interopBond struct {
 	backendID    crypto.Identity
 	clientID     crypto.Identity
-	backendGo    *crypto.PairingRecordV1 // backend's view, for pigeon.Register's resolver
-	clientGo     *crypto.PairingRecordV1 // client's view, for pigeon.Connect
-	backendCView *PairingRecord          // backend's view, for csdke2e registerBackend's resolver
-	clientCView  *PairingRecord          // client's view, for csdke2e connectClient
+	backendGo    *crypto.PairingRecord // backend's view, for pigeon.Register's resolver
+	clientGo     *crypto.PairingRecord // client's view, for pigeon.Connect
+	backendCView *PairingRecord        // backend's view, for csdke2e registerBackend's resolver
+	clientCView  *PairingRecord        // client's view, for csdke2e connectClient
 }
 
 func mintInteropBond(t *testing.T, tmp, relayURL, suffix string) *interopBond {
@@ -66,48 +64,24 @@ func mintInteropBond(t *testing.T, tmp, relayURL, suffix string) *interopBond {
 	if err != nil {
 		t.Fatalf("backend identity: %v", err)
 	}
-	cid, err := crypto.NewFileIdentity(tmp + "/bond-client-" + suffix + ".json")
+	cid, err := newIdentity(tmp + "/bond-client-" + suffix + ".json")
 	if err != nil {
 		t.Fatalf("client identity: %v", err)
 	}
-	bkp, err := crypto.GenerateKeyPair()
+	bv, cv, err := mintRecords(bid, cid, relayURL)
 	if err != nil {
-		t.Fatalf("backend kp: %v", err)
+		t.Fatal(err)
 	}
-	ckp, err := crypto.GenerateKeyPair()
-	if err != nil {
-		t.Fatalf("client kp: %v", err)
+	return &interopBond{
+		backendID: bid, clientID: cid,
+		backendGo: bv, clientGo: cv,
+		backendCView: bv, clientCView: cv,
 	}
-	cPubB, _ := ecdh.X25519().NewPublicKey(ckp.Public.Bytes())
-	bPubC, _ := ecdh.X25519().NewPublicKey(bkp.Public.Bytes())
-
-	bond := &interopBond{
-		backendID: bid,
-		clientID:  cid,
-		backendGo: crypto.NewPairingRecordV1(cid.InstanceID(), relayURL, bkp, cPubB),
-		clientGo:  crypto.NewPairingRecordV1(bid.InstanceID(), relayURL, ckp, bPubC),
-		backendCView: &PairingRecord{
-			PeerInstanceID: cid.InstanceID(),
-			RelayURL:       relayURL,
-		},
-		clientCView: &PairingRecord{
-			PeerInstanceID: bid.InstanceID(),
-			RelayURL:       relayURL,
-		},
-	}
-	copy(bond.backendCView.LocalPrivKey[:], bkp.Private.Bytes())
-	copy(bond.backendCView.LocalPubKey[:], bkp.Public.Bytes())
-	copy(bond.backendCView.PeerPubKey[:], ckp.Public.Bytes())
-	copy(bond.clientCView.LocalPrivKey[:], ckp.Private.Bytes())
-	copy(bond.clientCView.LocalPubKey[:], ckp.Public.Bytes())
-	copy(bond.clientCView.PeerPubKey[:], bkp.Public.Bytes())
-	return bond
 }
 
 // --- C-as-backend ↔ Go-as-client (single client, four channels) ---
 
 func TestInteropCBackendGoClient(t *testing.T) {
-	t.Skip("C SDK sessions speak the v2 record layer; the Go Session still frames v1 records until it moves onto the C session — re-enabled by T73.4")
 	relay := startRelay(t)
 	defer relay.stop()
 
@@ -223,12 +197,12 @@ func TestInteropCBackendGoClient(t *testing.T) {
 	tlsCfg := &tls.Config{InsecureSkipVerify: true}
 
 	sess, err := pigeon.Connect(ctx, &pigeon.ConnectArgs{
-		InstanceID: bond.backendID.InstanceID(),
-		Record:     bond.clientGo,
-		Identity:   bond.clientID,
-		Relay:      relay.url,
-		TLS:        tlsCfg,
-		Datagrams:  dgs,
+
+		Record:    bond.clientGo,
+		Identity:  bond.clientID,
+		Relay:     relay.url,
+		TLS:       tlsCfg,
+		Datagrams: dgs,
 	})
 	if err != nil {
 		t.Fatalf("pigeon.Connect: %v", err)
@@ -303,7 +277,6 @@ func TestInteropCBackendGoClient(t *testing.T) {
 // --- Go-as-backend ↔ C-as-client (single client, four channels) ---
 
 func TestInteropGoBackendCClient(t *testing.T) {
-	t.Skip("C SDK sessions speak the v2 record layer; the Go Session still frames v1 records until it moves onto the C session — re-enabled by T73.4")
 	relay := startRelay(t)
 	defer relay.stop()
 
@@ -317,12 +290,12 @@ func TestInteropGoBackendCClient(t *testing.T) {
 	defer cancel()
 	tlsCfg := &tls.Config{InsecureSkipVerify: true}
 
-	pairings := map[string]*crypto.PairingRecordV1{
+	pairings := map[string]*crypto.PairingRecord{
 		bond.clientID.InstanceID(): bond.backendGo,
 	}
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: bond.backendID,
-		Pairing: func(id string) (*crypto.PairingRecordV1, error) {
+		Pairing: func(id string) (*crypto.PairingRecord, error) {
 			rec, ok := pairings[id]
 			if !ok {
 				return nil, fmt.Errorf("unknown client %q", id)
@@ -491,7 +464,6 @@ func TestInteropGoBackendCClient(t *testing.T) {
 // --- Go-as-backend with two C-clients (clientTag demux) ---
 
 func TestInteropGoBackendTwoCClients(t *testing.T) {
-	t.Skip("C SDK sessions speak the v2 record layer; the Go Session still frames v1 records until it moves onto the C session — re-enabled by T73.4")
 	relay := startRelay(t)
 	defer relay.stop()
 
@@ -502,42 +474,23 @@ func TestInteropGoBackendTwoCClients(t *testing.T) {
 	if err != nil {
 		t.Fatalf("backend id: %v", err)
 	}
-	bkp, err := crypto.GenerateKeyPair()
-	if err != nil {
-		t.Fatalf("backend kp: %v", err)
-	}
-
 	type clientPair struct {
 		id      crypto.Identity
 		cView   *PairingRecord
-		backRec *crypto.PairingRecordV1
+		backRec *crypto.PairingRecord
 	}
 	clients := make([]clientPair, numClients)
-	pairings := make(map[string]*crypto.PairingRecordV1, numClients)
+	pairings := make(map[string]*crypto.PairingRecord, numClients)
 
 	for i := range numClients {
-		ci, err := crypto.NewFileIdentity(fmt.Sprintf("%s/twoc-client-%d.json", tmp, i))
+		ci, err := newIdentity(fmt.Sprintf("%s/twoc-client-%d.json", tmp, i))
 		if err != nil {
 			t.Fatalf("client %d id: %v", i, err)
 		}
-		ckp, err := crypto.GenerateKeyPair()
+		backRec, cv, err := mintRecords(bid, ci, relay.url)
 		if err != nil {
-			t.Fatalf("client %d kp: %v", i, err)
+			t.Fatal(err)
 		}
-		cPubB, _ := ecdh.X25519().NewPublicKey(ckp.Public.Bytes())
-		backRec := crypto.NewPairingRecordV1(ci.InstanceID(), relay.url, bkp, cPubB)
-		// The C-side cv (csdke2e.PairingRecord) is built directly from
-		// the raw key bytes below; no Go-side client view is needed
-		// because the client is a C peer.
-
-		cv := &PairingRecord{
-			PeerInstanceID: bid.InstanceID(),
-			RelayURL:       relay.url,
-		}
-		copy(cv.LocalPrivKey[:], ckp.Private.Bytes())
-		copy(cv.LocalPubKey[:], ckp.Public.Bytes())
-		copy(cv.PeerPubKey[:], bkp.Public.Bytes())
-
 		clients[i] = clientPair{id: ci, cView: cv, backRec: backRec}
 		pairings[ci.InstanceID()] = backRec
 	}
@@ -548,7 +501,7 @@ func TestInteropGoBackendTwoCClients(t *testing.T) {
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: bid,
-		Pairing: func(id string) (*crypto.PairingRecordV1, error) {
+		Pairing: func(id string) (*crypto.PairingRecord, error) {
 			r, ok := pairings[id]
 			if !ok {
 				return nil, fmt.Errorf("unknown client %q", id)
@@ -639,7 +592,6 @@ func TestInteropGoBackendTwoCClients(t *testing.T) {
 // --- C-as-backend with two Go-clients (symmetric clientTag demux) ---
 
 func TestInteropCBackendTwoGoClients(t *testing.T) {
-	t.Skip("C SDK sessions speak the v2 record layer; the Go Session still frames v1 records until it moves onto the C session — re-enabled by T73.4")
 	relay := startRelay(t)
 	defer relay.stop()
 
@@ -650,40 +602,23 @@ func TestInteropCBackendTwoGoClients(t *testing.T) {
 	if err != nil {
 		t.Fatalf("backend id: %v", err)
 	}
-	bkp, err := crypto.GenerateKeyPair()
-	if err != nil {
-		t.Fatalf("backend kp: %v", err)
-	}
-
 	type clientPair struct {
 		id       crypto.Identity
-		cv       *crypto.PairingRecordV1 // client's own view, for pigeon.Connect
-		backView *PairingRecord          // backend's view of this client, for the C resolver
+		cv       *crypto.PairingRecord // client's own view, for pigeon.Connect
+		backView *PairingRecord        // backend's view of this client, for the C resolver
 	}
 	clients := make([]clientPair, numClients)
 	resolveTable := map[string]*PairingRecord{}
 
 	for i := range numClients {
-		ci, err := crypto.NewFileIdentity(fmt.Sprintf("%s/twog-client-%d.json", tmp, i))
+		ci, err := newIdentity(fmt.Sprintf("%s/twog-client-%d.json", tmp, i))
 		if err != nil {
 			t.Fatalf("client %d id: %v", i, err)
 		}
-		ckp, err := crypto.GenerateKeyPair()
+		bv, cv, err := mintRecords(bid, ci, relay.url)
 		if err != nil {
-			t.Fatalf("client %d kp: %v", i, err)
+			t.Fatal(err)
 		}
-		cPubB, _ := ecdh.X25519().NewPublicKey(ckp.Public.Bytes())
-		bPubC, _ := ecdh.X25519().NewPublicKey(bkp.Public.Bytes())
-		cv := crypto.NewPairingRecordV1(bid.InstanceID(), relay.url, ckp, bPubC)
-
-		bv := &PairingRecord{
-			PeerInstanceID: ci.InstanceID(),
-			RelayURL:       relay.url,
-		}
-		copy(bv.LocalPrivKey[:], bkp.Private.Bytes())
-		copy(bv.LocalPubKey[:], bkp.Public.Bytes())
-		copy(bv.PeerPubKey[:], cPubB.Bytes())
-
 		clients[i] = clientPair{id: ci, cv: cv, backView: bv}
 		resolveTable[ci.InstanceID()] = bv
 	}
@@ -755,11 +690,11 @@ func TestInteropCBackendTwoGoClients(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			sess, err := pigeon.Connect(ctx, &pigeon.ConnectArgs{
-				InstanceID: bid.InstanceID(),
-				Record:     clients[i].cv,
-				Identity:   clients[i].id,
-				Relay:      relay.url,
-				TLS:        tlsCfg,
+
+				Record:   clients[i].cv,
+				Identity: clients[i].id,
+				Relay:    relay.url,
+				TLS:      tlsCfg,
 			})
 			if err != nil {
 				errs <- fmt.Errorf("client %d Connect: %w", i, err)

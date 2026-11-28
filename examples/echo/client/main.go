@@ -124,11 +124,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	// pigeon.Connect still runs the v1 activation, which needs a v1
-	// record; reconnecting with the v2 record pairing stores is
-	// re-enabled by 🎯T73.4 (the v2 session handshake). Until then the
-	// client stops here.
-	sess, err := connectV2(ctx, entry, identity)
+	// The session handshake: the record names the backend and holds the
+	// pairing secret; the route and our identity travel encrypted.
+	sess, err := pigeon.Connect(ctx, &pigeon.ConnectArgs{
+		Record:    entry,
+		Identity:  identity,
+		Datagrams: dgChannels,
+	})
 	if err != nil {
 		slog.Error("connect", "peer", entry.PeerInstanceID, "err", err)
 		os.Exit(1)
@@ -220,10 +222,4 @@ func main() {
 	if err := scanner.Err(); err != nil {
 		slog.Warn("stdin", "err", err)
 	}
-}
-
-// connectV2 is where the v2 session handshake on a v2 pairing record
-// plugs in (🎯T73.4). pigeon.Connect takes only v1 records today.
-func connectV2(_ context.Context, rec *crypto.PairingRecord, _ crypto.Identity) (*pigeon.Session, error) {
-	return nil, fmt.Errorf("reconnect to %s with a v2 pairing record is re-enabled by T73.4", rec.PeerInstanceID)
 }

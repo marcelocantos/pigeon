@@ -240,8 +240,9 @@ void pigeon_backend_machine_init(pigeon_backend_machine *m)
 	m->received_client_pub = "none";
 	m->code_attempts = 0;
 	m->device_secret = "none";
-	m->received_device_id = "none";
-	m->received_auth_nonce = "none";
+	m->received_peer_static = "none";
+	m->received_client_eph = "none";
+	m->backend_session_eph = "none";
 	m->secret_published = false;
 	m->ping_failures = 0;
 	m->backoff_level = 0;
@@ -270,10 +271,19 @@ int pigeon_backend_handle_message(pigeon_backend_machine *m, session_msg_type ms
 		m->state = PIGEON_BACKEND_IDLE;
 		return 1;
 	}
-	if (m->state == PIGEON_BACKEND_PAIRED && msg == PIGEON_SESSION_MSG_AUTH_REQUEST) {
-		// received_device_id: recv_msg.device_id (set by action)
-		// received_auth_nonce: recv_msg.nonce (set by action)
-		m->state = PIGEON_BACKEND_AUTH_CHECK;
+	if (m->state == PIGEON_BACKEND_PAIRED && msg == PIGEON_SESSION_MSG_SESSION_MESSAGE1) {
+		// received_peer_static: recv_msg.static (set by action)
+		// received_client_eph: recv_msg.eph (set by action)
+		m->state = PIGEON_BACKEND_LOOKUP_RECORD;
+		return 1;
+	}
+	if (m->state == PIGEON_BACKEND_AWAIT_CONFIRM && msg == PIGEON_SESSION_MSG_SESSION_CONFIRM && m->guards[PIGEON_SESSION_GUARD_CONFIRM_VALID] && m->guards[PIGEON_SESSION_GUARD_CONFIRM_VALID](m->userdata)) {
+		// confirmed_session_key: recv_msg.key (set by action)
+		m->state = PIGEON_BACKEND_SESSION_ACTIVE;
+		return 1;
+	}
+	if (m->state == PIGEON_BACKEND_AWAIT_CONFIRM && msg == PIGEON_SESSION_MSG_SESSION_CONFIRM && m->guards[PIGEON_SESSION_GUARD_CONFIRM_INVALID] && m->guards[PIGEON_SESSION_GUARD_CONFIRM_INVALID](m->userdata)) {
+		m->state = PIGEON_BACKEND_IDLE;
 		return 1;
 	}
 	if (m->state == PIGEON_BACKEND_CANDIDATES_ADVERTISED && msg == PIGEON_SESSION_MSG_PAIR_CHECK && m->guards[PIGEON_SESSION_GUARD_CHALLENGE_VALID] && m->guards[PIGEON_SESSION_GUARD_CHALLENGE_VALID](m->userdata)) {
@@ -370,22 +380,27 @@ int pigeon_backend_step(pigeon_backend_machine *m, session_event_id event)
 		}
 		m->device_secret = "dev_secret_1";
 		if (m->on_change) m->on_change("device_secret", m->userdata);
-		// paired_devices: paired_devices \union {"device_1"} (set by action)
+		// paired_devices: paired_devices \union {"client_static"} (set by action)
 		// active_tokens: active_tokens \ {current_token} (set by action)
 		// used_tokens: used_tokens \union {current_token} (set by action)
 		m->state = PIGEON_BACKEND_PAIRED;
 		return 1;
 	}
-	if (m->state == PIGEON_BACKEND_AUTH_CHECK && event == PIGEON_SESSION_EVENT_VERIFY && m->guards[PIGEON_SESSION_GUARD_DEVICE_KNOWN] && m->guards[PIGEON_SESSION_GUARD_DEVICE_KNOWN](m->userdata)) {
-		if (m->actions[PIGEON_SESSION_ACTION_VERIFY_DEVICE]) {
-			int err = m->actions[PIGEON_SESSION_ACTION_VERIFY_DEVICE](m->userdata);
+	if (m->state == PIGEON_BACKEND_LOOKUP_RECORD && event == PIGEON_SESSION_EVENT_LOOKUP && m->guards[PIGEON_SESSION_GUARD_RECORD_KNOWN] && m->guards[PIGEON_SESSION_GUARD_RECORD_KNOWN](m->userdata)) {
+		if (m->actions[PIGEON_SESSION_ACTION_WRITE_MESSAGE2]) {
+			int err = m->actions[PIGEON_SESSION_ACTION_WRITE_MESSAGE2](m->userdata);
 			if (err) return -err;
 		}
-		// auth_nonces_used: auth_nonces_used \union {received_auth_nonce} (set by action)
-		m->state = PIGEON_BACKEND_SESSION_ACTIVE;
+		m->backend_session_eph = "backend_eph";
+		if (m->on_change) m->on_change("backend_session_eph", m->userdata);
+		m->state = PIGEON_BACKEND_AWAIT_CONFIRM;
 		return 1;
 	}
-	if (m->state == PIGEON_BACKEND_AUTH_CHECK && event == PIGEON_SESSION_EVENT_VERIFY && m->guards[PIGEON_SESSION_GUARD_DEVICE_UNKNOWN] && m->guards[PIGEON_SESSION_GUARD_DEVICE_UNKNOWN](m->userdata)) {
+	if (m->state == PIGEON_BACKEND_LOOKUP_RECORD && event == PIGEON_SESSION_EVENT_LOOKUP && m->guards[PIGEON_SESSION_GUARD_RECORD_UNKNOWN] && m->guards[PIGEON_SESSION_GUARD_RECORD_UNKNOWN](m->userdata)) {
+		m->state = PIGEON_BACKEND_IDLE;
+		return 1;
+	}
+	if (m->state == PIGEON_BACKEND_AWAIT_CONFIRM && event == PIGEON_SESSION_EVENT_HANDSHAKE_DEADLINE) {
 		m->state = PIGEON_BACKEND_IDLE;
 		return 1;
 	}
@@ -697,7 +712,7 @@ int pigeon_client_handle_message(pigeon_client_machine *m, session_msg_type msg)
 		m->state = PIGEON_CLIENT_PAIRED;
 		return 1;
 	}
-	if (m->state == PIGEON_CLIENT_SEND_AUTH && msg == PIGEON_SESSION_MSG_AUTH_OK) {
+	if (m->state == PIGEON_CLIENT_AWAIT_MESSAGE2 && msg == PIGEON_SESSION_MSG_SESSION_MESSAGE2) {
 		m->state = PIGEON_CLIENT_SESSION_ACTIVE;
 		return 1;
 	}
@@ -773,7 +788,7 @@ int pigeon_client_step(pigeon_client_machine *m, session_event_id event)
 		return 1;
 	}
 	if (m->state == PIGEON_CLIENT_RECONNECT && event == PIGEON_SESSION_EVENT_RELAY_CONNECTED) {
-		m->state = PIGEON_CLIENT_SEND_AUTH;
+		m->state = PIGEON_CLIENT_AWAIT_MESSAGE2;
 		return 1;
 	}
 	if (m->state == PIGEON_CLIENT_SESSION_ACTIVE && event == PIGEON_SESSION_EVENT_SESSION_ESTABLISHED) {
@@ -1011,374 +1026,6 @@ int pigeon_relay_step(pigeon_relay_machine *m, session_event_id event)
 }
 
 
-// --- Activation handshake driver ---
-
-
-
-// pigeon.h gives us pigeon_transport / pigeon_stream_handle /
-// pigeon_v1_pairing_record. session_gen.h gives us the SessionMachine
-// state / event constants and the per-side machine struct
-// definitions. Post-T32.1's protogen rename of the COUNT sentinels,
-// pairingceremony_gen.h (transitively via pigeon.h) and
-// session_gen.h coexist in one TU without enumerator collisions.
-
-
-
-// Maximum on-the-wire payload for an auth_request / auth_ok frame.
-// auth_request: 1 (tag) + 10 (max uvarint) + 128 (max device id) = 139
-// auth_ok rejected: 1 (tag) + 1 (flag) + 10 (uvarint) + 256 (reason) = 268
-// Round up generously.
-#define PIGEON_AUTH_MAX_PAYLOAD 512
-
-// ---------- uvarint helpers ----------
-//
-// Mirror of encoding/binary.PutUvarint and Uvarint (LEB128). Match
-// the wire bytes the Go side writes.
-
-static int auth_uvarint_encode(uint64_t v, uint8_t *buf, size_t buf_len)
-{
-    size_t off = 0;
-    while (v >= 0x80) {
-        if (off >= buf_len) return -1;
-        buf[off++] = (uint8_t)(v) | 0x80;
-        v >>= 7;
-    }
-    if (off >= buf_len) return -1;
-    buf[off++] = (uint8_t)v;
-    return (int)off;
-}
-
-// Decode a uvarint from buf. On success, *out gets the value, *consumed
-// gets the number of bytes read. Returns 0 / -1.
-static int auth_uvarint_decode(const uint8_t *buf, size_t buf_len,
-                               uint64_t *out, size_t *consumed)
-{
-    uint64_t v = 0;
-    unsigned shift = 0;
-    size_t off = 0;
-    while (off < buf_len) {
-        uint8_t b = buf[off++];
-        if (shift >= 64) return -1;
-        v |= ((uint64_t)(b & 0x7F)) << shift;
-        if ((b & 0x80) == 0) {
-            *out = v;
-            *consumed = off;
-            return 0;
-        }
-        shift += 7;
-    }
-    return -1; // truncated
-}
-
-// ---------- wire encoders / decoders ----------
-
-int pigeon_encode_auth_request(const char *device_id,
-                               const uint8_t *nonce,
-                               const char *route,
-                               uint8_t *buf, size_t buf_len)
-{
-    if (buf_len < 1) return -1;
-    buf[0] = PIGEON_AUTH_MSG_TAG_AUTH_REQUEST;
-    size_t off = 1;
-
-    size_t id_len = strlen(device_id);
-    if (id_len > PIGEON_AUTH_MAX_DEVICE_ID) return -1;
-
-    int n = auth_uvarint_encode((uint64_t)id_len, buf + off, buf_len - off);
-    if (n < 0) return -1;
-    off += (size_t)n;
-
-    if (off + id_len > buf_len) return -1;
-    memcpy(buf + off, device_id, id_len);
-    off += id_len;
-
-    if (off + PIGEON_AUTH_NONCE_LEN > buf_len) return -1;
-    memcpy(buf + off, nonce, PIGEON_AUTH_NONCE_LEN);
-    off += PIGEON_AUTH_NONCE_LEN;
-
-    size_t route_len = (route != NULL) ? strlen(route) : 0;
-    if (route_len > PIGEON_AUTH_MAX_ROUTE) return -1;
-    n = auth_uvarint_encode((uint64_t)route_len, buf + off, buf_len - off);
-    if (n < 0) return -1;
-    off += (size_t)n;
-    if (off + route_len > buf_len) return -1;
-    if (route_len > 0) memcpy(buf + off, route, route_len);
-    off += route_len;
-    return (int)off;
-}
-
-int pigeon_decode_auth_request(const uint8_t *payload, size_t payload_len,
-                               char *out_device_id, size_t out_cap,
-                               uint8_t *out_nonce,
-                               char *out_route, size_t out_route_cap)
-{
-    if (payload_len < 1) return -1;
-    if (payload[0] != PIGEON_AUTH_MSG_TAG_AUTH_REQUEST) return -1;
-    size_t off = 1;
-
-    uint64_t id_len = 0;
-    size_t consumed = 0;
-    if (auth_uvarint_decode(payload + off, payload_len - off, &id_len, &consumed) != 0) return -1;
-    off += consumed;
-    if (id_len > PIGEON_AUTH_MAX_DEVICE_ID) return -1;
-    if (off + id_len + PIGEON_AUTH_NONCE_LEN > payload_len) return -1;
-    if (id_len + 1 > out_cap) return -1;
-    memcpy(out_device_id, payload + off, (size_t)id_len);
-    out_device_id[id_len] = '\0';
-    off += (size_t)id_len;
-
-    memcpy(out_nonce, payload + off, PIGEON_AUTH_NONCE_LEN);
-    off += PIGEON_AUTH_NONCE_LEN;
-
-    uint64_t route_len = 0;
-    if (auth_uvarint_decode(payload + off, payload_len - off, &route_len, &consumed) != 0) return -1;
-    off += consumed;
-    if (route_len > PIGEON_AUTH_MAX_ROUTE) return -1;
-    if (off + route_len != payload_len) return -1;
-    if (out_route != NULL && out_route_cap > 0) {
-        if (route_len + 1 > out_route_cap) return -1;
-        if (route_len > 0) memcpy(out_route, payload + off, (size_t)route_len);
-        out_route[route_len] = '\0';
-    }
-    return 0;
-}
-
-int pigeon_encode_auth_ok(bool ok, const char *reason,
-                          uint8_t *buf, size_t buf_len)
-{
-    if (buf_len < 2) return -1;
-    buf[0] = PIGEON_AUTH_MSG_TAG_AUTH_OK;
-    if (ok) {
-        buf[1] = PIGEON_AUTH_OK_ACCEPTED;
-        return 2;
-    }
-    buf[1] = PIGEON_AUTH_OK_REJECTED;
-    size_t off = 2;
-    size_t r_len = (reason != NULL) ? strlen(reason) : 0;
-    if (r_len > PIGEON_AUTH_MAX_REASON) return -1;
-
-    int n = auth_uvarint_encode((uint64_t)r_len, buf + off, buf_len - off);
-    if (n < 0) return -1;
-    off += (size_t)n;
-
-    if (off + r_len > buf_len) return -1;
-    if (r_len > 0) memcpy(buf + off, reason, r_len);
-    off += r_len;
-    return (int)off;
-}
-
-int pigeon_decode_auth_ok(const uint8_t *payload, size_t payload_len,
-                          bool *out_ok,
-                          char *out_reason, size_t out_reason_cap)
-{
-    if (payload_len < 2) return -1;
-    if (payload[0] != PIGEON_AUTH_MSG_TAG_AUTH_OK) return -1;
-    switch (payload[1]) {
-    case PIGEON_AUTH_OK_ACCEPTED:
-        *out_ok = true;
-        if (out_reason != NULL && out_reason_cap > 0) out_reason[0] = '\0';
-        return 0;
-    case PIGEON_AUTH_OK_REJECTED: {
-        *out_ok = false;
-        uint64_t r_len = 0;
-        size_t consumed = 0;
-        if (auth_uvarint_decode(payload + 2, payload_len - 2, &r_len, &consumed) != 0) return -1;
-        if (r_len > PIGEON_AUTH_MAX_REASON) return -1;
-        if (2 + consumed + r_len != payload_len) return -1;
-        if (out_reason != NULL && out_reason_cap > 0) {
-            size_t copy = (r_len < out_reason_cap - 1) ? r_len : out_reason_cap - 1;
-            if (copy > 0) memcpy(out_reason, payload + 2 + consumed, copy);
-            out_reason[copy] = '\0';
-        }
-        return 0;
-    }
-    default:
-        return -1;
-    }
-}
-
-// ---------- per-side drive helpers ----------
-
-// Guard predicates for the backend's device_known / device_unknown
-// branch in the AuthCheck → SessionActive transition. The callbacks
-// wrap a stack-allocated bool; passing it via the machine's
-// userdata field lets the spec drive the branch without us having
-// to type-pun the machine struct.
-typedef struct {
-    bool known;
-} backend_auth_ctx;
-
-static bool backend_device_known(void *ctx)
-{
-    return ((backend_auth_ctx *)ctx)->known;
-}
-
-static bool backend_device_unknown(void *ctx)
-{
-    return !((backend_auth_ctx *)ctx)->known;
-}
-
-int pigeon_run_backend_activation(const void *transport_v,
-                                  void *stream_v,
-                                  pigeon_resolve_device_fn resolve,
-                                  void *resolve_userdata,
-                                  void *out_machine_v,
-                                  char *out_device_id, size_t out_device_id_cap,
-                                  void *out_record,
-                                  uint8_t *out_nonce,
-                                  char *out_route, size_t out_route_cap)
-{
-    const pigeon_transport *transport = (const pigeon_transport *)transport_v;
-    pigeon_stream_handle   *stream    = (pigeon_stream_handle *)stream_v;
-    pigeon_backend_machine *machine   = (pigeon_backend_machine *)out_machine_v;
-
-    if (out_device_id_cap > 0) out_device_id[0] = '\0';
-    if (out_route != NULL && out_route_cap > 0) out_route[0] = '\0';
-
-    // Read the auth_request from the primary stream.
-    uint8_t buf[PIGEON_AUTH_MAX_PAYLOAD];
-    size_t  in_len = 0;
-    if (transport->recv_on_stream(transport->userdata, stream,
-                                  buf, sizeof(buf), &in_len) != 0) {
-        return -1;
-    }
-    char device_id[PIGEON_AUTH_MAX_DEVICE_ID + 1];
-    uint8_t nonce_buf[PIGEON_AUTH_NONCE_LEN];
-    char route_buf[PIGEON_AUTH_MAX_ROUTE + 1];
-    if (pigeon_decode_auth_request(buf, in_len,
-                                   device_id, sizeof(device_id),
-                                   nonce_buf,
-                                   route_buf, sizeof(route_buf)) != 0) {
-        return -1;
-    }
-    if (out_route != NULL && out_route_cap > 0) {
-        size_t rl = strlen(route_buf);
-        if (rl + 1 > out_route_cap) return -1;
-        memcpy(out_route, route_buf, rl + 1);
-    }
-    // Surface the decoded device ID to the caller before doing any
-    // further work (matches Go's runBackendActivation tri-valued
-    // contract: caller can distinguish wire-decode failure from
-    // resolved-but-rejected).
-    size_t did_len = strlen(device_id);
-    if (did_len + 1 > out_device_id_cap) return -1;
-    memcpy(out_device_id, device_id, did_len + 1);
-
-    // Pre-seed the per-client backend machine at Paired with the
-    // resolved device id. This matches Go's
-    // newBackendActivationMachine — the lookup itself stays outside
-    // the spec; the spec sees only the device_known / device_unknown
-    // guard outcome.
-    pigeon_backend_machine_init(machine);
-    machine->state = PIGEON_BACKEND_PAIRED;
-    machine->received_device_id = device_id; // stack pointer is OK,
-                                             // machine is consumed
-                                             // before this returns.
-
-    backend_auth_ctx auth_ctx;
-    auth_ctx.known = (resolve(resolve_userdata, device_id, out_record) == 0);
-
-    machine->guards[PIGEON_SESSION_GUARD_DEVICE_KNOWN]   = backend_device_known;
-    machine->guards[PIGEON_SESSION_GUARD_DEVICE_UNKNOWN] = backend_device_unknown;
-    machine->userdata = &auth_ctx;
-
-    // Drive recv auth_request → AuthCheck. The C generator routes
-    // `recv`-trigger transitions through handle_message (matched on
-    // msg_type); only `internal`-trigger transitions go through step.
-    if (pigeon_backend_handle_message(machine, PIGEON_SESSION_MSG_AUTH_REQUEST) <= 0) {
-        return -1;
-    }
-    if (machine->state != PIGEON_BACKEND_AUTH_CHECK) {
-        return -1;
-    }
-
-    // Drive verify → SessionActive (known) or → Idle (unknown).
-    if (pigeon_backend_step(machine, PIGEON_SESSION_EVENT_VERIFY) <= 0) {
-        return -1;
-    }
-
-    if (!auth_ctx.known) {
-        // Tell the client and return tri-value 1 (decoded but rejected).
-        uint8_t reply[PIGEON_AUTH_MAX_PAYLOAD];
-        int n = pigeon_encode_auth_ok(false, "unknown client",
-                                      reply, sizeof(reply));
-        if (n > 0) {
-            (void)transport->send_on_stream(transport->userdata, stream,
-                                            reply, (size_t)n);
-        }
-        return 1;
-    }
-
-    uint8_t reply[PIGEON_AUTH_MAX_PAYLOAD];
-    int n = pigeon_encode_auth_ok(true, NULL, reply, sizeof(reply));
-    if (n < 0) return -1;
-    if (transport->send_on_stream(transport->userdata, stream,
-                                  reply, (size_t)n) != 0) {
-        return -1;
-    }
-    if (machine->state != PIGEON_BACKEND_SESSION_ACTIVE) {
-        return -1;
-    }
-    if (out_nonce) memcpy(out_nonce, nonce_buf, PIGEON_AUTH_NONCE_LEN);
-    return 0;
-}
-
-int pigeon_run_client_activation(const void *transport_v,
-                                 void *stream_v,
-                                 const char *device_id,
-                                 const char *route,
-                                 void *out_machine_v,
-                                 char *out_reason, size_t out_reason_cap,
-                                 uint8_t *out_nonce)
-{
-    const pigeon_transport *transport = (const pigeon_transport *)transport_v;
-    pigeon_stream_handle   *stream    = (pigeon_stream_handle *)stream_v;
-    pigeon_client_machine  *machine   = (pigeon_client_machine *)out_machine_v;
-
-    pigeon_client_machine_init(machine);
-    machine->state = PIGEON_CLIENT_RECONNECT;
-
-    // Drive relay_connected → SendAuth (matches the spec's transition
-    // out of Reconnect).
-    if (pigeon_client_step(machine, PIGEON_SESSION_EVENT_RELAY_CONNECTED) <= 0) {
-        return -1;
-    }
-    if (machine->state != PIGEON_CLIENT_SEND_AUTH) return -1;
-
-    // Mint a fresh per-session nonce and send auth_request{device_id, nonce}.
-    uint8_t nonce_buf[PIGEON_AUTH_NONCE_LEN];
-    pigeon_random_bytes(nonce_buf, PIGEON_AUTH_NONCE_LEN);
-    uint8_t out[PIGEON_AUTH_MAX_PAYLOAD];
-    int n = pigeon_encode_auth_request(device_id, nonce_buf, route, out, sizeof(out));
-    if (n < 0) return -1;
-    if (transport->send_on_stream(transport->userdata, stream,
-                                  out, (size_t)n) != 0) {
-        return -1;
-    }
-
-    // Read auth_ok.
-    uint8_t in[PIGEON_AUTH_MAX_PAYLOAD];
-    size_t  in_len = 0;
-    if (transport->recv_on_stream(transport->userdata, stream,
-                                  in, sizeof(in), &in_len) != 0) {
-        return -1;
-    }
-    bool ok = false;
-    if (pigeon_decode_auth_ok(in, in_len, &ok,
-                              out_reason, out_reason_cap) != 0) {
-        return -1;
-    }
-    if (!ok) return -1;
-
-    // recv auth_ok → SessionActive (recv-triggered, so handle_message).
-    if (pigeon_client_handle_message(machine, PIGEON_SESSION_MSG_AUTH_OK) <= 0) {
-        return -1;
-    }
-    if (machine->state != PIGEON_CLIENT_SESSION_ACTIVE) return -1;
-    if (out_nonce) memcpy(out_nonce, nonce_buf, PIGEON_AUTH_NONCE_LEN);
-    return 0;
-}
-
 // --- Protocol v1 internals (from v1_internal.h) ---
 
 
@@ -1391,11 +1038,7 @@ int pigeon_run_client_activation(const void *transport_v,
 // decision 7). The amalgamation inlines this header into dist/pigeon.c.
 // Their remaining callers, and the targets that delete them:
 //
-//   * v1 activation key derivation (pigeon_connect_on_transport,
-//     pigeon_v1_accept_on_transport in c/src/listener.c, cwire
-//     activation)                                  -> 🎯T73.4
-//   * the Go Session's per-stream AEAD (cwire.Channel, api.go) -> 🎯T73.6
-//   * the Kotlin Channel (c/jni channel*)          -> 🎯T73.8
+//   * the Kotlin Channel and session-key derivation (c/jni) -> 🎯T73.8
 //   * c/test/test_pigeon.c v1 unit tests and vectors
 //
 // It names transport and keypair types defined in pigeon.h, so include
@@ -1471,7 +1114,6 @@ typedef struct {
     pigeon_channel stream_channel;
     pigeon_channel datagram_channel;
     uint8_t hkdf_scratch[96];
-    pigeon_v1_pairing_record record;
     pigeon_transport transport;
     uint8_t read_buf[PIGEON_MAX_MSG];
     uint8_t write_buf[PIGEON_MAX_MSG];
@@ -1492,24 +1134,6 @@ int pigeon_decode_datagram(pigeon_channel *ch,
                            const uint8_t *wire, size_t wire_len,
                            uint64_t *channel_id,
                            uint8_t *payload_buf, size_t payload_buf_len);
-
-// --- v1 backend activation (c/src/listener.c) ---
-//
-// Run the v1 auth_request / auth_ok exchange on a bridged primary
-// stream, derive v1 keys from the resolved record and build the
-// backend's v2 session on them (which waits for the client's confirm
-// record). Returns 0 with *out_session set, 1 when the device was
-// decoded but rejected, -1 on any other failure. out_device_id and
-// out_route may be NULL.
-int pigeon_v1_accept_on_transport(const pigeon_transport *transport,
-                                  pigeon_stream_handle *primary,
-                                  pigeon_resolve_device_fn resolve,
-                                  void *resolve_userdata,
-                                  const pigeon_dgchannel_def *datagrams,
-                                  size_t datagram_count,
-                                  char *out_device_id, size_t out_device_id_cap,
-                                  char *out_route, size_t out_route_cap,
-                                  pigeon_session **out_session);
 
 #ifdef __cplusplus
 }
@@ -2723,6 +2347,7 @@ bool pigeon_noise_test_secrets_wiped(const pigeon_noise_handshake *hs)
 #include <stdint.h>
 
 #define PIGEON_RECORD_KEY_LEN 32
+#define PIGEON_RECORD_STATIC_KEY_LEN 32 // an X25519 public key
 #define PIGEON_RECORD_TAG_LEN 16
 
 // Role bytes (section 1).
@@ -2758,6 +2383,9 @@ bool pigeon_noise_test_secrets_wiped(const pigeon_noise_handshake *hs)
 #define PIGEON_RECORD_OPEN_FRAME_OVERHEAD \
     (PIGEON_RECORD_STREAM_NUMBER_LEN + PIGEON_RECORD_OVERHEAD + PIGEON_RECORD_NAME_LEN_LEN)
 #define PIGEON_RECORD_OPEN_FRAME_MAX (PIGEON_RECORD_OPEN_FRAME_OVERHEAD + PIGEON_RECORD_NAME_MAX)
+
+// Session route (section 6.7): RL || route, RL at most 128.
+#define PIGEON_RECORD_ROUTE_MAX 128
 
 // Replay windows (sections 11.6 and 12.4).
 #define PIGEON_RECORD_WINDOW_WORD_BITS 64
@@ -3472,7 +3100,10 @@ int pigeon_record_datagram_open(const uint8_t key[PIGEON_RECORD_KEY_LEN],
 struct pigeon_stream {
     pigeon_session       *session;
     pigeon_stream_handle *handle;
+    // The name from the open body. A reserved library name starts with
+    // 0x00, so name_len, not the NUL terminator, gives its length.
     char                  name[PIGEON_MAX_STREAM_NAME_LEN + 1]; // NUL-terminated
+    size_t                name_len;
     uint8_t               opener_role;
     uint64_t              number;
 
@@ -3493,6 +3124,18 @@ struct pigeon_session {
     uint8_t               role;      // PIGEON_RECORD_ROLE_*
     uint8_t               peer_role;
     atomic_bool           aborted;
+
+    // The peer, from the handshake (section 3), and the route the
+    // initiator selected (section 6.7). Set before the session is handed
+    // to any caller, then read-only.
+    uint8_t               peer_static[PIGEON_RECORD_STATIC_KEY_LEN];
+    char                  peer_instance_id[PIGEON_INSTANCE_ID_LEN + 1];
+    char                  route[PIGEON_RECORD_ROUTE_MAX + 1];
+
+    // When set, peer-opened streams with a reserved library name
+    // (section 11.5) are delivered by pigeon_session_accept_next_stream
+    // instead of being reset. Set before any accept; read-only after.
+    bool                  deliver_library_streams;
 
     // Split() masters (section 6.8). Read only while deriving stream
     // ciphers, under masters_mu; wiped on abort and free.
@@ -3559,12 +3202,52 @@ typedef struct {
 // directional master keys and runs key confirmation (section 7). The
 // caller wipes its copies of the masters.
 //
-// Its only other callers are the v1 activation paths
-// (pigeon_connect_on_transport, c/src/listener.c), which derive the
-// masters from a v1 pairing record until 🎯T73.4 replaces them with
-// the session handshake.
+// Its only other callers are the C tests, which build sessions from
+// chosen masters to check the record layer.
 int pigeon_session_new_from_masters(const pigeon_session_masters_args *args,
                                     pigeon_session **out);
+
+// Records the route the initiator selected (section 6.7). Called by the
+// session handshake before the session is handed to any caller. The
+// route must already be valid (at most PIGEON_RECORD_ROUTE_MAX bytes).
+void pigeon_session_set_route(pigeon_session *s, const char *route, size_t route_len);
+
+// --- Library streams (section 11.5) ---
+//
+// The reserved names 0x00 || "pigeon.enumerate", 0x00 || "pigeon.lan"
+// and 0x00 || "pigeon.goaway" carry library signals (route discovery,
+// the LAN offer, go-away) inside the sealed open record. A language
+// binding that implements them opts in here; without it the core resets
+// such streams (its local stream policy admits none of them).
+
+// Deliver reserved-name streams from pigeon_session_accept_next_stream.
+void pigeon_session_set_deliver_library_streams(pigeon_session *s, bool deliver);
+
+// Open a stream with a reserved library name (name_len bytes, first byte
+// 0x00). PIGEON_ERR_NAME for any other name. Otherwise as
+// pigeon_session_open_stream.
+int pigeon_session_open_library_stream(pigeon_session *s,
+                                       const uint8_t *name, size_t name_len,
+                                       pigeon_stream **out_stream);
+
+// The stream's name bytes and length (a library name starts with 0x00).
+const uint8_t *pigeon_stream_name_bytes(const pigeon_stream *st, size_t *out_len);
+
+// The transport handle the stream runs on (for bindings that track
+// their own per-handle state and must release it after
+// pigeon_stream_free).
+pigeon_stream_handle *pigeon_stream_transport_handle(const pigeon_stream *st);
+
+// Receive the next valid datagram on any declared channel. Datagrams
+// that fail the replay window, the tag or plaintext checks, or name an
+// undeclared channel, are dropped and counted. Returns the chunk length
+// and fills *channel_id and *part, PIGEON_ERR_TOO_LARGE when buf cannot
+// hold the chunk (the datagram is consumed), or an error from the
+// transport.
+int pigeon_session_datagram_recv_any(pigeon_session *s,
+                                     uint8_t *buf, size_t buf_len,
+                                     uint64_t *channel_id,
+                                     pigeon_datagram_part *part);
 
 #endif // PIGEON_SESSION_INTERNAL_H
 
@@ -3701,13 +3384,11 @@ const char *pigeon_stream_name(const pigeon_stream *st)
     return st ? st->name : NULL;
 }
 
-int pigeon_session_open_stream(pigeon_session *s, const char *name,
-                               pigeon_stream **out_stream)
+// Opens stream N = the next number with the given (already validated)
+// name and writes its first frame (section 11.5).
+static int session_open(pigeon_session *s, const uint8_t *name, size_t name_len,
+                        pigeon_stream **out_stream)
 {
-    if (!s || !name || !out_stream) return PIGEON_ERR;
-    *out_stream = NULL;
-    size_t name_len = bounded_name_len(name);
-    if (!pigeon_record_app_name_valid((const uint8_t *)name, name_len)) return PIGEON_ERR_NAME;
     if (!s->transport.open_stream || !s->transport.send_on_stream) return PIGEON_ERR;
     if (session_is_aborted(s)) return PIGEON_ERR_ABORTED;
 
@@ -3730,13 +3411,13 @@ int pigeon_session_open_stream(pigeon_session *s, const char *name,
     s->next_stream_number++;
     memcpy(st->name, name, name_len);
     st->name[name_len] = '\0';
+    st->name_len = name_len;
 
     int rv = stream_derive(s, st);
     uint8_t frame[PIGEON_RECORD_OPEN_FRAME_MAX];
     size_t frame_len = 0;
     if (rv == PIGEON_OK &&
-        pigeon_record_open_frame_seal(&st->send, st->number,
-                                      (const uint8_t *)name, name_len,
+        pigeon_record_open_frame_seal(&st->send, st->number, name, name_len,
                                       frame, sizeof(frame), &frame_len) != PIGEON_RECORD_OK) {
         rv = PIGEON_ERR;
     }
@@ -3753,6 +3434,46 @@ int pigeon_session_open_stream(pigeon_session *s, const char *name,
     }
     *out_stream = st;
     return PIGEON_OK;
+}
+
+int pigeon_session_open_stream(pigeon_session *s, const char *name,
+                               pigeon_stream **out_stream)
+{
+    if (!s || !name || !out_stream) return PIGEON_ERR;
+    *out_stream = NULL;
+    size_t name_len = bounded_name_len(name);
+    if (!pigeon_record_app_name_valid((const uint8_t *)name, name_len)) return PIGEON_ERR_NAME;
+    return session_open(s, (const uint8_t *)name, name_len, out_stream);
+}
+
+int pigeon_session_open_library_stream(pigeon_session *s,
+                                       const uint8_t *name, size_t name_len,
+                                       pigeon_stream **out_stream)
+{
+    if (!s || !name || !out_stream) return PIGEON_ERR;
+    *out_stream = NULL;
+    if (!pigeon_record_reserved_name(name, name_len)) return PIGEON_ERR_NAME;
+    return session_open(s, name, name_len, out_stream);
+}
+
+const uint8_t *pigeon_stream_name_bytes(const pigeon_stream *st, size_t *out_len)
+{
+    if (!st) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
+    if (out_len) *out_len = st->name_len;
+    return (const uint8_t *)st->name;
+}
+
+pigeon_stream_handle *pigeon_stream_transport_handle(const pigeon_stream *st)
+{
+    return st ? st->handle : NULL;
+}
+
+void pigeon_session_set_deliver_library_streams(pigeon_session *s, bool deliver)
+{
+    if (s) s->deliver_library_streams = deliver;
 }
 
 // Outcome of reading one peer-opened stream's first frame.
@@ -3798,14 +3519,15 @@ static int accept_first_frame(pigeon_session *s, pigeon_stream_handle *h,
         stream_destroy(st);
         return stream_failure_code(rec);
     }
-    if (pigeon_record_reserved_name(name, name_len)) {
-        // A valid library name this C core has no handler for: refused
-        // by local stream policy with a reset (section 11.5).
+    if (pigeon_record_reserved_name(name, name_len) && !s->deliver_library_streams) {
+        // A valid library name with no handler here: refused by local
+        // stream policy with a reset (section 11.5).
         stream_destroy(st);
         return PIGEON_OK;
     }
     memcpy(st->name, name, name_len);
     st->name[name_len] = '\0';
+    st->name_len = name_len;
     *outcome = FIRST_FRAME_OK;
     *out = st;
     return PIGEON_OK;
@@ -3817,7 +3539,8 @@ static pigeon_stream *take_buffered(pigeon_session *s, const char *name)
     pigeon_stream *found = NULL;
     pthread_mutex_lock(&s->accept_mu);
     for (size_t i = 0; i < PIGEON_SESSION_MAX_INCOMING; i++) {
-        if (s->incoming[i] && (!name || strcmp(s->incoming[i]->name, name) == 0)) {
+        if (s->incoming[i] && (!name || (s->incoming[i]->name[0] != '\0' &&
+                                         strcmp(s->incoming[i]->name, name) == 0))) {
             found = s->incoming[i];
             s->incoming[i] = NULL;
             break;
@@ -3881,7 +3604,7 @@ static int session_accept(pigeon_session *s, const char *name, pigeon_stream **o
             transport_reset(s, h);
             continue;
         }
-        if (!name || strcmp(in->name, name) == 0) {
+        if (!name || (in->name[0] != '\0' && strcmp(in->name, name) == 0)) {
             *out_stream = in;
             break;
         }
@@ -4284,7 +4007,18 @@ int pigeon_session_new(const pigeon_session_args *args, pigeon_session **out)
         .datagrams = args->datagrams,
         .datagram_count = args->datagram_count,
     };
-    int rv = pigeon_session_new_from_masters(&m, out);
+    uint8_t peer_static[PIGEON_RECORD_STATIC_KEY_LEN];
+    char peer_id[PIGEON_INSTANCE_ID_LEN + 1];
+    int rv = PIGEON_ERR;
+    if (pigeon_noise_result_remote_static(args->handshake, peer_static) == PIGEON_NOISE_OK &&
+        pigeon_instance_id_from_public_key(peer_static, peer_id, sizeof(peer_id)) == 0) {
+        rv = pigeon_session_new_from_masters(&m, out);
+    }
+    if (rv == PIGEON_OK) {
+        // Computed from the authenticated static key (section 3).
+        memcpy((*out)->peer_static, peer_static, sizeof(peer_static));
+        memcpy((*out)->peer_instance_id, peer_id, sizeof(peer_id));
+    }
     sodium_memzero(send_master, sizeof(send_master));
     sodium_memzero(recv_master, sizeof(recv_master));
     return rv;
@@ -4311,6 +4045,30 @@ void pigeon_session_free(pigeon_session *s)
 bool pigeon_session_aborted(const pigeon_session *s)
 {
     return s ? session_is_aborted(s) : true;
+}
+
+int pigeon_session_peer_static(const pigeon_session *s, uint8_t out[32])
+{
+    if (!s || !out) return PIGEON_ERR;
+    memcpy(out, s->peer_static, sizeof(s->peer_static));
+    return PIGEON_OK;
+}
+
+const char *pigeon_session_peer_instance_id(const pigeon_session *s)
+{
+    return s ? s->peer_instance_id : NULL;
+}
+
+const char *pigeon_session_route(const pigeon_session *s)
+{
+    return s ? s->route : NULL;
+}
+
+void pigeon_session_set_route(pigeon_session *s, const char *route, size_t route_len)
+{
+    if (!s || route_len > PIGEON_RECORD_ROUTE_MAX || (route_len > 0 && !route)) return;
+    if (route_len > 0) memcpy(s->route, route, route_len);
+    s->route[route_len] = '\0';
 }
 
 uint64_t pigeon_session_datagrams_dropped(const pigeon_session *s)
@@ -4415,13 +4173,12 @@ int pigeon_datagram_send(pigeon_datagram *d, const uint8_t *payload, size_t payl
     return rv;
 }
 
-int pigeon_datagram_recv(pigeon_datagram *d, uint8_t *buf, size_t buf_len,
-                         pigeon_datagram_part *part)
+// Reads datagrams until one passes every check (section 12.5), then
+// returns its chunk length and header.
+static int session_datagram_recv(pigeon_session *s, uint8_t *buf, size_t buf_len,
+                                 pigeon_record_datagram_header *hdr)
 {
-    if (!d || !d->session || !part || (buf_len > 0 && !buf)) return PIGEON_ERR;
-    pigeon_session *s = d->session;
     if (!s->transport.recv_datagram) return PIGEON_ERR;
-
     uint8_t *in = (uint8_t *)malloc(SESSION_DATAGRAM_CAP);
     if (!in) return PIGEON_ERR;
     int rv = PIGEON_ERR;
@@ -4431,28 +4188,53 @@ int pigeon_datagram_recv(pigeon_datagram *d, uint8_t *buf, size_t buf_len,
             rv = PIGEON_ERR;
             break;
         }
-        pigeon_record_datagram_header hdr;
         size_t chunk_len = 0;
         pthread_mutex_lock(&s->dg_recv_mu);
         bool aborted = session_is_aborted(s);
         int r = aborted ? PIGEON_RECORD_ERR_ARGUMENT
                         : pigeon_record_datagram_open(s->dg_recv_key, &s->dg_window, in, got,
-                                                      &hdr, buf, buf_len, &chunk_len);
+                                                      hdr, buf, buf_len, &chunk_len);
         pthread_mutex_unlock(&s->dg_recv_mu);
         if (aborted) { rv = PIGEON_ERR_ABORTED; break; }
         if (r == PIGEON_RECORD_ERR_ARGUMENT) { rv = PIGEON_ERR_TOO_LARGE; break; }
-        if (r != PIGEON_RECORD_OK || !datagram_channel_declared(s, hdr.channel_id)) {
+        if (r != PIGEON_RECORD_OK || !datagram_channel_declared(s, hdr->channel_id)) {
             atomic_fetch_add(&s->dg_dropped, 1);
             continue; // dropped silently and counted (section 12.5)
         }
-        if (hdr.channel_id != d->channel_id) { rv = PIGEON_ERR_WRONG_CHANNEL; break; }
-        part->msg_id = hdr.msg_id;
-        part->index = hdr.index;
-        part->total = hdr.total;
         rv = (int)chunk_len;
         break;
     }
     free(in);
+    return rv;
+}
+
+int pigeon_datagram_recv(pigeon_datagram *d, uint8_t *buf, size_t buf_len,
+                         pigeon_datagram_part *part)
+{
+    if (!d || !d->session || !part || (buf_len > 0 && !buf)) return PIGEON_ERR;
+    pigeon_record_datagram_header hdr;
+    int rv = session_datagram_recv(d->session, buf, buf_len, &hdr);
+    if (rv < 0) return rv;
+    if (hdr.channel_id != d->channel_id) return PIGEON_ERR_WRONG_CHANNEL;
+    part->msg_id = hdr.msg_id;
+    part->index = hdr.index;
+    part->total = hdr.total;
+    return rv;
+}
+
+int pigeon_session_datagram_recv_any(pigeon_session *s,
+                                     uint8_t *buf, size_t buf_len,
+                                     uint64_t *channel_id,
+                                     pigeon_datagram_part *part)
+{
+    if (!s || !channel_id || !part || (buf_len > 0 && !buf)) return PIGEON_ERR;
+    pigeon_record_datagram_header hdr;
+    int rv = session_datagram_recv(s, buf, buf_len, &hdr);
+    if (rv < 0) return rv;
+    *channel_id = hdr.channel_id;
+    part->msg_id = hdr.msg_id;
+    part->index = hdr.index;
+    part->total = hdr.total;
     return rv;
 }
 
@@ -4917,139 +4699,6 @@ int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out)
 // with no backend/client variant and no 4-byte clientTag prefix. Call
 // sites use the generated names directly; we no longer hand-roll them
 // here.
-
-// Magic bytes and version for PairingRecord serialisation.
-#define PIGEON_PR_MAGIC0 0x50u /* 'P' */
-#define PIGEON_PR_MAGIC1 0x47u /* 'G' */
-#define PIGEON_PR_MAGIC2 0x52u /* 'R' */
-#define PIGEON_PR_VERSION 1u
-
-int pigeon_v1_pairing_record_serialize(const pigeon_v1_pairing_record *rec,
-                                    uint8_t *buf, size_t buf_len)
-{
-    if (buf_len < PIGEON_V1_PAIRING_RECORD_SIZE) return -1;
-
-    buf[0] = PIGEON_PR_MAGIC0;
-    buf[1] = PIGEON_PR_MAGIC1;
-    buf[2] = PIGEON_PR_MAGIC2;
-    buf[3] = PIGEON_PR_VERSION;
-
-    memcpy(buf +   4, rec->peer_instance_id,  64);
-    memcpy(buf +  68, rec->relay_url,         256);
-    memcpy(buf + 324, rec->local_private_key,  32);
-    memcpy(buf + 356, rec->local_public_key,   32);
-    memcpy(buf + 388, rec->peer_public_key,    32);
-
-    return PIGEON_V1_PAIRING_RECORD_SIZE;
-}
-
-int pigeon_v1_pairing_record_deserialize(pigeon_v1_pairing_record *rec,
-                                      const uint8_t *buf, size_t buf_len)
-{
-    if (buf_len < PIGEON_V1_PAIRING_RECORD_SIZE) return -1;
-    if (buf[0] != PIGEON_PR_MAGIC0 ||
-        buf[1] != PIGEON_PR_MAGIC1 ||
-        buf[2] != PIGEON_PR_MAGIC2) return -1;
-    if (buf[3] != PIGEON_PR_VERSION) return -1;
-
-    memcpy(rec->peer_instance_id,  buf +   4,  64);
-    memcpy(rec->relay_url,         buf +  68, 256);
-    memcpy(rec->local_private_key, buf + 324,  32);
-    memcpy(rec->local_public_key,  buf + 356,  32);
-    memcpy(rec->peer_public_key,   buf + 388,  32);
-
-    return PIGEON_V1_PAIRING_RECORD_SIZE;
-}
-
-// --- v1 activation (🎯T73.4 replaces it) ---
-
-// derive_session_channel mirrors crypto.PairingRecord.DeriveChannel
-// (Go): two HKDF-SHA256 expansions from the X25519 shared secret,
-// using `send_info` / `recv_info` as separate KDF context labels.
-// Writes 32-byte send/recv keys into out_send/out_recv. Returns 0 on
-// success.
-static int derive_session_channel(const pigeon_v1_pairing_record *rec,
-                                  const uint8_t *send_info, size_t send_info_len,
-                                  const uint8_t *recv_info, size_t recv_info_len,
-                                  const uint8_t *nonce,
-                                  uint8_t *out_send, uint8_t *out_recv)
-{
-    // Bind the per-session nonce into the HKDF info so concurrent /
-    // reconnecting sessions under one PairingRecord derive distinct keys
-    // (🎯T44.1). info = direction-label || nonce.
-    uint8_t send_full[64], recv_full[64];
-    if (send_info_len + PIGEON_AUTH_NONCE_LEN > sizeof(send_full)) return -1;
-    if (recv_info_len + PIGEON_AUTH_NONCE_LEN > sizeof(recv_full)) return -1;
-    memcpy(send_full, send_info, send_info_len);
-    memcpy(send_full + send_info_len, nonce, PIGEON_AUTH_NONCE_LEN);
-    memcpy(recv_full, recv_info, recv_info_len);
-    memcpy(recv_full + recv_info_len, nonce, PIGEON_AUTH_NONCE_LEN);
-
-    if (pigeon_derive_session_key(rec->local_private_key,
-                                  rec->peer_public_key,
-                                  send_full, send_info_len + PIGEON_AUTH_NONCE_LEN,
-                                  out_send) != 0) return -1;
-    if (pigeon_derive_session_key(rec->local_private_key,
-                                  rec->peer_public_key,
-                                  recv_full, recv_info_len + PIGEON_AUTH_NONCE_LEN,
-                                  out_recv) != 0) return -1;
-    return 0;
-}
-
-int pigeon_connect_on_transport(const pigeon_transport *transport,
-                                pigeon_stream_handle *primary_handle,
-                                const char *peer_instance_id,
-                                const char *device_id,
-                                const pigeon_v1_pairing_record *record,
-                                const pigeon_dgchannel_def *datagrams,
-                                size_t datagram_count,
-                                pigeon_session **out_session)
-{
-    if (!out_session) return -1;
-    *out_session = NULL;
-    if (!transport || !primary_handle || !peer_instance_id || !record) return -1;
-    if (!transport->send_on_stream || !transport->recv_on_stream) return -1;
-    if (device_id == NULL || device_id[0] == '\0') return -1;
-
-    // Under T45 the relay's "ok" ack means this QUIC connection is
-    // already bridged end-to-end onto a backend listen, so the primary
-    // is a clean pipe straight to the backend. Its first message is the
-    // v1 auth_request.
-    pigeon_client_machine cm;
-    uint8_t session_nonce[PIGEON_AUTH_NONCE_LEN];
-    if (pigeon_run_client_activation(transport, primary_handle,
-                                     device_id, /*route=*/"", &cm,
-                                     NULL, 0, session_nonce) != 0) {
-        return -1;
-    }
-
-    // v1 key derivation from the pairing record (🎯T73.4 replaces it
-    // with the session handshake). The derived keys become the record
-    // layer's directional masters: send=client->backend,
-    // recv=backend->client. The client is the initiator.
-    uint8_t send_key[32], recv_key[32];
-    const char send_info[] = "client->backend";
-    const char recv_info[] = "backend->client";
-    int rv = derive_session_channel(record,
-                                    (const uint8_t *)send_info, sizeof(send_info) - 1,
-                                    (const uint8_t *)recv_info, sizeof(recv_info) - 1,
-                                    session_nonce, send_key, recv_key);
-    if (rv == 0) {
-        pigeon_session_masters_args m = {
-            .role = PIGEON_RECORD_ROLE_INITIATOR,
-            .send_master = send_key,
-            .recv_master = recv_key,
-            .transport = transport,
-            .primary = primary_handle,
-            .datagrams = datagrams,
-            .datagram_count = datagram_count,
-        };
-        rv = pigeon_session_new_from_masters(&m, out_session) == PIGEON_OK ? 0 : -1;
-    }
-    pigeon_secure_zero(send_key, sizeof(send_key));
-    pigeon_secure_zero(recv_key, sizeof(recv_key));
-    return rv;
-}
 
 // --- Pairing pipe ---
 
@@ -6170,73 +5819,445 @@ void pigeon_pairing_free(pigeon_pairing *p)
     free(p);
 }
 
+// --- Session handshake ---
+
+
+// The protocol v2 session handshake (docs/protocol-v2.md sections 6, 7,
+// 10 and 14): Noise_IKpsk2 with purpose "session" on the bridged primary
+// stream, the route inside message 1's encrypted payload, the responder's
+// record lookup by the initiator's authenticated static key, and key
+// confirmation before the responder hands out a session.
+
+
+
+// Message 1's payload is RL || route (section 6.7); message 2's is empty.
+#define SESSION_ROUTE_LEN_LEN    1
+#define SESSION_MESSAGE1_MIN_LEN (PIGEON_NOISE_MESSAGE1_OVERHEAD + SESSION_ROUTE_LEN_LEN)
+#define SESSION_MESSAGE1_MAX_LEN (SESSION_MESSAGE1_MIN_LEN + PIGEON_SESSION_ROUTE_MAX)
+#define SESSION_MESSAGE2_LEN     PIGEON_NOISE_MESSAGE2_OVERHEAD
+#define SESSION_PAYLOAD1_MAX     (SESSION_ROUTE_LEN_LEN + PIGEON_SESSION_ROUTE_MAX)
+
+_Static_assert(SESSION_MESSAGE1_MIN_LEN == 97, "session message 1 is at least 97 bytes");
+_Static_assert(SESSION_MESSAGE1_MAX_LEN == 225, "session message 1 is at most 225 bytes");
+_Static_assert(SESSION_MESSAGE2_LEN == 48, "session message 2 is 48 bytes");
+_Static_assert(PIGEON_SESSION_ROUTE_MAX == PIGEON_RECORD_ROUTE_MAX, "one route limit");
+
+// Every handshake frame fits; a larger one is refused by the transport
+// (which never allocates more) and fails the handshake.
+#define HS_FRAME_CAP SESSION_MESSAGE1_MAX_LEN
+
+// Prologue (section 6.3): "pigeon/v2" || "session" || InstanceID(responder).
+static const char k_session_prologue_version[] = "pigeon/v2";
+static const char k_session_prologue_purpose[] = "session";
+#define SESSION_PROLOGUE_LEN \
+    (sizeof(k_session_prologue_version) - 1 + sizeof(k_session_prologue_purpose) - 1 + PIGEON_INSTANCE_ID_LEN)
+
+typedef enum {
+    HS_INITIATOR_START,
+    HS_INITIATOR_SENT_MESSAGE1,
+    HS_RESPONDER_START,
+    HS_RESPONDER_SENT_MESSAGE2,
+    HS_DONE, // a session was built, or the handshake failed
+} hs_state;
+
+struct pigeon_session_handshake {
+    hs_state                state;
+    bool                    initiator;
+    pigeon_noise_handshake *noise;
+
+    pigeon_transport        transport;
+    pigeon_stream_handle   *primary;
+    pigeon_dgchannel_def    datagrams[PIGEON_MAX_DATAGRAM_CHANNELS];
+    size_t                  datagram_count;
+
+    uint8_t                 local_static[PIGEON_NOISE_KEY_LEN];
+    uint8_t                 psk[PIGEON_NOISE_PSK_LEN]; // initiator: from the record
+    char                    route[PIGEON_SESSION_ROUTE_MAX + 1];
+    size_t                  route_len;
+
+    pigeon_pairing_lookup_fn lookup;
+    void                    *lookup_userdata;
+
+    pigeon_noise_result    *result; // after message 2
+};
+
+// Ends the handshake: wipes every secret it holds. Returns rv.
+static int hs_fail(pigeon_session_handshake *hs, int rv)
+{
+    hs->state = HS_DONE;
+    pigeon_noise_handshake_free(hs->noise);
+    hs->noise = NULL;
+    pigeon_noise_result_free(hs->result);
+    hs->result = NULL;
+    sodium_memzero(hs->psk, sizeof(hs->psk));
+    return rv;
+}
+
+// A route is 0..128 bytes of UTF-8 with no 0x00 byte (section 6.7).
+static bool route_valid(const char *route, size_t len)
+{
+    if (len > PIGEON_SESSION_ROUTE_MAX) return false;
+    if (len == 0) return true;
+    if (memchr(route, 0x00, len) != NULL) return false;
+    return pigeon_record_utf8_valid((const uint8_t *)route, len);
+}
+
+static bool datagram_args_valid(const pigeon_session_handshake_args *a)
+{
+    return a->datagram_count <= PIGEON_MAX_DATAGRAM_CHANNELS &&
+           (a->datagram_count == 0 || a->datagrams != NULL);
+}
+
+static int hs_alloc(const pigeon_session_handshake_args *a, bool initiator,
+                    pigeon_session_handshake **out)
+{
+    pigeon_session_handshake *hs = (pigeon_session_handshake *)calloc(1, sizeof(*hs));
+    if (!hs) return PIGEON_ERR;
+    hs->initiator = initiator;
+    hs->transport = *a->transport;
+    hs->primary = a->primary;
+    for (size_t i = 0; i < a->datagram_count; i++) hs->datagrams[i] = a->datagrams[i];
+    hs->datagram_count = a->datagram_count;
+    memcpy(hs->local_static, a->identity->public_key, PIGEON_NOISE_KEY_LEN);
+    *out = hs;
+    return PIGEON_OK;
+}
+
+static size_t session_prologue(const char instance_id[PIGEON_INSTANCE_ID_LEN + 1],
+                               uint8_t out[SESSION_PROLOGUE_LEN])
+{
+    size_t off = 0;
+    memcpy(out + off, k_session_prologue_version, sizeof(k_session_prologue_version) - 1);
+    off += sizeof(k_session_prologue_version) - 1;
+    memcpy(out + off, k_session_prologue_purpose, sizeof(k_session_prologue_purpose) - 1);
+    off += sizeof(k_session_prologue_purpose) - 1;
+    memcpy(out + off, instance_id, PIGEON_INSTANCE_ID_LEN);
+    return off + PIGEON_INSTANCE_ID_LEN;
+}
+
+static bool common_args_valid(const pigeon_session_handshake_args *a)
+{
+    return a && a->identity && a->identity->dh && a->transport && a->primary &&
+           a->transport->send_on_stream && a->transport->recv_on_stream &&
+           datagram_args_valid(a);
+}
+
+int pigeon_session_handshake_initiator_new(const pigeon_session_handshake_args *a,
+                                           pigeon_session_handshake **out)
+{
+    if (!out) return PIGEON_ERR;
+    *out = NULL;
+    if (!common_args_valid(a) || !a->record) return PIGEON_ERR;
+    const pigeon_pairing_record *rec = a->record;
+    if (rec->role != PIGEON_PAIRING_ROLE_INITIATOR) return PIGEON_ERR;
+    if (sodium_memcmp(rec->local_static_public, a->identity->public_key, PIGEON_NOISE_KEY_LEN) != 0) {
+        return PIGEON_ERR;
+    }
+    const char *route = a->route ? a->route : "";
+    size_t route_len = strnlen(route, PIGEON_SESSION_ROUTE_MAX + 1);
+    if (!route_valid(route, route_len)) return PIGEON_ERR;
+    if (sodium_init() < 0) return PIGEON_ERR;
+
+    // The relay instance ID in the prologue is InstanceID(responder static
+    // key), computed from the record's key, not taken from its ID field.
+    char responder_id[PIGEON_INSTANCE_ID_LEN + 1];
+    if (pigeon_instance_id_from_public_key(rec->peer_static_public, responder_id,
+                                           sizeof(responder_id)) != 0) {
+        return PIGEON_ERR;
+    }
+    pigeon_session_handshake *hs = NULL;
+    if (hs_alloc(a, true, &hs) != PIGEON_OK) return PIGEON_ERR;
+    memcpy(hs->psk, rec->pairing_secret, PIGEON_NOISE_PSK_LEN);
+    memcpy(hs->route, route, route_len);
+    hs->route[route_len] = '\0';
+    hs->route_len = route_len;
+
+    uint8_t prologue[SESSION_PROLOGUE_LEN];
+    size_t prologue_len = session_prologue(responder_id, prologue);
+    if (pigeon_noise_initiator_new_with_static(&hs->noise, a->identity, rec->peer_static_public,
+                                               prologue, prologue_len) != PIGEON_NOISE_OK) {
+        pigeon_session_handshake_free(hs);
+        return PIGEON_ERR;
+    }
+    hs->state = HS_INITIATOR_START;
+    *out = hs;
+    return PIGEON_OK;
+}
+
+int pigeon_session_handshake_responder_new(const pigeon_session_handshake_args *a,
+                                           pigeon_session_handshake **out)
+{
+    if (!out) return PIGEON_ERR;
+    *out = NULL;
+    if (!common_args_valid(a) || !a->lookup) return PIGEON_ERR;
+    if (sodium_init() < 0) return PIGEON_ERR;
+
+    char own_id[PIGEON_INSTANCE_ID_LEN + 1];
+    if (pigeon_instance_id_from_public_key(a->identity->public_key, own_id, sizeof(own_id)) != 0) {
+        return PIGEON_ERR;
+    }
+    pigeon_session_handshake *hs = NULL;
+    if (hs_alloc(a, false, &hs) != PIGEON_OK) return PIGEON_ERR;
+    hs->lookup = a->lookup;
+    hs->lookup_userdata = a->lookup_userdata;
+
+    uint8_t prologue[SESSION_PROLOGUE_LEN];
+    size_t prologue_len = session_prologue(own_id, prologue);
+    if (pigeon_noise_responder_new_with_static(&hs->noise, a->identity,
+                                               prologue, prologue_len) != PIGEON_NOISE_OK) {
+        pigeon_session_handshake_free(hs);
+        return PIGEON_ERR;
+    }
+    hs->state = HS_RESPONDER_START;
+    *out = hs;
+    return PIGEON_OK;
+}
+
+static int hs_send(pigeon_session_handshake *hs, const uint8_t *frame, size_t len)
+{
+    return hs->transport.send_on_stream(hs->transport.userdata, hs->primary, frame, len) == 0
+               ? PIGEON_OK : PIGEON_ERR;
+}
+
+// Reads one frame. Any transport failure, a clean end of stream, or a
+// frame over HS_FRAME_CAP fails the handshake.
+static int hs_recv(pigeon_session_handshake *hs, uint8_t frame[HS_FRAME_CAP], size_t *len)
+{
+    int rv = hs->transport.recv_on_stream(hs->transport.userdata, hs->primary,
+                                          frame, HS_FRAME_CAP, len);
+    return rv == 0 ? PIGEON_OK : PIGEON_ERR_HANDSHAKE;
+}
+
+int pigeon_session_handshake_write_message1(pigeon_session_handshake *hs)
+{
+    if (!hs) return PIGEON_ERR;
+    if (hs->state != HS_INITIATOR_START) return PIGEON_ERR_STATE;
+
+    uint8_t payload[SESSION_PAYLOAD1_MAX];
+    payload[0] = (uint8_t)hs->route_len;
+    memcpy(payload + SESSION_ROUTE_LEN_LEN, hs->route, hs->route_len);
+    size_t payload_len = SESSION_ROUTE_LEN_LEN + hs->route_len;
+
+    uint8_t msg[SESSION_MESSAGE1_MAX_LEN];
+    size_t n = 0;
+    int nrv = pigeon_noise_write_message1(hs->noise, payload, payload_len, msg, sizeof(msg), &n);
+    sodium_memzero(payload, sizeof(payload));
+    if (nrv != PIGEON_NOISE_OK || n != PIGEON_NOISE_MESSAGE1_OVERHEAD + payload_len) {
+        return hs_fail(hs, PIGEON_ERR_HANDSHAKE);
+    }
+    if (hs_send(hs, msg, n) != PIGEON_OK) return hs_fail(hs, PIGEON_ERR);
+    hs->state = HS_INITIATOR_SENT_MESSAGE1;
+    return PIGEON_OK;
+}
+
+// Checks the record the lookup returned against the initiator's
+// authenticated key and this side's identity (section 10, step 3).
+static bool lookup_record_matches(const pigeon_session_handshake *hs,
+                                  const pigeon_pairing_record *rec,
+                                  const uint8_t rs[PIGEON_NOISE_KEY_LEN])
+{
+    return rec->role == PIGEON_PAIRING_ROLE_RESPONDER &&
+           sodium_memcmp(rec->peer_static_public, rs, PIGEON_NOISE_KEY_LEN) == 0 &&
+           sodium_memcmp(rec->local_static_public, hs->local_static, PIGEON_NOISE_KEY_LEN) == 0;
+}
+
+int pigeon_session_handshake_read_message1(pigeon_session_handshake *hs)
+{
+    if (!hs) return PIGEON_ERR;
+    if (hs->state != HS_RESPONDER_START) return PIGEON_ERR_STATE;
+
+    uint8_t frame[HS_FRAME_CAP];
+    size_t n = 0;
+    int rv = hs_recv(hs, frame, &n);
+    if (rv != PIGEON_OK) return hs_fail(hs, rv);
+    // The exact length is checked before any DH (section 6.7).
+    if (n < SESSION_MESSAGE1_MIN_LEN || n > SESSION_MESSAGE1_MAX_LEN) {
+        return hs_fail(hs, PIGEON_ERR_HANDSHAKE);
+    }
+
+    uint8_t payload[SESSION_PAYLOAD1_MAX];
+    size_t payload_len = 0;
+    uint8_t rs[PIGEON_NOISE_KEY_LEN];
+    if (pigeon_noise_read_message1(hs->noise, frame, n, payload, sizeof(payload),
+                                   &payload_len) != PIGEON_NOISE_OK ||
+        pigeon_noise_remote_static(hs->noise, rs) != PIGEON_NOISE_OK) {
+        sodium_memzero(payload, sizeof(payload));
+        return hs_fail(hs, PIGEON_ERR_HANDSHAKE);
+    }
+    // RL || route, with nothing after it.
+    size_t route_len = payload_len >= SESSION_ROUTE_LEN_LEN ? payload[0] : 0;
+    if (payload_len < SESSION_ROUTE_LEN_LEN ||
+        payload_len != SESSION_ROUTE_LEN_LEN + route_len ||
+        !route_valid((const char *)payload + SESSION_ROUTE_LEN_LEN, route_len)) {
+        sodium_memzero(payload, sizeof(payload));
+        return hs_fail(hs, PIGEON_ERR_HANDSHAKE);
+    }
+    memcpy(hs->route, payload + SESSION_ROUTE_LEN_LEN, route_len);
+    hs->route[route_len] = '\0';
+    hs->route_len = route_len;
+    sodium_memzero(payload, sizeof(payload));
+
+    // The record is found by the authenticated static key, never by a
+    // wire-supplied ID (section 10). No record: abort, and tell the peer
+    // nothing (section 14).
+    pigeon_pairing_record rec;
+    memset(&rec, 0, sizeof(rec));
+    bool found = hs->lookup(hs->lookup_userdata, rs, &rec) == 0 &&
+                 lookup_record_matches(hs, &rec, rs);
+    if (found) memcpy(hs->psk, rec.pairing_secret, PIGEON_NOISE_PSK_LEN);
+    pigeon_pairing_record_wipe(&rec);
+    if (!found) return hs_fail(hs, PIGEON_ERR_UNKNOWN_PEER);
+
+    uint8_t msg[SESSION_MESSAGE2_LEN];
+    int nrv = pigeon_noise_write_message2(hs->noise, hs->psk, NULL, 0, msg, sizeof(msg), &n);
+    sodium_memzero(hs->psk, sizeof(hs->psk));
+    if (nrv != PIGEON_NOISE_OK || n != SESSION_MESSAGE2_LEN) return hs_fail(hs, PIGEON_ERR_HANDSHAKE);
+    if (pigeon_noise_handshake_finish(hs->noise, &hs->result) != PIGEON_NOISE_OK) {
+        return hs_fail(hs, PIGEON_ERR_HANDSHAKE);
+    }
+    pigeon_noise_handshake_free(hs->noise);
+    hs->noise = NULL;
+    if (hs_send(hs, msg, n) != PIGEON_OK) return hs_fail(hs, PIGEON_ERR);
+    hs->state = HS_RESPONDER_SENT_MESSAGE2;
+    return PIGEON_OK;
+}
+
+// Builds the session from the finished handshake: the initiator's sends
+// the confirm record, the responder's waits for it to verify (section 7).
+static int hs_build_session(pigeon_session_handshake *hs, pigeon_session **out)
+{
+    pigeon_session_args sa = {
+        .handshake = hs->result,
+        .transport = &hs->transport,
+        .primary = hs->primary,
+        .datagrams = hs->datagram_count > 0 ? hs->datagrams : NULL,
+        .datagram_count = hs->datagram_count,
+    };
+    pigeon_session *s = NULL;
+    int rv = pigeon_session_new(&sa, &s);
+    if (rv != PIGEON_OK) {
+        // The responder's failed key confirmation is a handshake failure.
+        return hs_fail(hs, hs->initiator ? rv : PIGEON_ERR_HANDSHAKE);
+    }
+    pigeon_session_set_route(s, hs->route, hs->route_len);
+    hs_fail(hs, PIGEON_OK); // wipes what the handshake still holds
+    *out = s;
+    return PIGEON_OK;
+}
+
+int pigeon_session_handshake_read_message2(pigeon_session_handshake *hs, pigeon_session **out)
+{
+    if (!hs || !out) return PIGEON_ERR;
+    *out = NULL;
+    if (hs->state != HS_INITIATOR_SENT_MESSAGE1) return PIGEON_ERR_STATE;
+
+    uint8_t frame[HS_FRAME_CAP];
+    size_t n = 0;
+    int rv = hs_recv(hs, frame, &n);
+    if (rv != PIGEON_OK) return hs_fail(hs, rv);
+    if (n != SESSION_MESSAGE2_LEN) return hs_fail(hs, PIGEON_ERR_HANDSHAKE);
+
+    size_t payload_len = 0;
+    int nrv = pigeon_noise_read_message2(hs->noise, hs->psk, frame, n, NULL, 0, &payload_len);
+    sodium_memzero(hs->psk, sizeof(hs->psk));
+    if (nrv != PIGEON_NOISE_OK || payload_len != 0) return hs_fail(hs, PIGEON_ERR_HANDSHAKE);
+    if (pigeon_noise_handshake_finish(hs->noise, &hs->result) != PIGEON_NOISE_OK) {
+        return hs_fail(hs, PIGEON_ERR_HANDSHAKE);
+    }
+    pigeon_noise_handshake_free(hs->noise);
+    hs->noise = NULL;
+    return hs_build_session(hs, out);
+}
+
+int pigeon_session_handshake_read_confirm(pigeon_session_handshake *hs, pigeon_session **out)
+{
+    if (!hs || !out) return PIGEON_ERR;
+    *out = NULL;
+    if (hs->state != HS_RESPONDER_SENT_MESSAGE2) return PIGEON_ERR_STATE;
+    return hs_build_session(hs, out);
+}
+
+void pigeon_session_handshake_free(pigeon_session_handshake *hs)
+{
+    if (!hs) return;
+    pigeon_noise_handshake_free(hs->noise);
+    pigeon_noise_result_free(hs->result);
+    sodium_memzero(hs, sizeof(*hs));
+    free(hs);
+}
+
+int pigeon_session_connect(const pigeon_session_handshake_args *args, pigeon_session **out)
+{
+    if (!out) return PIGEON_ERR;
+    *out = NULL;
+    pigeon_session_handshake *hs = NULL;
+    int rv = pigeon_session_handshake_initiator_new(args, &hs);
+    if (rv == PIGEON_OK) rv = pigeon_session_handshake_write_message1(hs);
+    if (rv == PIGEON_OK) rv = pigeon_session_handshake_read_message2(hs, out);
+    pigeon_session_handshake_free(hs);
+    return rv;
+}
+
+int pigeon_session_accept(const pigeon_session_handshake_args *args, pigeon_session **out)
+{
+    if (!out) return PIGEON_ERR;
+    *out = NULL;
+    pigeon_session_handshake *hs = NULL;
+    int rv = pigeon_session_handshake_responder_new(args, &hs);
+    if (rv == PIGEON_OK) rv = pigeon_session_handshake_read_message1(hs);
+    if (rv == PIGEON_OK) rv = pigeon_session_handshake_read_confirm(hs, out);
+    pigeon_session_handshake_free(hs);
+    return rv;
+}
+
 // --- Multi-client listener ---
 
 //
 // Multi-client listener (T45 remote-Listen L1). Mirrors Go's
 // pigeon.Register / pigeon.Listener.Accept in api.go.
 //
-// Under T45 each accepted client rides its OWN end-to-end QUIC pipe:
-// the backend holds one register control connection open for the
-// instance's lifetime, then dials a fresh `listen` connection per
-// client. The relay matches each arriving client to a parked listen
-// and bridges the two connections opaquely, so there is no shared
-// connection and no per-client clientTag demux.
+// Each accepted client rides its OWN end-to-end QUIC pipe: the backend
+// holds one register control connection open for the instance's
+// lifetime, then dials a fresh `listen` connection per client. The relay
+// matches each arriving client to a parked listen and bridges the two
+// connections opaquely. pigeon_listener_accept:
 //
-// The listener does not own the per-client transports directly. It
-// holds a dial-listen callback that produces a fresh bridged listen
-// transport on each accept (ngtcp2 dialer in production,
-// loopback dialer in tests). pigeon_listener_accept:
-//
-//   1. dials a listen connection and waits for the relay to bridge a
-//      client onto it;
-//   2. runs T32.1's pigeon_run_backend_activation on the bridged
-//      primary against the registered pairing callback;
-//   3. derives v1 keys from the resolved PairingRecord, uses them as
-//      the v2 record layer's masters, waits for the client's confirm
-//      record, and builds a pigeon_session that ADOPTS the listen
-//      transport (closing it on pigeon_session_free). 🎯T73.4 replaces
-//      steps 2 and 3 with the session handshake.
+//   1. dials a listen connection (the dial-listen callback);
+//   2. runs the v2 session handshake as the responder on its bridged
+//      primary stream (docs/protocol-v2.md section 10), finding the
+//      client's pairing record by its authenticated static key;
+//   3. returns the session only after the client's confirm record
+//      verifies (section 7). The session ADOPTS the listen transport
+//      and closes it on pigeon_session_free.
 //
 // Memory: each accepted session owns its listen transport; the caller
-// owns the session and releases it with pigeon_session_free. The
-// register control transport is owned by the listener and torn down by
-// pigeon_listener_close.
+// owns the session. The register control transport is owned by the
+// listener and torn down by pigeon_listener_close.
 
 
-
-// --- Per-listener state ---
 
 struct pigeon_listener {
     // Register control transport. Kept open for the instance's
     // lifetime; no traffic flows on it.
     pigeon_transport          control;
-    char                      instance_id[64];
+    char                      instance_id[PIGEON_INSTANCE_ID_LEN + 1];
+    pigeon_noise_static_key   identity;
 
-    // Listen-dialer: produces a fresh bridged listen transport on each
-    // accept. owner_close / owner_free tear down the adopted transport
-    // when its session closes.
     pigeon_listen_dialer      dial_listen;
     void                     *dial_userdata;
     void                    (*dial_userdata_free)(void *); // optional
     pigeon_listen_owner_fn    owner_close;
     pigeon_listen_owner_fn    owner_free;
 
-    // Pairing callback (device-id -> PairingRecord lookup) wired in
-    // at init time. Invoked synchronously from the accept path.
-    pigeon_resolve_device_fn  resolve;
-    void                     *resolve_userdata;
+    pigeon_pairing_lookup_fn  lookup;
+    void                     *lookup_userdata;
 
-    // Datagram channel definitions copied into each accepted session.
     pigeon_dgchannel_def      datagrams[PIGEON_MAX_DATAGRAM_CHANNELS];
     size_t                    datagram_count;
 
-    // Optional owned register-control closer. When the high-level
-    // pigeon_register wires up an ngtcp2 control transport on behalf of
-    // the caller, it parks a closer + free callback here so
-    // pigeon_listener_close tears the control connection down. NULL
-    // when the caller owns the control transport (the low-level
-    // pigeon_listener_init path).
+    // Optional owned register-control closer, parked by pigeon_register
+    // so pigeon_listener_close tears the control connection down. NULL
+    // when the caller owns the control transport.
     void  (*owned_control_close)(void *t);
     void  (*owned_control_free)(void *t);
     void   *owned_control;
@@ -6244,186 +6265,89 @@ struct pigeon_listener {
     bool                      closed;
 };
 
-// --- Session lifecycle ---
-
-// Builds the backend session for an activated client: v1 key
-// derivation from the resolved record (mirrors api.go's
-// DeriveSessionChannel on the Listener side): send=backend->client,
-// recv=client->backend, with the client's per-session nonce folded into
-// the HKDF info so concurrent sessions under one record derive distinct
-// keys (🎯T44.1). The derived keys are the v2 record layer's masters;
-// the session exists only after the client's confirm record verifies.
-static int v1_backend_session(const pigeon_transport *transport,
-                              pigeon_stream_handle *primary,
-                              const pigeon_v1_pairing_record *rec,
-                              const uint8_t *nonce,
-                              const pigeon_dgchannel_def *datagrams,
-                              size_t datagram_count,
-                              pigeon_session **out)
+int pigeon_listener_init(const pigeon_listener_args *a, pigeon_listener **out)
 {
-    static const char k_send_label[] = "backend->client";
-    static const char k_recv_label[] = "client->backend";
-    uint8_t send_info[sizeof(k_send_label) - 1 + PIGEON_AUTH_NONCE_LEN];
-    uint8_t recv_info[sizeof(k_recv_label) - 1 + PIGEON_AUTH_NONCE_LEN];
-    memcpy(send_info, k_send_label, sizeof(k_send_label) - 1);
-    memcpy(send_info + sizeof(k_send_label) - 1, nonce, PIGEON_AUTH_NONCE_LEN);
-    memcpy(recv_info, k_recv_label, sizeof(k_recv_label) - 1);
-    memcpy(recv_info + sizeof(k_recv_label) - 1, nonce, PIGEON_AUTH_NONCE_LEN);
-
-    uint8_t send_key[32], recv_key[32];
-    int rv = -1;
-    if (pigeon_derive_session_key(rec->local_private_key, rec->peer_public_key,
-                                  send_info, sizeof(send_info), send_key) == 0 &&
-        pigeon_derive_session_key(rec->local_private_key, rec->peer_public_key,
-                                  recv_info, sizeof(recv_info), recv_key) == 0) {
-        pigeon_session_masters_args m = {
-            .role = PIGEON_RECORD_ROLE_RESPONDER,
-            .send_master = send_key,
-            .recv_master = recv_key,
-            .transport = transport,
-            .primary = primary,
-            .datagrams = datagrams,
-            .datagram_count = datagram_count,
-        };
-        rv = pigeon_session_new_from_masters(&m, out) == PIGEON_OK ? 0 : -1;
+    if (!out) return -1;
+    *out = NULL;
+    if (!a || !a->control || !a->identity || !a->identity->dh || !a->dial_listen || !a->lookup) {
+        return -1;
     }
-    pigeon_secure_zero(send_key, sizeof(send_key));
-    pigeon_secure_zero(recv_key, sizeof(recv_key));
-    return rv;
-}
-
-int pigeon_v1_accept_on_transport(const pigeon_transport *transport,
-                                  pigeon_stream_handle *primary,
-                                  pigeon_resolve_device_fn resolve,
-                                  void *resolve_userdata,
-                                  const pigeon_dgchannel_def *datagrams,
-                                  size_t datagram_count,
-                                  char *out_device_id, size_t out_device_id_cap,
-                                  char *out_route, size_t out_route_cap,
-                                  pigeon_session **out_session)
-{
-    if (!out_session) return -1;
-    *out_session = NULL;
-    if (!transport || !primary || !resolve) return -1;
-
-    // The client's auth_request is the first message on the bridged
-    // pipe, so it doubles as the "a client really matched" gate.
-    pigeon_backend_machine machine;
-    char device_id[PIGEON_AUTH_MAX_DEVICE_ID + 1] = {0};
-    pigeon_v1_pairing_record record = {0};
-    uint8_t session_nonce[PIGEON_AUTH_NONCE_LEN];
-    int rc = pigeon_run_backend_activation(transport, primary, resolve, resolve_userdata,
-                                           &machine, device_id, sizeof(device_id),
-                                           &record, session_nonce,
-                                           out_route, out_route_cap);
-    if (out_device_id && out_device_id_cap > 0) {
-        size_t n = strlen(device_id);
-        if (n >= out_device_id_cap) n = out_device_id_cap - 1;
-        memcpy(out_device_id, device_id, n);
-        out_device_id[n] = '\0';
+    if (a->datagram_count > PIGEON_MAX_DATAGRAM_CHANNELS ||
+        (a->datagram_count > 0 && !a->datagrams)) {
+        return -1;
     }
-    if (rc == 0) {
-        rc = v1_backend_session(transport, primary, &record, session_nonce,
-                                datagrams, datagram_count, out_session);
-    } else if (rc != 1) {
-        rc = -1;
+    // The same rules as the session: no channel ID 0, no duplicate IDs,
+    // bounded names.
+    for (size_t i = 0; i < a->datagram_count; i++) {
+        if (a->datagrams[i].channel_id == 0) return -1;
+        size_t nl = strnlen(a->datagrams[i].name, PIGEON_MAX_NAME_LEN);
+        if (nl == 0 || nl >= PIGEON_MAX_NAME_LEN) return -1;
+        for (size_t j = 0; j < i; j++) {
+            if (a->datagrams[j].channel_id == a->datagrams[i].channel_id) return -1;
+        }
     }
-    pigeon_secure_zero(&record, sizeof(record));
-    return rc;
-}
-
-// --- Public API ---
-
-int pigeon_listener_init(pigeon_listener **out,
-                         const pigeon_transport *control,
-                         const char *instance_id,
-                         pigeon_listen_dialer dial_listen,
-                         void *dial_userdata,
-                         pigeon_listen_owner_fn owner_close,
-                         pigeon_listen_owner_fn owner_free,
-                         pigeon_resolve_device_fn pairing,
-                         void *pairing_userdata,
-                         const pigeon_dgchannel_def *datagrams,
-                         size_t datagram_count)
-{
-    if (!out || !control || !dial_listen || !pairing) return -1;
-    if (datagram_count > PIGEON_MAX_DATAGRAM_CHANNELS) return -1;
 
     pigeon_listener *l = (pigeon_listener *)calloc(1, sizeof(*l));
     if (!l) return -1;
-
-    l->control          = *control;
-    l->dial_listen      = dial_listen;
-    l->dial_userdata    = dial_userdata;
-    l->owner_close      = owner_close;
-    l->owner_free       = owner_free;
-    l->resolve          = pairing;
-    l->resolve_userdata = pairing_userdata;
-    if (instance_id) {
-        size_t n = strlen(instance_id);
-        if (n >= sizeof(l->instance_id)) n = sizeof(l->instance_id) - 1;
-        memcpy(l->instance_id, instance_id, n);
-        l->instance_id[n] = '\0';
+    if (pigeon_instance_id_from_public_key(a->identity->public_key, l->instance_id,
+                                           sizeof(l->instance_id)) != 0) {
+        free(l);
+        return -1;
     }
-
-    // Validate + copy datagram channels with the same rules as
-    // pigeon_session_init: no duplicate ids, no id==0, names bounded.
-    for (size_t i = 0; i < datagram_count; i++) {
-        if (datagrams[i].channel_id == 0) { free(l); return -1; }
-        size_t nl = strlen(datagrams[i].name);
-        if (nl == 0 || nl >= PIGEON_MAX_NAME_LEN) { free(l); return -1; }
-        for (size_t j = 0; j < i; j++) {
-            if (datagrams[j].channel_id == datagrams[i].channel_id) {
-                free(l); return -1;
-            }
-        }
-        l->datagrams[i] = datagrams[i];
-    }
-    l->datagram_count = datagram_count;
-
+    l->control          = *a->control;
+    l->identity         = *a->identity;
+    l->dial_listen      = a->dial_listen;
+    l->dial_userdata    = a->dial_userdata;
+    l->owner_close      = a->owner_close;
+    l->owner_free       = a->owner_free;
+    l->lookup           = a->lookup;
+    l->lookup_userdata  = a->lookup_userdata;
+    for (size_t i = 0; i < a->datagram_count; i++) l->datagrams[i] = a->datagrams[i];
+    l->datagram_count = a->datagram_count;
     *out = l;
     return 0;
 }
 
 const char *pigeon_listener_instance_id(const pigeon_listener *l)
 {
-    if (!l) return NULL;
-    return l->instance_id;
+    return l ? l->instance_id : NULL;
 }
 
 int pigeon_listener_accept(pigeon_listener *l, pigeon_session **out_session)
 {
-    if (!l || !out_session) return -1;
-    if (l->closed) return -1;
-
+    if (!out_session) return -1;
     *out_session = NULL;
+    if (!l || l->closed) return -1;
 
-    // 1. Dial a fresh listen connection and wait for the relay to
-    //    bridge a client onto it.
+    // 1. Dial a fresh listen connection. The relay bridges a client onto
+    //    it; message 1 is the first frame on the primary stream.
     pigeon_transport      tr;
     pigeon_stream_handle *primary = NULL;
     void                 *owner   = NULL;
-    if (l->dial_listen(l->dial_userdata, &tr, &primary, &owner) != 0) {
-        return -1;
-    }
+    if (l->dial_listen(l->dial_userdata, &tr, &primary, &owner) != 0) return -1;
 
-    // 2. Run the v1 activation on the bridged primary against the
-    //    listener's resolver, then build the session, which adopts the
-    //    listen transport (and its owner cookie). A rejected or failed
-    //    client tears the listen connection down: rejected clients don't
-    //    materialise a Session (matches the Go side).
+    // 2. The session handshake, which returns a session only once the
+    //    client's confirm record verified. A failed handshake tears the
+    //    listen connection down and materialises no session.
+    pigeon_session_handshake_args ha = {
+        .identity = &l->identity,
+        .lookup = l->lookup,
+        .lookup_userdata = l->lookup_userdata,
+        .transport = &tr,
+        .primary = primary,
+        .datagrams = l->datagram_count > 0 ? l->datagrams : NULL,
+        .datagram_count = l->datagram_count,
+    };
     pigeon_session *sess = NULL;
-    if (pigeon_v1_accept_on_transport(&tr, primary, l->resolve, l->resolve_userdata,
-                                      l->datagrams, l->datagram_count,
-                                      NULL, 0, NULL, 0, &sess) != 0) {
+    int rv = pigeon_session_accept(&ha, &sess);
+    if (rv != PIGEON_OK) {
         if (l->owner_close && owner) l->owner_close(owner);
         if (l->owner_free  && owner) l->owner_free(owner);
-        return -1;
+        return rv;
     }
     sess->owner       = owner;
     sess->owner_close = l->owner_close;
     sess->owner_free  = l->owner_free;
-
     *out_session = sess;
     return 0;
 }
@@ -6433,12 +6357,8 @@ void pigeon_listener_close(pigeon_listener *l)
     if (!l) return;
     l->closed = true;
     if (l->owned_control != NULL) {
-        if (l->owned_control_close != NULL) {
-            l->owned_control_close(l->owned_control);
-        }
-        if (l->owned_control_free != NULL) {
-            l->owned_control_free(l->owned_control);
-        }
+        if (l->owned_control_close != NULL) l->owned_control_close(l->owned_control);
+        if (l->owned_control_free != NULL) l->owned_control_free(l->owned_control);
         l->owned_control = NULL;
     }
     if (l->dial_userdata_free != NULL && l->dial_userdata != NULL) {
@@ -6704,83 +6624,28 @@ void pigeon_loopback_free(pigeon_loopback_endpoint *e)
 
 // --- In-memory session handshake (tests only) ---
 
-// Session purpose, message 1: RL = 0 selects the default route
-// (docs/protocol-v2.md section 6.7). Message 2 is empty.
-#define TEST_PAIR_PAYLOAD1_LEN 1
-#define TEST_PAIR_MESSAGE1_LEN (PIGEON_NOISE_MESSAGE1_OVERHEAD + TEST_PAIR_PAYLOAD1_LEN)
-#define TEST_PAIR_MESSAGE2_LEN PIGEON_NOISE_MESSAGE2_OVERHEAD
-
-static const char k_test_pair_prologue_version[] = "pigeon/v2";
-static const char k_test_pair_prologue_purpose[] = "session";
-#define TEST_PAIR_PROLOGUE_LEN \
-    (sizeof(k_test_pair_prologue_version) - 1 + sizeof(k_test_pair_prologue_purpose) - 1 + \
-     PIGEON_INSTANCE_ID_LEN)
-
-// Runs messages 1 and 2 over the transports and finishes both sides.
-static int test_pair_handshake(const pigeon_test_session_pair_args *a,
-                               const pigeon_keypair *ini, const pigeon_keypair *res,
-                               const uint8_t psk[PIGEON_NOISE_PSK_LEN],
-                               pigeon_stream_handle **ini_primary,
-                               pigeon_stream_handle **res_primary,
-                               pigeon_noise_result **ini_result,
-                               pigeon_noise_result **res_result)
+// The responder's record lookup: the one record this pair holds.
+static int test_pair_lookup(void *userdata, const uint8_t peer_static[PIGEON_NOISE_KEY_LEN],
+                            pigeon_pairing_record *out)
 {
-    // Prologue (section 6.3): "pigeon/v2" || purpose || relay instance ID.
-    uint8_t prologue[TEST_PAIR_PROLOGUE_LEN];
-    char instance_id[PIGEON_INSTANCE_ID_LEN + 1];
-    if (pigeon_instance_id_from_public_key(res->public_key, instance_id, sizeof(instance_id)) != 0) {
-        return -1;
-    }
-    size_t off = 0;
-    memcpy(prologue + off, k_test_pair_prologue_version, sizeof(k_test_pair_prologue_version) - 1);
-    off += sizeof(k_test_pair_prologue_version) - 1;
-    memcpy(prologue + off, k_test_pair_prologue_purpose, sizeof(k_test_pair_prologue_purpose) - 1);
-    off += sizeof(k_test_pair_prologue_purpose) - 1;
-    memcpy(prologue + off, instance_id, PIGEON_INSTANCE_ID_LEN);
+    const pigeon_pairing_record *rec = (const pigeon_pairing_record *)userdata;
+    if (memcmp(rec->peer_static_public, peer_static, PIGEON_NOISE_KEY_LEN) != 0) return -1;
+    *out = *rec;
+    return 0;
+}
 
-    pigeon_noise_handshake *ih = NULL;
-    pigeon_noise_handshake *rh = NULL;
-    int rv = -1;
-    uint8_t msg1[TEST_PAIR_MESSAGE1_LEN];
-    uint8_t msg2[TEST_PAIR_MESSAGE2_LEN];
-    uint8_t payload[TEST_PAIR_PAYLOAD1_LEN] = {0};
-    uint8_t rx[TEST_PAIR_MESSAGE1_LEN];
-    size_t n = 0;
-    size_t payload_len = 0;
-    const pigeon_transport *it = a->initiator;
-    const pigeon_transport *rt = a->responder;
-
-    if (pigeon_noise_initiator_new(&ih, ini->private_key, res->public_key,
-                                   prologue, sizeof(prologue)) != PIGEON_NOISE_OK) goto out;
-    if (pigeon_noise_responder_new(&rh, res->private_key,
-                                   prologue, sizeof(prologue)) != PIGEON_NOISE_OK) goto out;
-
-    // The initiator's first stream is the primary stream (section 4).
-    if (it->open_stream(it->userdata, ini_primary) != 0) goto out;
-    if (pigeon_noise_write_message1(ih, payload, sizeof(payload),
-                                    msg1, sizeof(msg1), &n) != PIGEON_NOISE_OK) goto out;
-    if (it->send_on_stream(it->userdata, *ini_primary, msg1, n) != 0) goto out;
-
-    if (rt->accept_stream(rt->userdata, res_primary) != 0) goto out;
-    if (rt->recv_on_stream(rt->userdata, *res_primary, rx, sizeof(rx), &n) != 0) goto out;
-    if (n != TEST_PAIR_MESSAGE1_LEN) goto out;
-    if (pigeon_noise_read_message1(rh, rx, n, payload, sizeof(payload),
-                                   &payload_len) != PIGEON_NOISE_OK) goto out;
-    if (payload_len != TEST_PAIR_PAYLOAD1_LEN || payload[0] != 0) goto out;
-    if (pigeon_noise_write_message2(rh, psk, NULL, 0, msg2, sizeof(msg2), &n) != PIGEON_NOISE_OK) goto out;
-    if (rt->send_on_stream(rt->userdata, *res_primary, msg2, n) != 0) goto out;
-
-    if (it->recv_on_stream(it->userdata, *ini_primary, rx, sizeof(rx), &n) != 0) goto out;
-    if (n != TEST_PAIR_MESSAGE2_LEN) goto out;
-    if (pigeon_noise_read_message2(ih, psk, rx, n, NULL, 0, &payload_len) != PIGEON_NOISE_OK) goto out;
-
-    if (pigeon_noise_handshake_finish(ih, ini_result) != PIGEON_NOISE_OK) goto out;
-    if (pigeon_noise_handshake_finish(rh, res_result) != PIGEON_NOISE_OK) goto out;
-    rv = 0;
-out:
-    pigeon_noise_handshake_free(ih);
-    pigeon_noise_handshake_free(rh);
-    return rv;
+// Fills the record one side of a pairing would store (section 9).
+static int test_pair_record(pigeon_pairing_record *r, uint8_t role,
+                            const pigeon_keypair *local, const pigeon_keypair *peer,
+                            const uint8_t secret[PIGEON_NOISE_PSK_LEN])
+{
+    memset(r, 0, sizeof(*r));
+    r->role = role;
+    memcpy(r->local_static_public, local->public_key, PIGEON_NOISE_KEY_LEN);
+    memcpy(r->peer_static_public, peer->public_key, PIGEON_NOISE_KEY_LEN);
+    memcpy(r->pairing_secret, secret, PIGEON_NOISE_PSK_LEN);
+    return pigeon_instance_id_from_public_key(peer->public_key, r->peer_instance_id,
+                                              sizeof(r->peer_instance_id));
 }
 
 int pigeon_test_session_pair(const pigeon_test_session_pair_args *args,
@@ -6799,46 +6664,68 @@ int pigeon_test_session_pair(const pigeon_test_session_pair_args *args,
         return -1;
     }
 
-    // Fresh static keys and a fresh psk: no key is ever supplied.
+    // Fresh static keys and a fresh pairing secret: no key is ever
+    // supplied. The two records are what a pairing would have stored.
     pigeon_keypair ini, res;
-    uint8_t psk[PIGEON_NOISE_PSK_LEN];
-    pigeon_stream_handle *ini_primary = NULL;
-    pigeon_stream_handle *res_primary = NULL;
-    pigeon_noise_result *ini_result = NULL;
-    pigeon_noise_result *res_result = NULL;
+    uint8_t secret[PIGEON_NOISE_PSK_LEN];
+    pigeon_pairing_record ini_rec, res_rec;
+    pigeon_session_handshake *ih = NULL;
+    pigeon_session_handshake *rh = NULL;
     int rv = -1;
     if (pigeon_generate_keypair(&ini) != 0 || pigeon_generate_keypair(&res) != 0) goto out;
-    pigeon_random_bytes(psk, sizeof(psk));
-    if (test_pair_handshake(args, &ini, &res, psk, &ini_primary, &res_primary,
-                            &ini_result, &res_result) != 0) {
+    pigeon_random_bytes(secret, sizeof(secret));
+    if (test_pair_record(&ini_rec, PIGEON_PAIRING_ROLE_INITIATOR, &ini, &res, secret) != 0 ||
+        test_pair_record(&res_rec, PIGEON_PAIRING_ROLE_RESPONDER, &res, &ini, secret) != 0) {
         goto out;
     }
 
-    // The initiator sends its confirm record first; the responder's
-    // session exists only once that record verifies (section 7).
-    pigeon_session_args ia = {
-        .handshake = ini_result,
+    // The initiator's first stream is the primary stream (section 4).
+    pigeon_stream_handle *ini_primary = NULL;
+    pigeon_stream_handle *res_primary = NULL;
+    pigeon_noise_static_key ini_key, res_key;
+    pigeon_noise_static_key_from_keypair(&ini_key, &ini);
+    pigeon_noise_static_key_from_keypair(&res_key, &res);
+    if (it->open_stream(it->userdata, &ini_primary) != 0) goto out;
+    pigeon_session_handshake_args ia = {
+        .identity = &ini_key,
+        .record = &ini_rec,
         .transport = it,
         .primary = ini_primary,
         .datagrams = args->datagrams,
         .datagram_count = args->datagram_count,
     };
-    pigeon_session_args ra = ia;
-    ra.handshake = res_result;
-    ra.transport = rt;
-    ra.primary = res_primary;
-    if (pigeon_session_new(&ia, out_initiator) != PIGEON_OK) goto out;
-    if (pigeon_session_new(&ra, out_responder) != PIGEON_OK) {
+    if (pigeon_session_handshake_initiator_new(&ia, &ih) != PIGEON_OK) goto out;
+    if (pigeon_session_handshake_write_message1(ih) != PIGEON_OK) goto out;
+
+    if (rt->accept_stream(rt->userdata, &res_primary) != 0) goto out;
+    pigeon_session_handshake_args ra = {
+        .identity = &res_key,
+        .lookup = test_pair_lookup,
+        .lookup_userdata = &res_rec,
+        .transport = rt,
+        .primary = res_primary,
+        .datagrams = args->datagrams,
+        .datagram_count = args->datagram_count,
+    };
+    if (pigeon_session_handshake_responder_new(&ra, &rh) != PIGEON_OK) goto out;
+    if (pigeon_session_handshake_read_message1(rh) != PIGEON_OK) goto out;
+
+    // The initiator sends its confirm record first; the responder's
+    // session exists only once that record verifies (section 7).
+    if (pigeon_session_handshake_read_message2(ih, out_initiator) != PIGEON_OK) goto out;
+    if (pigeon_session_handshake_read_confirm(rh, out_responder) != PIGEON_OK) {
         pigeon_session_free(*out_initiator);
         *out_initiator = NULL;
         goto out;
     }
     rv = 0;
 out:
-    pigeon_noise_result_free(ini_result);
-    pigeon_noise_result_free(res_result);
+    pigeon_session_handshake_free(ih);
+    pigeon_session_handshake_free(rh);
+    pigeon_pairing_record_wipe(&ini_rec);
+    pigeon_pairing_record_wipe(&res_rec);
     pigeon_secure_zero(&ini, sizeof(ini));
     pigeon_secure_zero(&res, sizeof(res));
-    pigeon_secure_zero(psk, sizeof(psk));
+    pigeon_secure_zero(secret, sizeof(secret));
     return rv;
 }

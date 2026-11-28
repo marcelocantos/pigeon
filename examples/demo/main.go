@@ -202,10 +202,10 @@ func main() {
 	type clientSeed struct {
 		id        string
 		identity  crypto.Identity
-		clientRec *crypto.PairingRecordV1
+		clientRec *crypto.PairingRecord
 	}
 	seeds := make([]clientSeed, 0, *numClients)
-	pairings := make(map[string]*crypto.PairingRecordV1, *numClients)
+	pairings := make(map[string]*crypto.PairingRecord, *numClients)
 
 	for i := 1; i <= *numClients; i++ {
 		cid, err := crypto.NewFileIdentity(fmt.Sprintf("%s/client-%d-id.json", tmp, i))
@@ -438,15 +438,9 @@ func startRelay(ctx context.Context, b *bus) (string, error) {
 }
 
 // autoPair runs the v2 pairing ceremony for one (backend, client) pair
-// and returns (backendRecord, clientRecord) for the sessions.
-// Auto-confirms on both sides as soon as the codes match.
-//
-// Sessions still run the v1 auth_request / auth_ok activation until
-// 🎯T73.4, which needs v1 records. Once the v2 pairing has succeeded,
-// the demo therefore mints an interim v1 record pair from fresh key
-// pairs; 🎯T73.4 replaces it with the session handshake on the v2
-// records autoPair already checks.
-func autoPair(ctx context.Context, relayURL string, bid, cid crypto.Identity, _ *bus) (*crypto.PairingRecordV1, *crypto.PairingRecordV1, error) {
+// and returns (backendRecord, clientRecord), which the sessions then
+// reconnect with. Auto-confirms on both sides as soon as the codes match.
+func autoPair(ctx context.Context, relayURL string, bid, cid crypto.Identity, _ *bus) (*crypto.PairingRecord, *crypto.PairingRecord, error) {
 	pairer, err := pairing.Register(ctx, &pairing.Args{Relay: relayURL, Identity: bid})
 	if err != nil {
 		return nil, nil, fmt.Errorf("pairing.Register: %w", err)
@@ -508,24 +502,14 @@ func autoPair(ctx context.Context, relayURL string, bid, cid crypto.Identity, _ 
 		return nil, nil, fmt.Errorf("paired records name the wrong peers")
 	}
 
-	bkp, err := crypto.GenerateKeyPair()
-	if err != nil {
-		return nil, nil, err
-	}
-	ckp, err := crypto.GenerateKeyPair()
-	if err != nil {
-		return nil, nil, err
-	}
-	backendV1 := crypto.NewPairingRecordV1(cid.InstanceID(), relayURL, bkp, ckp.Public)
-	clientV1 := crypto.NewPairingRecordV1(bid.InstanceID(), relayURL, ckp, bkp.Public)
-	return backendV1, clientV1, nil
+	return res.rec, clientRec, nil
 }
 
 func runBackend(
 	ctx context.Context,
 	relayURL string,
 	identity crypto.Identity,
-	pairings map[string]*crypto.PairingRecordV1,
+	pairings map[string]*crypto.PairingRecord,
 	idLookup map[string]string,
 	b *bus,
 	ready chan<- struct{},
@@ -534,7 +518,7 @@ func runBackend(
 
 	lis, id, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: identity,
-		Pairing: func(clientID string) (*crypto.PairingRecordV1, error) {
+		Pairing: func(clientID string) (*crypto.PairingRecord, error) {
 			rec, ok := pairings[clientID]
 			if !ok {
 				return nil, fmt.Errorf("unknown client %q", clientID)
@@ -666,15 +650,14 @@ func serveBackendSession(ctx context.Context, sess *pigeon.Session, clientID str
 	<-ctx.Done()
 }
 
-func startClient(ctx context.Context, relayURL, demoID string, identity crypto.Identity, backendInstance string, crec *crypto.PairingRecordV1, b *bus) (*clientHarness, error) {
+func startClient(ctx context.Context, relayURL, demoID string, identity crypto.Identity, backendInstance string, crec *crypto.PairingRecord, b *bus) (*clientHarness, error) {
 	tlsCfg := &tls.Config{InsecureSkipVerify: true}
 	sess, err := pigeon.Connect(ctx, &pigeon.ConnectArgs{
-		InstanceID: backendInstance,
-		Record:     crec,
-		Identity:   identity,
-		Relay:      relayURL,
-		TLS:        tlsCfg,
-		Datagrams:  dgChannels,
+		Record:    crec,
+		Identity:  identity,
+		Relay:     relayURL,
+		TLS:       tlsCfg,
+		Datagrams: dgChannels,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("connect: %w", err)

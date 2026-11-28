@@ -374,7 +374,8 @@ func (s *WebTransportServer) handleConnect(r *http.Request, sess *wtSession, ins
 		return
 	}
 	slog.Info("client connected", "instance", instanceID, "transport", "webtransport")
-	bridge(inst, sess, listen)
+	client, backend := s.hub.tapped(sess, listen)
+	bridge(inst, client, backend)
 }
 
 // Hub returns the shared hub for use by other server types.

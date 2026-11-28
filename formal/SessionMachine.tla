@@ -91,8 +91,12 @@ DeriveKey(a, b) == IF KeyRank(a) <= KeyRank(b) THEN <<"ecdh", a, b>> ELSE <<"ecd
 DeriveCode(a, b) == IF KeyRank(a) <= KeyRank(b) THEN <<"code", a, b>> ELSE <<"code", b, a>>
 \* minimum of two values
 Min(a, b) == IF a < b THEN a ELSE b
-\* Interface contract with PairingCeremony.tla: a PairingRecord is well-formed iff it carries a non-default peer instance ID and ephemeral pubkey. SessionMachine treats this as an axiom over its initial state — the session begins with a record that PairingCeremony.tla's PairingProducesValidRecord postcondition has already established.
-ValidPairingRecord(r) == r.peer_instance_id /= "none" /\ r.peer_eph_pub /= "none"
+\* Symbolic transport key of one session handshake: a function of both ephemerals (ee, se) and the pairing secret, so a fresh responder ephemeral gives a fresh key (section 10).
+SessionKey(ie, re) == <<"session", ie, re>>
+\* InstanceID(S) = base64url-nopad(HASH(S)[0:16]) (section 3): a function of the static key alone.
+InstanceIDOf(k) == <<"instance_id", k>>
+\* Interface contract with PairingCeremony.tla (protocol/pairing.yaml, same definition): a v2 PairingRecord carries the peer's authenticated static key, the pairing secret (the session psk), and a peer instance ID computed from that key (sections 3 and 9). SessionMachine treats this as an axiom over its initial state — the session begins with a record that PairingCeremony.tla's PairingProducesValidRecord postcondition has already established.
+ValidPairingRecord(r) == r.peer_static_pub /= "none" /\ r.pairing_secret /= "none" /\ r.peer_instance_id = InstanceIDOf(r.peer_static_pub)
 
 
 

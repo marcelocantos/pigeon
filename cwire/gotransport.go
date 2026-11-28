@@ -17,6 +17,7 @@ package cwire
 // extern int cwireGoSendOnStream(void *udata, pigeon_stream_handle *h, uint8_t *data, size_t len);
 // extern int cwireGoRecvOnStream(void *udata, pigeon_stream_handle *h, uint8_t *buf, size_t buf_len, size_t *out_len);
 // extern int cwireGoCloseStream(void *udata, pigeon_stream_handle *h);
+// extern int cwireGoResetStream(void *udata, pigeon_stream_handle *h);
 // extern int cwireGoSendDatagram(void *udata, uint8_t *data, size_t len);
 // extern int cwireGoRecvDatagram(void *udata, uint8_t *buf, size_t buf_len, size_t *out_len);
 //
@@ -32,6 +33,7 @@ package cwire
 import "C"
 
 import (
+	"crypto/subtle"
 	"errors"
 	"io"
 	"runtime/cgo"
@@ -49,16 +51,30 @@ import (
 // transport on every per-stream call. The transport must mint each
 // handle as a real C pointer (e.g. via C.malloc) so the value can
 // round-trip through cgo without uintptr conversions that go vet
-// flags. The transport is responsible for freeing the underlying
-// allocation when CloseStream is called.
+// flags.
+//
+// Each message is one frame (a 4-byte big-endian length prefix on the
+// wire, docs/protocol-v2.md section 4). RecvOnStream returns io.EOF for
+// a clean end of the peer's direction (FIN) at a frame boundary and any
+// other error for a reset or failure. CloseStream ends this side's
+// direction (FIN) and must leave the receive direction readable;
+// ResetStream aborts both directions.
 type GoTransport interface {
 	OpenStream() (handle unsafe.Pointer, err error)
 	AcceptStream() (handle unsafe.Pointer, err error)
 	SendOnStream(handle unsafe.Pointer, msg []byte) error
 	RecvOnStream(handle unsafe.Pointer) ([]byte, error)
 	CloseStream(handle unsafe.Pointer) error
+	ResetStream(handle unsafe.Pointer) error
 	SendDatagram(payload []byte) error
 	RecvDatagram() ([]byte, error)
+}
+
+// StreamReleaser is implemented by a GoTransport that keeps per-handle
+// state: a Session calls ReleaseStream once it has freed the stream that
+// used the handle (and for the primary stream when the session closes).
+type StreamReleaser interface {
+	ReleaseStream(handle unsafe.Pointer)
 }
 
 // GoTransportRef ties a GoTransport to a cgo.Handle. The C-side
@@ -67,10 +83,10 @@ type GoTransport interface {
 // //export'd trampolines below recover it via a normal C-pointer
 // dereference (no unsafe.Pointer ↔ uintptr round-trip, no vet flag).
 //
-// Lifecycle: the ref must outlive every pigeon_session that copies
-// its transport vtable (pigeon_session_init copies the vtable +
-// userdata pointer into the session struct). Call Close() once no
-// session references the transport.
+// Lifecycle: the ref must outlive every pigeon_session that copies its
+// transport vtable. A Session returned by Connect or Accept owns its ref
+// and closes it in Session.Close; otherwise call Close() once no session
+// references the transport.
 type GoTransportRef struct {
 	handle cgo.Handle
 	cudata *C.cwire_go_udata
@@ -82,6 +98,14 @@ func NewGoTransportRef(t GoTransport) *GoTransportRef {
 	h := cgo.NewHandle(t)
 	cu := C.cwire_alloc_go_udata(C.uintptr_t(h))
 	return &GoTransportRef{handle: h, cudata: cu}
+}
+
+// transport returns the registered GoTransport.
+func (r *GoTransportRef) transport() GoTransport {
+	if r == nil || r.handle == 0 {
+		return nil
+	}
+	return r.handle.Value().(GoTransport)
 }
 
 // Close releases the cgo.Handle and frees the C-side userdata box.
@@ -187,6 +211,15 @@ func cwireGoCloseStream(udata unsafe.Pointer, h *C.pigeon_stream_handle) C.int {
 	return 0
 }
 
+//export cwireGoResetStream
+func cwireGoResetStream(udata unsafe.Pointer, h *C.pigeon_stream_handle) C.int {
+	t := recoverGoTransport(udata)
+	if err := t.ResetStream(unsafe.Pointer(h)); err != nil {
+		return -1
+	}
+	return 0
+}
+
 //export cwireGoSendDatagram
 func cwireGoSendDatagram(udata unsafe.Pointer, data *C.uint8_t, n C.size_t) C.int {
 	t := recoverGoTransport(udata)
@@ -241,5 +274,30 @@ func cwireGoStaticDH(udata unsafe.Pointer, peerPublic *C.uint8_t, out *C.uint8_t
 	dst := unsafe.Slice((*byte)(unsafe.Pointer(out)), staticKeyLen)
 	copy(dst, shared)
 	clear(shared)
+	return 0
+}
+
+// --- Record lookup bridge (handshake.go) ---
+//
+// The responder's record lookup, called by the C core with the
+// initiator's authenticated static key.
+
+//export cwireGoLookup
+func cwireGoLookup(udata unsafe.Pointer, peerStatic *C.uint8_t, out *C.pigeon_pairing_record) C.int {
+	cu := (*C.cwire_go_udata)(udata)
+	fn := cgo.Handle(cu.handle).Value().(func([]byte) (*crypto.PairingRecord, bool))
+	peer := C.GoBytes(unsafe.Pointer(peerStatic), staticKeyLen)
+	rec, ok := fn(peer)
+	if !ok || rec == nil || rec.Role != crypto.RoleResponder ||
+		len(rec.PeerStaticPublic) != staticKeyLen ||
+		subtle.ConstantTimeCompare(rec.PeerStaticPublic, peer) != 1 {
+		return -1
+	}
+	c, err := recordToC(rec)
+	if err != nil {
+		return -1
+	}
+	*out = *c
+	freeRecordC(c)
 	return 0
 }

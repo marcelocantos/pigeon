@@ -63,10 +63,10 @@ sed '/#include "wire_gen.h"/r '"$OUTDIR/.wire_fragment.h" \
 mv "$TMP_H" "$OUTDIR/pigeon.h"
 rm -f "$OUTDIR/.wire_fragment.h"
 
-# Append session_gen.h (post-T39 SessionMachine declarations) and the
-# activation driver header. Both protogen-generated headers can coexist
-# in one TU now that PIGEON_<protocol>_<KIND>_<NAME> per-protocol
-# prefixes resolve the namespace collision (T32.1).
+# Append session_gen.h (post-T39 SessionMachine declarations), the Noise
+# handshake, pairing and session-handshake headers. The protogen-
+# generated headers coexist in one TU now that PIGEON_<protocol>_<KIND>_
+# <NAME> per-protocol prefixes resolve the namespace collision (T32.1).
 #
 # These are appended OUTSIDE pigeon.h's PIGEON_H header guard, so wrap
 # them in their own guard to keep re-inclusion (e.g. from loopback.h
@@ -88,20 +88,6 @@ rm -f "$OUTDIR/.wire_fragment.h"
         -e '/^\/\/ Code generated/d' \
         "$SRCDIR/include/pigeon/session_gen.h"
     echo ""
-    echo "// --- Activation handshake driver (from activation.h) ---"
-    echo ""
-    sed -e '/#ifndef PIGEON_ACTIVATION_H/d' \
-        -e '/#define PIGEON_ACTIVATION_H/d' \
-        -e '/#endif.*PIGEON_ACTIVATION_H/d' \
-        -e '/#include <stdbool.h>/d' \
-        -e '/#include <stddef.h>/d' \
-        -e '/#include <stdint.h>/d' \
-        -e '/#include "pigeon.h"/d' \
-        -e '/#include "session_gen.h"/d' \
-        -e '/^\/\/ Copyright/d' \
-        -e '/^\/\/ SPDX/d' \
-        "$SRCDIR/include/pigeon/activation.h"
-    echo ""
     echo "// --- Noise_IKpsk2 handshake (from noise.h) ---"
     echo ""
     sed -e '/^\/\/ Copyright/d' \
@@ -115,6 +101,15 @@ rm -f "$OUTDIR/.wire_fragment.h"
         -e '/#include "pigeon.h"/d' \
         -e '/#include "noise.h"/d' \
         "$SRCDIR/include/pigeon/pairing.h"
+    echo ""
+    echo "// --- Protocol v2 session handshake, listener and connect (from connect.h) ---"
+    echo ""
+    sed -e '/^\/\/ Copyright/d' \
+        -e '/^\/\/ SPDX/d' \
+        -e '/#include "pigeon.h"/d' \
+        -e '/#include "noise.h"/d' \
+        -e '/#include "pairing.h"/d' \
+        "$SRCDIR/include/pigeon/connect.h"
     echo ""
     echo "#endif // PIGEON_H_AMALGAMATED_EXTRAS"
 } >> "$OUTDIR/pigeon.h"
@@ -163,14 +158,6 @@ HEADER
         -e '/^\/\/ SPDX/d' \
         -e '/^\/\/ Code generated/d' \
         "$SRCDIR/src/session_gen.c"
-
-    echo ""
-    echo "// --- Activation handshake driver ---"
-    echo ""
-    sed -e '/^#include/d' \
-        -e '/^\/\/ Copyright/d' \
-        -e '/^\/\/ SPDX/d' \
-        "$SRCDIR/src/activation.c"
 
     # Protocol v1 internals (raw-key AEAD and the legacy context) that
     # the not-yet-migrated v1 code still uses. Internal: pigeon.c only,
@@ -287,9 +274,16 @@ HEADER
         -e '/^\/\/ SPDX/d' \
         "$SRCDIR/src/pairing.c"
 
-    # Multi-client Listener (T32.2). Pull in after activation +
-    # session_gen so the activation driver and the SessionMachine
-    # state constants are visible at this point in the TU.
+    # Protocol v2 session handshake (🎯T73.4).
+    echo ""
+    echo "// --- Session handshake ---"
+    echo ""
+    sed -e '/^#include/d' \
+        -e '/^\/\/ Copyright/d' \
+        -e '/^\/\/ SPDX/d' \
+        "$SRCDIR/src/session_handshake.c"
+
+    # Multi-client Listener (T32.2), on the session handshake.
     echo ""
     echo "// --- Multi-client listener ---"
     echo ""
@@ -306,6 +300,8 @@ HEADER
     echo ""
     sed -e 's:#include "pigeon/loopback.h":#include "loopback.h":' \
         -e '/^#include "pigeon\/noise.h"/d' \
+        -e '/^#include "pigeon\/pairing.h"/d' \
+        -e '/^#include "pigeon\/connect.h"/d' \
         -e '/^#include <stdlib.h>/d' \
         -e '/^#include <string.h>/d' \
         -e '/^\/\/ Copyright/d' \

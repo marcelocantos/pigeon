@@ -169,19 +169,6 @@ typedef struct {
     uint8_t public_key[32];
 } pigeon_keypair;
 
-// PROTOCOL v1 ONLY (removed by 🎯T73.4): the record the v1 auth_request /
-// auth_ok activation path derives its keys from. It stores a local
-// private key, which v2 forbids (docs/protocol-v2.md section 9). Pairing
-// produces the v2 pigeon_pairing_record (pigeon/pairing.h) instead;
-// nothing in v2 creates one of these.
-typedef struct {
-    char peer_instance_id[64];
-    char relay_url[256];
-    uint8_t local_private_key[32];
-    uint8_t local_public_key[32];
-    uint8_t peer_public_key[32];
-} pigeon_v1_pairing_record;
-
 // --- Transport abstraction ---
 // User provides these callbacks to connect pigeon to their QUIC stack.
 
@@ -196,10 +183,10 @@ typedef struct {
     // --- Single-stream + datagram (legacy / pair-mode) ---
     //
     // These callbacks operate on the transport's primary bidirectional
-    // stream and the connection-level datagram channel. They are the
-    // foundation of the v0.16-era single-channel API and remain
-    // available for backwards compatibility (e.g. the cmd/crypto-peer
-    // cross-language test).
+    // stream and the connection-level datagram channel. send_stream /
+    // recv_stream are the v0.16-era single-channel API, kept for the
+    // internal v1 code that 🎯T73.8 removes; sessions use the per-stream
+    // callbacks below and the datagram pair.
 
     // Send length-prefixed message on the bidirectional stream.
     int (*send_stream)(void *userdata, const uint8_t *data, size_t len);
@@ -264,8 +251,7 @@ int pigeon_keypair_from_private(pigeon_keypair *kp, const uint8_t *private_key);
 // private keys and capabilities held by language bindings.
 void pigeon_secure_zero(void *buf, size_t n);
 
-// Fill buf with n cryptographically-secure random bytes. Used to mint the
-// per-session activation nonce (see PIGEON_AUTH_NONCE_LEN in activation.h).
+// Fill buf with n cryptographically-secure random bytes.
 void pigeon_random_bytes(uint8_t *buf, size_t n);
 
 // PROTOCOL v1 ONLY (removed by 🎯T73.8): the v1 6-digit code from two
@@ -382,6 +368,7 @@ int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out);
 #define PIGEON_ERR_TOKEN_USED     (-16) // pairing: the token's psk was already consumed
 #define PIGEON_ERR_MALFORMED      (-17) // a token or stored record failed to decode or check
 #define PIGEON_ERR_STATE          (-18) // a call out of order (e.g. a pairing code before the handshake)
+#define PIGEON_ERR_UNKNOWN_PEER   (-19) // session handshake: no pairing record for the initiator's key
 
 // --- Sessions (protocol v2) ---
 //
@@ -425,8 +412,7 @@ typedef struct {
 } pigeon_dgchannel_def;
 
 // pigeon_listen_owner_fn closes / frees the resources behind the owner
-// cookie a listen-dialer hands to an adopted session (see the Listener
-// API below).
+// cookie a listen-dialer hands to an adopted session (pigeon/connect.h).
 typedef void (*pigeon_listen_owner_fn)(void *owner);
 
 typedef struct pigeon_session pigeon_session;
@@ -486,6 +472,18 @@ void pigeon_session_free(pigeon_session *s);
 
 // True once the session has aborted (section 14).
 bool pigeon_session_aborted(const pigeon_session *s);
+
+// The peer's authenticated static public key (32 bytes), from the
+// handshake that built the session. Returns 0, or -1 for NULL.
+int pigeon_session_peer_static(const pigeon_session *s, uint8_t out[32]);
+
+// InstanceID(peer static key), NUL-terminated: computed from the
+// authenticated key, never read from the wire (section 3).
+const char *pigeon_session_peer_instance_id(const pigeon_session *s);
+
+// The route the initiator selected in message 1 (section 6.7),
+// NUL-terminated; "" for the default service.
+const char *pigeon_session_route(const pigeon_session *s);
 
 // Datagrams dropped by the replay window, the tag check, plaintext
 // validation or an undeclared channel ID (section 12.5).
@@ -567,26 +565,6 @@ int pigeon_datagram_recv(pigeon_datagram *d,
                          uint8_t *buf, size_t buf_len,
                          pigeon_datagram_part *part);
 
-// --- pigeon_connect_on_transport (v1 activation; replaced by 🎯T73.4) ---
-//
-// Bring up a client-side session against a paired backend over a
-// transport whose primary stream is already bridged: run the v1
-// auth_request / auth_ok activation for device_id, then build a v2
-// session on the primary stream from keys derived from `record`. Both
-// `record` and `device_id` are required; pairing uses the pairing pipe
-// below instead. The caller owns `transport` (and `primary_handle`);
-// pigeon_session_free does NOT close them.
-//
-// Returns 0 on success and writes *out_session.
-int pigeon_connect_on_transport(const pigeon_transport *transport,
-                                pigeon_stream_handle *primary_handle,
-                                const char *peer_instance_id,
-                                const char *device_id,
-                                const pigeon_v1_pairing_record *record,
-                                const pigeon_dgchannel_def *datagrams,
-                                size_t datagram_count,
-                                pigeon_session **out_session);
-
 // --- Pairing pipe ---
 //
 // PROTOCOL v1 ONLY (removed by 🎯T73.7 / 🎯T73.8): the primary stream
@@ -620,226 +598,10 @@ int pigeon_pairing_pipe_recv(const pigeon_pairing_pipe *p,
 // generated ceremony machines (pairingceremony_gen.h) are stepped by
 // pairing_driver_fsm.c.
 
-// --- v1 PairingRecord serialisation (PROTOCOL v1 ONLY; removed by 🎯T73.4) ---
-// Still read by the v1 activation path of the Kotlin SDK. The v2 record
-// ("PGR" version 2) is pigeon_pairing_record_encode / _decode.
-// Fixed-schema, zero-alloc format:
-//   [0]     magic byte 0x50 ('P')
-//   [1]     magic byte 0x47 ('G')
-//   [2]     magic byte 0x52 ('R')
-//   [3]     version byte (1)
-//   [4..67]   peer_instance_id (64 bytes, null-padded)
-//   [68..323] relay_url (256 bytes, null-padded)
-//   [324..355] local_private_key (32 bytes)
-//   [356..387] local_public_key (32 bytes)
-//   [388..419] peer_public_key (32 bytes)
-// Total: 420 bytes.
-
-#define PIGEON_V1_PAIRING_RECORD_SIZE 420
-
-// Serialise rec into buf. Returns PIGEON_V1_PAIRING_RECORD_SIZE on success,
-// or -1 if buf_len < PIGEON_V1_PAIRING_RECORD_SIZE.
-int pigeon_v1_pairing_record_serialize(const pigeon_v1_pairing_record *rec,
-                                    uint8_t *buf, size_t buf_len);
-
-// Deserialise rec from buf. Returns PIGEON_V1_PAIRING_RECORD_SIZE on success,
-// or -1 if buf_len < PIGEON_V1_PAIRING_RECORD_SIZE or the header is malformed.
-int pigeon_v1_pairing_record_deserialize(pigeon_v1_pairing_record *rec,
-                                      const uint8_t *buf, size_t buf_len);
-
-// --- Multi-client Listener (post-T32.2) ---
+// --- Session handshake, listener, register and connect ---
 //
-// The Listener mirrors Go's pigeon.Register / Listener.Accept under
-// T45's remote-Listen L1 model (docs/DESIGN.md §3). A backend holds
-// one register control connection open for the instance's lifetime,
-// then dials a fresh `listen` connection per client. The relay matches
-// each arriving client to a parked listen and bridges the two QUIC
-// connections end-to-end, so every accepted Session rides its OWN
-// pipe — there is no shared connection or per-client clientTag demux.
-//
-// The listener does not own the transports itself; instead it holds a
-// `dial_listen` callback that produces a fresh listen transport on
-// each accept. pigeon_register wires this to an ngtcp2 dialer
-// (PIGEON_ROLE_LISTEN); tests wire it to a loopback dialer. The
-// callback owns the heap memory for each transport and the listener
-// hands that ownership to the resulting Session.
-//
-// Threading: per docs/DESIGN.md §5, the C ABI is "single-threaded,
-// caller-owns-concurrency". pigeon_listener_accept does its work
-// synchronously on the calling thread — it dials a listen, runs the
-// activation handshake, and returns one Session bound to that pipe.
-//
-// Memory: each accepted Session OWNS its own listen transport and
-// closes it on pigeon_session_free. The application is responsible
-// for freeing accepted Sessions (call pigeon_session_free). The
-// register control connection is owned by the listener and torn down
-// by pigeon_listener_close.
-
-// Opaque listener handle. Definition lives in c/src/listener.c.
-typedef struct pigeon_listener pigeon_listener;
-
-// pigeon_resolve_device_fn looks up a connecting client's
-// PairingRecord by its device ID. Identical to the typedef of the
-// same name in activation.h — repeated here (C11 allows redundant
-// typedefs of the same shape) so the listener API doesn't require
-// the activation header. Return 0 on success (out_record populated
-// as a pigeon_v1_pairing_record*), -1 to reject the client.
-typedef int (*pigeon_resolve_device_fn)(void *userdata,
-                                        const char *device_id,
-                                        void *out_record);
-
-// pigeon_listen_dialer dials one fresh `listen` connection for the
-// instance and waits for the relay to bridge a client onto it. On
-// success it must:
-//   * fill *out_transport with the listen connection's transport vtable,
-//   * write the bridged primary stream handle into *out_primary,
-//   * write an opaque owner cookie into *out_owner (passed back to the
-//     close/free hooks when the Session that adopts this transport is
-//     torn down).
-// Returns 0 on success, -1 on dial/bridge failure. Invoked
-// synchronously from pigeon_listener_accept on the caller's thread.
-typedef int (*pigeon_listen_dialer)(void *userdata,
-                                    pigeon_transport *out_transport,
-                                    pigeon_stream_handle **out_primary,
-                                    void **out_owner);
-
-// (pigeon_listen_owner_fn is declared above, with the session API.)
-// owner_close
-// is called first (tear down the QUIC connection), then owner_free
-// (release the heap).
-
-// Initialise a listener around a register control transport and a
-// listen-dialer. The control transport is kept open for the instance's
-// lifetime (no traffic flows on it). `instance_id` is the relay-
-// assigned (or self-assigned) instance ID this listener advertises.
-//
-// `dial_listen` / `dial_userdata` produce a fresh bridged listen
-// connection on each accept (see pigeon_listen_dialer). `owner_close`
-// / `owner_free` tear down the per-listen transport when its Session
-// closes.
-//
-// `pairing` is the per-client device-id → PairingRecord lookup,
-// invoked synchronously on the accept thread when a client's
-// auth_request arrives. `datagrams` declares the named datagram
-// channels available on each accepted session.
-//
-// Returns 0 on success and writes the listener handle into *out; the
-// listener is heap-allocated and must be released with
-// pigeon_listener_close. Returns -1 on validation failure.
-int pigeon_listener_init(pigeon_listener **out,
-                         const pigeon_transport *control,
-                         const char *instance_id,
-                         pigeon_listen_dialer dial_listen,
-                         void *dial_userdata,
-                         pigeon_listen_owner_fn owner_close,
-                         pigeon_listen_owner_fn owner_free,
-                         pigeon_resolve_device_fn pairing,
-                         void *pairing_userdata,
-                         const pigeon_dgchannel_def *datagrams,
-                         size_t datagram_count);
-
-// Return the listener's relay-assigned instance ID. The pointer
-// remains valid for the listener's lifetime.
-const char *pigeon_listener_instance_id(const pigeon_listener *l);
-
-// Dial a fresh listen connection, wait for the relay to bridge a
-// client onto it, run the v1 auth_request / auth_ok activation against
-// the resolver supplied to pigeon_listener_init (replaced by the v2
-// session handshake in 🎯T73.4), and return a v2 session on that pipe.
-// The session exists only after the client's confirm record verifies.
-//
-// Returns 0 on success and writes the heap-allocated session pointer
-// into *out_session. The session owns its listen transport; the caller
-// owns the session and must release it with pigeon_session_free
-// (which closes the underlying transport). Returns -1 on dial /
-// activation failure or listener shutdown.
-int pigeon_listener_accept(pigeon_listener *l, pigeon_session **out_session);
-
-// Tear down the listener: close the register control transport and
-// free the listener struct itself. Idempotent on NULL. Sessions
-// already returned by pigeon_listener_accept are independently owned
-// and unaffected — free them via pigeon_session_free.
-void pigeon_listener_close(pigeon_listener *l);
-
-// --- pigeon_register convenience (high-level) ---
-//
-// `pigeon_register` is a thin wrapper that dials the register control
-// connection (PIGEON_ROLE_REGISTER) and wires an ngtcp2 listen-dialer
-// (PIGEON_ROLE_LISTEN) into pigeon_listener_init. It lives in a
-// separate compilation unit (c/src/listener_ngtcp2.c) because it
-// depends on ngtcp2 + quictls (vendored under c/vendor/), which the
-// amalgamated build does not link. Builds that need this entry point
-// link c/src/listener.c + c/src/listener_ngtcp2.c +
-// c/src/ngtcp2_transport.c against the vendored libs (see
-// test-c-ngtcp2 in the Makefile).
-//
-// On success, writes the listener handle into *out_listener, the
-// relay-assigned instance ID into out_instance_id (NUL-terminated;
-// truncated if the buffer is too small), and returns 0. The listener
-// owns the register control transport; pigeon_listener_close tears it
-// down. Each accepted Session owns its own listen transport.
-//
-// self_instance_id NULL/"" asks the relay to assign a random ID (pairing-
-// time instances); identity may then be NULL, and the listener's listen
-// dials present the capability the relay returns. A non-empty
-// self_instance_id must be derived from identity (see
-// pigeon_instance_id_from_public_key), which answers the relay's
-// ownership challenge on the register and on every listen dial. The
-// listener keeps a copy of identity and wipes it on close.
-int pigeon_register(const char *relay_host,
-                    const char *relay_port,
-                    const char *self_instance_id,  // may be NULL
-                    const pigeon_keypair *identity, // required with self_instance_id
-                    const char *token,             // may be NULL
-                    pigeon_resolve_device_fn pairing,
-                    void *pairing_userdata,
-                    const pigeon_dgchannel_def *datagrams,
-                    size_t datagram_count,
-                    pigeon_listener **out_listener,
-                    char *out_instance_id, size_t out_instance_id_cap);
-
-// --- pigeon_connect convenience (high-level, T32.4) ---
-//
-// `pigeon_connect` is the client-side mirror of `pigeon_register`:
-// brings up an ngtcp2 transport (PIGEON_ROLE_CONNECT), binds the
-// primary QUIC stream as a multi-channel slot, and runs the v1
-// auth_request / auth_ok activation via pigeon_connect_on_transport
-// (`record` and `device_id` are required). Lives in the same
-// compilation unit as pigeon_register because both depend on the
-// ngtcp2 transport.
-//
-// On success, *out_conn points to a freshly allocated pigeon_connection
-// that owns the underlying ngtcp2 transport and the resulting
-// pigeon_session. Use pigeon_connect_session() to obtain the session
-// pointer (suitable for pigeon_session_open_stream et al), and call
-// pigeon_connect_close() when finished — it tears down the session,
-// closes the ngtcp2 transport, and frees the connection struct.
-
-// Opaque connection handle. Owns one ngtcp2 transport + one session.
-typedef struct pigeon_connection pigeon_connection;
-
-int pigeon_connect(const char *relay_host,
-                   const char *relay_port,
-                   const char *peer_instance_id,
-                   const char *device_id,
-                   const char *token, // may be NULL
-                   const pigeon_v1_pairing_record *record,
-                   const pigeon_dgchannel_def *datagrams,
-                   size_t datagram_count,
-                   pigeon_connection **out_conn);
-
-// Return the connection's session pointer. The session is owned by
-// the connection; do NOT call pigeon_session_free on it. Stays valid
-// until pigeon_connect_close().
-pigeon_session *pigeon_connect_session(pigeon_connection *c);
-
-// Tear down the connection: close the session, close the underlying
-// ngtcp2 transport, free the connection struct. Idempotent on NULL.
-// Before calling, stop initiating session operations and join every active
-// pigeon_stream_* / pigeon_datagram_* call. Closing the underlying transport
-// joins its vtable calls, but cannot keep this high-level session alive while
-// pigeon_connect_close frees the containing connection allocation.
-void pigeon_connect_close(pigeon_connection *c);
+// See pigeon/connect.h: the v2 "session" handshake (docs/protocol-v2.md
+// section 10) that builds a pigeon_session from a stored pairing record.
 
 #endif // PIGEON_H
 
@@ -864,7 +626,8 @@ typedef enum {
 	PIGEON_BACKEND_VALIDATE_CODE,
 	PIGEON_BACKEND_STORE_PAIRED,
 	PIGEON_BACKEND_PAIRED,
-	PIGEON_BACKEND_AUTH_CHECK,
+	PIGEON_BACKEND_LOOKUP_RECORD,
+	PIGEON_BACKEND_AWAIT_CONFIRM,
 	PIGEON_BACKEND_SESSION_ACTIVE,
 	PIGEON_BACKEND_RELAY_CONNECTED,
 	PIGEON_BACKEND_CANDIDATES_ADVERTISED,
@@ -886,7 +649,7 @@ typedef enum {
 	PIGEON_CLIENT_WAIT_PAIR_COMPLETE,
 	PIGEON_CLIENT_PAIRED,
 	PIGEON_CLIENT_RECONNECT,
-	PIGEON_CLIENT_SEND_AUTH,
+	PIGEON_CLIENT_AWAIT_MESSAGE2,
 	PIGEON_CLIENT_SESSION_ACTIVE,
 	PIGEON_CLIENT_RELAY_CONNECTED,
 	PIGEON_CLIENT_PAIR_DIALING,
@@ -910,8 +673,9 @@ typedef enum {
 	PIGEON_SESSION_MSG_PAIR_HELLO_ACK,
 	PIGEON_SESSION_MSG_PAIR_CONFIRM,
 	PIGEON_SESSION_MSG_PAIR_COMPLETE,
-	PIGEON_SESSION_MSG_AUTH_REQUEST,
-	PIGEON_SESSION_MSG_AUTH_OK,
+	PIGEON_SESSION_MSG_SESSION_MESSAGE1,
+	PIGEON_SESSION_MSG_SESSION_MESSAGE2,
+	PIGEON_SESSION_MSG_SESSION_CONFIRM,
 	PIGEON_SESSION_MSG_CANDIDATES,
 	PIGEON_SESSION_MSG_PAIR_CHECK,
 	PIGEON_SESSION_MSG_PAIR_CHECK_ACK,
@@ -926,9 +690,10 @@ typedef enum {
 	PIGEON_SESSION_GUARD_TOKEN_INVALID,
 	PIGEON_SESSION_GUARD_CODE_CORRECT,
 	PIGEON_SESSION_GUARD_CODE_WRONG,
-	PIGEON_SESSION_GUARD_DEVICE_KNOWN,
-	PIGEON_SESSION_GUARD_DEVICE_UNKNOWN,
-	PIGEON_SESSION_GUARD_NONCE_FRESH,
+	PIGEON_SESSION_GUARD_RECORD_KNOWN,
+	PIGEON_SESSION_GUARD_RECORD_UNKNOWN,
+	PIGEON_SESSION_GUARD_CONFIRM_VALID,
+	PIGEON_SESSION_GUARD_CONFIRM_INVALID,
 	PIGEON_SESSION_GUARD_CHALLENGE_VALID,
 	PIGEON_SESSION_GUARD_CHALLENGE_INVALID,
 	PIGEON_SESSION_GUARD_ALT_ENABLED,
@@ -945,7 +710,7 @@ typedef enum {
 	PIGEON_SESSION_ACTION_REGISTER_RELAY,
 	PIGEON_SESSION_ACTION_DERIVE_SECRET,
 	PIGEON_SESSION_ACTION_STORE_DEVICE,
-	PIGEON_SESSION_ACTION_VERIFY_DEVICE,
+	PIGEON_SESSION_ACTION_WRITE_MESSAGE2,
 	PIGEON_SESSION_ACTION_ACTIVATE_LAN,
 	PIGEON_SESSION_ACTION_FALLBACK_TO_RELAY,
 	PIGEON_SESSION_ACTION_RESET_FAILURES,
@@ -986,7 +751,8 @@ typedef enum {
 	PIGEON_SESSION_EVENT_CLI_CODE_ENTERED,
 	PIGEON_SESSION_EVENT_CHECK_CODE,
 	PIGEON_SESSION_EVENT_FINALISE,
-	PIGEON_SESSION_EVENT_VERIFY,
+	PIGEON_SESSION_EVENT_LOOKUP,
+	PIGEON_SESSION_EVENT_HANDSHAKE_DEADLINE,
 	PIGEON_SESSION_EVENT_SESSION_ESTABLISHED,
 	PIGEON_SESSION_EVENT_CANDIDATES_GATHERED,
 	PIGEON_SESSION_EVENT_CANDIDATES_CHANGED,
@@ -1006,13 +772,14 @@ typedef enum {
 	PIGEON_SESSION_EVENT_CLIENT_DISCONNECT,
 	PIGEON_SESSION_EVENT_BACKEND_DISCONNECT,
 	PIGEON_SESSION_EVENT_RECV_PAIR_HELLO,
-	PIGEON_SESSION_EVENT_RECV_AUTH_REQUEST,
+	PIGEON_SESSION_EVENT_RECV_SESSION_MESSAGE1,
+	PIGEON_SESSION_EVENT_RECV_SESSION_CONFIRM,
 	PIGEON_SESSION_EVENT_RECV_PAIR_CHECK,
 	PIGEON_SESSION_EVENT_RECV_PATH_PONG,
 	PIGEON_SESSION_EVENT_RECV_PAIR_HELLO_ACK,
 	PIGEON_SESSION_EVENT_RECV_PAIR_CONFIRM,
 	PIGEON_SESSION_EVENT_RECV_PAIR_COMPLETE,
-	PIGEON_SESSION_EVENT_RECV_AUTH_OK,
+	PIGEON_SESSION_EVENT_RECV_SESSION_MESSAGE2,
 	PIGEON_SESSION_EVENT_RECV_CANDIDATES,
 	PIGEON_SESSION_EVENT_RECV_PAIR_CHECK_ACK,
 	PIGEON_SESSION_EVENT_RECV_PATH_PING,
@@ -1094,8 +861,10 @@ typedef struct {
 	const char * received_code; // code entered via CLI
 	int code_attempts; // failed code submission attempts
 	const char * device_secret; // persistent device secret
-	const char * received_device_id; // device_id from auth_request
-	const char * received_auth_nonce; // nonce from auth_request
+	const char * received_peer_static; // initiator static key decrypted from session_message1
+	const char * received_client_eph; // initiator ephemeral from session_message1
+	const char * backend_session_eph; // the backend's fresh ephemeral for this handshake (session_message2)
+	const char * confirmed_session_key; // key the accepted confirm record was sealed under
 	bool secret_published; // whether token has been published via backchannel
 	int ping_failures; // consecutive failed pings
 	int backoff_level; // exponential backoff level
@@ -1145,199 +914,6 @@ typedef struct {
 void pigeon_relay_machine_init(pigeon_relay_machine *m);
 int  pigeon_relay_handle_message(pigeon_relay_machine *m, session_msg_type msg);
 int  pigeon_relay_step(pigeon_relay_machine *m, session_event_id event);
-
-
-// --- Activation handshake driver (from activation.h) ---
-
-//
-// Activation drives the session.yaml pairing-phase auth states
-// (Paired -> AuthCheck -> SessionActive on the backend; Reconnect ->
-// SendAuth -> SessionActive on the client) on a per-client
-// SessionMachine. The machine instance is exclusive to this client
-// connection -- no shared state between clients on the backend side.
-//
-// The exchange is two messages on the relay's primary stream,
-// immediately after the stream-name binding header:
-//
-//	client  -> backend: auth_request{device_id}
-//	backend -> client:  auth_ok{ok, reason?}
-//
-// Both messages are sent via the transport's send_on_stream /
-// recv_on_stream callbacks (which handle the 4-byte big-endian
-// length prefix). The wire format below is byte-for-byte identical
-// to the Go-side activation.go shipped under T39.1.
-
-
-
-// Activation's API surface only needs opaque pointers, so keep this
-// header dependency-light — implementation files include the right
-// generated headers for their TU.
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-// Opaque type aliases. The driver functions take void* for the
-// machine arguments so this header doesn't need to include
-// session_gen.h. Caller passes a real `pigeon_backend_machine *` /
-// `pigeon_client_machine *` (zero-initialised); activation.c casts
-// internally. Same shape for the transport / stream / pairing-
-// record types defined in pigeon.h.
-
-// --- Wire constants (mirror activation.go) ---
-
-// authMsgTagAuthRequest tags an auth_request payload.
-#define PIGEON_AUTH_MSG_TAG_AUTH_REQUEST ((uint8_t)0x01)
-// authMsgTagAuthOk tags an auth_ok payload.
-#define PIGEON_AUTH_MSG_TAG_AUTH_OK      ((uint8_t)0x02)
-// authOkAccepted is the ok flag value for an accepted activation.
-#define PIGEON_AUTH_OK_ACCEPTED          ((uint8_t)0x01)
-// authOkRejected is the ok flag value for a rejected activation
-// (carries a reason string).
-#define PIGEON_AUTH_OK_REJECTED          ((uint8_t)0x00)
-
-// PIGEON_AUTH_MAX_DEVICE_ID is a hard cap on the device-id string we
-// accept on the wire. Mirrors the Go side's implicit bound (device
-// IDs in pigeon are 32-byte hex strings = 64 chars + NUL).
-#define PIGEON_AUTH_MAX_DEVICE_ID 128
-
-// PIGEON_AUTH_MAX_REASON is a hard cap on the reason string in a
-// rejected auth_ok. Keeps wire decode bounded.
-#define PIGEON_AUTH_MAX_REASON    256
-
-// PIGEON_AUTH_NONCE_LEN is the length of the fresh per-session nonce the
-// client mints and carries in auth_request. Both sides fold it into the
-// session-key HKDF info so that concurrent or reconnecting sessions under
-// one PairingRecord derive distinct AEAD keys (🎯T44.1). Client-contributed
-// only: auth_ok carries no nonce.
-#define PIGEON_AUTH_NONCE_LEN     16
-
-// PIGEON_AUTH_MAX_ROUTE bounds the optional route sub-address a client
-// declares in auth_request to select a service under a multi-service node
-// (🎯T44.2). An empty route selects the node's default / control service.
-// The relay never sees the route — it rides the end-to-end activation
-// handshake, not the relay greeting.
-#define PIGEON_AUTH_MAX_ROUTE     128
-
-// --- Wire encoders / decoders ---
-
-// pigeon_encode_auth_request builds the binary payload for the client's
-// auth_request message:
-//   [tag][uvarint device-id len][device-id][PIGEON_AUTH_NONCE_LEN nonce]
-//   [uvarint route len][route].
-// `nonce` must point to PIGEON_AUTH_NONCE_LEN bytes. `route` is a
-// NUL-terminated sub-address (may be "" for the default service). Returns
-// the encoded length on success, or -1 if buf_len is too small.
-int pigeon_encode_auth_request(const char *device_id,
-                               const uint8_t *nonce,
-                               const char *route,
-                               uint8_t *buf, size_t buf_len);
-
-// pigeon_decode_auth_request parses an auth_request payload, copies the
-// device ID (NUL-terminated) into out_device_id, copies the
-// PIGEON_AUTH_NONCE_LEN-byte session nonce into out_nonce, and copies the
-// NUL-terminated route into out_route (out_route_cap bytes). Returns 0 on
-// success, -1 on malformed payload or oversized device id / route.
-int pigeon_decode_auth_request(const uint8_t *payload, size_t payload_len,
-                               char *out_device_id, size_t out_cap,
-                               uint8_t *out_nonce,
-                               char *out_route, size_t out_route_cap);
-
-// pigeon_encode_auth_ok builds the binary payload for the backend's
-// auth_ok reply. ok=true: [tag][0x01]; ok=false: [tag][0x00][uvarint
-// reason len][reason]. Returns encoded length or -1 on overflow.
-int pigeon_encode_auth_ok(bool ok, const char *reason,
-                          uint8_t *buf, size_t buf_len);
-
-// pigeon_decode_auth_ok parses an auth_ok payload. Sets *out_ok and
-// (on rejection) copies the reason into out_reason. Returns 0 on
-// success, -1 on malformed payload.
-int pigeon_decode_auth_ok(const uint8_t *payload, size_t payload_len,
-                          bool *out_ok,
-                          char *out_reason, size_t out_reason_cap);
-
-// --- Per-side drive helpers ---
-
-// pigeon_resolve_device_fn is invoked by pigeon_run_backend_activation
-// to look up a connecting client's PairingRecord by its device ID.
-// The callback owns the record memory; the activation driver only
-// reads it for the duration of the call.
-//
-// Return values: 0 on success (out_record populated), -1 if the
-// device is unknown or the lookup fails. Mirrors Go's
-// runBackendActivation's `resolve(deviceID) (*crypto.PairingRecord,
-// error)` shape.
-// out_record is a `pigeon_v1_pairing_record *` (cast from void *). The
-// callback writes the resolved record into *out_record.
-typedef int (*pigeon_resolve_device_fn)(void *userdata,
-                                        const char *device_id,
-                                        void *out_record);
-
-// pigeon_run_backend_activation drives the backend's per-client
-// SessionMachine through Paired -> AuthCheck -> SessionActive on a
-// valid auth_request, or Paired -> AuthCheck -> Idle on an unknown
-// device.
-//
-// Reads the auth_request from `stream`, looks up the PairingRecord
-// via `resolve`, writes the auth_ok reply, populates `out_machine`
-// with the post-activation backend machine state, copies the
-// resolved device ID into `out_device_id`, and (on success) writes
-// the looked-up PairingRecord into `out_record`.
-//
-// Returns 0 on success. Returns -1 on wire / transition failure
-// (out_device_id empty); returns 1 when the device ID was decoded
-// but the lookup rejected the client (out_device_id populated, no
-// record). Mirrors Go's runBackendActivation's tri-valued return.
-// transport / stream / out_machine / out_record are all opaque
-// pointer types here — see the comment block above. Pass real
-// pigeon_transport* / pigeon_stream_handle* / pigeon_backend_machine*
-// / pigeon_v1_pairing_record* values (cast happens internally).
-//
-// On success (return 0), out_nonce receives the PIGEON_AUTH_NONCE_LEN-byte
-// session nonce decoded from the client's auth_request; the caller folds it
-// into session-key derivation (🎯T44.1). out_nonce must point to at least
-// PIGEON_AUTH_NONCE_LEN bytes; it is untouched on the -1/1 paths.
-//
-// out_route (out_route_cap bytes) receives the NUL-terminated route
-// sub-address the client declared (🎯T44.2); it is "" for the default
-// service. Populated on the 0 and 1 paths (decoded before the auth
-// decision), emptied on wire-decode failure. Pass NULL/0 to ignore.
-int pigeon_run_backend_activation(const void *transport,
-                                  void *stream,
-                                  pigeon_resolve_device_fn resolve,
-                                  void *resolve_userdata,
-                                  void *out_machine,
-                                  char *out_device_id, size_t out_device_id_cap,
-                                  void *out_record,
-                                  uint8_t *out_nonce,
-                                  char *out_route, size_t out_route_cap);
-
-// pigeon_run_client_activation drives the client's per-client
-// SessionMachine through Reconnect -> SendAuth -> SessionActive.
-// Mints a fresh PIGEON_AUTH_NONCE_LEN-byte session nonce, writes
-// auth_request{device_id, nonce, route} to `stream`, reads the auth_ok
-// reply, and on acceptance populates `out_machine`. `route` is a
-// NUL-terminated sub-address selecting a service under the peer node
-// (🎯T44.2); pass "" or NULL for the default service. On rejection returns
-// -1 and (if out_reason is non-NULL) copies the backend's reason into
-// out_reason.
-//
-// On success (return 0), out_nonce receives the minted session nonce; the
-// caller folds it into session-key derivation (🎯T44.1). out_nonce must
-// point to at least PIGEON_AUTH_NONCE_LEN bytes.
-//
-// Returns 0 on success, -1 on transport / decode / rejection.
-int pigeon_run_client_activation(const void *transport,
-                                 void *stream,
-                                 const char *device_id,
-                                 const char *route,
-                                 void *out_machine,
-                                 char *out_reason, size_t out_reason_cap,
-                                 uint8_t *out_nonce);
-
-#ifdef __cplusplus
-}
-#endif
 
 
 // --- Noise_IKpsk2 handshake (from noise.h) ---
@@ -1775,5 +1351,273 @@ void pigeon_pairing_free(pigeon_pairing *p);
 #endif
 
 #endif // PIGEON_PAIRING_H
+
+// --- Protocol v2 session handshake, listener and connect (from connect.h) ---
+
+
+// Protocol v2 reconnect (docs/protocol-v2.md sections 6, 7, 10 and 14):
+// the Noise_IKpsk2 "session" handshake between two paired peers, and the
+// listener / connect conveniences built on it.
+//
+// The initiator (the client) holds a pigeon_pairing_record with local
+// role initiator. It dials connect:<peer instance ID> and runs
+//
+//   initiator                                responder
+//   ---------                                ---------
+//   pigeon_session_handshake_initiator_new   pigeon_session_handshake_responder_new
+//   pigeon_session_handshake_write_message1 ->  pigeon_session_handshake_read_message1
+//      (route inside the encrypted payload)     (looks the record up by the
+//                                                initiator's authenticated
+//                                                static key; writes message 2)
+//   pigeon_session_handshake_read_message2 <-
+//      (sends the confirm record; returns
+//       the initiator's session)
+//                                           ->  pigeon_session_handshake_read_confirm
+//                                               (returns the responder's session
+//                                                only once the confirm verifies)
+//
+// with prologue "pigeon/v2" || "session" || InstanceID(responder static
+// key) and psk = the record's pairing secret. pigeon_session_connect and
+// pigeon_session_accept run one side's steps in order for callers on a
+// blocking transport; the step calls exist so a single-threaded caller
+// (tests on the in-memory loopback) can interleave both sides.
+//
+// Nothing about the peer travels in cleartext: message 1 carries the
+// route only inside its encrypted payload, and the responder computes the
+// initiator's instance ID from the authenticated static key. Any failure
+// ends the handshake with no session and wipes its keys; the caller
+// closes the connection with application error 0x1 (section 14).
+//
+// Deadline: the core has no clock. The transport must fail a read that
+// has not completed within PIGEON_SESSION_DEADLINE_MS of the first byte
+// of message 1 (responder) or of the relay's "ok" (initiator).
+
+#ifndef PIGEON_CONNECT_H
+#define PIGEON_CONNECT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Route (section 6.7): 0..128 bytes of UTF-8 with no 0x00 byte; empty
+// selects the default service.
+#define PIGEON_SESSION_ROUTE_MAX 128
+
+// The handshake deadline, including the confirm record (section 14).
+#define PIGEON_SESSION_DEADLINE_MS 10000
+
+// pigeon_pairing_lookup_fn finds the stored record of a paired peer by
+// that peer's authenticated static public key (section 10, step 3). It
+// fills *out_record and returns 0, or returns nonzero when there is no
+// record. The core accepts the record only if its role is responder,
+// its peer static key equals peer_static_public and its local static key
+// is this listener's; it wipes the record when it is done with it.
+typedef int (*pigeon_pairing_lookup_fn)(void *userdata,
+                                        const uint8_t peer_static_public[PIGEON_NOISE_KEY_LEN],
+                                        pigeon_pairing_record *out_record);
+
+typedef struct {
+    // This side's static key (copied). Its userdata must stay valid
+    // until the handshake has read or written its last message.
+    const pigeon_noise_static_key *identity;
+
+    // Initiator only: the stored record (local role initiator, local
+    // static key = identity's). Copied.
+    const pigeon_pairing_record   *record;
+    // Initiator only: the route (NULL or "" = the default service).
+    const char                    *route;
+
+    // Responder only: the record lookup.
+    pigeon_pairing_lookup_fn       lookup;
+    void                          *lookup_userdata;
+
+    // The transport and its bridged primary stream (section 4). The
+    // vtable is copied; the session built at the end runs on it.
+    const pigeon_transport        *transport;
+    pigeon_stream_handle          *primary;
+
+    // Datagram channels declared on the session (both peers alike).
+    const pigeon_dgchannel_def    *datagrams;
+    size_t                         datagram_count;
+} pigeon_session_handshake_args;
+
+typedef struct pigeon_session_handshake pigeon_session_handshake; // opaque
+
+// Initiator. Fails with PIGEON_ERR for a missing argument, a record that
+// is not an initiator record for this identity, or an invalid route.
+int pigeon_session_handshake_initiator_new(const pigeon_session_handshake_args *args,
+                                           pigeon_session_handshake **out);
+
+// Responder. Fails with PIGEON_ERR for a missing argument.
+int pigeon_session_handshake_responder_new(const pigeon_session_handshake_args *args,
+                                           pigeon_session_handshake **out);
+
+// Initiator: write message 1 (97..225 bytes).
+int pigeon_session_handshake_write_message1(pigeon_session_handshake *hs);
+
+// Responder: read message 1 (its length checked before any DH), find
+// the record for the initiator's static key, and write message 2 (48
+// bytes). PIGEON_ERR_UNKNOWN_PEER when no record matches,
+// PIGEON_ERR_HANDSHAKE for a bad message, or a transport error.
+int pigeon_session_handshake_read_message1(pigeon_session_handshake *hs);
+
+// Initiator: read message 2 (exactly 48 bytes), then build the session,
+// which sends the confirm record (section 7). Writes *out on success.
+int pigeon_session_handshake_read_message2(pigeon_session_handshake *hs,
+                                           pigeon_session **out);
+
+// Responder: build the session, which reads the primary stream until
+// the confirm record verifies. Writes *out only then; any other record,
+// a bad tag or the end of the stream is PIGEON_ERR_HANDSHAKE.
+int pigeon_session_handshake_read_confirm(pigeon_session_handshake *hs,
+                                          pigeon_session **out);
+
+// Wipes and frees. Does not touch the transport. NULL is ignored.
+void pigeon_session_handshake_free(pigeon_session_handshake *hs);
+
+// One side's steps in order: the client's session (confirm sent) or the
+// backend's (confirm verified). The session's peer static key, peer
+// instance ID and route are set (pigeon_session_peer_* / _route).
+int pigeon_session_connect(const pigeon_session_handshake_args *args, pigeon_session **out);
+int pigeon_session_accept(const pigeon_session_handshake_args *args, pigeon_session **out);
+
+// --- Multi-client listener ---
+//
+// The backend holds one register control connection open for the
+// instance's lifetime and dials a fresh `listen` connection per client.
+// The relay matches each arriving client to a parked listen and bridges
+// the two QUIC connections end to end, so every accepted session rides
+// its own pipe.
+//
+// The listener does not own the per-client transports; it holds a
+// dial-listen callback that produces a fresh bridged listen transport on
+// each accept (ngtcp2 in pigeon_register, the loopback in tests). Each
+// accepted session owns its listen transport and closes it on
+// pigeon_session_free. Single-threaded, caller-owns-concurrency
+// (docs/DESIGN.md section 5): pigeon_listener_accept runs on the calling
+// thread.
+
+typedef struct pigeon_listener pigeon_listener; // opaque
+
+// pigeon_listen_dialer dials one fresh `listen` connection for the
+// instance. On success it fills *out_transport with the connection's
+// vtable, writes the bridged primary stream handle into *out_primary and
+// an owner cookie into *out_owner (handed to the owner hooks when the
+// adopting session is freed), and returns 0.
+typedef int (*pigeon_listen_dialer)(void *userdata,
+                                    pigeon_transport *out_transport,
+                                    pigeon_stream_handle **out_primary,
+                                    void **out_owner);
+
+typedef struct {
+    // The register control transport, kept open for the instance's
+    // lifetime (no traffic flows on it). Copied.
+    const pigeon_transport        *control;
+    // This backend's static key (copied); its userdata must outlive the
+    // listener. The instance ID the listener serves is derived from it.
+    const pigeon_noise_static_key *identity;
+
+    pigeon_listen_dialer           dial_listen;
+    void                          *dial_userdata;
+    pigeon_listen_owner_fn         owner_close; // tear down the QUIC connection
+    pigeon_listen_owner_fn         owner_free;  // then release the heap
+
+    pigeon_pairing_lookup_fn       lookup;
+    void                          *lookup_userdata;
+
+    const pigeon_dgchannel_def    *datagrams;
+    size_t                         datagram_count;
+} pigeon_listener_args;
+
+// Returns 0 and writes a heap-allocated listener into *out (release it
+// with pigeon_listener_close), or -1 on a missing argument or invalid
+// datagram list.
+int pigeon_listener_init(const pigeon_listener_args *args, pigeon_listener **out);
+
+// The instance ID the listener serves: InstanceID(identity public key).
+const char *pigeon_listener_instance_id(const pigeon_listener *l);
+
+// Dial a fresh listen connection and run the session handshake as the
+// responder on it. Returns 0 and a caller-owned session (which owns its
+// listen transport; free it with pigeon_session_free) only after the
+// client's confirm record verified; on any failure the listen connection
+// is torn down and the call returns the failure (-1 for a dial failure
+// or a closed listener).
+int pigeon_listener_accept(pigeon_listener *l, pigeon_session **out_session);
+
+// Close the register control transport and free the listener. Sessions
+// it returned are unaffected. NULL is ignored.
+void pigeon_listener_close(pigeon_listener *l);
+
+// --- pigeon_register / pigeon_connect (ngtcp2) ---
+//
+// Live in c/src/listener_ngtcp2.c because they depend on the ngtcp2
+// transport (vendored ngtcp2 + quictls), which the amalgamated build does
+// not link.
+
+typedef struct {
+    const char           *relay_host;
+    const char           *relay_port;
+    // The instance to register; NULL or "" = InstanceID(identity). A
+    // different ID fails the relay's ownership check.
+    const char           *instance_id;
+    // Required: answers the relay's ownership challenge on the register
+    // and every listen dial, and is the session handshake's static key.
+    // Copied; the listener wipes its copy on close.
+    const pigeon_keypair *identity;
+    const char           *token; // bearer token; may be NULL
+
+    pigeon_pairing_lookup_fn lookup;
+    void                    *lookup_userdata;
+
+    const pigeon_dgchannel_def *datagrams;
+    size_t                      datagram_count;
+} pigeon_register_args;
+
+// Dial the register control connection and wire an ngtcp2 listen-dialer
+// into a listener. Writes the relay-acknowledged instance ID into
+// out_instance_id (NUL-terminated, truncated to the buffer). Returns 0.
+int pigeon_register(const pigeon_register_args *args,
+                    pigeon_listener **out_listener,
+                    char *out_instance_id, size_t out_instance_id_cap);
+
+// Opaque connection handle. Owns one ngtcp2 transport and one session.
+typedef struct pigeon_connection pigeon_connection;
+
+typedef struct {
+    const char                  *relay_host;
+    const char                  *relay_port;
+    const char                  *token;    // may be NULL
+    const pigeon_keypair        *identity; // this client's static key pair; copied
+    const pigeon_pairing_record *record;   // dials connect:<record peer instance ID>
+    const char                  *route;    // NULL or "" = default service
+
+    const pigeon_dgchannel_def  *datagrams;
+    size_t                       datagram_count;
+} pigeon_connect_args;
+
+// Dial connect:<record's peer instance ID> over ngtcp2 and run the
+// session handshake as the initiator. Returns 0 and a connection whose
+// session (pigeon_connect_session) has sent its confirm record.
+int pigeon_connect(const pigeon_connect_args *args, pigeon_connection **out_conn);
+
+// The connection's session (owned by the connection; do not free it).
+pigeon_session *pigeon_connect_session(pigeon_connection *c);
+
+// Tear down: free the session, close the transport, free the
+// connection. Join every active pigeon_stream_* / pigeon_datagram_* call
+// first. NULL is ignored.
+void pigeon_connect_close(pigeon_connection *c);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // PIGEON_CONNECT_H
 
 #endif // PIGEON_H_AMALGAMATED_EXTRAS

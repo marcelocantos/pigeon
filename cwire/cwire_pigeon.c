@@ -16,16 +16,6 @@
 #include <string.h>
 #include <stdlib.h>
 
-// Heap-allocate a zero-initialised v1 pigeon_channel (cwire.Channel).
-// Defined here (non-static) so multiple cgo .go files can share the
-// helper — cgo's per-file preamble can't define static helpers more
-// than once across files in the same package, and stdlib calloc() +
-// sizeof(struct) sometimes confuses cgo's parser.
-void *cwire_calloc_channel(void)
-{
-    return calloc(1, sizeof(pigeon_channel));
-}
-
 // Runs pigeon_test_session_pair with its args struct on the C stack: a
 // Go-allocated args struct would hold Go pointers to the transports,
 // which cgo forbids.
@@ -80,6 +70,7 @@ extern int cwireGoSendOnStream(void *udata, pigeon_stream_handle *h,
 extern int cwireGoRecvOnStream(void *udata, pigeon_stream_handle *h,
                                uint8_t *buf, size_t buf_len, size_t *out_len);
 extern int cwireGoCloseStream(void *udata, pigeon_stream_handle *h);
+extern int cwireGoResetStream(void *udata, pigeon_stream_handle *h);
 extern int cwireGoSendDatagram(void *udata, const uint8_t *data, size_t len);
 extern int cwireGoRecvDatagram(void *udata, uint8_t *buf, size_t buf_len,
                                size_t *out_len);
@@ -87,7 +78,7 @@ extern int cwireGoRecvDatagram(void *udata, uint8_t *buf, size_t buf_len,
 // Populate a pigeon_transport vtable with the //export'd Go
 // callbacks. `udata` is the cgo.Handle (uintptr cast to void*) for
 // the Go transport instance. cwire/gotransport.go calls this from
-// NewGoSessionPair, Connect and AcceptOnTransport.
+// NewGoSessionPair, Connect, Accept and the pairing bridge.
 void cwire_make_go_transport(void *udata, pigeon_transport *out)
 {
     memset(out, 0, sizeof(*out));
@@ -97,6 +88,7 @@ void cwire_make_go_transport(void *udata, pigeon_transport *out)
     out->send_on_stream  = cwireGoSendOnStream;
     out->recv_on_stream  = cwireGoRecvOnStream;
     out->close_stream    = cwireGoCloseStream;
+    out->reset_stream    = cwireGoResetStream;
     out->send_datagram   = cwireGoSendDatagram;
     out->recv_datagram   = cwireGoRecvDatagram;
 }
@@ -150,7 +142,72 @@ int cwire_pairing_new(int responder,
                      : pigeon_pairing_initiator_new(&args, out);
 }
 
-// cwire_resolve_trampoline (pigeon_resolve_device_fn bridge) lives in
-// cwire_listener.c — both the C trampoline and the //export'd Go side
-// (cwireGoResolve in listener.go) are owned by the Listener slice; the
-// Connect-side RunBackendActivation helper reuses the same bridge.
+// --- Session handshake (protocol v2 reconnect) ---
+//
+// The static key's DH runs in the Go identity (cwire_static_dh_trampoline
+// above); the responder's record lookup runs in Go through
+// cwireGoLookup (handshake.go), keyed by the initiator's authenticated
+// static key. Args are built on the C stack (a Go-allocated args struct
+// would hold Go pointers, which cgo forbids).
+
+extern int cwireGoLookup(void *udata, uint8_t *peer_static, pigeon_pairing_record *out);
+
+static int cwire_lookup_trampoline(void *udata,
+                                   const uint8_t peer_static[PIGEON_NOISE_KEY_LEN],
+                                   pigeon_pairing_record *out)
+{
+    return cwireGoLookup(udata, (uint8_t *)peer_static, out);
+}
+
+int cwire_session_connect(const uint8_t *static_public,
+                          void *identity_udata,
+                          const pigeon_pairing_record *record,
+                          const char *route,
+                          const pigeon_transport *transport,
+                          pigeon_stream_handle *primary,
+                          const pigeon_dgchannel_def *datagrams,
+                          size_t datagram_count,
+                          pigeon_session **out)
+{
+    if (!static_public || !record || !transport || !out) return PIGEON_ERR;
+    pigeon_noise_static_key key;
+    memcpy(key.public_key, static_public, PIGEON_NOISE_KEY_LEN);
+    key.dh = cwire_static_dh_trampoline;
+    key.userdata = identity_udata;
+    pigeon_session_handshake_args a = {
+        .identity = &key,
+        .record = record,
+        .route = route,
+        .transport = transport,
+        .primary = primary,
+        .datagrams = datagrams,
+        .datagram_count = datagram_count,
+    };
+    return pigeon_session_connect(&a, out);
+}
+
+int cwire_session_accept(const uint8_t *static_public,
+                         void *identity_udata,
+                         void *lookup_udata,
+                         const pigeon_transport *transport,
+                         pigeon_stream_handle *primary,
+                         const pigeon_dgchannel_def *datagrams,
+                         size_t datagram_count,
+                         pigeon_session **out)
+{
+    if (!static_public || !transport || !out) return PIGEON_ERR;
+    pigeon_noise_static_key key;
+    memcpy(key.public_key, static_public, PIGEON_NOISE_KEY_LEN);
+    key.dh = cwire_static_dh_trampoline;
+    key.userdata = identity_udata;
+    pigeon_session_handshake_args a = {
+        .identity = &key,
+        .lookup = cwire_lookup_trampoline,
+        .lookup_userdata = lookup_udata,
+        .transport = transport,
+        .primary = primary,
+        .datagrams = datagrams,
+        .datagram_count = datagram_count,
+    };
+    return pigeon_session_accept(&a, out);
+}

@@ -190,7 +190,7 @@ typedef struct pigeon_ngtcp2_transport {
     // ---- primary-stream-as-slot (multi-channel API on stream 0) ----
     //
     // The post-T22 pigeon_session API takes pigeon_stream_handle*
-    // values for both the primary (set by pigeon_connect_on_transport)
+    // values for both the primary (bound by pigeon_connect / the listen dialer)
     // and every named sub-stream. Legacy callers reach the primary via
     // t->stream_id / t->recv_buf; multi-channel callers reach it via
     // pigeon_ngtcp2_transport_primary_handle(t), which lazily binds the
@@ -269,7 +269,7 @@ pigeon_ngtcp2_as_transport(pigeon_ngtcp2_transport *t)
 // only if pigeon_ngtcp2_transport_primary_handle has NOT been called.
 //
 // Required for handing the primary stream off to the session API
-// (pigeon_connect_on_transport) or a pairing pipe.
+// (pigeon_session_connect / pigeon_session_accept) or a pairing.
 // Returns NULL if the slot table is full or the primary has not been
 // opened yet. Idempotent: subsequent calls return the same handle.
 pigeon_stream_handle *
@@ -278,6 +278,7 @@ pigeon_ngtcp2_transport_primary_handle(pigeon_ngtcp2_transport *t);
 // The ngtcp2 transport a pigeon_connect connection owns (for callers
 // that need to close the transport before pigeon_connect_close). The
 // connection still owns it.
-pigeon_ngtcp2_transport *pigeon_connect_transport(pigeon_connection *c);
+struct pigeon_connection;
+pigeon_ngtcp2_transport *pigeon_connect_transport(struct pigeon_connection *c);
 
 #endif // PIGEON_NGTCP2_TRANSPORT_H

@@ -8,128 +8,223 @@ import "C"
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sync"
 	"unsafe"
 
-	"github.com/marcelocantos/pigeon/crypto"
 	"github.com/marcelocantos/pigeon/cwire"
 )
 
-// goTransportAdapter wraps the Go-side *transport (quic-go or WebTransport)
-// as a cwire.GoTransport so libpigeon can drive it via cgo.
+// sessionTransport is the transport a session's C core runs on: a
+// cwire.GoTransport over the session's current carrier (the relay
+// connection, then a direct LAN connection after an upgrade).
 //
-// Per-stream handles are minted as C-malloc'd 1-byte stubs whose addresses
-// key into a package-level Go map. The cgo side treats the pointer as
-// opaque; the Go side recovers the io.ReadWriteCloser on each Send/Recv/
-// Close call. CloseStream frees both the malloc'd byte and the map entry.
-type goTransportAdapter struct {
-	t   *transport
-	ctx context.Context // used for AcceptStream / ReceiveDatagram
+// The record layer's counters live in the C session, so they are per
+// session, not per carrier (docs/protocol-v2.md section 11.5): a carrier
+// swap changes where new streams and datagrams go, never their numbers
+// or keys. Each carrier gets an accept pump and a datagram pump feeding
+// one queue, so the C core's accept and datagram receive see both
+// carriers during a swap. The primary stream's handle moves to the new
+// carrier's control stream, which then carries the session's close
+// record.
+//
+// Stream handles are C-malloc'd 1-byte stubs keyed into handles; the
+// C core treats them as opaque. ReleaseStream frees one once the session
+// has freed the stream that used it.
+type sessionTransport struct {
+	ctx context.Context // the session's: ends the pumps and blocked receives
+
+	mu      sync.Mutex
+	carrier *transport
+	handles map[unsafe.Pointer]io.ReadWriteCloser
+
+	accepted  chan io.ReadWriteCloser
+	datagrams chan []byte
+	pumps     sync.WaitGroup
 }
 
-func newGoTransportAdapter(ctx context.Context, t *transport) *goTransportAdapter {
-	return &goTransportAdapter{t: t, ctx: ctx}
+// sessionDatagramQueue bounds datagrams received but not yet read by the
+// C core; beyond it they are dropped (datagram semantics).
+const sessionDatagramQueue = 256
+
+func newSessionTransport(ctx context.Context, carrier *transport) *sessionTransport {
+	t := &sessionTransport{
+		ctx:       ctx,
+		carrier:   carrier,
+		handles:   make(map[unsafe.Pointer]io.ReadWriteCloser),
+		accepted:  make(chan io.ReadWriteCloser),
+		datagrams: make(chan []byte, sessionDatagramQueue),
+	}
+	t.startPumps(carrier)
+	return t
 }
 
-var (
-	streamMu      sync.Mutex
-	streamHandles = make(map[unsafe.Pointer]io.ReadWriteCloser)
-)
+var _ cwire.GoTransport = (*sessionTransport)(nil)
+var _ cwire.StreamReleaser = (*sessionTransport)(nil)
 
-func registerStream(rwc io.ReadWriteCloser) unsafe.Pointer {
+func (t *sessionTransport) startPumps(c *transport) {
+	t.pumps.Add(2)
+	go func() {
+		defer t.pumps.Done()
+		for {
+			rwc, err := c.AcceptStream(t.ctx)
+			if err != nil {
+				return
+			}
+			select {
+			case t.accepted <- rwc:
+			case <-t.ctx.Done():
+				_ = resetStream(rwc)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer t.pumps.Done()
+		for {
+			data, err := c.ReceiveDatagram(t.ctx)
+			if err != nil {
+				return
+			}
+			select {
+			case t.datagrams <- data:
+			default: // queue full: drop
+			}
+		}
+	}()
+}
+
+func (t *sessionTransport) current() *transport {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.carrier
+}
+
+func (t *sessionTransport) register(rwc io.ReadWriteCloser) unsafe.Pointer {
 	p := C.malloc(1)
-	streamMu.Lock()
-	streamHandles[p] = rwc
-	streamMu.Unlock()
+	t.mu.Lock()
+	t.handles[p] = rwc
+	t.mu.Unlock()
 	return p
 }
 
-func lookupStream(p unsafe.Pointer) io.ReadWriteCloser {
-	streamMu.Lock()
-	defer streamMu.Unlock()
-	return streamHandles[p]
+func (t *sessionTransport) lookup(p unsafe.Pointer) io.ReadWriteCloser {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.handles[p]
 }
 
-func removeStream(p unsafe.Pointer) io.ReadWriteCloser {
-	streamMu.Lock()
-	rwc := streamHandles[p]
-	delete(streamHandles, p)
-	streamMu.Unlock()
-	C.free(p)
-	return rwc
+// adopt registers an already-open stream (the primary stream).
+func (t *sessionTransport) adopt(rwc io.ReadWriteCloser) unsafe.Pointer { return t.register(rwc) }
+
+// swapCarrier makes next the carrier for new streams and datagrams and
+// moves the primary stream's handle onto control, next's verified
+// control stream. It returns the previous carrier, which the caller
+// closes once in-flight writes have had a moment to finish.
+func (t *sessionTransport) swapCarrier(next *transport, primary unsafe.Pointer, control io.ReadWriteCloser) *transport {
+	t.mu.Lock()
+	old := t.carrier
+	t.carrier = next
+	if primary != nil {
+		if _, ok := t.handles[primary]; ok {
+			t.handles[primary] = control
+		}
+	}
+	t.mu.Unlock()
+	t.startPumps(next)
+	return old
 }
 
-var _ cwire.GoTransport = (*goTransportAdapter)(nil)
+// waitPumps waits for every carrier's pumps; call after the context is
+// cancelled and the carriers are closed.
+func (t *sessionTransport) waitPumps() { t.pumps.Wait() }
 
-func (a *goTransportAdapter) OpenStream() (unsafe.Pointer, error) {
-	rwc, err := a.t.OpenStream()
+func (t *sessionTransport) OpenStream() (unsafe.Pointer, error) {
+	c := t.current()
+	if c == nil {
+		return nil, io.ErrClosedPipe
+	}
+	rwc, err := c.OpenStream()
 	if err != nil {
 		return nil, err
 	}
-	return registerStream(rwc), nil
+	return t.register(rwc), nil
 }
 
-func (a *goTransportAdapter) AcceptStream() (unsafe.Pointer, error) {
-	rwc, err := a.t.AcceptStream(a.ctx)
-	if err != nil {
-		return nil, err
+func (t *sessionTransport) AcceptStream() (unsafe.Pointer, error) {
+	select {
+	case rwc := <-t.accepted:
+		return t.register(rwc), nil
+	case <-t.ctx.Done():
+		return nil, t.ctx.Err()
 	}
-	return registerStream(rwc), nil
 }
 
-func (a *goTransportAdapter) SendOnStream(handle unsafe.Pointer, msg []byte) error {
-	rwc := lookupStream(handle)
+func (t *sessionTransport) SendOnStream(handle unsafe.Pointer, msg []byte) error {
+	rwc := t.lookup(handle)
 	if rwc == nil {
 		return io.ErrClosedPipe
 	}
 	return writeMessage(rwc, msg)
 }
 
-func (a *goTransportAdapter) RecvOnStream(handle unsafe.Pointer) ([]byte, error) {
-	rwc := lookupStream(handle)
+func (t *sessionTransport) RecvOnStream(handle unsafe.Pointer) ([]byte, error) {
+	rwc := t.lookup(handle)
 	if rwc == nil {
 		return nil, io.ErrClosedPipe
 	}
-	return readMessage(rwc)
+	msg, err := readMessage(rwc)
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		// The stream ended inside a frame: a truncation, like a FIN
+		// without a close record (section 11.7), not a reset.
+		return nil, io.EOF
+	}
+	return msg, err
 }
 
-func (a *goTransportAdapter) CloseStream(handle unsafe.Pointer) error {
-	rwc := removeStream(handle)
+func (t *sessionTransport) CloseStream(handle unsafe.Pointer) error {
+	rwc := t.lookup(handle)
 	if rwc == nil {
 		return nil
 	}
-	return rwc.Close()
+	return closeWrite(rwc)
 }
 
-func (a *goTransportAdapter) SendDatagram(payload []byte) error {
-	return a.t.SendDatagram(payload)
-}
-
-func (a *goTransportAdapter) RecvDatagram() ([]byte, error) {
-	return a.t.ReceiveDatagram(a.ctx)
-}
-
-// adoptPrimary registers an already-opened primary stream under a fresh
-// handle and returns its opaque pointer. Used by Connect/Register where
-// the relay greeting has already created the primary stream as part of
-// the dial flow.
-func (a *goTransportAdapter) adoptPrimary(rwc io.ReadWriteCloser) unsafe.Pointer {
-	return registerStream(rwc)
-}
-
-// pairingRecordToCwire converts the pigeon-package crypto.PairingRecordV1
-// (used by the public RegisterArgs.Pairing / ConnectArgs.Record surface)
-// to the cwire.PairingRecordV1 shape that libpigeon consumes. Returns nil
-// when the input is nil.
-func pairingRecordToCwire(r *crypto.PairingRecordV1) *cwire.PairingRecordV1 {
-	if r == nil {
+func (t *sessionTransport) ResetStream(handle unsafe.Pointer) error {
+	rwc := t.lookup(handle)
+	if rwc == nil {
 		return nil
 	}
-	return &cwire.PairingRecordV1{
-		PeerInstanceID: r.PeerInstanceID,
-		LocalPrivKey:   r.LocalPrivateKey,
-		LocalPubKey:    r.LocalPublicKey,
-		PeerPubKey:     r.PeerPublicKey,
+	return resetStream(rwc)
+}
+
+func (t *sessionTransport) SendDatagram(payload []byte) error {
+	c := t.current()
+	if c == nil {
+		return io.ErrClosedPipe
+	}
+	return c.SendDatagram(payload)
+}
+
+func (t *sessionTransport) RecvDatagram() ([]byte, error) {
+	select {
+	case d := <-t.datagrams:
+		return d, nil
+	case <-t.ctx.Done():
+		return nil, t.ctx.Err()
+	}
+}
+
+func (t *sessionTransport) ReleaseStream(handle unsafe.Pointer) {
+	if handle == nil {
+		return
+	}
+	t.mu.Lock()
+	_, ok := t.handles[handle]
+	delete(t.handles, handle)
+	t.mu.Unlock()
+	if ok {
+		C.free(handle)
 	}
 }

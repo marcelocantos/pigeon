@@ -324,6 +324,10 @@ func (t *framePipeTransport) RecvOnStream(_ unsafe.Pointer) ([]byte, error) {
 
 func (t *framePipeTransport) CloseStream(_ unsafe.Pointer) error { return t.pipe.CloseWrite() }
 
+// ResetStream: a pairing pipe has no reset of its own; the ceremony's
+// caller aborts the connection.
+func (t *framePipeTransport) ResetStream(_ unsafe.Pointer) error { return t.pipe.CloseWrite() }
+
 func (t *framePipeTransport) SendDatagram(_ []byte) error {
 	return errors.New("cwire: no datagrams on a pairing pipe")
 }

@@ -197,22 +197,19 @@ func (s *LANServer) handleConn(conn *quic.Conn) {
 		return
 	}
 
-	// Look up the pending connection by client identity key.
+	// Look up the pending connection by client identity key, and consume
+	// it only when the challenge matches: a dialer with a wrong challenge
+	// must not cancel the real client's pending upgrade.
 	s.mu.Lock()
 	pending, ok := s.conns[verify.InstanceID]
-	if ok {
+	match := ok && challengeEqual(pending.challenge, verify.Challenge)
+	if match {
 		delete(s.conns, verify.InstanceID)
 	}
 	s.mu.Unlock()
 
-	if !ok {
-		conn.CloseWithError(1, "unknown instance")
-		return
-	}
-
-	// Verify the challenge.
-	if !challengeEqual(pending.challenge, verify.Challenge) {
-		conn.CloseWithError(1, "bad challenge")
+	if !match {
+		conn.CloseWithError(1, "")
 		return
 	}
 
@@ -232,8 +229,10 @@ func (s *LANServer) handleConn(conn *quic.Conn) {
 
 // --- lanOffer / lanVerify wire types ---
 
-// lanOffer is sent via the encrypted relay channel to advertise the
-// LAN server address.
+// lanOffer is sent on the LAN library stream (sealed by the record
+// layer) to advertise the LAN server address. CertHash pins the LAN
+// server's certificate: the client refuses a server whose certificate
+// does not hash to it.
 type lanOffer struct {
 	Addr      string `json:"addr"`
 	Challenge []byte `json:"challenge"`

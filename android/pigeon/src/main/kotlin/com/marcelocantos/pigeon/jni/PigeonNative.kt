@@ -233,9 +233,10 @@ object PigeonNative {
 
     @JvmStatic external fun pairingPipeFree(pipe: Long)
 
-    /** Activated CONNECT over the C 420-byte PGR v1 PairingRecord wire format.
-     * Runs C auth_request/auth_ok, then builds the v2 session (sending its
-     * confirm record) before returning. Requires nonempty deviceId. */
+    /** PROTOCOL v1, removed: the C core's v1 auth_request/auth_ok
+     * activation was deleted by 🎯T73.4, so this always throws
+     * IllegalStateException. The Kotlin v2 session handshake lands with
+     * 🎯T73.8. */
     @JvmStatic external fun connectionActivate(
         connection: Long, deviceId: String, pairingRecord: ByteArray,
         dgNames: Array<String>?, dgIds: LongArray?,

@@ -115,6 +115,8 @@ func (t *pipeTransport) CloseStream(handle unsafe.Pointer) error {
 	return nil
 }
 
+func (t *pipeTransport) ResetStream(handle unsafe.Pointer) error { return t.CloseStream(handle) }
+
 func (t *pipeTransport) SendDatagram(payload []byte) error {
 	t.out.mu.Lock()
 	defer t.out.mu.Unlock()

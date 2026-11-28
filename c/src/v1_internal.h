@@ -10,11 +10,7 @@
 // decision 7). The amalgamation inlines this header into dist/pigeon.c.
 // Their remaining callers, and the targets that delete them:
 //
-//   * v1 activation key derivation (pigeon_connect_on_transport,
-//     pigeon_v1_accept_on_transport in c/src/listener.c, cwire
-//     activation)                                  -> 🎯T73.4
-//   * the Go Session's per-stream AEAD (cwire.Channel, api.go) -> 🎯T73.6
-//   * the Kotlin Channel (c/jni channel*)          -> 🎯T73.8
+//   * the Kotlin Channel and session-key derivation (c/jni) -> 🎯T73.8
 //   * c/test/test_pigeon.c v1 unit tests and vectors
 //
 // It names transport and keypair types defined in pigeon.h, so include
@@ -90,7 +86,6 @@ typedef struct {
     pigeon_channel stream_channel;
     pigeon_channel datagram_channel;
     uint8_t hkdf_scratch[96];
-    pigeon_v1_pairing_record record;
     pigeon_transport transport;
     uint8_t read_buf[PIGEON_MAX_MSG];
     uint8_t write_buf[PIGEON_MAX_MSG];
@@ -111,24 +106,6 @@ int pigeon_decode_datagram(pigeon_channel *ch,
                            const uint8_t *wire, size_t wire_len,
                            uint64_t *channel_id,
                            uint8_t *payload_buf, size_t payload_buf_len);
-
-// --- v1 backend activation (c/src/listener.c) ---
-//
-// Run the v1 auth_request / auth_ok exchange on a bridged primary
-// stream, derive v1 keys from the resolved record and build the
-// backend's v2 session on them (which waits for the client's confirm
-// record). Returns 0 with *out_session set, 1 when the device was
-// decoded but rejected, -1 on any other failure. out_device_id and
-// out_route may be NULL.
-int pigeon_v1_accept_on_transport(const pigeon_transport *transport,
-                                  pigeon_stream_handle *primary,
-                                  pigeon_resolve_device_fn resolve,
-                                  void *resolve_userdata,
-                                  const pigeon_dgchannel_def *datagrams,
-                                  size_t datagram_count,
-                                  char *out_device_id, size_t out_device_id_cap,
-                                  char *out_route, size_t out_route_cap,
-                                  pigeon_session **out_session);
 
 #ifdef __cplusplus
 }

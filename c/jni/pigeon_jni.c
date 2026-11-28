@@ -24,8 +24,9 @@
 //      and the jni_transport_* helpers below.
 //
 // Sessions exist only after a handshake: the loopback and JVM-transport
-// pairs run a real in-memory Noise handshake (pigeon_test_session_pair),
-// and connectionActivate runs v1 activation. No JNI call builds a
+// pairs run a real in-memory Noise handshake (pigeon_test_session_pair).
+// connectionActivate (v1 reconnect) is gone with v1 activation; the
+// Kotlin v2 session handshake lands with 🎯T73.8. No JNI call builds a
 // session from key material.
 //
 // Build:
@@ -1282,71 +1283,16 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionClose(
 
 // Kotlin: connectionActivate(Long connection, String deviceId,
 //     ByteArray pairingRecord, Array<String>? dgNames, LongArray? dgIds): Long.
-// C PairingRecord wire format is exactly 420 bytes: P,G,R,version=1,
-// ID[64], relayURL[256], localPrivate[32], localPublic[32], peerPublic[32].
-// This runs v1 auth_request/auth_ok (🎯T73.4 replaces it), then builds the
-// v2 session, whose record layer derives per-stream keys in C; no
-// plaintext arrival marker is sent. Caller must not open a pairing pipe
-// on the same connection first.
+// PROTOCOL v1 ONLY and removed: it ran the v1 auth_request / auth_ok
+// activation, which 🎯T73.4 deleted from the C core. It always throws;
+// the Kotlin reconnect moves onto the v2 session handshake
+// (pigeon_session_connect, pigeon/connect.h) with 🎯T73.8.
 JNIEXPORT jlong JNICALL
 Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionActivate(
     JNIEnv *env, jclass cls, jlong connHandle, jstring deviceId,
     jbyteArray pairingRecord, jobjectArray dgnames, jlongArray dgids)
 {
-    (void)cls;
-    native_connection *c = (native_connection *)(intptr_t)connHandle;
-    if (!c || c->transport.role != PIGEON_ROLE_CONNECT || c->sessions ||
-        !deviceId || !pairingRecord ||
-        (*env)->GetArrayLength(env, pairingRecord) != PIGEON_V1_PAIRING_RECORD_SIZE) {
-        throw_argument(env, "activation requires unused CONNECT, deviceId and 420-byte record");
-        return 0;
-    }
-    const char *id = (*env)->GetStringUTFChars(env, deviceId, NULL);
-    if (!id) return 0;
-    if (!*id) {
-        (*env)->ReleaseStringUTFChars(env, deviceId, id);
-        throw_argument(env, "empty deviceId");
-        return 0;
-    }
-    pigeon_v1_pairing_record rec = {0};
-    jbyte bytes[PIGEON_V1_PAIRING_RECORD_SIZE];
-    (*env)->GetByteArrayRegion(env, pairingRecord, 0, sizeof(bytes), bytes);
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ReleaseStringUTFChars(env, deviceId, id);
-        return 0;
-    }
-    if (pigeon_v1_pairing_record_deserialize(&rec, (const uint8_t *)bytes, sizeof(bytes)) < 0 ||
-        !memchr(rec.peer_instance_id, 0, sizeof(rec.peer_instance_id)) ||
-        strcmp(rec.peer_instance_id, c->transport.instance_id) != 0) {
-        (*env)->ReleaseStringUTFChars(env, deviceId, id);
-        throw_argument(env, "invalid record or record peer ID differs from connection instance ID");
-        return 0;
-    }
-    pigeon_dgchannel_def chans[PIGEON_MAX_DATAGRAM_CHANNELS] = {0};
-    size_t n = 0;
-    if (native_datagrams(env, dgnames, dgids, chans, &n) != 0) {
-        (*env)->ReleaseStringUTFChars(env, deviceId, id);
-        return 0;
-    }
-    session_holder *s = calloc(1, sizeof(*s));
-    if (!s) {
-        (*env)->ReleaseStringUTFChars(env, deviceId, id);
-        throw_runtime(env, "alloc failed");
-        return 0;
-    }
-    pigeon_stream_handle *primary = pigeon_ngtcp2_transport_primary_handle(&c->transport);
-    int rc = primary ? pigeon_connect_on_transport(pigeon_ngtcp2_as_transport(&c->transport),
-            primary, c->transport.instance_id, id, &rec,
-            n ? chans : NULL, n, &s->session) : -1;
-    pigeon_secure_zero(&rec, sizeof(rec));
-    if (rc != 0) {
-        free(s);
-        (*env)->ReleaseStringUTFChars(env, deviceId, id);
-        throw_runtime(env, "client activation or session initialization failed");
-        return 0;
-    }
-    (*env)->ReleaseStringUTFChars(env, deviceId, id);
-    s->connection = c;
-    c->sessions++;
-    return (jlong)(intptr_t)s;
+    (void)cls; (void)connHandle; (void)deviceId; (void)pairingRecord; (void)dgnames; (void)dgids;
+    throw_state(env, "v1 activation was removed (🎯T73.4); the v2 session handshake lands with 🎯T73.8");
+    return 0;
 }

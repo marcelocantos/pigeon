@@ -17,7 +17,8 @@ enum class SessionBackendState(val value: String) {
     ValidateCode("ValidateCode"),
     StorePaired("StorePaired"),
     Paired("Paired"),
-    AuthCheck("AuthCheck"),
+    LookupRecord("LookupRecord"),
+    AwaitConfirm("AwaitConfirm"),
     SessionActive("SessionActive"),
     RelayConnected("RelayConnected"),
     CandidatesAdvertised("CandidatesAdvertised"),
@@ -37,7 +38,7 @@ enum class SessionClientState(val value: String) {
     WaitPairComplete("WaitPairComplete"),
     Paired("Paired"),
     Reconnect("Reconnect"),
-    SendAuth("SendAuth"),
+    AwaitMessage2("AwaitMessage2"),
     SessionActive("SessionActive"),
     RelayConnected("RelayConnected"),
     PairDialing("PairDialing"),
@@ -60,8 +61,9 @@ object SessionProtocol {
         PairHelloAck("pair_hello_ack"),
         PairConfirm("pair_confirm"),
         PairComplete("pair_complete"),
-        AuthRequest("auth_request"),
-        AuthOk("auth_ok"),
+        SessionMessage1("session_message1"),
+        SessionMessage2("session_message2"),
+        SessionConfirm("session_confirm"),
         Candidates("candidates"),
         PairCheck("pair_check"),
         PairCheckAck("pair_check_ack"),
@@ -74,9 +76,10 @@ object SessionProtocol {
         TokenInvalid("token_invalid"),
         CodeCorrect("code_correct"),
         CodeWrong("code_wrong"),
-        DeviceKnown("device_known"),
-        DeviceUnknown("device_unknown"),
-        NonceFresh("nonce_fresh"),
+        RecordKnown("record_known"),
+        RecordUnknown("record_unknown"),
+        ConfirmValid("confirm_valid"),
+        ConfirmInvalid("confirm_invalid"),
         ChallengeValid("challenge_valid"),
         ChallengeInvalid("challenge_invalid"),
         AltEnabled("alt_enabled"),
@@ -91,7 +94,7 @@ object SessionProtocol {
         RegisterRelay("register_relay"),
         DeriveSecret("derive_secret"),
         StoreDevice("store_device"),
-        VerifyDevice("verify_device"),
+        WriteMessage2("write_message2"),
         ActivateLan("activate_lan"),
         FallbackToRelay("fallback_to_relay"),
         ResetFailures("reset_failures"),
@@ -133,12 +136,12 @@ object SessionProtocol {
         Disconnect("disconnect"),
         EcdhComplete("ecdh_complete"),
         Finalise("finalise"),
+        HandshakeDeadline("handshake_deadline"),
         KeyPairGenerated("key_pair_generated"),
+        Lookup("lookup"),
         PairCheckOk("pair_check_ok"),
         PingTick("ping_tick"),
         PingTimeout("ping_timeout"),
-        RecvAuthOk("recv_auth_ok"),
-        RecvAuthRequest("recv_auth_request"),
         RecvCandidates("recv_candidates"),
         RecvPairCheck("recv_pair_check"),
         RecvPairCheckAck("recv_pair_check_ack"),
@@ -148,6 +151,9 @@ object SessionProtocol {
         RecvPairHelloAck("recv_pair_hello_ack"),
         RecvPathPing("recv_path_ping"),
         RecvPathPong("recv_path_pong"),
+        RecvSessionConfirm("recv_session_confirm"),
+        RecvSessionMessage1("recv_session_message1"),
+        RecvSessionMessage2("recv_session_message2"),
         RelayConnected("relay_connected"),
         RelayDatagram("relay_datagram"),
         RelayOk("relay_ok"),
@@ -158,7 +164,6 @@ object SessionProtocol {
         SessionEstablished("session_established"),
         SignalCodeDisplay("signal_code_display"),
         TokenCreated("token_created"),
-        Verify("verify"),
         VerifyTimeout("verify_timeout");
     }
 
@@ -247,9 +252,12 @@ object SessionProtocol {
             Transition("ValidateCode", "StorePaired", "check_code", "internal", "code_correct", null, emptyList()),
             Transition("ValidateCode", "Idle", "check_code", "internal", "code_wrong", null, emptyList()),
             Transition("StorePaired", "Paired", "finalise", "internal", null, "store_device", listOf("client" to "pair_complete")),
-            Transition("Paired", "AuthCheck", "auth_request", "recv", null, null, emptyList()),
-            Transition("AuthCheck", "SessionActive", "verify", "internal", "device_known", "verify_device", listOf("client" to "auth_ok")),
-            Transition("AuthCheck", "Idle", "verify", "internal", "device_unknown", null, emptyList()),
+            Transition("Paired", "LookupRecord", "session_message1", "recv", null, null, emptyList()),
+            Transition("LookupRecord", "AwaitConfirm", "lookup", "internal", "record_known", "write_message2", listOf("client" to "session_message2")),
+            Transition("LookupRecord", "Idle", "lookup", "internal", "record_unknown", null, emptyList()),
+            Transition("AwaitConfirm", "SessionActive", "session_confirm", "recv", "confirm_valid", null, emptyList()),
+            Transition("AwaitConfirm", "Idle", "session_confirm", "recv", "confirm_invalid", null, emptyList()),
+            Transition("AwaitConfirm", "Idle", "handshake_deadline", "internal", null, null, emptyList()),
             Transition("SessionActive", "RelayConnected", "session_established", "internal", null, null, emptyList()),
             Transition("RelayConnected", "CandidatesAdvertised", "candidates_gathered", "internal", null, null, listOf("client" to "candidates")),
             Transition("CandidatesAdvertised", "AltActive", "pair_check", "recv", "challenge_valid", "activate_lan", listOf("client" to "pair_check_ack")),
@@ -326,8 +334,8 @@ object SessionProtocol {
             Transition("ShowCode", "WaitPairComplete", "code_displayed", "internal", null, null, emptyList()),
             Transition("WaitPairComplete", "Paired", "pair_complete", "recv", null, "store_secret", emptyList()),
             Transition("Paired", "Reconnect", "app_launch", "internal", null, null, emptyList()),
-            Transition("Reconnect", "SendAuth", "relay_connected", "internal", null, null, listOf("backend" to "auth_request")),
-            Transition("SendAuth", "SessionActive", "auth_ok", "recv", null, null, emptyList()),
+            Transition("Reconnect", "AwaitMessage2", "relay_connected", "internal", null, null, listOf("backend" to "session_message1")),
+            Transition("AwaitMessage2", "SessionActive", "session_message2", "recv", null, null, listOf("backend" to "session_confirm")),
             Transition("SessionActive", "RelayConnected", "session_established", "internal", null, null, emptyList()),
             Transition("RelayConnected", "PairDialing", "candidates", "recv", "alt_enabled", "dial_candidate", emptyList()),
             Transition("RelayConnected", "RelayConnected", "candidates", "recv", "alt_disabled", null, emptyList()),
@@ -412,10 +420,11 @@ class SessionBackendMachine {
     var receivedCode: String = "" // code entered via CLI
     var codeAttempts: Int = 0 // failed code submission attempts
     var deviceSecret: String = "none" // persistent device secret
-    var pairedDevices: String = "" // device IDs that completed pairing
-    var receivedDeviceId: String = "none" // device_id from auth_request
-    var authNoncesUsed: String = "" // set of consumed auth nonces
-    var receivedAuthNonce: String = "none" // nonce from auth_request
+    var pairedDevices: String = "" // static keys of devices that completed pairing (the backend holds a record for each)
+    var receivedPeerStatic: String = "none" // initiator static key decrypted from session_message1
+    var receivedClientEph: String = "none" // initiator ephemeral from session_message1
+    var backendSessionEph: String = "none" // the backend's fresh ephemeral for this handshake (session_message2)
+    var confirmedSessionKey: String = "" // key the accepted confirm record was sealed under
     var secretPublished: Boolean = false // whether token has been published via backchannel
     var pingFailures: Int = 0 // consecutive failed pings
     var backoffLevel: Int = 0 // exponential backoff level
@@ -495,27 +504,43 @@ class SessionBackendMachine {
                 run {
                     actions[SessionProtocol.ActionID.StoreDevice]?.invoke()
                     deviceSecret = "dev_secret_1"
-                    // paired_devices: paired_devices \union {"device_1"} (set by action)
+                    // paired_devices: paired_devices \union {"client_static"} (set by action)
                     // active_tokens: active_tokens \ {current_token} (set by action)
                     // used_tokens: used_tokens \union {current_token} (set by action)
                     state = SessionBackendState.Paired
                     emptyList()
                 }
-            state == SessionBackendState.Paired && ev == SessionProtocol.EventID.RecvAuthRequest ->
+            state == SessionBackendState.Paired && ev == SessionProtocol.EventID.RecvSessionMessage1 ->
                 run {
-                    // received_device_id: recv_msg.device_id (set by action)
-                    // received_auth_nonce: recv_msg.nonce (set by action)
-                    state = SessionBackendState.AuthCheck
+                    // received_peer_static: recv_msg.static (set by action)
+                    // received_client_eph: recv_msg.eph (set by action)
+                    state = SessionBackendState.LookupRecord
                     emptyList()
                 }
-            state == SessionBackendState.AuthCheck && ev == SessionProtocol.EventID.Verify && guards[SessionProtocol.GuardID.DeviceKnown]?.invoke() == true ->
+            state == SessionBackendState.LookupRecord && ev == SessionProtocol.EventID.Lookup && guards[SessionProtocol.GuardID.RecordKnown]?.invoke() == true ->
                 run {
-                    actions[SessionProtocol.ActionID.VerifyDevice]?.invoke()
-                    // auth_nonces_used: auth_nonces_used \union {received_auth_nonce} (set by action)
+                    actions[SessionProtocol.ActionID.WriteMessage2]?.invoke()
+                    backendSessionEph = "backend_eph"
+                    state = SessionBackendState.AwaitConfirm
+                    emptyList()
+                }
+            state == SessionBackendState.LookupRecord && ev == SessionProtocol.EventID.Lookup && guards[SessionProtocol.GuardID.RecordUnknown]?.invoke() == true ->
+                run {
+                    state = SessionBackendState.Idle
+                    emptyList()
+                }
+            state == SessionBackendState.AwaitConfirm && ev == SessionProtocol.EventID.RecvSessionConfirm && guards[SessionProtocol.GuardID.ConfirmValid]?.invoke() == true ->
+                run {
+                    // confirmed_session_key: recv_msg.key (set by action)
                     state = SessionBackendState.SessionActive
                     emptyList()
                 }
-            state == SessionBackendState.AuthCheck && ev == SessionProtocol.EventID.Verify && guards[SessionProtocol.GuardID.DeviceUnknown]?.invoke() == true ->
+            state == SessionBackendState.AwaitConfirm && ev == SessionProtocol.EventID.RecvSessionConfirm && guards[SessionProtocol.GuardID.ConfirmInvalid]?.invoke() == true ->
+                run {
+                    state = SessionBackendState.Idle
+                    emptyList()
+                }
+            state == SessionBackendState.AwaitConfirm && ev == SessionProtocol.EventID.HandshakeDeadline ->
                 run {
                     state = SessionBackendState.Idle
                     emptyList()
@@ -890,10 +915,10 @@ class SessionClientMachine {
                 }
             state == SessionClientState.Reconnect && ev == SessionProtocol.EventID.RelayConnected ->
                 run {
-                    state = SessionClientState.SendAuth
+                    state = SessionClientState.AwaitMessage2
                     emptyList()
                 }
-            state == SessionClientState.SendAuth && ev == SessionProtocol.EventID.RecvAuthOk ->
+            state == SessionClientState.AwaitMessage2 && ev == SessionProtocol.EventID.RecvSessionMessage2 ->
                 run {
                     state = SessionClientState.SessionActive
                     emptyList()

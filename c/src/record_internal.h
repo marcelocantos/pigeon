@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #define PIGEON_RECORD_KEY_LEN 32
+#define PIGEON_RECORD_STATIC_KEY_LEN 32 // an X25519 public key
 #define PIGEON_RECORD_TAG_LEN 16
 
 // Role bytes (section 1).
@@ -55,6 +56,9 @@
 #define PIGEON_RECORD_OPEN_FRAME_OVERHEAD \
     (PIGEON_RECORD_STREAM_NUMBER_LEN + PIGEON_RECORD_OVERHEAD + PIGEON_RECORD_NAME_LEN_LEN)
 #define PIGEON_RECORD_OPEN_FRAME_MAX (PIGEON_RECORD_OPEN_FRAME_OVERHEAD + PIGEON_RECORD_NAME_MAX)
+
+// Session route (section 6.7): RL || route, RL at most 128.
+#define PIGEON_RECORD_ROUTE_MAX 128
 
 // Replay windows (sections 11.6 and 12.4).
 #define PIGEON_RECORD_WINDOW_WORD_BITS 64

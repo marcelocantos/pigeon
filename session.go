@@ -45,6 +45,22 @@ type readWriteCloserPair interface {
 type hub struct {
 	mu        sync.RWMutex
 	instances map[string]*instance
+
+	// tap, when set (tests only), wraps both ends of every bridge: the
+	// relay position from which the protocol v2 tests record, replay and
+	// tamper with traffic.
+	tap func(client, backend relaySession) (relaySession, relaySession)
+}
+
+// tapped applies the test tap, if any, to a bridge's two ends.
+func (h *hub) tapped(client, backend relaySession) (relaySession, relaySession) {
+	h.mu.RLock()
+	tap := h.tap
+	h.mu.RUnlock()
+	if tap == nil {
+		return client, backend
+	}
+	return tap(client, backend)
 }
 
 // instance is a registered backend under T45's remote-Listen L1 model.

@@ -165,18 +165,17 @@ func main() {
 
 	lis, id, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: identity,
-		// pigeon.Register still runs the v1 activation, which needs a v1
-		// record; the v2 records pairing now stores serve sessions once
-		// 🎯T73.4 lands the v2 session handshake. Until then every
-		// paired client is refused here.
-		Pairing: func(clientID string) (*crypto.PairingRecordV1, error) {
+		// The session handshake hands us the client's instance ID,
+		// computed from its authenticated static key; the stored record
+		// for it supplies the pairing secret.
+		Pairing: func(clientID string) (*crypto.PairingRecord, error) {
 			mu.RLock()
-			_, paired := pairings[clientID]
+			rec, paired := pairings[clientID]
 			mu.RUnlock()
 			if !paired {
 				return nil, fmt.Errorf("unknown client %q", clientID)
 			}
-			return nil, fmt.Errorf("client %q is paired, but reconnect with a v2 pairing record is re-enabled by T73.4", clientID)
+			return rec, nil
 		},
 		Relay:     *relay,
 		Datagrams: dgChannels,
