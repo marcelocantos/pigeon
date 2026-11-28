@@ -63,68 +63,49 @@ import (
 | Package    | Purpose                                                     |
 |------------|-------------------------------------------------------------|
 | root       | Client-side relay connectivity (register, connect, send/recv)|
-| `crypto/`  | X25519 key exchange, AES-256-GCM channel, confirmation code |
+| `crypto/`  | Long-term identity keys and the v2 stored pairing record     |
 | `protocol/`| Declarative state machine framework and pairing ceremony     |
 | `qr/`      | Terminal QR code rendering and LAN IP detection              |
 
 **Quick integration — relay + encrypted channel:**
 
 ```go
-// Backend registers with the relay and waits for a paired client.
+// Backend registers with the relay and waits for a paired client. Its
+// instance ID is derived from its identity's static key.
 listener, instanceID, _ := pigeon.Register(ctx, &pigeon.RegisterArgs{
-    Identity:  identity,                         // crypto.Identity (long-term keypair)
-    Pairing:   resolvePairingRecord,             // func(clientID string) (*crypto.PairingRecord, error)
+    Identity:  identity,                         // crypto.Identity (long-term static key)
+    Pairing:   lookupPairingRecord,              // func(peerInstanceID string) (*crypto.PairingRecord, error)
     Relay:     "https://carrier-pigeon.fly.dev",
     Token:     os.Getenv("PIGEON_TOKEN"),        // optional; wires through BearerTokenAuth
     Datagrams: map[string]uint64{"video": 1},
 })
 defer listener.Close()
-fmt.Println("Instance ID:", instanceID) // share via QR code
+fmt.Println("Instance ID:", instanceID)
 session, _ := listener.Accept(ctx)     // one paired client per call
 defer session.Close()
 
-// Client connects by instance ID (obtained from QR scan).
+// Client reconnects with the record it stored after pairing.
 session, _ := pigeon.Connect(ctx, &pigeon.ConnectArgs{
-    InstanceID: instanceID,
-    Record:     pairingRecord,                   // *crypto.PairingRecord from pairing ceremony
-    Identity:   identity,
-    Relay:      "https://carrier-pigeon.fly.dev",
-    Datagrams:  map[string]uint64{"video": 1},
+    Record:    pairingRecord,                    // *crypto.PairingRecord from the pairing ceremony
+    Identity:  identity,
+    Datagrams: map[string]uint64{"video": 1},
 })
 defer session.Close()
 
-// Reliable stream — send/receive encrypted messages.
-primary := session.Primary()
-primary.Send([]byte("hello"))
-data, _ := primary.Recv(ctx)
+// Reliable stream — every message is sealed by the v2 record layer.
+chat, _ := session.OpenStream(ctx, "chat")
+chat.Send([]byte("hello"))
+data, _ := chat.Recv(ctx)
 
 // Unreliable datagrams (latency-sensitive data, e.g. video frames).
 video := session.Datagram("video")
 video.Send(frame)
-frame, _ = video.Recv(ctx)
+part, _ := video.Recv(ctx) // part.Payload
 ```
 
-**Encrypted channel:**
-
-```go
-// Both sides generate an ephemeral key pair and exchange public keys.
-kp, _ := crypto.GenerateKeyPair()
-// ... send kp.Public.Bytes() to peer; receive peerPubBytes ...
-peerPub, _ := ecdh.X25519().NewPublicKey(peerPubBytes)
-
-// Derive directional session keys and open an encrypted channel.
-sendKey, _ := crypto.DeriveSessionKey(kp.Private, peerPub, []byte("client-to-server"))
-recvKey, _ := crypto.DeriveSessionKey(kp.Private, peerPub, []byte("server-to-client"))
-ch, _ := crypto.NewChannel(sendKey, recvKey)
-
-// Verify the pairing is MitM-free (show 6-digit codes on both devices).
-code, _ := crypto.DeriveConfirmationCode(kp.Public, peerPub)
-fmt.Println("Confirmation code:", code) // e.g. "042857"
-
-// Encrypt / decrypt messages sent through the relay.
-encrypted := ch.Encrypt([]byte("hello"))
-plaintext, _ := ch.Decrypt(encrypted)
-```
+There is no separate encryption step and no unencrypted mode: Connect and
+Register run the protocol v2 handshake (`docs/protocol-v2.md`), and every
+stream record and datagram is sealed by the C core.
 
 ## Swift Package
 
@@ -192,25 +173,31 @@ val plaintext = channel.decrypt(ciphertext)
 ## C Client Library
 
 Pure C client library distributed as two files: `dist/pigeon.h` + `dist/pigeon.c`.
-Zero heap allocations — all state lives in a `pigeon_ctx` struct sized at compile time.
+Sessions, streams and handshakes are opaque heap objects built only from a completed handshake.
 
 ```c
 #include "pigeon.h"
 // Compile: clang -DPIGEON_CRYPTO_LIBSODIUM $(pkg-config --cflags --libs libsodium) pigeon.c your_app.c
 
-pigeon_ctx ctx;
-pigeon_init(&ctx, &transport);  // transport = your QUIC callbacks
+// Reconnect to a paired backend over your transport's bridged primary
+// stream (transport = your QUIC callbacks; record = the stored v2 record).
+pigeon_noise_static_key key;
+pigeon_noise_static_key_from_keypair(&key, &identity_keypair);
+pigeon_session_handshake_args args = {
+    .identity = &key, .record = &record, .route = "",
+    .transport = &transport, .primary = primary,
+};
+pigeon_session *session = NULL;
+pigeon_session_connect(&args, &session);
 
-pigeon_keypair kp;
-pigeon_generate_keypair(&kp);
-
-pigeon_channel ch;
-pigeon_channel_init_symmetric(&ch, session_key, /*is_server=*/false);
-pigeon_channel_encrypt(&ch, plaintext, pt_len, out, out_len);
+pigeon_stream *chat = NULL;
+pigeon_session_open_stream(session, "chat", &chat);
+pigeon_stream_send(chat, (const uint8_t *)"hello", 5);
 ```
 
-Includes generated pairing state machine, crypto (X25519 + AES-256-GCM + HKDF),
-and wire framing. `PIGEON_MAX_MSG` is the sole build-time knob.
+Includes the Noise_IKpsk2 handshake, the v2 record layer (ChaCha20-Poly1305),
+pairing and the generated state machines. `PIGEON_MAX_MSG` is the sole
+build-time knob.
 
 ## Pairing Ceremony
 
@@ -238,29 +225,25 @@ After the first pairing ceremony, save a `PairingRecord` for reconnection
 without re-scanning the QR code:
 
 ```go
-// After first pairing — save this securely
-record := crypto.NewPairingRecord(peerInstanceID, relayURL, myKeyPair, peerPubKey)
+// After pairing (pairing.Ceremony.Confirm) — save this securely: it holds
+// the pairing secret.
 data, _ := record.Marshal()
-os.WriteFile("pairing.json", data, 0600)
+os.WriteFile("pairing.rec", data, 0600)
 
-// On reconnect — load the record and connect; Connect derives the
-// encrypted channel from it (the shared secret is never stored).
-data, _ = os.ReadFile("pairing.json")
-record, _ = crypto.UnmarshalPairingRecord(data)
+// On reconnect — load the record for this identity and connect.
+data, _ = os.ReadFile("pairing.rec")
+record, _ := crypto.UnmarshalPairingRecord(data, identity.PublicKey())
 session, _ := pigeon.Connect(ctx, &pigeon.ConnectArgs{
-    InstanceID: record.PeerInstanceID,
-    Record:     record,
-    Identity:   identity,
-    Relay:      record.RelayURL,
+    Record:   record,
+    Identity: identity,
 })
 defer session.Close()
 ```
 
-The shared secret is never stored — it is re-derived on each reconnect from
-the private key and peer public key via ECDH + HKDF. `PairingRecord` is
-available on all platforms: Go (`crypto.PairingRecord`), Swift
-(`PairingRecord`), Kotlin (`PairingRecord`), and TypeScript
-(`PairingRecord` / `createPairingRecord` / `deriveChannelFromRecord`).
+The record holds no private key (the static key stays in the
+`crypto.Identity`); it holds the peer's static key and the pairing secret,
+which is the psk of every reconnect handshake. Each reconnect derives fresh
+keys from both sides' ephemerals (`docs/protocol-v2.md` section 10).
 
 For the consumer-app integration path — pairing once, persisting via a
 `CredentialStore`, reconnecting through `ConnectWithArtifact`-equivalents,
@@ -289,13 +272,15 @@ frame, _ := video.Recv(ctx)
 ```
 
 Each named stream is its own QUIC stream on the session's connection (no
-head-of-line blocking between streams). Each datagram carries the AEAD
-ciphertext of `[varint channel-id][payload]` on the session's own
-end-to-end connection, which the relay forwards opaquely.
+head-of-line blocking between streams); its name travels only inside its
+first sealed record. Each datagram is sealed with an explicit sequence
+number (checked against a replay window), with the channel ID inside the
+ciphertext.
 
-Stream lifecycle (Go Session): `CloseWrite()` is QUIC STREAM FIN
-(write half-close); `Reset()` is RESET_STREAM + STOP_SENDING; `Close()`
-is FIN, not abort. WebTransport Sessions and the C ngtcp2 transport emit
+Stream lifecycle (Go Session): `CloseWrite()` sends a sealed close record
+and QUIC STREAM FIN (write half-close; the peer's `Recv` returns `io.EOF`,
+while a FIN without a close record is `ErrStreamTruncated`); `Reset()` is
+RESET_STREAM + STOP_SENDING; `Close()` is `CloseWrite()`, not abort. WebTransport Sessions and the C ngtcp2 transport emit
 the same signals on a live carrier (`RegisterArgs.WebTransport`,
 `pigeon_stream_close_write` / `pigeon_stream_reset`). `Session.GoAway()` refuses new streams and leaves
 in-flight ones up; `Session.Close()` still aborts the connection.
@@ -324,10 +309,10 @@ for {
 }
 
 // Client: enumerate, then join a service by route (over the one pairing).
-ctrl, _ := pigeon.Connect(ctx, &pigeon.ConnectArgs{InstanceID: id, Record: rec, Identity: cid, Relay: relayURL})
+ctrl, _ := pigeon.Connect(ctx, &pigeon.ConnectArgs{Record: rec, Identity: cid})
 routes, _ := ctrl.Enumerate(ctx)              // [{game-a, "Space Battle"}]
 game, _ := pigeon.Connect(ctx, &pigeon.ConnectArgs{
-    InstanceID: id, Record: rec, Identity: cid, Relay: relayURL, Route: "game-a",
+    Record: rec, Identity: cid, Route: "game-a",
 })
 ```
 
@@ -348,9 +333,9 @@ underlying transport changes (🎯T48).
 lan, _ := pigeon.NewLANServer("", nil) // random port, self-signed cert
 defer lan.Close()
 
-listener, instanceID, _ := pigeon.Register(ctx, &pigeon.RegisterArgs{
+listener, _, _ := pigeon.Register(ctx, &pigeon.RegisterArgs{
     Identity: identity,
-    Pairing:  resolvePairingRecord,
+    Pairing:  lookupPairingRecord,
     Relay:    relayURL,
     LAN:      lan, // advertise direct path after each Accept
 })
@@ -361,11 +346,9 @@ session, _ := listener.Accept(ctx)
 
 // Client: opt into LAN upgrade.
 session, _ := pigeon.Connect(ctx, &pigeon.ConnectArgs{
-    InstanceID: instanceID,
-    Record:     pairingRecord,
-    Identity:   identity,
-    Relay:      relayURL,
-    PreferLAN:  true, // dial NewLANServer when offered
+    Record:    pairingRecord,
+    Identity:  identity,
+    PreferLAN: true, // dial NewLANServer when offered
 })
 defer session.Close()
 

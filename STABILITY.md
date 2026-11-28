@@ -58,6 +58,11 @@ CORS: `Access-Control-Allow-Origin: *` on `/health` and `/status` (browser Alt-S
 
 ### CLI interface (the `pigeon` binary)
 
+The v1 test helpers `cmd/crypto-peer` and `cmd/pigeon-bridge` (byte pipes over
+the plaintext pairing-mode session) are removed (🎯T73.6); their Swift and
+Kotlin tests skip until 🎯T73.7 / 🎯T73.8.
+
+
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--port` | string | `""` | WebTransport listening port (overrides `PORT` env var) |
@@ -111,10 +116,11 @@ v1 AES-GCM frame `[8-byte sequence][ciphertext][tag]`.
 
 ### Root Go package (`github.com/marcelocantos/pigeon`)
 
-Substantially restructured in v0.21.0. The package now exposes both the new
-multi-channel peer API (`Register`/`Connect`/`Session`/`Stream`/`Datagram`/`Listener`)
-and retains the legacy relay-dialer/`Conn` path (`DialRelayAcceptor`,
-`DialRelayInitiator`) for the pairing ceremony and other single-stream uses.
+Substantially restructured in v0.21.0, and again for protocol v2 (🎯T73).
+The package exposes the multi-channel peer API
+(`Register`/`Connect`/`Session`/`Stream`/`Datagram`/`Listener`), all on the C
+core's v2 handshake and record layer, and the pairing pipes the `pairing`
+package runs the v2 ceremony on.
 `PairingArtifact`, `PairingHost`, `CredentialStore`, `IssueCredential`,
 `ConnectWithArtifact`, and the old `Register(relayURL, Config)` /
 `Connect(relayURL, instanceID, Config)` signatures have been removed from this
@@ -133,6 +139,7 @@ type Identity interface {
     PublicKey() []byte                                     // X25519 public key (32 bytes)
     InstanceID() string                                    // stable ID derived from public key
     DeriveSharedSecret(peerPub, info []byte) ([]byte, error) // ECDH + HKDF
+    ECDH(peerPub []byte) ([]byte, error)                   // raw X25519 for the Noise static key
     Sign(msg []byte) ([]byte, error)                       // Ed25519
 }
 func NewFileIdentity(path string) (Identity, error)        // file-backed reference implementation
@@ -249,9 +256,9 @@ func (p *PairingPipe) Close() error // application error 0x0
 func (p *PairingPipe) Abort() error // application error 0x1 (v2 abort)
 var ErrPairingPipeClosed error
 
-// --- Legacy relay-dialer path (retained; single-stream for pairing ceremony etc.) ---
+// --- Relay connection config ---
 
-// Config — relay connection config for DialRelay* and WakeRelay
+// Config — relay connection config for WakeRelay (and the dials internally)
 type Config struct {
     Token        string
     InstanceID   string
@@ -264,25 +271,9 @@ type Config struct {
 }
 
 func WakeRelay(ctx context.Context, relayURL string, c Config) error
-func DialRelayAcceptor(ctx context.Context, relayURL string, c Config) (*Conn, error)
-func DialRelayInitiator(ctx context.Context, relayURL, instanceID string, c Config) (*Conn, error)
-
-// Conn — legacy single-stream relay connection
-type Conn struct { /* unexported fields */ }
-func (c *Conn) InstanceID() string
-func (c *Conn) Send(ctx context.Context, data []byte) error
-func (c *Conn) Recv(ctx context.Context) ([]byte, error)
-func (c *Conn) SendDatagram(data []byte) error
-func (c *Conn) RecvDatagram(ctx context.Context) ([]byte, error)
-func (c *Conn) SetChannel(ch *crypto.Channel)
-func (c *Conn) SetDatagramChannel(ch *crypto.Channel)
-func (c *Conn) SetPairingRecord(rec *crypto.PairingRecordV1)
-func (c *Conn) OpenStream() (io.ReadWriteCloser, error)
-func (c *Conn) LANReady() <-chan struct{}
-func (c *Conn) FallbackToRelay()
-func (c *Conn) IsDirectActive() bool
-func (c *Conn) Close() error
-func (c *Conn) CloseNow() error
+// The legacy DialRelayAcceptor / DialRelayInitiator / Conn path (with
+// Conn.SetChannel / SetDatagramChannel / SetPairingRecord on the v1
+// crypto.Channel and PairingRecordV1) no longer exists.
 
 // LANServer — LAN listener for direct-connect upgrade
 type LANServer struct { /* unexported fields */ }
@@ -312,47 +303,31 @@ func (s *QUICServer) Addr() net.Addr
 
 *Stability: The new multi-channel peer API (Register/Connect/Listener/Session/Stream/
 Datagram/RegisterArgs/ConnectArgs) is Fluid — new in v0.21.0 and actively evolving
-as T34 folds more of the Go peer library onto the C library. The legacy relay-dialer
-path (DialRelayAcceptor/DialRelayInitiator/Conn/Config) is Needs Review — the rename
-from Register/Connect in v0.21.0 is breaking. WebTransportServer, QUICServer,
+as T34 folds more of the Go peer library onto the C library; protocol v2 (🎯T73) is
+breaking and unreleased. Config is Needs Review. WebTransportServer, QUICServer,
 LANServer, and WakeRelay are Stable.*
 
 ### `crypto/` Go package
 
+Protocol v2 (🎯T73.6, breaking, unreleased): Go has no handshake and no AEAD
+of its own; both run in the C core through `cwire`, behind `pigeon.Session`.
+`crypto` keeps the long-term identity, instance IDs, the v2 stored record and
+the relay-auth KDF.
+
 ```go
-// Types
-type KeyPair struct {
-    Private *ecdh.PrivateKey
-    Public  *ecdh.PublicKey
+// Identity — long-term X25519 static key (identity.go)
+type Identity interface {
+    PublicKey() []byte
+    InstanceID() string
+    DeriveSharedSecret(peerPub, info []byte) ([]byte, error) // relay ownership proof
+    ECDH(peerPub []byte) ([]byte, error)  // the Noise static-key DH; the key never leaves the identity
+    Sign(msg []byte) ([]byte, error)
 }
-type Channel struct { /* unexported fields */ }
+func NewFileIdentity(path string) (Identity, error)
+func InstanceIDFromPublicKey(pub []byte) string
 
-// Key exchange
-func GenerateKeyPair() (*KeyPair, error)
+// Relay-auth KDF: X25519 + HKDF-SHA256 (docs/protocol-v2.md section 5.3)
 func DeriveSessionKey(priv *ecdh.PrivateKey, peerPub *ecdh.PublicKey, info []byte) ([]byte, error)
-func DeriveKeyFromSecret(secret, nonce []byte) ([]byte, error)
-
-// Utilities
-func GenerateNonce() ([]byte, error)    // 32 random bytes
-func GenerateSecret() ([]byte, error)  // 32 random bytes
-func DeriveConfirmationCode(pubA, pubB *ecdh.PublicKey) (string, error) // 6-digit code
-
-// Channel mode
-type ChannelMode int
-const (
-    ModeStrict   ChannelMode = iota // sequential, no gaps (default)
-    ModeDatagrams                   // gaps allowed, replay rejected
-)
-
-// Channel construction
-func NewChannel(sendKey, recvKey []byte) (*Channel, error)
-func NewSymmetricChannel(key []byte, isServer bool) (*Channel, error)
-func NewDatagramChannel(sendKey, recvKey []byte) (*Channel, error)
-
-// Channel methods
-func (*Channel) Encrypt(plaintext []byte) []byte
-func (*Channel) Decrypt(data []byte) ([]byte, error)
-func (*Channel) SetMode(mode ChannelMode)
 
 // PairingRecord — protocol v2 stored pairing record (🎯T73.5,
 // docs/protocol-v2.md section 9). No private key; Marshal is the "PGR"
@@ -373,28 +348,21 @@ type PairingRecord struct {
 func (*PairingRecord) Marshal() ([]byte, error)
 func UnmarshalPairingRecord(data, localStaticPublic []byte) (*PairingRecord, error)
 var ErrInvalidPairingRecord error
-
-// PairingRecordV1 — PROTOCOL v1 ONLY (removed by 🎯T73.4): the record the
-// v1 activation path derives keys from (local private key + peer key).
-type PairingRecordV1 struct {
-    PeerInstanceID  string `json:"peer_instance_id"`
-    RelayURL        string `json:"relay_url"`
-    LocalPrivateKey []byte `json:"local_private_key"`
-    LocalPublicKey  []byte `json:"local_public_key"`
-    PeerPublicKey   []byte `json:"peer_public_key"`
-}
-func NewPairingRecordV1(peerInstanceID, relayURL string, localKP *KeyPair, peerPubKey *ecdh.PublicKey) *PairingRecordV1
-func (*PairingRecordV1) DeriveChannel(sendInfo, recvInfo, sessionSalt []byte) (*Channel, error)
-func (*PairingRecordV1) Marshal() ([]byte, error)
-func UnmarshalPairingRecordV1(data []byte) (*PairingRecordV1, error)
-
-// Identity (identity.go) gains ECDH for the v2 Noise static key (🎯T73.5):
-//   ECDH(peerPub []byte) ([]byte, error) // raw X25519; the key never leaves the identity
-// SASCommit / SASCommitVerify are removed (🎯T73.5: the v1 SAS commitment
-// is gone; DeriveConfirmationCode is v1-only until 🎯T73.8).
 ```
 
-*Stability: Stable — `NewSymmetricChannel` may be renamed for clarity before 1.0.*
+Removed (🎯T73.6): `Channel`, `NewChannel`, `NewDatagramChannel`,
+`NewSymmetricChannel`, `ChannelMode` / `ModeStrict` / `ModeDatagrams`,
+`Channel.Encrypt` / `Decrypt` / `SetMode` (the Go AES-256-GCM channel);
+`PairingRecordV1`, `NewPairingRecordV1`, `PairingRecordV1.DeriveChannel` /
+`Marshal`, `UnmarshalPairingRecordV1`; `SessionSaltLen`, `SessionSaltAck`,
+`GenerateSessionSalt`; `DeriveConfirmationCode` (v2 codes come from the
+handshake hash, `pairing.Ceremony.Code`); `DeriveKeyFromSecret`,
+`GenerateNonce`, `GenerateSecret`; `KeyPair`, `GenerateKeyPair`. The Go
+cross-language vector generator (`crypto/testvectors_test.go`) went with them;
+`c/test/vectors.json` stays as a fixture for the Swift, Kotlin and TS v1 tests
+until 🎯T73.7–🎯T73.9.
+
+*Stability: Fluid — reshaped for protocol v2 (🎯T73).*
 
 ### `protocol/` Go package
 
@@ -515,6 +483,30 @@ func LanIP() string
 ```
 
 *Stability: Stable.*
+
+### `cwire/` Go package (cgo bridge to the C core)
+
+Protocol v2 (🎯T73.4 / 🎯T73.6, breaking, unreleased). Sessions come only from
+a handshake: `Connect(*ConnectArgs)` / `Accept(*AcceptArgs)` (the v2 session
+handshake; `Accept` takes `Lookup func(peerStatic []byte) (*crypto.PairingRecord, bool)`),
+`NewLoopbackSessionPair` / `NewGoSessionPair` (tests), and the pairing
+ceremony (`Pairing`). `Session` / `Stream` / `Datagram` are safe for concurrent
+use and expose `OpenStream`, `OpenLibraryStream`, `AcceptNextStream`,
+`AcceptIncomingStream`, `DeliverLibraryStreams`, `SendDatagram`,
+`RecvDatagram`, `SendClose`, `PeerStatic`, `PeerInstanceID`, `Route`. Errors:
+`ErrHandshake`, `ErrUnknownPeer`, `ErrStreamTruncated`, `ErrStreamReset`,
+`ErrAuthentication`, `ErrProtocol`, `ErrSessionAborted`, `ErrExhausted`,
+`ErrStreamName`, `ErrTooLarge`, `ErrClosed`, `ErrWrongChannel`.
+`GoTransport` gains `ResetStream`; `StreamReleaser` is optional.
+
+Removed: `Channel`, `NewChannel`, `SessionMaterial`, `ExpandKey`,
+`DeriveSessionMaterial`, `DeriveSessionChannel`, `GenerateKeypair` / `Keypair`,
+`PairingRecordV1`, `PairingResolver`, `RunBackendActivation`,
+`BackendActivationResult`, `RunClientActivation`, `ConnectOnTransport`,
+`AcceptOnTransport`, the v1 `ConnectArgs` (`PeerInstanceID`, `DeviceID`,
+`Record *PairingRecordV1`), and `DeriveConfirmationCode`.
+
+*Stability: Fluid — internal-facing bridge, reshaped for protocol v2.*
 
 ### `pairing/` Go package
 

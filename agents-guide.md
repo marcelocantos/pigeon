@@ -5,7 +5,7 @@
 Pigeon is a Go + Swift + Kotlin + C + TypeScript library for opaque authenticated WebTransport relay. It provides:
 
 - A relay server that bridges WebTransport sessions without seeing plaintext
-- E2E encryption (X25519 ECDH + AES-256-GCM) with a pairing ceremony and MitM detection
+- E2E encryption (protocol v2: Noise_IKpsk2 + ChaCha20-Poly1305, implemented once in the C core) with a pairing ceremony
 - A declarative protocol state machine framework with code generation (Go, Swift, Kotlin, C, TypeScript, TLA+, PlantUML)
 - A Swift package (`Pigeon`) for iOS 16+/macOS 13+
 - A pure C client library (`dist/pigeon.h` + `dist/pigeon.c`) with zero heap allocations
@@ -14,30 +14,24 @@ Pigeon is a Go + Swift + Kotlin + C + TypeScript library for opaque authenticate
 
 | Package | Import | Purpose |
 |---------|--------|---------|
-| `crypto` | `github.com/marcelocantos/pigeon/crypto` | Key exchange, encrypted channel, confirmation code |
+| `crypto` | `github.com/marcelocantos/pigeon/crypto` | Long-term identity keys, the v2 stored pairing record |
 | `protocol` | `github.com/marcelocantos/pigeon/protocol` | State machine framework + pairing ceremony |
 | `qr` | `github.com/marcelocantos/pigeon/qr` | Terminal QR rendering, LAN IP detection |
 
 ### crypto/
 
 ```go
-// Key exchange
-kp, err := crypto.GenerateKeyPair()   // *KeyPair{Private, Public}
-sessionKey, err := crypto.DeriveSessionKey(kp.Private, peerPub, info)
+// Long-term static key (never leaves the identity; ECDH runs inside it).
+identity, err := crypto.NewFileIdentity("identity.json")
+id := identity.InstanceID() // base64url(SHA-256(public key)[:16])
 
-// MitM detection — both sides compute; if codes differ, abort
-code, err := crypto.DeriveConfirmationCode(myPub, peerPub) // "123456"
-
-// Encrypted channel (separate send/recv keys for directional nonces)
-ch, err := crypto.NewChannel(sendKey, recvKey)
-ch, err := crypto.NewSymmetricChannel(sessionKey, isServer)
-encrypted := ch.Encrypt(plaintext)   // []byte (seq prefix + ciphertext)
-plaintext, err := ch.Decrypt(data)   // []byte
-
-// Utilities
-nonce, err := crypto.GenerateNonce()   // 32 random bytes
-secret, err := crypto.GenerateSecret() // 32 random bytes
+// The v2 stored pairing record (no private key; holds the pairing secret).
+data, err := record.Marshal()
+record, err := crypto.UnmarshalPairingRecord(data, identity.PublicKey())
 ```
+
+There is no encrypted-channel API in Go: the handshake and every record
+run in the C core (via `cwire`), behind `pigeon.Session`.
 
 ### protocol/
 
@@ -63,25 +57,24 @@ The root package exposes `Register`, `Connect`, `Listener`, `Session`, `Stream`,
 
 **`Register`** publishes a backend on the relay and returns a `*Listener` plus the stable `instanceID` to advertise. Each `listener.Accept(ctx)` call returns one `*Session` for a newly paired client.
 
-**`Connect`** dials an already-paired backend by `instanceID` and returns a `*Session` ready for I/O.
+**`Connect`** dials the backend named by a stored `*crypto.PairingRecord` and runs the v2 session handshake; it returns a `*Session` ready for I/O.
 
 **`Session`** is the per-peer handle. It carries:
-- `Primary() *Stream` — the default reliable stream (use in pairing-mode or as the main message pipe).
 - `OpenStream(ctx, name) (*Stream, error)` — open a named reliable stream; the peer calls `AcceptStream` with the same name.
 - `AcceptStream(ctx, name) (*Stream, error)` — accept a named stream opened by the peer.
 - `Datagram(name) *Datagram` — retrieve a pre-declared datagram channel by name.
 - `PeerID() string` — InstanceID of the remote peer.
 - `GoAway() error` — drain: refuse new streams (`ErrSessionDraining`); in-flight streams stay up. Go Session only (v0.33).
-- `Close() error` — abort: cancel and tear the QUIC connection (no drain).
+- `Close() error` — send the sealed session close record, then close the QUIC connection (no drain).
 
-**`Stream`** is a reliable, ordered, AEAD-encrypted message channel:
+**`Stream`** is a reliable, ordered message channel on the v2 record layer:
 - `Send(msg []byte) error`
 - `Recv(ctx context.Context) ([]byte, error)`
-- `CloseWrite() error` — QUIC STREAM FIN (write half-close). The peer can still reply.
+- `CloseWrite() error` — sealed close record + QUIC STREAM FIN (write half-close). The peer's `Recv` returns `io.EOF`; a FIN without a close record is `ErrStreamTruncated`. The peer can still reply.
 - `Reset() error` — QUIC RESET_STREAM + STOP_SENDING (abort). Peer `Recv` fails; `pigeon.IsStreamReset(err)` is true.
 - `Close() error` — same as `CloseWrite` (FIN), not an abort.
 
-Unmatched incoming names park for `DefaultStreamRendezvous` (2s), at most `DefaultMaxBufferedStreams` (1) per name, then reset. `RegisterArgs.Streams` / `ConnectArgs.Streams`, if non-empty, is an allowlist: undeclared names reset immediately. Reserved control names (`\x00pigeon.enumerate`, `\x00pigeon.lan`, `\x00pigeon.goaway`) are always admitted. This lifecycle is the Go Session surface; Swift/Kotlin/TS follow existing parity targets.
+Unmatched incoming names park for `DefaultStreamRendezvous` (2s), at most `DefaultMaxBufferedStreams` (1) per name, then reset. `RegisterArgs.Streams` / `ConnectArgs.Streams`, if non-empty, is an allowlist: undeclared names reset immediately. Reserved library names (`\x00pigeon.enumerate`, `\x00pigeon.lan`, `\x00pigeon.goaway`) travel inside the sealed open record and are handled internally; applications cannot open them. This lifecycle is the Go Session surface; Swift/Kotlin/TS follow existing parity targets.
 
 **`Datagram`** is an unreliable, unordered channel keyed by pre-agreed varint ID:
 - `Send(payload []byte) error` — may emit multiple QUIC datagrams for one logical message.
@@ -90,8 +83,8 @@ Unmatched incoming names park for `DefaultStreamRendezvous` (2s), at most `Defau
 ```go
 // Backend side.
 listener, instanceID, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
-    Identity:  identity,          // crypto.Identity (long-term keypair)
-    Pairing:   resolvePairing,    // func(clientID string) (*crypto.PairingRecord, error)
+    Identity:  identity,          // crypto.Identity (long-term static key)
+    Pairing:   lookupPairing,     // func(peerInstanceID string) (*crypto.PairingRecord, error)
     Relay:     "https://relay.example.com",
     Token:     bearerToken,       // optional; wires through BearerTokenAuth
     Datagrams: map[string]uint64{"video": 1},
@@ -104,27 +97,22 @@ defer session.Close()
 
 // Client side.
 session, err := pigeon.Connect(ctx, &pigeon.ConnectArgs{
-    InstanceID: instanceID,
-    Record:     pairingRecord,    // *crypto.PairingRecord from the pairing ceremony
-    Identity:   identity,
-    Relay:      "https://relay.example.com",
-    Datagrams:  map[string]uint64{"video": 1},
+    Record:    pairingRecord,     // *crypto.PairingRecord from the pairing ceremony
+    Identity:  identity,
+    Datagrams: map[string]uint64{"video": 1},
 })
 defer session.Close()
 
-// Reliable stream I/O.
-primary := session.Primary()
-if err := primary.Send([]byte("hello")); err != nil { ... }
-msg, err := primary.Recv(ctx)
-
-// Named extra stream (both peers call matching Open/Accept).
+// Named stream (both peers call matching Open/Accept).
 stream, err := session.OpenStream(ctx, "control")
+if err := stream.Send([]byte("hello")); err != nil { ... }
+msg, err := stream.Recv(ctx)
 // peer: stream, err := session.AcceptStream(ctx, "control")
 
 // Datagram I/O.
 video := session.Datagram("video")
 video.Send(frame)
-frame, err := video.Recv(ctx)
+part, err := video.Recv(ctx) // part.Payload
 ```
 
 ## Multi-service nodes
@@ -233,32 +221,26 @@ Distributed as two files: `dist/pigeon.h` + `dist/pigeon.c`. Compile with
 `-DPIGEON_CRYPTO_LIBSODIUM` and link `-lsodium`.
 
 ```c
-// All state lives in a struct — allocate on stack, static, or embedded.
-pigeon_ctx ctx;
-pigeon_init(&ctx, &transport);  // transport = user-provided QUIC callbacks
+// Reconnect to a paired backend (pigeon/connect.h): the v2 session
+// handshake over the transport's bridged primary stream.
+pigeon_keypair kp;                 // this client's static key pair
+pigeon_noise_static_key key;
+pigeon_noise_static_key_from_keypair(&key, &kp);
+pigeon_session_handshake_args args = {
+    .identity = &key, .record = &record /* stored v2 record */, .route = "",
+    .transport = &transport /* user-provided QUIC callbacks */, .primary = primary,
+};
+pigeon_session *s = NULL;
+pigeon_session_connect(&args, &s);
 
-// Crypto
-pigeon_keypair kp;
-pigeon_generate_keypair(&kp);
-pigeon_derive_session_key(kp.private_key, peer_pub, info, info_len, out_key);
-
-char code[7];
-pigeon_derive_confirmation_code(pub_a, pub_b, code);  // "123456"
-
-// Encrypted channel
-pigeon_channel ch;
-pigeon_channel_init(&ch, send_key, recv_key, PIGEON_MODE_STRICT);
-pigeon_channel_encrypt(&ch, plaintext, pt_len, out, out_len);
-pigeon_channel_decrypt(&ch, ciphertext, ct_len, out, out_len);
-
-// Wire framing (4-byte big-endian length prefix)
-pigeon_frame_message(payload, len, buf, buf_len);
-pigeon_send(&ctx, data, len);     // length-prefixed stream message
-pigeon_recv(&ctx, buf, buf_len);  // returns message length
+// Streams and datagrams on the v2 record layer.
+pigeon_stream *st = NULL;
+pigeon_session_open_stream(s, "chat", &st);
+pigeon_stream_send(st, (const uint8_t *)"hello", 5);
 ```
 
-Zero heap allocations. `PIGEON_MAX_MSG` (default 1 MiB) is the sole build-time knob.
-Generated pairing state machine included — all three actors (server, ios, cli).
+`PIGEON_MAX_MSG` (default 1 MiB) is the sole build-time knob. The
+generated pairing state machines are included.
 
 ## Pairing Ceremony Flow
 
@@ -299,26 +281,22 @@ After the first pairing ceremony, save a `PairingRecord` for reconnection
 without repeating the ceremony:
 
 ```go
-// After first pairing — save securely (e.g., Keychain, EncryptedSharedPreferences)
-record := crypto.NewPairingRecord(peerInstanceID, relayURL, myKeyPair, peerPubKey)
+// After pairing (pairing.Ceremony.Confirm) — save securely (Keychain, a
+// 0600 file): the record holds the pairing secret.
 data, _ := record.Marshal()
 
-// On reconnect — load the record and connect; Connect derives the
-// encrypted channel from it.
-record, _ := crypto.UnmarshalPairingRecord(data)
+// On reconnect — load the record for this identity and connect.
+record, _ := crypto.UnmarshalPairingRecord(data, identity.PublicKey())
 session, _ := pigeon.Connect(ctx, &pigeon.ConnectArgs{
-    InstanceID: record.PeerInstanceID,
-    Record:     record,
-    Identity:   identity,
-    Relay:      record.RelayURL,
+    Record:   record,
+    Identity: identity,
 })
 defer session.Close()
 ```
 
-The shared secret is re-derived on each reconnect (never stored). Available
-on all platforms: Go (`crypto.PairingRecord`), Swift (`PairingRecord`),
-Kotlin (`PairingRecord`), TypeScript (`PairingRecord` /
-`createPairingRecord` / `deriveChannelFromRecord`).
+The record holds no private key; each reconnect derives fresh keys from
+both sides' ephemerals and the pairing secret (`docs/protocol-v2.md`
+section 10).
 
 ## Pairing Artifact Lifecycle (v0.19.0+)
 
