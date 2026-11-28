@@ -51,6 +51,10 @@ type transport struct {
 	closer     io.Closer
 	instanceID string
 
+	// abort closes the connection with application error 0x1, the v2
+	// abort (docs/protocol-v2.md section 14). nil falls back to closer.
+	abort func() error
+
 	// listenCapability is the relay-issued capability from a register
 	// ack for a relay-assigned ID (empty requested ID); listens on that
 	// ID present it. nil otherwise. See relayauth.go.
@@ -235,6 +239,7 @@ func quicTransport(conn *quic.Conn, stream *quic.Stream, instanceID string) *tra
 		dg:         conn,
 		closer:     quicCloser{conn},
 		instanceID: instanceID,
+		abort:      func() error { return conn.CloseWithError(abortErrorCode, "") },
 	}
 }
 
@@ -316,6 +321,7 @@ func wtTransport(session *webtransport.Session, stream *webtransport.Stream, ins
 		dg:         &wtDatagrammer{session: session},
 		closer:     wtCloser{session},
 		instanceID: instanceID,
+		abort:      func() error { return session.CloseWithError(abortErrorCode, "") },
 	}
 }
 
