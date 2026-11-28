@@ -237,9 +237,10 @@ int pigeon_pairing_send_verdict(pigeon_pairing *p, bool accept);
 int pigeon_pairing_read_verdict(pigeon_pairing *p);
 
 // Send the close record. Do not end the primary stream until the peer's
-// close record has arrived (pigeon_pairing_await_close): the relay tears
-// down both connections when either side's primary stream ends, which
-// can drop records still in flight.
+// close record has arrived (pigeon_pairing_await_close): the relay
+// drains a bridge only for a bounded time once either primary stream
+// ends, and a peer that closes its connection early can still lose
+// records in flight.
 int pigeon_pairing_close(pigeon_pairing *p);
 
 // Read the peer's close record: PIGEON_OK, PIGEON_ERR_SESSION_LOST if

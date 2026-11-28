@@ -5359,8 +5359,9 @@ int pigeon_pairing_finish(pigeon_pairing *p, bool accept, pigeon_pairing_record 
 
     // Both verdicts are known, so the close exchange is best effort
     // (section 8.6). The stream ends only after the peer's close record
-    // has arrived: the relay tears down both connections when either
-    // primary stream ends, which could drop a verdict still in flight.
+    // has arrived: once either primary stream ends the relay keeps the
+    // bridge up only for a bounded drain, and a peer that closes early
+    // could still lose a verdict in flight.
     // A rejecting side therefore waits until the peer, once its own
     // user has decided, has read the reject and closed; the transport's
     // deadline bounds that wait.
