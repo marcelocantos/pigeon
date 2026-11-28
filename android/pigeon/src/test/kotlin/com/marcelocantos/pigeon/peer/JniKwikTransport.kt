@@ -107,6 +107,14 @@ class JniKwikTransport(
         try { c.output.close() } catch (_: IOException) {}
     }
 
+    override fun resetStream(handle: Long) {
+        // Forget the handle (later calls on it throw), then abort both
+        // directions; abortReading wakes a reader blocked in readInt.
+        val c = streams.remove(handle) ?: return
+        try { c.stream.abortReading(0) } catch (_: Exception) {}
+        try { c.stream.resetStream(0) } catch (_: Exception) {}
+    }
+
     override fun sendDatagram(data: ByteArray) {
         connection.sendDatagram(data)
     }

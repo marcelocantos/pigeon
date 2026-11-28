@@ -6,6 +6,7 @@ package com.marcelocantos.pigeon.jni
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -31,32 +32,16 @@ class PigeonNativeTest {
     }
 
     @Test
-    fun deriveSessionKeySymmetric() {
-        // X25519 ECDH is symmetric: derive(privA, pubB) == derive(privB, pubA).
-        val kpA = PigeonNative.keypair()
-        val kpB = PigeonNative.keypair()
-        val privA = kpA.copyOfRange(0, 32); val pubA = kpA.copyOfRange(32, 64)
-        val privB = kpB.copyOfRange(0, 32); val pubB = kpB.copyOfRange(32, 64)
-
-        val info = "pigeon-test".toByteArray()
-        val ka = PigeonNative.deriveSessionKey(privA, pubB, info)
-        val kb = PigeonNative.deriveSessionKey(privB, pubA, info)
-        assertEquals(32, ka.size)
-        assertContentEquals(ka, kb, "ECDH should be symmetric")
-    }
-
-    @Test
-    fun confirmationCodeOrderIndependent() {
-        val kpA = PigeonNative.keypair()
-        val kpB = PigeonNative.keypair()
-        val pubA = kpA.copyOfRange(32, 64)
-        val pubB = kpB.copyOfRange(32, 64)
-
-        val ab = PigeonNative.deriveConfirmationCode(pubA, pubB)
-        val ba = PigeonNative.deriveConfirmationCode(pubB, pubA)
-        assertEquals(6, ab.length)
-        assertEquals(ab, ba, "confirmation code should be order-independent")
-        assertTrue(ab.all { it.isDigit() }, "confirmation code should be 6 digits")
+    fun publicKeyAndInstanceIdComeFromTheCore() {
+        val kp = PigeonNative.keypair()
+        val priv = kp.copyOfRange(0, 32)
+        val pub = kp.copyOfRange(32, 64)
+        assertContentEquals(pub, PigeonNative.publicKey(priv))
+        val id = PigeonNative.instanceId(pub)
+        assertEquals(22, id.length)
+        assertTrue(id.all { it.isLetterOrDigit() || it == '-' || it == '_' }, id)
+        assertFailsWith<IllegalArgumentException> { PigeonNative.publicKey(ByteArray(31)) }
+        assertFailsWith<IllegalArgumentException> { PigeonNative.instanceId(ByteArray(33)) }
     }
 
     @Test
@@ -103,28 +88,5 @@ class PigeonNativeTest {
         assertEquals(2, v128.size)
         assertEquals(0x80.toByte(), v128[0])
         assertEquals(0x01.toByte(), v128[1])
-    }
-
-    @Test
-    fun channelEncryptDecryptRoundTrip() {
-        val key = ByteArray(32) { it.toByte() }
-        val ch = PigeonNative.channelInit(key, key, 0)  // STRICT
-        try {
-            val plain = "the carrier pigeon flies at midnight".toByteArray()
-            val ct = PigeonNative.channelEncrypt(ch, plain)
-            assertTrue(ct.size > plain.size, "ciphertext should grow vs plaintext")
-
-            // Symmetric decrypt with a fresh channel that has the same key
-            // (decrypt advances the recv counter, so we use a separate one).
-            val ch2 = PigeonNative.channelInit(key, key, 0)
-            try {
-                val pt = PigeonNative.channelDecrypt(ch2, ct)
-                assertContentEquals(plain, pt)
-            } finally {
-                PigeonNative.channelFree(ch2)
-            }
-        } finally {
-            PigeonNative.channelFree(ch)
-        }
     }
 }

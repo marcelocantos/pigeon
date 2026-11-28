@@ -3,75 +3,69 @@
 
 package com.marcelocantos.pigeon.peer
 
-import com.marcelocantos.pigeon.crypto.JsonParser
-import kotlinx.coroutines.runBlocking
-import java.util.ArrayDeque
+import com.marcelocantos.pigeon.PigeonException
+import com.marcelocantos.pigeon.crypto.Identity
+import com.marcelocantos.pigeon.crypto.PairingRecord
+import com.marcelocantos.pigeon.crypto.testRecordBytes
+import java.net.DatagramSocket
+import java.security.SecureRandom
 import java.util.Base64
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertTrue
-import kotlin.test.assertContentEquals
+import kotlinx.coroutines.runBlocking
 
+/** Pairing and reconnect argument checks that fail before any network I/O. */
 class PairingInitiatorTest {
-    private val acceptorEph = ByteArray(32) { (it + 1).toByte() }
-    private val acceptorId = ByteArray(32) { (it + 50).toByte() }
-    private val b64 = Base64.getEncoder()
-    private fun token(): String = Base64.getUrlEncoder().withoutPadding().encodeToString(
-        """{"relay":"https://relay.example","session_id":"ephemeral-relay-id","acceptor_eph_pub":"${b64.encodeToString(acceptorEph)}","acceptor_id_pub":"${b64.encodeToString(acceptorId)}","acceptor_instance":"stable-backend"}""".toByteArray()
-    )
-    private class Driver(welcome: String) : RelayClientDriver {
-        val sent = mutableListOf<String>()
-        val closed = mutableListOf<String>()
-        val inbound = ArrayDeque(listOf(welcome.toByteArray(), """{"kind":"confirm"}""".toByteArray()))
-        var selectedStream = ""
-        var dialedInstance = ""
-        override fun connect(endpoint: RelayEndpoint, instanceID: String, token: String?, record: ByteArray?, deviceID: String?, tls: RelayTLS): Long {
-            dialedInstance = instanceID; return 7
-        }
-        override fun primaryStream(connection: Long): Long = error("ceremony must use named stream")
-        override fun openStream(connection: Long, name: String): Long { selectedStream = name; return 8 }
-        override fun send(stream: Long, data: ByteArray) { sent += String(data, Charsets.UTF_8) }
-        override fun recv(stream: Long): ByteArray = inbound.removeFirst()
-        override fun closeStream(stream: Long) { closed += "stream" }
-        override fun closeConnection(connection: Long) { closed += "connection" }
+
+    // A v2 token (docs/protocol-v2.md section 8.2) for a relay nobody
+    // listens on: a test that reached the network would fail differently.
+    private fun token(expiry: Long, relayURL: String): String {
+        val unused = DatagramSocket(0).use { it.localPort }
+        val url = relayURL.replace("PORT", unused.toString()).toByteArray(Charsets.UTF_8)
+        val id = "0123456789abcdef0123456789abcdef".toByteArray(Charsets.US_ASCII)
+        val psk = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        val exp = ByteArray(8) { (expiry ushr (8 * it)).toByte() }
+        val bin = byteArrayOf(2) + Identity.generate().publicKey + psk + exp +
+            byteArrayOf(id.size.toByte()) + id + byteArrayOf(url.size.toByte()) + url
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bin)
     }
 
-    private fun welcome(eph: ByteArray = acceptorEph, id: ByteArray = acceptorId): String =
-        """{"kind":"welcome","eph_pub":"${b64.encodeToString(eph)}","identity_pub":"${b64.encodeToString(id)}","instance_id":"stable-backend"}"""
-
-    @Test fun goTokenCeremonyAndPlaintextMessageBoundaries() = runBlocking {
-        val d = Driver(welcome())
-        var seenCode = ""
-        val result = pairInitiatorWithConnector(token(), "device-1", ByteArray(32) { 9 },
-            { code -> seenCode = code; assertEquals(2, d.sent.size); true },
-            { url, id -> connectRelayClient(d, url, id) })
-        assertEquals("ephemeral-relay-id", d.dialedInstance)
-        assertEquals("ceremony", d.selectedStream)
-        assertTrue(seenCode.matches(Regex("[0-9]{6}")))
-        assertEquals(listOf("hello", "reveal", "confirm"), d.sent.map { JsonParser(it).parseObject()["kind"] })
-        assertTrue(d.sent[0].startsWith("{\"kind\":\"hello\""), "JSON, not a duplicate 4-byte frame")
-        assertTrue("eph_pub" !in d.sent[0], "eph must remain hidden until reveal")
-        assertEquals("stable-backend", result.peerInstanceID)
-        assertEquals("https://relay.example", result.relayURL)
-        assertContentEquals(acceptorEph, result.peerPublicKey)
-        assertEquals(listOf("stream", "connection"), d.closed)
+    @Test fun tokenFieldsDecodeInTheCore() {
+        PairingToken.decode(token(4_000_000_000, "https://127.0.0.1:PORT")).use { t ->
+            assertEquals("0123456789abcdef0123456789abcdef", t.relayInstanceID)
+            assertEquals(4_000_000_000, t.expiry.epochSecond)
+        }
     }
 
-    @Test fun tokenSubstitutionAndUserRejectionCannotIssueRecord() = runBlocking {
-        val wrong = Driver(welcome(eph = ByteArray(32) { 42 }))
-        assertFailsWith<IllegalArgumentException> {
-            pairInitiatorWithConnector(token(), "device-1", ByteArray(32), { true },
-                { url, id -> connectRelayClient(wrong, url, id) })
+    @Test fun malformedTokensAreRejected() = runBlocking {
+        val identity = Identity.generate()
+        for (bad in listOf("", "!!!", "AAAA", token(4_000_000_000, "https://127.0.0.1:PORT") + "A")) {
+            val e = assertFailsWith<RuntimeException>(bad) { pair(bad, identity, { true }) }
+            check(e is IllegalArgumentException || (e is PigeonException && e.code == PigeonException.MALFORMED)) {
+                "token '$bad': $e"
+            }
         }
-        assertEquals(1, wrong.sent.size)
-        assertEquals(listOf("stream", "connection"), wrong.closed)
-        val denied = Driver(welcome())
-        assertFailsWith<IllegalStateException> {
-            pairInitiatorWithConnector(token(), "device-1", ByteArray(32), { false },
-                { url, id -> connectRelayClient(denied, url, id) })
+    }
+
+    @Test fun expiredTokenFailsBeforeAnyDial() = runBlocking {
+        val e = assertFailsWith<PigeonException> {
+            pair(token(1, "https://127.0.0.1:PORT"), Identity.generate(), { error("no code without a handshake") })
         }
-        assertEquals(2, denied.sent.size)
-        assertEquals(listOf("stream", "connection"), denied.closed)
+        assertEquals(PigeonException.TOKEN_EXPIRED, e.code)
+    }
+
+    @Test fun reconnectRefusesARecordItCannotUse() = runBlocking {
+        val me = Identity.generate()
+        val peer = Identity.generate()
+        val responder = PairingRecord.fromBytes(testRecordBytes(me, peer, role = PairingRecord.Role.RESPONDER))
+        assertFailsWith<IllegalArgumentException> { connectPaired(responder, me) }
+        val mine = PairingRecord.fromBytes(testRecordBytes(me, peer))
+        assertFailsWith<IllegalArgumentException> { connectPaired(mine, Identity.generate()) }
+        assertFailsWith<IllegalArgumentException> { connectPaired(mine, me, route = "x".repeat(MAX_ROUTE_BYTES + 1)) }
+        assertFailsWith<IllegalArgumentException> { connectPaired(mine, me, route = "a\u0000b") }
+        val plain = PairingRecord.fromBytes(testRecordBytes(me, peer, relayURL = "http://relay.example"))
+        assertFailsWith<IllegalArgumentException> { connectPaired(plain, me) }
+        Unit
     }
 }

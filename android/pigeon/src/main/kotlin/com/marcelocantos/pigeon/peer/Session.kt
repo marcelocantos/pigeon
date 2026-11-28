@@ -3,168 +3,157 @@
 
 package com.marcelocantos.pigeon.peer
 
+import com.marcelocantos.pigeon.PigeonException
+import com.marcelocantos.pigeon.crypto.strictUtf8
 import com.marcelocantos.pigeon.jni.PigeonNative
+import java.nio.charset.CharacterCodingException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
-import java.util.concurrent.atomic.AtomicLong
 
-/**
- * Idiomatic Kotlin API for the pigeon peer library.
- *
- * This is a thin wrapper over [PigeonNative] (the JNI bindings to
- * `libpigeon-jni`). All wire-format and crypto logic lives in the C
- * library; the Kotlin types provide:
- *
- *   - structured ownership ([AutoCloseable]),
- *   - `suspend` send/recv that hop to [Dispatchers.IO] so callers
- *     don't accidentally block the main dispatcher,
- *   - [Flow] of inbound messages on a stream.
- *
- * The shape mirrors `pigeon.Session` (Go) and `Pigeon.Session`
- * (Swift). Application code on Android / desktop JVM should use
- * these classes directly; the older `com.marcelocantos.pigeon.relay.PigeonConn`
- * remains for backwards-compat with the legacy single-channel wire
- * (deprecated — to be removed once the multi-stream ngtcp2 transport
- * lands and we have a Java-callback transport bridge).
- */
-
-/** Pre-declared datagram channel binding. Mirror the C `pigeon_dgchannel_def`. */
+/** Pre-declared datagram channel binding. Mirrors the C `pigeon_dgchannel_def`. */
 data class DatagramChannelDef(val name: String, val id: Long)
 
 /**
- * Protocol-v1 AEAD channel over the C core's v1 AES-GCM primitive. It
- * is a standalone crypto primitive: no [Session] can be built from it
- * (sessions come only from a completed handshake). Kept for the
- * cross-language v1 vectors until 🎯T73.8 removes it.
- */
-class Channel internal constructor(internal val handle: Long) : AutoCloseable {
-
-    companion object {
-        const val MODE_STRICT = 0
-        const val MODE_DATAGRAMS = 1
-
-        /** Channel with separate send / recv keys. */
-        fun directional(sendKey: ByteArray, recvKey: ByteArray, mode: Int = MODE_STRICT): Channel {
-            require(sendKey.size == 32 && recvKey.size == 32) { "keys must be 32 bytes" }
-            return Channel(PigeonNative.channelInit(sendKey, recvKey, mode))
-        }
-
-        /** Symmetric channel (both sides use the same key). */
-        fun shared(key: ByteArray, mode: Int = MODE_STRICT): Channel {
-            require(key.size == 32) { "key must be 32 bytes" }
-            return Channel(PigeonNative.channelInit(key, key, mode))
-        }
-    }
-
-    private var closed = false
-
-    fun encrypt(plaintext: ByteArray): ByteArray {
-        check(!closed) { "channel closed" }
-        return PigeonNative.channelEncrypt(handle, plaintext)
-    }
-
-    fun decrypt(ciphertext: ByteArray): ByteArray {
-        check(!closed) { "channel closed" }
-        return PigeonNative.channelDecrypt(handle, ciphertext)
-    }
-
-    override fun close() {
-        if (closed) return
-        closed = true
-        PigeonNative.channelFree(handle)
-    }
-}
-
-/**
- * A peer-to-peer association: backend ↔ one paired client (or vice
- * versa from the client side). Wraps a v2 `pigeon_session*`, which
- * exists only after a completed handshake — no constructor takes key
- * material (🎯T73 decision 7).
+ * One end-to-end session with a paired peer: a v2 `pigeon_session` built
+ * only by a completed Noise handshake ([connectPaired], or the test
+ * pairs below). The record layer (per-stream keys, close records, the
+ * datagram replay window) runs in the C core; this class owns handles.
  *
- * Two transport flavours are supported in tests:
+ * Threading: any thread may open streams and send; each stream's
+ * receive side and each datagram channel's receive side take one caller
+ * at a time, concurrently with senders.
  *
- *   - The in-process C loopback ([Session.loopbackPair]).
- *   - A JVM-callback transport pair ([Session.handshakePair]): each
- *     vtable slot thunks through JNI back into a Kotlin object that
- *     implements [JniQuicTransport] (Kwik on desktop JVM).
- *
- * Both run a real in-memory Noise handshake. The JNI-callback transport
- * object's [JniQuicTransport.close] is *not* called automatically — the
- * application owns the transport's lifetime.
+ * Lifetime (audit M8): [close] closes every stream and datagram channel
+ * first, then the session. No native memory is freed while a call is
+ * inside it: a call parked in the transport is woken (a stream reset,
+ * or, for a session from [connectPaired], a shutdown of its connection)
+ * and the memory goes once the last call has returned.
  */
 class Session internal constructor(
-    private val handleRef: AtomicLong,
-    private val useGenericAccept: Boolean = false,
+    private val handle: Long,
+    private val connection: NativeConnection?,
 ) : AutoCloseable {
 
-    val handle: Long get() = handleRef.get()
+    internal val ref = NativeRef("session", connection?.ref) { PigeonNative.sessionFree(handle) }
+    private val lock = Any()
+    private var closing = false
+    private val children = LinkedHashSet<AutoCloseable>()
+
+    /** InstanceID of the peer's authenticated static key. */
+    val peerInstanceID: String get() = ref.use { PigeonNative.sessionPeerInstanceId(handle) }
 
     /**
-     * Open a new outbound stream with the given name. The name travels
+     * Open a new outbound stream. The name (1..64 UTF-8 bytes) travels
      * only inside the stream's first sealed record.
      */
-    suspend fun openStream(name: String): Stream = withIO {
-        require(name.length <= 63) { "stream name too long" }
-        Stream(PigeonNative.sessionOpenStream(handle, name), name)
-    }
+    suspend fun openStream(name: String): Stream = withIO { openStreamBlocking(name) }
 
-    /**
-     * Synchronous variant of [openStream] — no dispatcher hop. Useful
-     * inside tests and from non-suspend contexts.
-     */
+    /** Blocking variant of [openStream]. */
     fun openStreamBlocking(name: String): Stream {
-        require(name.length <= 63) { "stream name too long" }
-        return Stream(PigeonNative.sessionOpenStream(handle, name), name)
+        val size = name.toByteArray(Charsets.UTF_8).size
+        require(size in 1..MAX_STREAM_NAME_BYTES) { "stream name must be 1..$MAX_STREAM_NAME_BYTES UTF-8 bytes" }
+        return ref.use {
+            val h = PigeonNative.sessionOpenStream(handle, name)
+            adopt({ Stream(h, name, this) }, { discardStream(h) })
+        }
     }
 
     /**
      * Accept the next inbound stream (its name is read from its sealed
-     * open record). Returns null if no stream is currently pending
-     * (the loopback transport never blocks).
+     * open record). Returns null if the transport has no stream to
+     * accept (the test loopback never blocks).
      */
     suspend fun acceptStream(): Stream? = withIO { acceptStreamBlocking() }
 
-    /** Synchronous variant of [acceptStream]. */
-    fun acceptStreamBlocking(): Stream? {
-        val nameOut = arrayOfNulls<String>(1)
-        val h = if (useGenericAccept) {
-            PigeonNative.sessionAcceptStreamGeneric(handle, nameOut)
-        } else {
-            PigeonNative.sessionAcceptStream(handle, nameOut)
+    /** Blocking variant of [acceptStream]. */
+    fun acceptStreamBlocking(): Stream? = ref.use {
+        val nameOut = arrayOfNulls<ByteArray>(1)
+        val h = PigeonNative.sessionAcceptStream(handle, nameOut)
+        if (h == 0L) return@use null
+        val name = try { strictUtf8(nameOut[0] ?: ByteArray(0)) } catch (e: CharacterCodingException) {
+            discardStream(h)
+            throw PigeonException("peer stream name is not UTF-8", PigeonException.PROTOCOL)
         }
-        if (h == 0L) return null
-        return Stream(h, nameOut[0] ?: "")
+        adopt({ Stream(h, name, this) }, { discardStream(h) })
+    }
+
+    /** A pre-declared datagram channel. Throws if [name] was not declared. */
+    fun getDatagram(name: String): Datagram = ref.use {
+        val h = PigeonNative.sessionGetDatagram(handle, name)
+        adopt({ Datagram(h, name, this) }, { PigeonNative.datagramFree(h) })
+    }
+
+    // Register a child created inside ref.use. If the session closed
+    // meanwhile, release the child at once instead.
+    private fun <T : AutoCloseable> adopt(make: () -> T, discard: () -> Unit): T {
+        val child = try { make() } catch (t: Throwable) { discard(); throw t }
+        val added = synchronized(lock) { if (closing) false else children.add(child) }
+        if (!added) {
+            child.close()
+            throw IllegalStateException("session closed")
+        }
+        return child
+    }
+
+    private fun discardStream(h: Long) {
+        PigeonNative.streamReset(h)
+        PigeonNative.streamFree(h)
+    }
+
+    internal fun forget(child: AutoCloseable) {
+        synchronized(lock) { children.remove(child) }
     }
 
     /**
-     * Look up a pre-declared datagram channel by name. Throws if the
-     * name wasn't in the session's datagram-channel list.
+     * Close the session: its streams and datagram channels first (see
+     * [Stream.close]), then a close record on the primary stream, then
+     * (for a session from [connectPaired]) the connection. Idempotent.
      */
-    fun getDatagram(name: String): Datagram {
-        return Datagram(PigeonNative.sessionGetDatagram(handle, name), name)
-    }
-
     override fun close() {
-        val h = handleRef.getAndSet(0L)
-        if (h != 0L) PigeonNative.sessionFree(h)
+        val snapshot = synchronized(lock) {
+            if (closing) return
+            closing = true
+            children.toList().also { children.clear() }
+        }
+        var failure: Throwable? = null
+        for (child in snapshot) {
+            try { child.close() } catch (t: Throwable) {
+                if (failure == null) failure = t else failure.addSuppressed(t)
+            }
+        }
+        ref.close { busy ->
+            // Best effort: the peer may already be gone.
+            try { PigeonNative.sessionClose(handle) } catch (_: RuntimeException) {}
+            // A call still inside the session or a child (a parked
+            // datagram recv or accept, a reset stream's recv on its way
+            // out): shut the transport down so it returns.
+            if (busy) connection?.shutdown()
+        }
+        connection?.close()
+        failure?.let { throw it }
     }
 
     companion object {
+        /** Largest stream name, in UTF-8 bytes (PIGEON_MAX_STREAM_NAME_LEN). */
+        const val MAX_STREAM_NAME_BYTES = 64
+
         private fun dgNames(chans: List<DatagramChannelDef>): Array<String>? =
             if (chans.isEmpty()) null else chans.map { it.name }.toTypedArray()
 
         private fun dgIds(chans: List<DatagramChannelDef>): LongArray? =
             if (chans.isEmpty()) null else LongArray(chans.size) { chans[it].id }
 
+        internal fun datagramNames(chans: List<DatagramChannelDef>) = dgNames(chans)
+        internal fun datagramIds(chans: List<DatagramChannelDef>) = dgIds(chans)
+
         /**
          * TEST ONLY. Run a full in-memory Noise session handshake (fresh
          * static keys and psk) over two connected JVM-callback
-         * transports and return the (initiator, responder) sessions.
-         * The initiator opens the primary stream; the responder accepts
-         * it. Each session keeps a global ref to its transport until
-         * [close]; the transports' own lifetimes stay with the caller.
+         * transports and return the (initiator, responder) sessions. The
+         * transports' own lifetimes stay with the caller: close them
+         * after the sessions.
          */
         fun handshakePair(
             initiator: JniQuicTransport,
@@ -172,122 +161,125 @@ class Session internal constructor(
             datagramChannels: List<DatagramChannelDef> = emptyList(),
         ): Pair<Session, Session> {
             val handles = PigeonNative.jniTransportSessionPair(
-                initiator, responder,
-                dgNames(datagramChannels), dgIds(datagramChannels),
+                initiator, responder, dgNames(datagramChannels), dgIds(datagramChannels),
             )
-            return Session(AtomicLong(handles[0]), useGenericAccept = true) to
-                Session(AtomicLong(handles[1]), useGenericAccept = true)
+            return Session(handles[0], null) to Session(handles[1], null)
         }
 
         /**
-         * TEST ONLY. Create two sessions over an in-process loopback by
-         * running a full in-memory Noise session handshake. Returns the
-         * (initiator, responder) pair; both get the same datagram
-         * declarations.
+         * TEST ONLY. Two sessions over the in-process C loopback (which
+         * never blocks and is not thread-safe), built by a full
+         * in-memory Noise session handshake.
          */
         fun loopbackPair(
             datagramChannels: List<DatagramChannelDef> = emptyList(),
         ): Pair<Session, Session> {
-            val handles = PigeonNative.newLoopbackPair(
-                dgNames(datagramChannels), dgIds(datagramChannels),
-            )
-            return Session(AtomicLong(handles[0])) to Session(AtomicLong(handles[1]))
+            val handles = PigeonNative.newLoopbackPair(dgNames(datagramChannels), dgIds(datagramChannels))
+            return Session(handles[0], null) to Session(handles[1], null)
         }
     }
 }
 
 /**
  * A bidirectional, named stream of sealed records. Read with [recv] /
- * [incoming]; write with [send].
- *
- * Streams are not goroutine-safe in C; do not call [send] from two
- * coroutines concurrently. The Kotlin wrapper does not lock on
- * principle (the underlying ngtcp2 transport will impose its own
- * thread-safety model and we want the wrapper to be a thin shell).
+ * [incoming]; write with [send]. One receiver at a time; senders may
+ * run concurrently with it.
  */
 class Stream internal constructor(
-    private val handleRef: AtomicLong,
+    private val handle: Long,
     val name: String,
+    private val session: Session,
 ) : AutoCloseable {
 
-    internal constructor(handle: Long, name: String) : this(AtomicLong(handle), name)
+    private val ref = NativeRef("stream", session.ref) { PigeonNative.streamFree(handle) }
 
-    val handle: Long get() = handleRef.get()
+    suspend fun send(msg: ByteArray) = withIO { sendBlocking(msg) }
 
-    suspend fun send(msg: ByteArray) = withIO {
-        PigeonNative.streamSend(handle, msg)
-    }
-
-    fun sendBlocking(msg: ByteArray) {
-        PigeonNative.streamSend(handle, msg)
-    }
-
-    suspend fun recv(): ByteArray = withIO {
-        PigeonNative.streamRecv(handle)
-    }
-
-    fun recvBlocking(): ByteArray = PigeonNative.streamRecv(handle)
+    fun sendBlocking(msg: ByteArray) = ref.use { PigeonNative.streamSend(handle, msg) }
 
     /**
-     * Cold flow of inbound messages. Each collection issues blocking
-     * [PigeonNative.streamRecv] calls on [Dispatchers.IO]. The flow
-     * terminates when the underlying recv returns an error (e.g. the
-     * peer closed the stream) — that propagates as a `RuntimeException`
-     * thrown from the C layer.
+     * The next message. Throws [PigeonException] with code
+     * [PigeonException.EOF] after the peer's verified close record,
+     * [PigeonException.TRUNCATED] if the stream ended without one, and
+     * [PigeonException.RESET] if it was reset (also by a local [close]
+     * from another thread).
+     */
+    suspend fun recv(): ByteArray = withIO { recvBlocking() }
+
+    fun recvBlocking(): ByteArray = ref.use { PigeonNative.streamRecv(handle) }
+
+    /**
+     * Cold flow of inbound messages; completes after the peer's close
+     * record and fails on any other end.
      */
     val incoming: Flow<ByteArray>
         get() = flow {
             while (true) {
-                emit(PigeonNative.streamRecv(handle))
+                val msg = try { recvBlocking() } catch (e: PigeonException) {
+                    if (e.code == PigeonException.EOF) break else throw e
+                }
+                emit(msg)
             }
         }.flowOn(Dispatchers.IO)
 
+    /** End this side's direction (a close record, then FIN); [recv] still works. */
+    fun closeWrite() = ref.use { PigeonNative.streamClose(handle) }
+
+    /**
+     * Close the stream. With no call in flight it ends gracefully (a
+     * close record, then FIN). With a call in flight on another thread
+     * it resets the stream, which makes that call return
+     * ([PigeonException.RESET]); the native stream is freed once it has.
+     * Idempotent.
+     */
     override fun close() {
-        val h = handleRef.getAndSet(0L)
-        if (h != 0L) {
-            PigeonNative.streamClose(h)
-            PigeonNative.streamFree(h)
+        try {
+            ref.close { busy ->
+                if (busy) {
+                    PigeonNative.streamReset(handle)
+                } else {
+                    try { PigeonNative.streamClose(handle) } catch (_: RuntimeException) {}
+                }
+            }
+        } finally {
+            session.forget(this)
         }
     }
 }
 
 /**
  * A pre-declared datagram channel multiplexed onto the connection's
- * single datagram pipe (QUIC has no per-stream datagrams; the channel ID
- * and fragment header are inside the ciphertext).
+ * single datagram pipe (the channel ID and fragment header are inside
+ * the ciphertext).
  */
 class Datagram internal constructor(
-    private val handleRef: AtomicLong,
+    private val handle: Long,
     val name: String,
+    private val session: Session,
 ) : AutoCloseable {
 
-    internal constructor(handle: Long, name: String) : this(AtomicLong(handle), name)
+    private val ref = NativeRef("datagram", session.ref) { PigeonNative.datagramFree(handle) }
 
-    val handle: Long get() = handleRef.get()
+    suspend fun send(payload: ByteArray) = withIO { sendBlocking(payload) }
 
-    suspend fun send(payload: ByteArray) = withIO {
-        PigeonNative.datagramSend(handle, payload)
-    }
-
-    fun sendBlocking(payload: ByteArray) {
-        PigeonNative.datagramSend(handle, payload)
-    }
+    fun sendBlocking(payload: ByteArray) = ref.use { PigeonNative.datagramSend(handle, payload) }
 
     /**
-     * Receive the next datagram on this channel. The C layer returns
-     * an empty array if the channel-id of the next datagram doesn't
-     * match this binding; in production code the caller demuxes from
-     * a single recv-pump rather than calling this per-channel.
+     * Receive the next datagram part on this channel. Throws
+     * [PigeonException] with [PigeonException.WRONG_CHANNEL] if the next
+     * valid datagram belongs to another declared channel (it is consumed).
      */
-    suspend fun recv(): ByteArray = withIO {
-        PigeonNative.datagramRecv(handle)
-    }
+    suspend fun recv(): ByteArray = withIO { recvBlocking() }
 
-    fun recvBlocking(): ByteArray = PigeonNative.datagramRecv(handle)
+    fun recvBlocking(): ByteArray = ref.use { PigeonNative.datagramRecv(handle) }
 
+    /**
+     * Close the channel. A receive parked in the transport keeps the
+     * native binding alive until it returns; closing the [Session] wakes
+     * it. Idempotent.
+     */
     override fun close() {
-        val h = handleRef.getAndSet(0L)
-        if (h != 0L) PigeonNative.datagramFree(h)
+        try { ref.close() } finally { session.forget(this) }
     }
 }
 

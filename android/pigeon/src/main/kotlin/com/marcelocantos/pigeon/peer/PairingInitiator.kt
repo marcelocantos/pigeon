@@ -3,118 +3,105 @@
 
 package com.marcelocantos.pigeon.peer
 
-import com.marcelocantos.pigeon.crypto.E2EKeyPair
-import com.marcelocantos.pigeon.crypto.JsonParser
+import com.marcelocantos.pigeon.PigeonException
+import com.marcelocantos.pigeon.crypto.Identity
 import com.marcelocantos.pigeon.crypto.PairingRecord
-import com.marcelocantos.pigeon.crypto.deriveConfirmationCode
-import com.marcelocantos.pigeon.crypto.generateNonce
-import java.security.MessageDigest
-import java.util.Base64
+import com.marcelocantos.pigeon.crypto.strictUtf8
+import com.marcelocantos.pigeon.jni.PigeonNative
+import java.time.Instant
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
-/** The Go pairing.Register rendezvous token, not an activated credential. */
-internal data class Rendezvous(
-    val relay: String, val sessionID: String, val acceptorInstance: String,
-    val acceptorEphPub: ByteArray, val acceptorIdPub: ByteArray,
-) {
+/** The handshake deadline (PIGEON_PAIRING_DEADLINE_MS). */
+internal const val PAIRING_DEADLINE_MS = 10_000L
+
+/** How long a rejecting side waits for its reject to reach the peer. */
+internal const val REJECT_LINGER_MS = 10_000L
+
+/** A decoded pairing token (docs/protocol-v2.md section 8.2). Holds the psk until [close]. */
+internal class PairingToken private constructor(val handle: Long) : AutoCloseable {
+    val relayInstanceID: String
+    val relayURL: String
+    val expiry: Instant = Instant.ofEpochSecond(PigeonNative.tokenExpiry(handle))
+
+    init {
+        val route = PigeonNative.tokenRoute(handle)
+        relayInstanceID = strictUtf8(route[0])
+        relayURL = strictUtf8(route[1])
+    }
+
+    fun expired(now: Instant): Boolean = !now.isBefore(expiry)
+
+    override fun close() = PigeonNative.tokenFree(handle)
+
     companion object {
-        fun decode(text: String): Rendezvous {
-            val json = try { String(Base64.getUrlDecoder().decode(text), Charsets.UTF_8) }
-                catch (e: IllegalArgumentException) { throw IllegalArgumentException("invalid rendezvous token", e) }
-            val obj = JsonParser(json).parseObject()
-            fun str(key: String): String = obj[key] as? String ?: throw IllegalArgumentException("missing $key")
-            fun key(key: String): ByteArray {
-                val b = Base64.getDecoder().decode(str(key))
-                require(b.size == 32) { "$key must be a 32-byte public key" }
-                return b
-            }
-            return Rendezvous(str("relay"), str("session_id"), str("acceptor_instance"),
-                key("acceptor_eph_pub"), key("acceptor_id_pub")).also {
-                require(it.sessionID.isNotEmpty() && it.acceptorInstance.isNotEmpty()) { "empty rendezvous identity" }
-            }
+        /** Decode the token text (throws PigeonException(MALFORMED)). Does not check the expiry. */
+        fun decode(text: String): PairingToken {
+            val trimmed = text.trim()
+            require(trimmed.all { it.code in 0x21..0x7e }) { "pairing token must be base64url text" }
+            val bytes = trimmed.toByteArray(Charsets.US_ASCII)
+            val h = try { PigeonNative.tokenDecode(bytes) } finally { bytes.fill(0) }
+            return try { PairingToken(h) } catch (t: Throwable) { PigeonNative.tokenFree(h); throw t }
         }
     }
 }
 
-/** C ngtcp2 transport writes the 4-byte BE frame; Go singleStreamTransport writes
- * the same frame over its RAW RWC. The caller passes JSON only here. */
-private suspend fun RelayClientStream.sendPairingMessage(message: String) {
-    val bytes = message.toByteArray(Charsets.UTF_8)
-    require(bytes.size <= 1_048_576) { "pairing message too large" }
-    send(bytes)
-}
-
-private suspend fun RelayClientStream.recvPairingMessage(): Map<String, Any?> {
-    val message = recv()
-    require(message.isNotEmpty() && message.size <= 1_048_576) { "invalid pairing message length" }
-    return JsonParser(String(message, Charsets.UTF_8)).parseObject()
-}
-
-private fun jsonString(s: String): String = buildString {
-    append('"')
-    for (c in s) when (c) {
-        '"' -> append("\\\"")
-        '\\' -> append("\\\\")
-        '\n' -> append("\\n")
-        '\r' -> append("\\r")
-        else -> { require(c.code >= 32) { "invalid identity control character" }; append(c) }
-    }
-    append('"')
-}
-
 /**
- * Drive the modern commit-then-reveal pairing ceremony with a Go backend.
- * The callback must compare the SAS with the other device's displayed code;
- * returning false aborts without emitting a confirmation or record.
- * The library owns and closes the plaintext pairing session and stream.
- * The resulting record is used on a FRESH connection via [connectPaired].
+ * Pair this device with the device that showed [token] (its QR code
+ * text), as the protocol v2 initiator (docs/protocol-v2.md section 8):
+ * dial the token's relay, run the Noise_IKpsk2 "pair" handshake in the
+ * C core, show the 6-digit code to [confirm], and exchange verdicts.
+ *
+ * [confirm] must compare the code with the one the other device shows
+ * and return true only on a match. Returns the stored record once both
+ * sides accepted; persist it (with [identity]) in a
+ * `CredentialStore`, then reach the peer with [connectPaired].
+ *
+ * Throws [PigeonException] with [PigeonException.REJECTED] when either
+ * side rejected (nothing is stored), [PigeonException.TOKEN_EXPIRED]
+ * for an expired token (before any network I/O),
+ * [PigeonException.MALFORMED] for a bad token, and
+ * [PigeonException.HANDSHAKE] (or a transport error) when the handshake
+ * fails or misses its 10-second deadline.
  */
-suspend fun pairInitiator(
-    rendezvousToken: String,
-    identityInstanceID: String,
-    identityPublicKey: ByteArray,
-    confirm: suspend (String) -> Boolean,
+suspend fun pair(
+    token: String,
+    identity: Identity,
+    confirm: suspend (code: String) -> Boolean,
     tls: RelayTLS = RelayTLS(),
-): PairingRecord = pairInitiatorWithConnector(
-    rendezvousToken, identityInstanceID, identityPublicKey, confirm,
-    { url, id -> connect(url, id, tls = tls) },
-)
-
-internal suspend fun pairInitiatorWithConnector(
-    rendezvousToken: String,
-    identityInstanceID: String,
-    identityPublicKey: ByteArray,
-    confirm: suspend (String) -> Boolean,
-    connector: suspend (String, String) -> RelayClientSession,
 ): PairingRecord {
-    require(identityPublicKey.size == 32) { "identity key must be 32 bytes" }
-    require(identityInstanceID.isNotBlank()) { "identity instance ID required" }
-    val token = Rendezvous.decode(rendezvousToken)
-    val eph = E2EKeyPair()
-    val blind = generateNonce()
-    val digest = MessageDigest.getInstance("SHA-256")
-    val commit = digest.digest("pigeon-sas-commit".toByteArray() + eph.publicKeyData + blind)
-    val b64 = Base64.getEncoder()
-    val session = connector(token.relay, token.sessionID)
-    try {
-        val stream = session.openStream("ceremony")
+    return PairingToken.decode(token).use { tok ->
+        if (tok.expired(Instant.now())) {
+            throw PigeonException("pairing token expired", PigeonException.TOKEN_EXPIRED)
+        }
+        val endpoint = RelayEndpoint.parse(tok.relayURL)
+        val conn = withContext(Dispatchers.IO) { NativeConnection.connect(endpoint, tok.relayInstanceID, tls) }
         try {
-            stream.sendPairingMessage("""{"kind":"hello","commit":"${b64.encodeToString(commit)}","identity_pub":"${b64.encodeToString(identityPublicKey)}","instance_id":${jsonString(identityInstanceID)}}""")
-            val welcome = stream.recvPairingMessage()
-            require(welcome["kind"] == "welcome") { "expected pairing welcome" }
-            val peerEph = Base64.getDecoder().decode(welcome["eph_pub"] as? String
-                ?: throw IllegalArgumentException("welcome missing eph_pub"))
-            require(MessageDigest.isEqual(peerEph, token.acceptorEphPub)) { "welcome key differs from rendezvous token" }
-            require(welcome["instance_id"] == token.acceptorInstance) { "welcome instance differs from rendezvous token" }
-            val peerIdentity = Base64.getDecoder().decode(welcome["identity_pub"] as? String
-                ?: throw IllegalArgumentException("welcome missing identity_pub"))
-            require(MessageDigest.isEqual(peerIdentity, token.acceptorIdPub)) { "welcome identity differs from rendezvous token" }
-            stream.sendPairingMessage("""{"kind":"reveal","eph_pub":"${b64.encodeToString(eph.publicKeyData)}","blind":"${b64.encodeToString(blind)}"}""")
-            val code = deriveConfirmationCode(eph.publicKeyData, token.acceptorEphPub)
-            if (!confirm(code)) throw IllegalStateException("pairing rejected by user")
-            stream.sendPairingMessage("""{"kind":"confirm"}""")
-            require(stream.recvPairingMessage()["kind"] == "confirm") { "peer did not confirm pairing" }
-            return PairingRecord(token.acceptorInstance, token.relay,
-                eph.privateKeyData, eph.publicKeyData, token.acceptorEphPub)
-        } finally { stream.close() }
-    } finally { session.close() }
+            val priv = identity.privateKeyBytes()
+            val ceremony = try {
+                conn.ref.use { PigeonNative.pairingInitiatorNew(conn.raw, tok.handle, priv) }
+            } finally {
+                priv.fill(0)
+            }
+            try {
+                withContext(Dispatchers.IO) {
+                    conn.withDeadline(PAIRING_DEADLINE_MS) { conn.ref.use { PigeonNative.pairingHandshake(ceremony) } }
+                }
+                val accept = confirm(PigeonNative.pairingCode(ceremony))
+                val bytes = withContext(Dispatchers.IO) {
+                    if (accept) {
+                        // The verdict wait is the users' time: no deadline.
+                        conn.ref.use { PigeonNative.pairingFinish(ceremony, true) }
+                    } else {
+                        conn.withDeadline(REJECT_LINGER_MS) { conn.ref.use { PigeonNative.pairingFinish(ceremony, false) } }
+                    }
+                }
+                try { return PairingRecord.fromBytes(bytes) } finally { bytes.fill(0) }
+            } finally {
+                PigeonNative.pairingFree(ceremony)
+            }
+        } finally {
+            conn.close()
+        }
+    }
 }

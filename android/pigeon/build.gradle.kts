@@ -113,6 +113,11 @@ android {
                 // ~1MB stack buffer (PIGEON_MAX_MSG). Default JVM
                 // thread stack (~512K on macOS aarch64) is too small.
                 it.jvmArgs("-Xss4m")
+                // CheckJNI on every JNI call, and (macOS libmalloc)
+                // poison freed memory, so a JNI misuse or a native
+                // use-after-free (audit M8) fails loudly.
+                it.jvmArgs("-Xcheck:jni")
+                it.environment("MallocScribble", "1")
             }
         }
     }

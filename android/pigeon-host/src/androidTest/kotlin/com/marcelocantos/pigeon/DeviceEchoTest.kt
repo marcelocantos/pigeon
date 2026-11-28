@@ -4,14 +4,12 @@ package com.marcelocantos.pigeon
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import com.marcelocantos.pigeon.crypto.E2EKeyPair
+import com.marcelocantos.pigeon.crypto.Identity
 import com.marcelocantos.pigeon.peer.RelayTLS
 import com.marcelocantos.pigeon.peer.connectPaired
-import com.marcelocantos.pigeon.peer.pairInitiator
+import com.marcelocantos.pigeon.peer.pair
 import java.net.HttpURLConnection
 import java.net.URL
-import java.security.MessageDigest
-import java.util.Base64
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -44,16 +42,14 @@ class DeviceEchoTest {
         require(token.isNotBlank() && relay.startsWith("https://") && controlURL.startsWith("http://")) {
             "device oracle arguments invalid"
         }
-        val identity = E2EKeyPair()
-        val digest = MessageDigest.getInstance("SHA-256").digest(identity.publicKeyData)
-        val deviceID = Base64.getUrlEncoder().withoutPadding().encodeToString(digest.copyOfRange(0, 16))
+        val identity = Identity.generate()
         // A self-signed LAN relay is allowed ONLY by this explicit test parameter.
         // The public API and all production calls default to certificate verification.
         val localTLS = RelayTLS(verifyPeer = false)
-        val pairing = pairInitiator(token, deviceID, identity.publicKeyData,
+        val pairing = pair(token, identity,
             confirm = { sas -> control("$controlURL/sas", "POST", sas) == 204 }, tls = localTLS)
         assertEquals("fixture backend did not register after SAS", 204, control("$controlURL/ready", "GET"))
-        connectPaired(relay, pairing.peerInstanceID, deviceID, pairing, tls = localTLS).use { session ->
+        connectPaired(pairing, identity, tls = localTLS).use { session ->
             session.openStream("chat").use { chat ->
                 chat.send("ping".toByteArray(Charsets.UTF_8))
                 assertArrayEquals("echo: ping".toByteArray(Charsets.UTF_8), chat.recv())

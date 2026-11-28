@@ -3,9 +3,6 @@
 
 package com.marcelocantos.pigeon.peer
 
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.LinkedBlockingDeque
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -25,99 +22,9 @@ import kotlin.test.assertNull
  */
 class JniTransportLoopbackTest {
 
-    /**
-     * In-memory shared wire used by two [LoopbackJvmTransport]
-     * endpoints. Each shared wire is one direction of message flow
-     * — the writer's `out` is the reader's `in`.
-     *
-     * Stream messages key off the opaque handle minted by
-     * [LoopbackJvmTransport.openStream]; both sides see the same
-     * handle value for the same logical stream because the opener
-     * publishes the handle into the peer's accept queue.
-     */
-    private class SharedWire {
-        val streamMsgs = ConcurrentHashMap<Long, LinkedBlockingDeque<ByteArray>>()
-        val acceptQueue = LinkedBlockingDeque<Long>()
-        val datagrams = LinkedBlockingDeque<ByteArray>()
-    }
-
-    /**
-     * Kotlin-side loopback transport. Pair two of these by routing
-     * each endpoint's `outbound` to the other's `inbound`. A small
-     * package-private handle counter mints monotonically-increasing
-     * non-zero Long handles, which is all libpigeon needs.
-     */
-    private class LoopbackJvmTransport(
-        private val inbound: SharedWire,
-        private val outbound: SharedWire,
-    ) : JniQuicTransport {
-
-        override fun openStream(): Long {
-            val h = nextHandle.incrementAndGet()
-            // Publish the new handle into the peer's accept queue so
-            // its acceptStream() returns it; the queue identity is
-            // shared with sendOnStream / recvOnStream below.
-            outbound.acceptQueue.put(h)
-            return h
-        }
-
-        override fun acceptStream(): Long {
-            // Non-blocking poll — matches the loopback contract where
-            // null/zero means "no stream pending right now".
-            return inbound.acceptQueue.pollFirst() ?: 0L
-        }
-
-        override fun sendOnStream(handle: Long, data: ByteArray) {
-            outbound.streamMsgs.computeIfAbsent(handle) { LinkedBlockingDeque() }
-                .put(data.copyOf())
-        }
-
-        override fun recvOnStream(handle: Long): ByteArray {
-            val q = inbound.streamMsgs.computeIfAbsent(handle) { LinkedBlockingDeque() }
-            // Block until a message arrives or the test times out the
-            // whole JVM. Tests open + send synchronously so a finite
-            // poll is fine; use take() for the production semantic.
-            return q.takeFirst()
-        }
-
-        override fun closeStream(handle: Long) {
-            outbound.streamMsgs.remove(handle)
-            inbound.streamMsgs.remove(handle)
-        }
-
-        override fun sendDatagram(data: ByteArray) {
-            outbound.datagrams.put(data.copyOf())
-        }
-
-        override fun recvDatagram(): ByteArray {
-            return inbound.datagrams.takeFirst()
-        }
-
-        override fun close() {
-            // Best-effort drain so test resources don't linger across
-            // runs. Idempotent; safe to call from defer / finally.
-            outbound.streamMsgs.clear()
-            inbound.streamMsgs.clear()
-            outbound.acceptQueue.clear()
-            inbound.acceptQueue.clear()
-            outbound.datagrams.clear()
-            inbound.datagrams.clear()
-        }
-
-        companion object {
-            private val nextHandle = AtomicLong(0)
-
-            fun pair(): Pair<LoopbackJvmTransport, LoopbackJvmTransport> {
-                val a = SharedWire()
-                val b = SharedWire()
-                return LoopbackJvmTransport(a, b) to LoopbackJvmTransport(b, a)
-            }
-        }
-    }
-
     @Test
     fun streamRoundTripChat() {
-        val (tA, tB) = LoopbackJvmTransport.pair()
+        val (tA, tB) = MemoryJvmTransport.pair()
         val (a, b) = Session.handshakePair(tA, tB)
         try {
             // A opens "chat"; B accepts the new inbound stream. The C
@@ -150,7 +57,7 @@ class JniTransportLoopbackTest {
 
     @Test
     fun emptyAcceptReturnsNull() {
-        val (tA, tB) = LoopbackJvmTransport.pair()
+        val (tA, tB) = MemoryJvmTransport.pair()
         val (a, b) = Session.handshakePair(tA, tB)
         try {
             // Nothing opened — acceptStreamBlocking sees the empty
@@ -171,7 +78,7 @@ class JniTransportLoopbackTest {
             DatagramChannelDef("ping", 1L),
             DatagramChannelDef("metric", 2L),
         )
-        val (tA, tB) = LoopbackJvmTransport.pair()
+        val (tA, tB) = MemoryJvmTransport.pair()
         // Post-T45 sessions are symmetric — each rides its own end-to-end
         // connection, so there is no backend / client tag to set.
         val (a, b) = Session.handshakePair(tA, tB, datagramChannels = chans)
@@ -198,7 +105,7 @@ class JniTransportLoopbackTest {
 
     @Test
     fun multipleStreamsRoundTrip() {
-        val (tA, tB) = LoopbackJvmTransport.pair()
+        val (tA, tB) = MemoryJvmTransport.pair()
         val (a, b) = Session.handshakePair(tA, tB)
         try {
             // Open three independent streams, accept each, and round-

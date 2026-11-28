@@ -83,6 +83,16 @@ interface JniQuicTransport : AutoCloseable {
      */
     fun closeStream(handle: Long)
 
+    /**
+     * Abort the supplied stream in both directions (QUIC RESET_STREAM +
+     * STOP_SENDING). It MUST wake any thread blocked in [recvOnStream] on
+     * this handle (which then throws), and every later [recvOnStream] /
+     * [sendOnStream] on it must throw at once. [Stream.close] relies on
+     * this to unblock a receiver before the native stream is freed.
+     * Called concurrently with a blocked [recvOnStream]. Idempotent.
+     */
+    fun resetStream(handle: Long)
+
     /** Send one connection-level datagram. */
     fun sendDatagram(data: ByteArray)
 

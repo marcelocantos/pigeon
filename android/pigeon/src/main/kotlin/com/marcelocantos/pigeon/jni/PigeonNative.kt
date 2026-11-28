@@ -4,37 +4,35 @@
 package com.marcelocantos.pigeon.jni
 
 /**
- * Low-level JNI bindings to the pigeon C peer library.
+ * Low-level JNI bindings to the pigeon C core (c/jni/pigeon_jni.c).
  *
- * Each method maps directly to a `pigeon_*` C symbol. Ownership of
- * native memory is expressed via opaque `Long` handles; the higher-
- * level Kotlin types (`com.marcelocantos.pigeon.peer.Session`,
- * `Stream`, `Datagram`) wrap these handles in `AutoCloseable` types
- * and are the API consumers should normally use.
+ * Every handshake and every AEAD operation runs in C; Kotlin only moves
+ * handles and bytes. Native memory is referenced by opaque `Long`
+ * handles. The public Kotlin types (`peer.Session`, `Stream`,
+ * `Datagram`, `peer.pair`, `peer.connectPaired`) refcount every handle
+ * (`peer.NativeRef`) so that a `*Free` here runs only once no call is in
+ * flight on the handle and its children are freed. Call these directly
+ * only from tests.
  *
- * The shared library `libpigeon-jni` is loaded eagerly from the class
- * initialiser: the test JVM looks for it on `java.library.path`,
- * which the Gradle build feeds via `pigeon-jni.libDir`. On Android
- * `System.loadLibrary` resolves it from the APK's jniLibs folder.
+ * Failures from the core throw `com.marcelocantos.pigeon.PigeonException`
+ * carrying the `PIGEON_ERR_*` code; bad arguments throw
+ * `IllegalArgumentException`.
  *
- * If the library can't be found at class-init time the static
- * initialiser throws `UnsatisfiedLinkError`. Callers that want a
- * graceful skip can bracket their JNI code in
- * `try { PigeonNative.ensureLoaded(); ... } catch (UnsatisfiedLinkError)`.
+ * Bytes that come from a peer or a token (stream names, relay URLs)
+ * cross as `ByteArray`, never as JNI strings; Kotlin decodes them as
+ * strict UTF-8.
+ *
+ * The shared library `libpigeon-jni` is loaded from the class
+ * initialiser: the test JVM finds it on `java.library.path` (set by the
+ * Gradle build); on Android `System.loadLibrary` resolves it from the
+ * APK.
  */
 object PigeonNative {
 
     init {
-        // Allow the build to push native libs onto java.library.path
-        // via the Gradle test configuration. Both the Android NDK and
-        // a desktop JNI build use the same library name; resolution is
-        // the JVM's responsibility.
         try {
             System.loadLibrary("pigeon-jni")
         } catch (e: UnsatisfiedLinkError) {
-            // Re-throw with extra context so the test failure message
-            // points at the Gradle build instead of a cryptic
-            // 'no pigeon-jni in java.library.path' string.
             throw UnsatisfiedLinkError(
                 "Failed to load libpigeon-jni: ${e.message}. " +
                 "java.library.path=${System.getProperty("java.library.path")}",
@@ -45,143 +43,43 @@ object PigeonNative {
     /** No-op accessor that triggers static initialisation. */
     fun ensureLoaded() = Unit
 
-    // --- Crypto ---
+    // --- Identity keys ---
 
-    /** Generate an X25519 key pair. Returns 64 bytes: 32-byte priv || 32-byte pub. */
+    /** Generate an X25519 key pair. Returns 64 bytes: 32-byte private || 32-byte public. */
     @JvmStatic external fun keypair(): ByteArray
 
-    /** Derive a 32-byte session key from local priv + peer pub + HKDF info. */
-    @JvmStatic external fun deriveSessionKey(
-        priv: ByteArray,
-        peerPub: ByteArray,
-        info: ByteArray?,
-    ): ByteArray
+    /** The X25519 public key of a 32-byte private key. */
+    @JvmStatic external fun publicKey(privateKey: ByteArray): ByteArray
 
-    /** 6-digit order-independent confirmation code. Returns the digits as a String. */
-    @JvmStatic external fun deriveConfirmationCode(
-        pubA: ByteArray,
-        pubB: ByteArray,
-    ): String
+    /** InstanceID(publicKey): base64url-nopad(SHA-256(publicKey)[:16]). */
+    @JvmStatic external fun instanceId(publicKey: ByteArray): String
 
     // --- Wire helpers ---
 
     /** Encode an unsigned varint in Go's binary.PutUvarint format. */
     @JvmStatic external fun uvarintEncode(v: Long): ByteArray
 
-    /**
-     * Encode the stream-header: `[uvarint name-len][name]`. Post-T45 the
-     * 4-byte clientTag prefix is gone — each session rides its own
-     * end-to-end QUIC connection, so the header is symmetric on both sides.
-     */
-    @JvmStatic external fun encodeStreamHeader(
-        name: String,
-    ): ByteArray
+    /** Encode the generated stream-header helper: `[uvarint name-len][name]`. */
+    @JvmStatic external fun encodeStreamHeader(name: String): ByteArray
 
-    // --- Channel ---
+    // --- Sessions built by a test handshake ---
 
     /**
-     * Returns an opaque protocol-v1 pigeon_channel pointer (mode = 0
-     * strict, 1 datagrams). A v1 AEAD primitive for the Kotlin Channel and
-     * the cross-language vectors; no session can be built from it.
-     * Removed by 🎯T73.8.
-     */
-    @JvmStatic external fun channelInit(
-        sendKey: ByteArray,
-        recvKey: ByteArray,
-        mode: Int,
-    ): Long
-
-    @JvmStatic external fun channelFree(handle: Long)
-
-    @JvmStatic external fun channelEncrypt(handle: Long, plaintext: ByteArray): ByteArray
-
-    @JvmStatic external fun channelDecrypt(handle: Long, ciphertext: ByteArray): ByteArray
-
-    // --- Sessions (loopback test transport) ---
-
-    /**
-     * TEST ONLY. Create two sessions over an in-process loopback
-     * transport by running a real in-memory Noise session handshake
-     * (fresh static keys and psk). Returns `[initiator, responder]`.
-     * Each handle owns its pigeon_session and a shared loopback pair
-     * (refcounted). No key material is supplied.
-     *
-     * `dgChannelNames` and `dgChannelIds` declare the agreed-upon
-     * datagram channel table; both peers get the same list. Pass
-     * null/empty to skip datagram channels.
+     * TEST ONLY. Two sessions over the in-process C loopback, built by a
+     * real in-memory Noise session handshake (fresh static keys and
+     * psk). Returns `[initiator, responder]`. The loopback never blocks
+     * and is not thread-safe.
      */
     @JvmStatic external fun newLoopbackPair(
         dgChannelNames: Array<String>?,
         dgChannelIds: LongArray?,
     ): LongArray
 
-    @JvmStatic external fun sessionFree(handle: Long)
-
-    /** Open a fresh outbound stream on this session. Returns a pigeon_stream*. */
-    @JvmStatic external fun sessionOpenStream(sessionHandle: Long, name: String): Long
-
-    /**
-     * Accept the next peer-opened stream (its name comes from its sealed
-     * open record) and return a pigeon_stream*. `nameOut[0]` is set to
-     * the stream name. Returns 0 if no stream is pending.
-     */
-    @JvmStatic external fun sessionAcceptStream(
-        sessionHandle: Long,
-        nameOut: Array<String?>,
-    ): Long
-
-    @JvmStatic external fun streamFree(handle: Long)
-
-    @JvmStatic external fun streamSend(handle: Long, msg: ByteArray)
-
-    @JvmStatic external fun streamRecv(handle: Long): ByteArray
-
-    @JvmStatic external fun streamClose(handle: Long)
-
-    // --- Datagrams ---
-
-    @JvmStatic external fun sessionGetDatagram(sessionHandle: Long, name: String): Long
-
-    @JvmStatic external fun datagramFree(handle: Long)
-
-    @JvmStatic external fun datagramSend(handle: Long, payload: ByteArray)
-
-    /** Returns the application payload, or an empty array if the channel-id didn't match. */
-    @JvmStatic external fun datagramRecv(handle: Long): ByteArray
-
-    // --- JVM-callback transport (T36) ---
-
     /**
      * TEST ONLY. Run the in-memory Noise session handshake over two
-     * connected JVM-callback transports and return
-     * `[initiatorSession, responderSession]`. The initiator opens the
-     * primary stream; the responder accepts it.
-     *
-     * Each transport must be a JVM object exposing the seven methods the
-     * C side resolves by name and signature:
-     *
-     *   - `openStream(): Long`                — `()J`
-     *   - `acceptStream(): Long`              — `()J`
-     *   - `sendOnStream(Long, ByteArray)`     — `(J[B)V`
-     *   - `recvOnStream(Long): ByteArray`     — `(J)[B`
-     *   - `closeStream(Long)`                 — `(J)V`
-     *   - `sendDatagram(ByteArray)`           — `([B)V`
-     *   - `recvDatagram(): ByteArray`         — `()[B`
-     *
-     * Handles returned by `openStream` / `acceptStream` are opaque
-     * `Long` values minted by the transport — the C side stores them
-     * inside `pigeon_stream_handle*` and hands them back on per-stream
-     * calls. A return value of `0` from open/accept signals failure
-     * (or "no stream pending" for accept).
-     *
-     * Methods that fail should throw — the JNI layer clears the
-     * pending exception, returns -1 to the C library, and surfaces a
-     * `RuntimeException` to the Kotlin caller at the next API
-     * boundary.
-     *
-     * Each session retains a global ref to its transport until
-     * [sessionFree]; the caller can drop its local references safely
-     * once this method returns.
+     * connected JVM-callback transports (`peer.JniQuicTransport`) and
+     * return `[initiatorSession, responderSession]`. Each session keeps
+     * a global ref to its transport until [sessionFree].
      */
     @JvmStatic external fun jniTransportSessionPair(
         initiator: Any,
@@ -190,59 +88,119 @@ object PigeonNative {
         dgChannelIds: LongArray?,
     ): LongArray
 
-    /**
-     * Accept for sessions backed by the JVM-callback transport; same
-     * contract as [sessionAcceptStream].
-     *
-     * Returns 0 if no stream is currently pending. `nameOut[0]` is
-     * populated with the decoded stream name on success.
-     */
-    @JvmStatic external fun sessionAcceptStreamGeneric(
-        sessionHandle: Long,
-        nameOut: Array<String?>,
-    ): Long
+    // --- Session ---
 
-    // --- Native ngtcp2 connection (T66.2) ---
-    // All methods are blocking and one connection must be used on one thread
-    // at a time. NativeBridge must close streams/datagrams, Session, Connection
-    // in that order. Session owns its own native session, not the Connection.
-    // CONNECT greeting has NO token field: nonempty CONNECT token throws
-    // IllegalArgumentException, rather than being silently ignored.
-    // REGISTER/LISTEN may send a token. Production passes verifyPeer=true;
-    // an insecure connection requires an explicit device-test opt-out.
-    // Ownership proof (🎯T73.10): REGISTER with a non-empty instanceId and
-    // LISTEN on a key-derived ID pass identityPrivateKey (the 32-byte X25519
-    // private key the ID derives from); LISTEN on a relay-assigned ID passes
-    // the 32-byte listenCapability from its register ack. CONNECT passes
-    // null for both.
+    /** Graceful close: a close record on the primary stream, then FIN. Does not free. */
+    @JvmStatic external fun sessionClose(sessionHandle: Long)
+
+    @JvmStatic external fun sessionFree(sessionHandle: Long)
+
+    /** InstanceID of the peer's authenticated static key. */
+    @JvmStatic external fun sessionPeerInstanceId(sessionHandle: Long): String
+
+    /** Open a fresh outbound stream. Returns a pigeon_stream*. */
+    @JvmStatic external fun sessionOpenStream(sessionHandle: Long, name: String): Long
+
+    /**
+     * Accept the next peer-opened stream; `nameOut[0]` receives its name
+     * as UTF-8 bytes. Returns 0 if the transport has no stream to accept.
+     */
+    @JvmStatic external fun sessionAcceptStream(sessionHandle: Long, nameOut: Array<ByteArray?>): Long
+
+    // --- Stream ---
+
+    @JvmStatic external fun streamFree(handle: Long)
+
+    @JvmStatic external fun streamSend(handle: Long, msg: ByteArray)
+
+    @JvmStatic external fun streamRecv(handle: Long): ByteArray
+
+    /** Graceful: a close record, then FIN. */
+    @JvmStatic external fun streamClose(handle: Long)
+
+    /** Abort (RESET_STREAM); wakes a receiver parked on this stream. Does not free. */
+    @JvmStatic external fun streamReset(handle: Long)
+
+    // --- Datagram ---
+
+    @JvmStatic external fun sessionGetDatagram(sessionHandle: Long, name: String): Long
+
+    @JvmStatic external fun datagramFree(handle: Long)
+
+    @JvmStatic external fun datagramSend(handle: Long, payload: ByteArray)
+
+    @JvmStatic external fun datagramRecv(handle: Long): ByteArray
+
+    // --- Native ngtcp2 connection ---
+    //
+    // CONNECT has no token slot: a nonempty CONNECT token throws
+    // IllegalArgumentException rather than being silently ignored.
+    // Production passes verifyPeer=true. Ownership proof (🎯T73.10):
+    // REGISTER with a non-empty instanceId and LISTEN on a key-derived ID
+    // pass identityPrivateKey; LISTEN on a relay-assigned ID passes the
+    // listenCapability from its register ack; CONNECT passes null for both.
     @JvmStatic external fun connectionOpen(
         host: String, port: String, instanceId: String, role: Int,
         token: String?, verifyPeer: Boolean, caCertFile: String?, timeoutMs: Int,
         identityPrivateKey: ByteArray?, listenCapability: ByteArray?,
     ): Long
 
-    /** Pairing pipe on a CONNECT connection's primary stream: sends the v1
-     * arrival marker, then carries ceremony messages verbatim. Not a
-     * session (no record layer); free with [pairingPipeFree] before
-     * [connectionClose]. */
-    @JvmStatic external fun connectionPairingPipe(connection: Long): Long
+    /**
+     * Close the QUIC connection but keep its memory: every call parked on
+     * it wakes and fails, and later calls fail at once. Idempotent.
+     */
+    @JvmStatic external fun connectionShutdown(connection: Long)
 
-    @JvmStatic external fun pairingPipeSend(pipe: Long, msg: ByteArray)
-
-    @JvmStatic external fun pairingPipeRecv(pipe: Long): ByteArray
-
-    @JvmStatic external fun pairingPipeFree(pipe: Long)
-
-    /** PROTOCOL v1, removed: the C core's v1 auth_request/auth_ok
-     * activation was deleted by 🎯T73.4, so this always throws
-     * IllegalStateException. The Kotlin v2 session handshake lands with
-     * 🎯T73.8. */
-    @JvmStatic external fun connectionActivate(
-        connection: Long, deviceId: String, pairingRecord: ByteArray,
-        dgNames: Array<String>?, dgIds: LongArray?,
-    ): Long
-
-    /** Throws IllegalStateException if a session or pipe still borrows the transport. */
+    /** Throws IllegalStateException if a session or ceremony still borrows the connection. */
     @JvmStatic external fun connectionClose(connection: Long)
 
+    // --- Protocol v2 pairing (initiator) ---
+
+    /** Decode the base64url-nopad token text (ASCII bytes). Free with [tokenFree]. */
+    @JvmStatic external fun tokenDecode(text: ByteArray): Long
+
+    @JvmStatic external fun tokenFree(token: Long)
+
+    /** Expiry, seconds since the Unix epoch. */
+    @JvmStatic external fun tokenExpiry(token: Long): Long
+
+    /** `[relay instance ID, relay URL]` as bytes. */
+    @JvmStatic external fun tokenRoute(token: Long): Array<ByteArray>
+
+    /**
+     * Bind an initiator ceremony to a CONNECT connection's primary stream.
+     * The token must outlive the ceremony.
+     */
+    @JvmStatic external fun pairingInitiatorNew(connection: Long, token: Long, identityPrivateKey: ByteArray): Long
+
+    /** Messages 1 and 2 and the confirm record; the code exists afterwards. */
+    @JvmStatic external fun pairingHandshake(ceremony: Long)
+
+    @JvmStatic external fun pairingCode(ceremony: Long): String
+
+    /**
+     * Verdicts and close. Returns the "PGR" v2 record bytes; throws
+     * PigeonException(REJECTED) when either side rejected.
+     */
+    @JvmStatic external fun pairingFinish(ceremony: Long, accept: Boolean): ByteArray
+
+    @JvmStatic external fun pairingFree(ceremony: Long)
+
+    // --- Stored record and session handshake ---
+
+    /**
+     * Decode a "PGR" v2 record (checked by the core) and return
+     * `[role, local static public, peer static public, peer instance ID,
+     * relay URL]` as bytes.
+     */
+    @JvmStatic external fun recordInspect(record: ByteArray): Array<ByteArray>
+
+    /**
+     * Run the v2 session handshake as the initiator on a CONNECT
+     * connection to the record's peer. Returns a session handle.
+     */
+    @JvmStatic external fun sessionConnect(
+        connection: Long, identityPrivateKey: ByteArray, record: ByteArray,
+        route: ByteArray?, dgNames: Array<String>?, dgIds: LongArray?,
+    ): Long
 }

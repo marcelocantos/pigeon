@@ -3,10 +3,11 @@
 
 package com.marcelocantos.pigeon.crypto
 
-import com.marcelocantos.pigeon.relay.PigeonConn
-import com.marcelocantos.pigeon.relay.QuicTransport
-import com.marcelocantos.pigeon.relay.connect
+import com.marcelocantos.pigeon.jni.PigeonNative
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.time.Instant
+import java.time.temporal.ChronoUnit
 import java.util.Base64
 
 /** The default lifetime of a [PairingArtifact] when none is specified. */
@@ -17,19 +18,73 @@ class PairingExpiredException(val expiresAt: Instant) :
     Exception("pigeon: pairing artifact expired at $expiresAt")
 
 /**
- * The persistable+expirable envelope around a completed pairing.
+ * The stored pairing record (docs/protocol-v2.md section 9): the C
+ * core's "PGR" version 2 encoding of the peer's authenticated static
+ * public key, its instance ID, the pairing secret, the relay URL and
+ * this side's role.
  *
- * The cryptographic core lives in [record]; the wrapping fields carry
- * the lifecycle metadata that lets a client detect expiry and prompt
- * re-pair.
+ * The bytes are opaque to Kotlin: [fromBytes] has the C core decode and
+ * check them, and the session handshake checks them again against the
+ * identity in use. The record holds no private key, but it does hold
+ * the pairing secret: store it under OS protection
+ * ([AndroidKeystoreCredentialStore] on Android).
+ */
+class PairingRecord private constructor(
+    private val encoded: ByteArray,
+    /** This side's role in sessions with the peer. */
+    val role: Role,
+    private val localStatic: ByteArray,
+    private val peerStatic: ByteArray,
+    /** InstanceID of the peer's static key, computed by the core. */
+    val peerInstanceID: String,
+    /** The relay the peer parks on (empty on a responder's record). */
+    val relayURL: String,
+) {
+    enum class Role(val wire: Int) { INITIATOR(1), RESPONDER(2) }
+
+    /** The static public key of the identity this record belongs to. */
+    val localStaticPublic: ByteArray get() = localStatic.copyOf()
+
+    /** The peer's authenticated static public key. */
+    val peerStaticPublic: ByteArray get() = peerStatic.copyOf()
+
+    /** The encoded record. Holds the pairing secret: wipe the copy when done. */
+    fun toBytes(): ByteArray = encoded.copyOf()
+
+    override fun equals(other: Any?): Boolean =
+        other is PairingRecord && encoded.contentEquals(other.encoded)
+
+    override fun hashCode(): Int = encoded.contentHashCode()
+
+    override fun toString(): String = "PairingRecord(role=$role, peer=$peerInstanceID, relay=$relayURL)"
+
+    companion object {
+        /** Decode and check a stored record (throws PigeonException(MALFORMED)). */
+        fun fromBytes(bytes: ByteArray): PairingRecord {
+            val f = PigeonNative.recordInspect(bytes)
+            val role = when (f[0].single().toInt()) {
+                1 -> Role.INITIATOR
+                2 -> Role.RESPONDER
+                else -> throw IllegalArgumentException("invalid pairing record role")
+            }
+            return PairingRecord(bytes.copyOf(), role, f[1], f[2], strictUtf8(f[3]), strictUtf8(f[4]))
+        }
+    }
+}
+
+/**
+ * The persistable, expirable envelope around a stored [PairingRecord]:
+ * what a [CredentialStore] keeps across restarts.
  *
- * Wire format matches the Go and Swift SDKs: snake_case JSON keys,
- * ISO-8601 timestamps, base64 byte fields. An artifact minted in any
- * SDK can be decoded by the other two.
+ * JSON form (shared with the Swift SDK):
+ * `{"record":"<base64 PGR bytes>","issued_at":"<ISO-8601>","expires_at":"<ISO-8601>"}`,
+ * with `expires_at` = the Unix epoch for "never". [toText] is
+ * base64url-nopad of that JSON. Neither form carries a private key, and
+ * neither carries the pairing token (a bearer secret that must not be
+ * stored after the ceremony).
  */
 data class PairingArtifact(
     val record: PairingRecord,
-    val token: String = "",
     val issuedAt: Instant = Instant.now(),
     /** `null` means the artifact never expires. */
     val expiresAt: Instant? = null,
@@ -40,297 +95,147 @@ data class PairingArtifact(
         return !now.isBefore(exp)
     }
 
-    /** Serialises to canonical JSON. Wire-compatible with the Go and Swift SDKs. */
-    fun toJson(): String = pairingArtifactToJson(this)
+    /** Throws [PairingExpiredException] if the artifact has expired at [now]. */
+    fun checkNotExpired(now: Instant = Instant.now()) {
+        if (isExpired(now)) throw PairingExpiredException(expiresAt!!)
+    }
 
-    /**
-     * Returns the canonical single-line text encoding: base64url of
-     * the JSON bytes, with no padding. Suitable for transport via QR
-     * payload, launch argument, environment variable, pasteboard, or
-     * any other channel that wants a single token of text.
-     */
-    fun toText(): String = base64UrlNoPad(toJson().toByteArray(Charsets.UTF_8))
+    /** Canonical JSON. Holds the pairing secret: store it under OS protection. */
+    fun toJson(): String {
+        val rec = record.toBytes()
+        try {
+            return buildString {
+                append("{\"record\":\"").append(Base64.getEncoder().encodeToString(rec)).append("\",")
+                append("\"issued_at\":\"").append(iso(issuedAt)).append("\",")
+                append("\"expires_at\":\"").append(iso(expiresAt ?: Instant.EPOCH)).append("\"}")
+            }
+        } finally {
+            rec.fill(0)
+        }
+    }
+
+    /** base64url-nopad of [toJson]. */
+    fun toText(): String =
+        Base64.getUrlEncoder().withoutPadding().encodeToString(toJson().toByteArray(Charsets.UTF_8))
 
     companion object {
-        /** Mints an artifact wrapping [record] with a TTL (default 30 days). */
+        /** An artifact wrapping [record] with a TTL (default 30 days; zero or negative = never). */
         fun mint(
             record: PairingRecord,
-            token: String = "",
             issuedAt: Instant = Instant.now(),
             ttl: java.time.Duration = DEFAULT_PAIRING_TTL,
         ): PairingArtifact {
             val expiresAt = if (!ttl.isNegative && !ttl.isZero) issuedAt.plus(ttl) else null
-            return PairingArtifact(record, token, issuedAt, expiresAt)
+            return PairingArtifact(record, issuedAt, expiresAt)
         }
 
-        /** Deserialises from canonical JSON. */
-        fun fromJson(json: String): PairingArtifact = pairingArtifactFromJson(json)
-
-        /** Decodes the canonical text encoding produced by [toText]. */
-        fun fromText(text: String): PairingArtifact =
-            fromJson(String(base64UrlDecode(text), Charsets.UTF_8))
-    }
-}
-
-/**
- * Connect to the relay using a persisted [PairingArtifact] and wire
- * encrypted I/O on the resulting [PigeonConn].
- *
- * The peer instance ID comes from the artifact; the artifact's expiry
- * is checked up front and throws [PairingExpiredException] (so callers
- * can route to a re-pair flow uniformly).
- *
- * The caller still supplies the [QuicTransport] because the JVM-side
- * library is transport-agnostic — pick a Kwik or Bridge transport
- * connected to the relay's host/port from the artifact.
- *
- * After the relay bridge is live, runs the 🎯T50 session-salt
- * handshake on the primary stream: mints a fresh [SESSION_SALT_LEN]-byte
- * salt, sends it plaintext, waits for [SESSION_SALT_ACK], then derives
- * the AEAD channel with HKDF info = direction-label || salt so each
- * reconnect gets distinct keys.
- *
- * The peer must call [acceptSessionSalt] on its bridged conn with the
- * mirrored PairingRecord.
- *
- * Mirrors `PigeonConn.connect(artifact:)` (Swift).
- */
-fun connectWithArtifact(transport: QuicTransport, artifact: PairingArtifact): PigeonConn {
-    if (artifact.isExpired()) {
-        throw PairingExpiredException(artifact.expiresAt ?: Instant.now())
-    }
-    val conn = connect(transport, artifact.record.peerInstanceID)
-    val channel = initiateSessionSalt(
-        conn,
-        artifact.record,
-        "client-to-server".toByteArray(),
-        "server-to-client".toByteArray(),
-    )
-    conn.setChannel(channel)
-    return conn
-}
-
-/**
- * Client side of the 🎯T50 session-salt handshake: mint salt, send it,
- * wait for [SESSION_SALT_ACK], derive channel with info = label || salt.
- *
- * Called before [PigeonConn.setChannel] so the exchange is plaintext.
- */
-fun initiateSessionSalt(
-    conn: PigeonConn,
-    record: PairingRecord,
-    sendInfo: ByteArray,
-    recvInfo: ByteArray,
-): E2EChannel {
-    val salt = generateSessionSalt()
-    conn.send(salt)
-    val ack = conn.recv()
-    val ackStr = String(ack, Charsets.UTF_8)
-    require(ackStr == SESSION_SALT_ACK) {
-        "session salt handshake: expected $SESSION_SALT_ACK, got $ackStr"
-    }
-    return record.deriveChannel(sendInfo, recvInfo, salt)
-}
-
-/**
- * Peer/backend side of the 🎯T50 session-salt handshake: read the
- * client's salt, reply [SESSION_SALT_ACK], derive channel with the same
- * salt. Direction labels are the caller's responsibility (typically the
- * reverse of the client's).
- *
- * Called before [PigeonConn.setChannel] so the exchange is plaintext.
- */
-fun acceptSessionSalt(
-    conn: PigeonConn,
-    record: PairingRecord,
-    sendInfo: ByteArray,
-    recvInfo: ByteArray,
-): E2EChannel {
-    val salt = conn.recv()
-    require(salt.size == SESSION_SALT_LEN) {
-        "session salt handshake: expected $SESSION_SALT_LEN-byte salt, got ${salt.size}"
-    }
-    conn.send(SESSION_SALT_ACK.toByteArray(Charsets.UTF_8))
-    return record.deriveChannel(sendInfo, recvInfo, salt)
-}
-
-// ---- Hand-rolled JSON ----
-//
-// kotlinx.serialization would be idiomatic but pulls a plugin and a
-// dependency. The artifact has a small, fixed shape with no embedded
-// user-controlled strings beyond `peerInstanceID` and `relayURL`,
-// which the encoder escapes defensively.
-
-private fun pairingArtifactToJson(a: PairingArtifact): String {
-    val b64 = Base64.getEncoder()
-    val sb = StringBuilder()
-    sb.append('{')
-    sb.append("\"record\":{")
-    sb.append("\"peer_instance_id\":").append(quote(a.record.peerInstanceID)).append(',')
-    sb.append("\"relay_url\":").append(quote(a.record.relayURL)).append(',')
-    sb.append("\"local_private_key\":").append(quote(b64.encodeToString(a.record.localPrivateKey))).append(',')
-    sb.append("\"local_public_key\":").append(quote(b64.encodeToString(a.record.localPublicKey))).append(',')
-    sb.append("\"peer_public_key\":").append(quote(b64.encodeToString(a.record.peerPublicKey)))
-    sb.append("},")
-    if (a.token.isNotEmpty()) {
-        sb.append("\"token\":").append(quote(a.token)).append(',')
-    }
-    sb.append("\"issued_at\":").append(quote(a.issuedAt.toString())).append(',')
-    // Encode zero (epoch) when no expiry, mirroring Go's time.Time zero value.
-    val exp = a.expiresAt ?: Instant.EPOCH
-    sb.append("\"expires_at\":").append(quote(exp.toString()))
-    sb.append('}')
-    return sb.toString()
-}
-
-private fun pairingArtifactFromJson(json: String): PairingArtifact {
-    val obj = JsonParser(json).parseObject()
-
-    @Suppress("UNCHECKED_CAST")
-    val rec = obj["record"] as? Map<String, Any?>
-        ?: throw IllegalArgumentException("missing record")
-    val record = PairingRecord(
-        peerInstanceID = rec.getString("peer_instance_id"),
-        relayURL = rec.getString("relay_url"),
-        localPrivateKey = Base64.getDecoder().decode(rec.getString("local_private_key")),
-        localPublicKey = Base64.getDecoder().decode(rec.getString("local_public_key")),
-        peerPublicKey = Base64.getDecoder().decode(rec.getString("peer_public_key")),
-    )
-    val token = (obj["token"] as? String) ?: ""
-    val issuedAt = Instant.parse(obj.getString("issued_at"))
-    val expiresAtStr = obj.getString("expires_at")
-    val expiresAtParsed = Instant.parse(expiresAtStr)
-    val expiresAt = if (expiresAtParsed == Instant.EPOCH) null else expiresAtParsed
-
-    return PairingArtifact(record, token, issuedAt, expiresAt)
-}
-
-private fun Map<String, Any?>.getString(key: String): String =
-    this[key] as? String ?: throw IllegalArgumentException("missing or non-string field: $key")
-
-private fun quote(s: String): String {
-    val sb = StringBuilder(s.length + 2)
-    sb.append('"')
-    for (c in s) {
-        when (c) {
-            '\\' -> sb.append("\\\\")
-            '"' -> sb.append("\\\"")
-            '\n' -> sb.append("\\n")
-            '\r' -> sb.append("\\r")
-            '\t' -> sb.append("\\t")
-            '\b' -> sb.append("\\b")
-            '\u000C' -> sb.append("\\f")
-            else -> if (c.code < 0x20) {
-                sb.append("\\u%04x".format(c.code))
-            } else {
-                sb.append(c)
+        /** Parse the canonical JSON. Unknown keys are ignored; nesting is rejected. */
+        fun fromJson(json: String): PairingArtifact {
+            val obj = parseFlatJsonObject(json)
+            fun field(key: String) = obj[key] ?: throw IllegalArgumentException("pairing artifact missing $key")
+            val rec = try { Base64.getDecoder().decode(field("record")) } catch (e: IllegalArgumentException) {
+                throw IllegalArgumentException("pairing artifact record is not base64", e)
+            }
+            try {
+                val record = PairingRecord.fromBytes(rec)
+                val issuedAt = Instant.parse(field("issued_at"))
+                val exp = Instant.parse(field("expires_at"))
+                return PairingArtifact(record, issuedAt, if (exp == Instant.EPOCH) null else exp)
+            } finally {
+                rec.fill(0)
             }
         }
+
+        /** Decode the text encoding produced by [toText]. */
+        fun fromText(text: String): PairingArtifact {
+            val json = try { Base64.getUrlDecoder().decode(text.trim()) } catch (e: IllegalArgumentException) {
+                throw IllegalArgumentException("pairing artifact text is not base64url", e)
+            }
+            return fromJson(strictUtf8(json))
+        }
+
+        /** Largest artifact JSON accepted (a record is at most 379 bytes). */
+        internal const val MAX_JSON_LENGTH = 4096
     }
-    sb.append('"')
-    return sb.toString()
 }
 
-private fun base64UrlNoPad(bytes: ByteArray): String =
-    Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+private fun iso(t: Instant): String = t.truncatedTo(ChronoUnit.SECONDS).toString()
 
-private fun base64UrlDecode(s: String): ByteArray =
-    Base64.getUrlDecoder().decode(s)
+internal fun strictUtf8(bytes: ByteArray): String =
+    Charsets.UTF_8.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPORT)
+        .onUnmappableCharacter(CodingErrorAction.REPORT)
+        .decode(ByteBuffer.wrap(bytes))
+        .toString()
 
-// Minimal recursive-descent JSON parser. Handles the subset emitted by
-// the Go/Swift SDKs: objects, strings, with no need for arrays or
-// numbers.
-internal class JsonParser(private val src: String) {
-    private var i = 0
-
-    fun parseObject(): Map<String, Any?> {
-        skipWs()
-        expect('{')
-        val map = mutableMapOf<String, Any?>()
-        skipWs()
-        if (peek() == '}') { i++; return map }
-        while (true) {
-            skipWs()
-            val key = parseString()
-            skipWs()
-            expect(':')
-            skipWs()
-            val value = parseValue()
-            map[key] = value
-            skipWs()
-            when (peek()) {
-                ',' -> { i++; continue }
-                '}' -> { i++; return map }
-                else -> error("expected , or } at $i")
-            }
-        }
-    }
-
-    private fun parseValue(): Any? {
-        skipWs()
-        return when (peek()) {
-            '"' -> parseString()
-            '{' -> parseObject()
-            't', 'f' -> parseBool()
-            'n' -> parseNull()
-            else -> error("unexpected char at $i: ${peek()}")
-        }
-    }
-
-    private fun parseString(): String {
+/**
+ * Parse one JSON object whose values are all strings: `{"k":"v",...}`.
+ * Iterative and flat by construction (a nested object, array, number,
+ * boolean or null is rejected), so hostile input cannot recurse; the
+ * length is capped. Duplicate keys are rejected.
+ */
+internal fun parseFlatJsonObject(src: String): Map<String, String> {
+    require(src.length <= PairingArtifact.MAX_JSON_LENGTH) { "JSON too long" }
+    var i = 0
+    fun fail(msg: String): Nothing = throw IllegalArgumentException("JSON: $msg at $i")
+    fun skipWs() { while (i < src.length && src[i] in " \t\r\n") i++ }
+    fun expect(c: Char) { if (i >= src.length || src[i] != c) fail("expected '$c'"); i++ }
+    fun string(): String {
         expect('"')
         val sb = StringBuilder()
         while (true) {
-            if (i >= src.length) error("unterminated string")
+            if (i >= src.length) fail("unterminated string")
             val c = src[i++]
-            if (c == '"') return sb.toString()
-            if (c == '\\') {
-                if (i >= src.length) error("bad escape")
-                when (val esc = src[i++]) {
-                    '"' -> sb.append('"')
-                    '\\' -> sb.append('\\')
-                    '/' -> sb.append('/')
-                    'n' -> sb.append('\n')
-                    'r' -> sb.append('\r')
-                    't' -> sb.append('\t')
-                    'b' -> sb.append('\b')
-                    'f' -> sb.append('\u000C')
-                    'u' -> {
-                        if (i + 4 > src.length) error("bad unicode escape")
-                        sb.append(src.substring(i, i + 4).toInt(16).toChar())
-                        i += 4
+            when {
+                c == '"' -> return sb.toString()
+                c == '\\' -> {
+                    if (i >= src.length) fail("bad escape")
+                    when (val e = src[i++]) {
+                        '"' -> sb.append('"')
+                        '\\' -> sb.append('\\')
+                        '/' -> sb.append('/')
+                        'b' -> sb.append('\b')
+                        'f' -> sb.append('\u000C')
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        'u' -> {
+                            if (i + 4 > src.length) fail("bad unicode escape")
+                            val code = src.substring(i, i + 4).toIntOrNull(16) ?: fail("bad unicode escape")
+                            sb.append(code.toChar())
+                            i += 4
+                        }
+                        else -> fail("bad escape '$e'")
                     }
-                    else -> error("bad escape: $esc")
                 }
-            } else {
-                sb.append(c)
+                c.code < 0x20 -> fail("control character in string")
+                else -> sb.append(c)
             }
         }
     }
-
-    private fun parseBool(): Boolean {
-        return when {
-            src.startsWith("true", i) -> { i += 4; true }
-            src.startsWith("false", i) -> { i += 5; false }
-            else -> error("invalid bool at $i")
+    val out = LinkedHashMap<String, String>()
+    skipWs()
+    expect('{')
+    skipWs()
+    if (i < src.length && src[i] == '}') {
+        i++
+    } else {
+        while (true) {
+            skipWs()
+            val key = string()
+            skipWs()
+            expect(':')
+            skipWs()
+            if (i >= src.length || src[i] != '"') fail("only string values are allowed")
+            val value = string()
+            if (out.put(key, value) != null) fail("duplicate key")
+            skipWs()
+            if (i < src.length && src[i] == ',') { i++; continue }
+            expect('}')
+            break
         }
     }
-
-    private fun parseNull(): Any? {
-        if (src.startsWith("null", i)) { i += 4; return null }
-        error("invalid null at $i")
-    }
-
-    private fun expect(c: Char) {
-        if (i >= src.length || src[i] != c) error("expected '$c' at $i")
-        i++
-    }
-
-    private fun peek(): Char = if (i < src.length) src[i] else '\u0000'
-
-    private fun skipWs() {
-        while (i < src.length && src[i].isWhitespace()) i++
-    }
-
-    private fun error(msg: String): Nothing = throw IllegalArgumentException("JSON: $msg")
+    skipWs()
+    if (i != src.length) fail("trailing characters")
+    return out
 }
