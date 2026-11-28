@@ -1338,82 +1338,115 @@ Generated state machines are Needs Review.*
 
 ### `web/` TypeScript package (`@marcelocantos/pigeon`)
 
-Browser-oriented WebTransport relay client and generated state machines
-(added v0.17 codegen target). Lives under `web/src/`; tested with
-DOM tsconfig and unit test vectors (T31). Provides crypto primitives,
-relay connection helpers, and the same generated PairingCeremony/Session/
-PathSwitch machines as the other targets.
-
-The relay module (`relay.ts`) was substantially extended in v0.21.0 to
-match the post-T22 multi-channel wire: `Session`, `Stream`, `Datagram`,
-`connect()`, plus wire helpers. All exports go through `index.ts`.
+Protocol v2 web client (🎯T73.9). The handshake, every key, the record
+layer, the replay windows, the pairing token and the stored record are the
+C core's (`dist/pigeon.c` + libsodium), compiled to WebAssembly; the package
+has no handshake, KDF or AEAD code of its own. `web/wasm/pigeon_wasm.c`
+gives the core an in-memory transport: TypeScript pushes whole frames read
+from WebTransport, calls the core's own pairing, session-handshake and
+session steps (which find their input already queued), and writes out what
+the core queued. Keys never leave WASM memory; TypeScript holds opaque
+handles. The client is the initiator only (it scans QR codes and connects
+to backends). All exports go through `index.ts`.
 
 ```typescript
-// --- crypto.ts ---
-export class E2EKeyPair {
-    static async create(): Promise<E2EKeyPair>
-    publicKeyData: Uint8Array
-    async deriveSessionKey(peerPublicKey: Uint8Array, info: Uint8Array): Promise<Uint8Array>
-    async exportPrivateKey(): Promise<Uint8Array>
+// --- core.ts ---
+export class Identity {                    // long-term X25519 static key, inside WASM
+    static async generate(): Promise<Identity>
+    static async load(blob: Uint8Array): Promise<Identity>   // "PGI" v2 blob
+    export(): Uint8Array                   // opaque blob (holds the private key: store protected)
+    readonly publicKey: Uint8Array         // 32 bytes
+    readonly instanceID: string            // base64url(SHA-256(pub)[:16])
+    dispose(): void                        // wipes the key
 }
-export type ChannelMode = "strict" | "datagrams";
-export class E2EChannel {
-    static async create(sendKeyBytes: Uint8Array, recvKeyBytes: Uint8Array): Promise<E2EChannel>
-    static async fromSharedKey(sharedKey: Uint8Array, isServer: boolean): Promise<E2EChannel>
-    mode: ChannelMode
-    async encrypt(plaintext: Uint8Array): Promise<Uint8Array>
-    async decrypt(data: Uint8Array): Promise<Uint8Array>
-}
-export interface PairingRecord { peerInstanceID: string; relayURL: string;
-    localPrivateKey: string; localPublicKey: string; peerPublicKey: string; }  // base64-encoded keys
-export async function generateNonce(): Uint8Array
-export async function generateSecret(): Uint8Array
-export async function deriveKeyFromSecret(secret: Uint8Array, info: Uint8Array): Promise<Uint8Array>
-export async function deriveConfirmationCode(pubA: Uint8Array, pubB: Uint8Array): Promise<string>
-export async function createPairingRecord(...): Promise<PairingRecord>
-export async function deriveChannelFromRecord(record, sendInfo, recvInfo): Promise<E2EChannel>
+export class PigeonError extends Error { readonly code: number }
+export const Status: { OK: 0, ERR: -1, ..., EOF: -3, TRUNCATED: -4, RESET: -5,
+    AUTH: -6, PROTOCOL: -7, ..., REJECTED: -14, TOKEN_EXPIRED: -15,
+    TOKEN_USED: -16, MALFORMED: -17, STATE: -18, UNKNOWN_PEER: -19 }  // = PIGEON_ERR_*
 
-// --- relay.ts (new multi-channel API in v0.21) ---
-export interface Identity { publicKey: Uint8Array; instanceID: string;
-    deriveSharedSecret(peerPublicKey: Uint8Array, info: Uint8Array): Promise<Uint8Array>; }
-export interface ConnectArgs { relayURL: string; instanceID: string; identity: Identity;
-    record: PairingRecord; datagrams: Map<string, bigint>;
+// --- relay.ts ---
+export interface PairArgs { token: string; identity: Identity; dial?: Dialer;
     serverCertificateHashes?: WebTransportHash[]; }
+export async function pair(args: PairArgs): Promise<PairingCeremony>
+export class PairingCeremony {
+    readonly code: string                  // 6 digits, from the final handshake hash
+    async confirm(): Promise<Uint8Array>   // the stored record ("PGR" v2), opaque
+    async reject(): Promise<void>
+    close(): void
+}
+export interface ConnectArgs { identity: Identity; record: Uint8Array; route?: string;
+    relayURL?: string; datagrams?: Map<string, bigint>; streams?: string[];
+    dial?: Dialer; serverCertificateHashes?: WebTransportHash[]; }
 export async function connect(args: ConnectArgs): Promise<Session>
-export async function wakeRelay(relayURL: string): Promise<void>
-
+export type SessionEnd = "closed" | "peer-closed" | "lost" | "aborted"
 export class Session {
-    readonly peerID: string
+    readonly peerID: string                // InstanceID of the authenticated peer key
+    readonly ended: Promise<SessionEnd>
+    readonly isEnded: boolean
+    readonly datagramsDropped: number
     async openStream(name: string): Promise<Stream>
     acceptStream(name: string): Promise<Stream>
     datagram(name: string): Datagram
-    async close(): Promise<void>
+    setMaxDatagramPayload(max: number): void
+    async close(): Promise<void>           // primary close record, then close code 0
 }
 export class Stream {
     readonly name: string
     async send(msg: Uint8Array): Promise<void>
-    async recv(): Promise<Uint8Array>
-    async close(): Promise<void>
+    recv(): Promise<Uint8Array | null>     // null = verified close record;
+                                           // PigeonError TRUNCATED / RESET otherwise
+    async closeWrite(): Promise<void>      // close record, then FIN
+    close(): Promise<void>                 // = closeWrite
+    reset(): void
 }
+export interface DatagramPart { msgID: number; index: number; total: number; payload: Uint8Array }
 export class Datagram {
-    readonly name: string
-    async send(payload: Uint8Array): Promise<void>
-    recv(): Promise<Uint8Array>
+    readonly name: string; readonly id: bigint; dropped: number
+    send(payload: Uint8Array): void
+    recv(): Promise<DatagramPart>
 }
+export async function wakeRelay(relayURL: string): Promise<void>
+export const HANDSHAKE_DEADLINE_MS = 10_000, FIRST_FRAME_DEADLINE_MS = 10_000,
+    MAX_PENDING_INCOMING = 16, STREAM_RENDEZVOUS_MS = 2_000,
+    MAX_BUFFERED_PER_NAME = 1, MAX_BUFFERED_STREAMS = 8, MAX_DATAGRAM_QUEUE = 64
 
-// Wire helpers (new in v0.21 — cross-language pin tested in T31)
-export function encodeUvarint(value: bigint): Uint8Array
-export function decodeUvarint(buf: Uint8Array): [bigint, number]
-export function encodeStreamHeader(name: string): Uint8Array
-export function decodeStreamHeader(buf: Uint8Array): [string, number]
-export async function encodeDatagram(channel: E2EChannel, channelId: bigint, payload: Uint8Array): Promise<Uint8Array>
-export async function decodeDatagram(channel: E2EChannel, wire: Uint8Array): Promise<[bigint, Uint8Array]>
+// --- transport.ts ---
+export interface PigeonTransport { /* the subset of WebTransport the SDK uses */ }
+export interface PigeonBidiStream { readable: ReadableStream<Uint8Array>;
+    writable: WritableStream<Uint8Array>; }
+export type Dialer = (url: string) => Promise<PigeonTransport>
+export interface WebTransportDialerOptions { serverCertificateHashes?: WebTransportHash[] }
+export function webTransportDialer(opts?: WebTransportDialerOptions): Dialer
 ```
 
-*Stability: Fluid — npm publication and module layout still being shaped.
-Crypto primitives (E2EKeyPair, E2EChannel, key derivation) match the other
-SDKs and are likely stable in content but not yet committed. The multi-channel
-session API (Session/Stream/Datagram/connect) is new in v0.21.0.*
+Bounds: each peer-opened stream reads its first frame on its own, so one
+that never completes it cannot stall the others; at most
+`MAX_PENDING_INCOMING` may be reading a first frame, and each has
+`FIRST_FRAME_DEADLINE_MS`. Un-accepted streams are parked per name
+(`MAX_BUFFERED_PER_NAME`, `MAX_BUFFERED_STREAMS` in total) for
+`STREAM_RENDEZVOUS_MS`, then reset. Each datagram channel queues at most
+`MAX_DATAGRAM_QUEUE` undelivered parts.
+
+Build: `make wasm` builds `web/src/wasm/pigeon_core.{mjs,wasm}` (shipped)
+and `pigeon_vectors.{mjs,wasm}` (test only, with `PIGEON_NOISE_TEST_HOOKS`)
+with emscripten `EMSCRIPTEN_VERSION` from the Makefile and the vendored
+libsodium's committed tree. The artifacts are committed, so `npm test`
+needs no emscripten; `web/src/wasm/manifest.json` records the sha256 of
+every input and artifact, `wasm.test.ts` fails when an input changed
+without a rebuild, and `make wasm-check` rebuilds and compares byte for
+byte. Tests (`npm test`, `make test-web`): the manifest drift check, the
+published Noise vectors (`c/test/noise_vectors.txt`) through the WASM core,
+and interop with the Go SDK (`interop.test.ts`: pair with a Go pairing
+responder, reconnect to a Go backend through a relay, streams both ways,
+datagrams, a stalled peer stream, a stripped close record reported as
+truncation) via `cmd/pigeon-web-fixture`, whose TCP bridge stands in for
+WebTransport in node. The generated machines (`*Machine.ts`) are not used
+by the SDK; `wireGen.ts` supplies the relay greeting.
+
+*Stability: Fluid — the v2 API is new (breaking from the v1 E2EChannel /
+salt-handshake client, removed) and npm publication is still being shaped.
+The browser Playwright suite (`web/e2e`) checks only relay-level
+WebTransport behaviour, not the SDK.*
 
 ### `faultproxy/` Go package (testing only)
 
@@ -1466,7 +1499,9 @@ func (*Proxy) Close() error
   ngtcp2 Java-callback transport bridge pending (T30). Until it lands, the peer
   session API is test-only.
 - **TypeScript/web package**: Module layout and npm publication still being shaped.
-  Wire helpers and Session API are new in v0.21.0.
+  The v2 SDK (WASM core, 🎯T73.9) has no browser end-to-end test yet: the
+  Playwright suite exercises the relay only, and SDK interop runs in node over
+  the fixture's TCP bridge.
 - **PairingArtifact / CredentialStore (Swift and Kotlin)**: Wire format is stable
   since v0.19.0; the API surface has had minor changes. Needs at least one
   production consumer before freezing.
