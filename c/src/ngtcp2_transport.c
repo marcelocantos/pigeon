@@ -76,6 +76,10 @@ static const uint8_t PIGEON_ALPN[] = "\x06pigeon";
 // long, as it always has; callers retry.
 #define ACCEPT_IDLE_MS 5000
 
+// How long a graceful close waits for the peer's end of the primary
+// stream once this side has ended it (pigeon_ngtcp2_transport_close).
+#define CLOSE_LINGER_MS 1000
+
 // Default QUIC handshake timeout, and how long a stream open waits for
 // the peer's stream credit.
 #define HANDSHAKE_DEFAULT_MS 10000
@@ -1669,11 +1673,37 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
     return 0;
 }
 
+// A graceful close lingers (docs/protocol-v2.md section 13). Once this
+// side has ended its primary stream (the session's close record, then
+// FIN), the relay and the peer still have to read what it sent, and a
+// CONNECTION_CLOSE makes the relay's QUIC stack discard stream data its
+// application has not read yet: a clean close would reach the peer as a
+// lost session. So wait, at most CLOSE_LINGER_MS, for the other end of
+// the primary stream (the peer's close record and FIN, which the relay
+// forwards once the peer has read ours). Called with io_mu held, before
+// teardown starts.
+static void linger_for_primary_end(pigeon_ngtcp2_transport *t)
+{
+    if (!t->conn || t->broken || t->stream_id < 0) return;
+    int idx = find_slot(t, t->stream_id);
+    if (idx < 0) return;
+    uint64_t until = now_ns() + CLOSE_LINGER_MS * NS_PER_MS;
+    for (;;) {
+        const pigeon_ngtcp2_stream_slot *s = &t->slots[idx];
+        if (!s->in_use || s->stream_id != t->stream_id) return;
+        if (!s->write_closed || s->fin_received || s->peer_reset || s->quic_closed) return;
+        if (now_ns() >= until) return;
+        if (pump(t, until) != 0) return;
+    }
+}
+
 void pigeon_ngtcp2_transport_close(pigeon_ngtcp2_transport *t)
 {
     if (!t) return;
     if (t->io_ready) {
         pthread_mutex_lock(&t->io_mu);
+        if (t->closed) { pthread_mutex_unlock(&t->io_mu); return; }
+        linger_for_primary_end(t);
         if (t->closed) { pthread_mutex_unlock(&t->io_mu); return; }
         t->closed = 1;
         while (t->io_users) pthread_cond_wait(&t->io_idle, &t->io_mu);

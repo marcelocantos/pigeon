@@ -272,7 +272,10 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
                                  const pigeon_ngtcp2_config *cfg);
 
 // Close the QUIC connection and free OpenSSL/ngtcp2 objects. Wakes and joins
-// already-entered transport operations. Caller owns session/connection
+// already-entered transport operations. A graceful close lingers: if this
+// side has ended its primary stream (pigeon_session_close) and the peer has
+// not ended its own, it first waits up to 1 s for the peer's end, so the
+// relay reads the close record before the CONNECTION_CLOSE (🎯T73.13). Caller owns session/connection
 // quiescence and must not free the containing allocation until their
 // high-level pigeon_stream_* calls have returned; no new call may begin
 // once teardown starts.

@@ -72,6 +72,11 @@ export const MAX_BUFFERED_STREAMS = 8;
 export const MAX_DATAGRAM_QUEUE = 64;
 /** How long Session.close waits for its close record to be written. */
 const CLOSE_FLUSH_MS = 2_000;
+/**
+ * How long Session.close then waits for the peer's close record or the
+ * end of the primary stream before closing the carrier (Go: closeLinger).
+ */
+const SESSION_CLOSE_LINGER_MS = 1_000;
 /** After the carrier closes, how long the primary stream may still report a clean close. */
 const LOST_GRACE_MS = 250;
 
@@ -471,6 +476,8 @@ export class Session {
   /** @internal */ readonly core: CoreSession;
   private resolveEnded!: (r: SessionEnd) => void;
   private endReason: SessionEnd | null = null;
+  private closing = false;
+  private readonly primaryWatched: Promise<void>;
   private streams = new Set<Stream>();
   private waiters = new Map<string, AcceptWaiter[]>();
   private parked = new Map<string, Parked[]>();
@@ -492,7 +499,7 @@ export class Session {
       this.datagramsByName.set(name, d);
       this.datagramsByID.set(id, d);
     }
-    void this.watchPrimary();
+    this.primaryWatched = this.watchPrimary().catch(() => {});
     void this.acceptLoop();
     void this.datagramPump();
     // The primary watcher normally reports the end; this covers a
@@ -563,11 +570,17 @@ export class Session {
 
   /** Closes gracefully: a close record on the primary stream, then the connection (section 13). */
   async close(): Promise<void> {
-    if (this.endReason) return;
+    if (this.endReason || this.closing) return;
+    this.closing = true;
     this.core.close();
     this.carrier.flush();
     const primary = this.carrier.conn.primaryID;
     await withDeadline(this.carrier.settled(primary), CLOSE_FLUSH_MS, "close").catch(() => {});
+    // Closing the carrier at once can make the relay discard the close
+    // record before it has read it, and the peer would see a lost
+    // session: wait, bounded, for the peer's close record (a Go peer
+    // answers with one) or the end of the primary stream.
+    await withDeadline(this.primaryWatched, SESSION_CLOSE_LINGER_MS, "close").catch(() => {});
     this.end("closed", CLOSE_CODE);
   }
 
@@ -600,6 +613,7 @@ export class Session {
     if (this.endReason) return;
     const rv = this.core.awaitClose();
     this.carrier.flush();
+    if (this.closing) return; // close() is waiting on this, and decides the end
     if (rv === Status.OK) this.end("peer-closed", CLOSE_CODE);
     else if (rv === Status.SESSION_LOST) this.end("lost", CLOSE_CODE);
     else this.end("aborted", ABORT_CODE);
