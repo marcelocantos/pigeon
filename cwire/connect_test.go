@@ -111,14 +111,14 @@ func (t *bpipeTransport) RecvDatagram() ([]byte, error) {
 }
 
 // TestConnectActivationRoundTrip runs pigeon_connect_on_transport (client) and
-// pigeon_run_backend_activation (backend) against each other over the blocking
+// pigeon_v1_accept_on_transport (backend) against each other over the blocking
 // in-memory transport pair, then verifies stream and datagram round-trips on
-// the resulting sessions.
+// the resulting v2 sessions.
 //
 // Topology:
 //
 //	client side:  ta (bpipeTransport) → refA → Connect
-//	backend side: tb (bpipeTransport) → refB → RunBackendActivation + NewGoSession
+//	backend side: tb (bpipeTransport) → refB → AcceptOnTransport
 //
 // Both activation functions perform blocking I/O so they run concurrently.
 func TestConnectActivationRoundTrip(t *testing.T) {
@@ -164,11 +164,12 @@ func TestConnectActivationRoundTrip(t *testing.T) {
 	dgs := []cwire.DatagramChannel{{Name: "events", ID: 5}}
 
 	var (
-		clientSess *cwire.Session
-		backendRes *cwire.BackendActivationResult
-		wg         sync.WaitGroup
-		clientErr  error
-		backendErr error
+		clientSess  *cwire.Session
+		backendSess *cwire.Session
+		backendDev  string
+		wg          sync.WaitGroup
+		clientErr   error
+		backendErr  error
 	)
 
 	wg.Add(2)
@@ -197,9 +198,9 @@ func TestConnectActivationRoundTrip(t *testing.T) {
 			backendErr = err
 			return
 		}
-		backendRes, backendErr = cwire.RunBackendActivation(&cwire.RunBackendActivationArgs{
-			Ref:    refB,
-			Stream: stream,
+		backendSess, backendDev, _, backendErr = cwire.AcceptOnTransport(&cwire.AcceptOnTransportArgs{
+			Ref:     refB,
+			Primary: stream,
 			// Under T45 activation mode writes no primary header — the
 			// client's auth_request is the first message on the pipe.
 			ResolveFn: func(id string) (*cwire.PairingRecord, bool) {
@@ -208,6 +209,7 @@ func TestConnectActivationRoundTrip(t *testing.T) {
 				}
 				return nil, false
 			},
+			Datagrams: dgs,
 		})
 	}()
 
@@ -217,47 +219,29 @@ func TestConnectActivationRoundTrip(t *testing.T) {
 		t.Fatalf("Connect: %v", clientErr)
 	}
 	if backendErr != nil {
-		t.Fatalf("RunBackendActivation: %v", backendErr)
+		t.Fatalf("AcceptOnTransport: %v", backendErr)
 	}
-	if !backendRes.Accepted {
-		t.Fatalf("backend: device not accepted (device_id=%q)", backendRes.DeviceID)
-	}
-	if backendRes.DeviceID != deviceID {
-		t.Fatalf("backend: got device_id %q, want %q", backendRes.DeviceID, deviceID)
+	if backendDev != deviceID {
+		t.Fatalf("backend: got device_id %q, want %q", backendDev, deviceID)
 	}
 
 	defer clientSess.Close()
-
-	// Derive the backend session channel: isBackend=true swaps send/recv info
-	// strings so the keys are complementary to the client's channel. Fold in
-	// the per-session nonce the client minted (decoded from auth_request) so
-	// both sides derive matching keys (🎯T44.1).
-	backendCh, err := cwire.DeriveSessionChannel(backendRec, true, backendRes.Nonce)
-	if err != nil {
-		t.Fatalf("DeriveSessionChannel (backend): %v", err)
-	}
-	// Under T45 both peers are symmetric: each owns its own end-to-end
-	// pipe and the stream/datagram framing carries no clientTag prefix.
-	backendSess, err := cwire.NewGoSession(refB, backendCh, dgs)
-	if err != nil {
-		t.Fatalf("NewGoSession (backend): %v", err)
-	}
 	defer backendSess.Close()
 
-	// Client opens a named stream; backend accepts it.
+	// Client opens a named stream; backend accepts it by name.
 	cStream, err := clientSess.OpenStream("chat")
 	if err != nil {
 		t.Fatalf("client OpenStream: %v", err)
 	}
-	defer cStream.Close()
+	defer cStream.Free()
 
-	bStream, name, err := backendSess.AcceptStreamFromGo(refB)
+	bStream, err := backendSess.AcceptIncomingStream("chat")
 	if err != nil {
-		t.Fatalf("backend AcceptStreamFromGo: %v", err)
+		t.Fatalf("backend AcceptIncomingStream: %v", err)
 	}
-	defer bStream.Close()
-	if name != "chat" {
-		t.Fatalf("stream name: got %q, want %q", name, "chat")
+	defer bStream.Free()
+	if bStream.Name() != "chat" {
+		t.Fatalf("stream name: got %q, want %q", bStream.Name(), "chat")
 	}
 
 	// Stream round-trip: client → backend.
@@ -318,12 +302,10 @@ func TestConnectActivationRoundTrip(t *testing.T) {
 	}
 }
 
-// TestConnectPairingMode verifies that Connect in pairing mode (nil record)
-// succeeds and returns a session whose channel is unestablished. This exercises
-// the pairing-mode branch of pigeon_connect_on_transport (no auth handshake).
-// In pairing mode there is no activation exchange, so a blocking transport is
-// not required.
-func TestConnectPairingMode(t *testing.T) {
+// TestConnectRequiresRecord verifies that the old plaintext pairing mode
+// is gone: Connect without a PairingRecord fails and sends nothing (pairing
+// runs on a pairing pipe, not a session).
+func TestConnectRequiresRecord(t *testing.T) {
 	ta, _ := newBpipeTransportPair()
 
 	refA := cwire.NewGoTransportRef(ta)
@@ -342,9 +324,8 @@ func TestConnectPairingMode(t *testing.T) {
 		Record:         nil,
 		Datagrams:      nil,
 	})
-	if err != nil {
-		t.Fatalf("Connect (pairing mode): %v", err)
+	if err == nil {
+		sess.Close()
+		t.Fatal("Connect without a Record must fail: there is no key-less session")
 	}
-	defer sess.Close()
-	// Session should be valid; channel is unestablished until ceremony.
 }

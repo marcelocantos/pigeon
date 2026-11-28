@@ -21,7 +21,6 @@ package cwire
 // extern cwire_go_udata *cwire_alloc_go_udata(uintptr_t handle);
 // extern void cwire_free_go_udata(cwire_go_udata *u);
 // extern void cwire_make_go_transport(void *udata, pigeon_transport *out);
-// extern void *cwire_calloc_session(void);
 import "C"
 
 import (
@@ -46,9 +45,8 @@ func (s *Session) AcceptIncomingStream(name string) (*Stream, error) {
 	cName := C.CString(name)
 	defer C.free(unsafe.Pointer(cName))
 	st := &Stream{session: s}
-	rv := C.pigeon_session_accept_incoming_stream(s.c, cName, &st.c)
-	if rv != 0 {
-		return nil, errors.New("cwire: pigeon_session_accept_incoming_stream failed")
+	if rv := C.pigeon_session_accept_incoming_stream(s.c, cName, &st.c); rv != 0 {
+		return nil, streamError("accept stream", rv)
 	}
 	return st, nil
 }
@@ -178,19 +176,13 @@ func ConnectOnTransport(
 		}
 	}
 
-	var defs [16]C.pigeon_dgchannel_def
-	for i, dc := range datagrams {
-		if len(dc.Name) >= 64 {
-			return nil, errors.New("cwire: ConnectOnTransport: datagram channel name too long")
-		}
-		nb := []byte(dc.Name)
-		for j := range nb {
-			defs[i].name[j] = C.char(nb[j])
-		}
-		defs[i].channel_id = C.uint64_t(dc.ID)
+	defs, err := datagramDefs(datagrams)
+	if err != nil {
+		return nil, err
 	}
+	defer C.pigeon_secure_zero(unsafe.Pointer(&crec), C.sizeof_pigeon_pairing_record)
 
-	s := &Session{c: (*C.pigeon_session)(C.cwire_calloc_session())}
+	s := &Session{}
 	var defsPtr *C.pigeon_dgchannel_def
 	if len(datagrams) > 0 {
 		defsPtr = &defs[0]
@@ -204,13 +196,11 @@ func ConnectOnTransport(
 		&crec,
 		defsPtr,
 		C.size_t(len(datagrams)),
-		s.c,
+		&s.c,
 	)
 	if rv != 0 {
-		C.free(unsafe.Pointer(s.c))
 		return nil, errors.New("cwire: pigeon_connect_on_transport failed")
 	}
-	s.open = true
 	return s, nil
 }
 

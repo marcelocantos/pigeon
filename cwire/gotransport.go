@@ -7,6 +7,7 @@ package cwire
 // #include <string.h>
 // #include <stdint.h>
 // #include "pigeon.h"
+// #include "loopback.h"
 //
 // // The trampolines below are //export'd from gotransport.go's Go side.
 // // Forward-declare them here so the .c file's cwire_make_go_transport
@@ -20,7 +21,6 @@ package cwire
 // extern int cwireGoRecvDatagram(void *udata, uint8_t *buf, size_t buf_len, size_t *out_len);
 //
 // // Defined in cwire_pigeon.c.
-// extern void *cwire_calloc_session(void);
 // extern void cwire_make_go_transport(void *udata, pigeon_transport *out);
 //
 // typedef struct cwire_go_udata {
@@ -33,6 +33,7 @@ import "C"
 
 import (
 	"errors"
+	"io"
 	"runtime/cgo"
 	"unsafe"
 )
@@ -97,85 +98,19 @@ func (r *GoTransportRef) Close() {
 	}
 }
 
-// NewGoSession constructs a pigeon_session over a GoTransport. The
-// supplied ref must remain valid for the lifetime of the returned
-// Session. `datagrams` mirrors the loopback constructor. Under T45
-// both peers are symmetric — there is no clientTag.
-func NewGoSession(ref *GoTransportRef, ch *Channel, datagrams []DatagramChannel) (*Session, error) {
-	if ref == nil || ref.cudata == nil {
-		return nil, errors.New("cwire: nil GoTransportRef")
+// NewGoSessionPair runs a full in-memory Noise_IKpsk2 session handshake
+// (fresh static keys and psk) between two connected Go transports and
+// returns the initiator's and the responder's v2 sessions. The
+// initiator opens the primary stream on its transport; the responder
+// accepts it. Both refs must outlive the sessions. Tests only.
+func NewGoSessionPair(initiator, responder *GoTransportRef, datagrams []DatagramChannel) (*Session, *Session, error) {
+	if initiator == nil || initiator.cudata == nil || responder == nil || responder.cudata == nil {
+		return nil, nil, errors.New("cwire: nil GoTransportRef")
 	}
-	if ch == nil {
-		return nil, errors.New("cwire: nil channel")
-	}
-
-	var t C.pigeon_transport
-	C.cwire_make_go_transport(unsafe.Pointer(ref.cudata), &t)
-
-	if len(datagrams) > 16 {
-		return nil, errors.New("cwire: too many datagram channels")
-	}
-	var defs [16]C.pigeon_dgchannel_def
-	for i, dc := range datagrams {
-		if len(dc.Name) >= 64 {
-			return nil, errors.New("cwire: datagram channel name too long")
-		}
-		nb := []byte(dc.Name)
-		for j := range nb {
-			defs[i].name[j] = C.char(nb[j])
-		}
-		defs[i].channel_id = C.uint64_t(dc.ID)
-	}
-
-	s := &Session{c: (*C.pigeon_session)(C.cwire_calloc_session())}
-	var defsPtr *C.pigeon_dgchannel_def
-	if len(datagrams) > 0 {
-		defsPtr = &defs[0]
-	}
-	rv := C.pigeon_session_init(s.c, &t, ch.c,
-		defsPtr, C.size_t(len(datagrams)))
-	if rv != 0 {
-		C.free(unsafe.Pointer(s.c))
-		return nil, errors.New("cwire: pigeon_session_init failed")
-	}
-	s.open = true
-	return s, nil
-}
-
-// AcceptStreamFromGo pulls the next peer-opened stream from the Go
-// transport, then reads the [varint name-len][name] header so the
-// caller has a fully-attached *Stream. Mirrors the loopback helper.
-func (s *Session) AcceptStreamFromGo(ref *GoTransportRef) (*Stream, string, error) {
-	if ref == nil || ref.cudata == nil {
-		return nil, "", errors.New("cwire: nil GoTransportRef")
-	}
-	t := ref.handle.Value().(GoTransport)
-	h, err := t.AcceptStream()
-	if err != nil {
-		return nil, "", err
-	}
-	hdr, err := t.RecvOnStream(h)
-	if err != nil {
-		return nil, "", err
-	}
-	name, _, derr := DecodeStreamHeader(hdr)
-	if derr != nil {
-		return nil, "", derr
-	}
-	st := &Stream{session: s}
-	st.c.session = s.c
-	st.c.handle = (*C.pigeon_stream_handle)(h)
-	if len(name) >= 64 {
-		return nil, "", errors.New("cwire: accepted name too long")
-	}
-	for i := range name {
-		st.c.name[i] = C.char(name[i])
-	}
-	st.c.name[len(name)] = 0
-	if C.pigeon_stream_bind_aead(&st.c) != 0 {
-		return nil, "", errors.New("cwire: pigeon_stream_bind_aead failed")
-	}
-	return st, name, nil
+	var ti, tr C.pigeon_transport
+	C.cwire_make_go_transport(unsafe.Pointer(initiator.cudata), &ti)
+	C.cwire_make_go_transport(unsafe.Pointer(responder.cudata), &tr)
+	return newSessionPair(&ti, &tr, datagrams)
 }
 
 // --- //export'd trampolines ---
@@ -222,6 +157,11 @@ func cwireGoSendOnStream(udata unsafe.Pointer, h *C.pigeon_stream_handle, data *
 func cwireGoRecvOnStream(udata unsafe.Pointer, h *C.pigeon_stream_handle, buf *C.uint8_t, buflen C.size_t, outlen *C.size_t) C.int {
 	t := recoverGoTransport(udata)
 	msg, err := t.RecvOnStream(unsafe.Pointer(h))
+	if errors.Is(err, io.EOF) {
+		// A clean end of the peer's direction (FIN). The session reports
+		// truncation unless a verified close record came first.
+		return C.PIGEON_TRANSPORT_STREAM_END
+	}
 	if err != nil {
 		return -1
 	}

@@ -5,64 +5,47 @@ package cwire_test
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"testing"
 
 	"github.com/marcelocantos/pigeon/cwire"
 )
 
-// symKey is a fixed 32-byte symmetric key used by both endpoints in
-// these in-process loopback tests. Production uses derives the key
-// from a PairingRecord; here we just want to drive Session/Stream/
-// Datagram round-trips through the C ABI.
-func symKey() []byte {
-	k := make([]byte, 32)
-	for i := range k {
-		k[i] = 0x42
+// newLoopbackPair builds two v2 sessions over the C loopback by running
+// a real in-memory Noise handshake: no test supplies key material.
+func newLoopbackPair(t *testing.T, dgs []cwire.DatagramChannel) (*cwire.Session, *cwire.Session) {
+	t.Helper()
+	sA, sB, err := cwire.NewLoopbackSessionPair(dgs)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return k
+	t.Cleanup(func() {
+		sA.Close()
+		sB.Close()
+	})
+	return sA, sB
 }
 
 // TestSessionStreamRoundTripViaCgo drives pigeon_session_open_stream +
 // pigeon_stream_send + pigeon_stream_recv from Go via cgo. Two
 // loopback endpoints route the messages in-process.
 func TestSessionStreamRoundTripViaCgo(t *testing.T) {
-	la, lb := cwire.NewLoopbackPair()
-	defer la.Close()
-	defer lb.Close()
-
-	chA, err := cwire.NewChannel(symKey(), symKey(), "stream")
-	if err != nil {
-		t.Fatal(err)
-	}
-	chB, err := cwire.NewChannel(symKey(), symKey(), "stream")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	sA, err := cwire.NewLoopbackSession(la, chA, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sA.Close()
-	sB, err := cwire.NewLoopbackSession(lb, chB, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sB.Close()
+	sA, sB := newLoopbackPair(t, nil)
 
 	chat, err := sA.OpenStream("chat")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer chat.Close()
+	defer chat.Free()
 
-	st, name, err := lb.AcceptStreamWithHeader(sB)
+	st, err := sB.AcceptIncomingStream("chat")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
-	if name != "chat" {
-		t.Fatalf("name: got %q want %q", name, "chat")
+	defer st.Free()
+	if st.Name() != "chat" {
+		t.Fatalf("name: got %q want %q", st.Name(), "chat")
 	}
 
 	if err := chat.Send([]byte("hello")); err != nil {
@@ -88,45 +71,68 @@ func TestSessionStreamRoundTripViaCgo(t *testing.T) {
 	}
 }
 
+// TestStreamCloseIsEOFResetIsNot pins the Go mapping of the record
+// layer's end-of-stream outcomes: only a verified close record is
+// io.EOF.
+func TestStreamCloseIsEOFResetIsNot(t *testing.T) {
+	sA, sB := newLoopbackPair(t, nil)
+
+	clean, err := sA.OpenStream("clean")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clean.Free()
+	cleanB, err := sB.AcceptIncomingStream("clean")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanB.Free()
+	if err := clean.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cleanB.Recv(); !errors.Is(err, io.EOF) {
+		t.Fatalf("close record: got %v, want io.EOF", err)
+	}
+
+	reset, err := sA.OpenStream("reset")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reset.Free()
+	resetB, err := sB.AcceptIncomingStream("reset")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resetB.Free()
+	if err := reset.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resetB.Recv(); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("reset: got %v, want a non-EOF error", err)
+	}
+	if sB.Aborted() {
+		t.Fatal("a reset must not abort the session")
+	}
+}
+
 // TestSessionDatagramRoundTripViaCgo drives pigeon_datagram_send /
 // pigeon_datagram_recv through the cgo bridge.
 func TestSessionDatagramRoundTripViaCgo(t *testing.T) {
-	la, lb := cwire.NewLoopbackPair()
-	defer la.Close()
-	defer lb.Close()
-
-	chA, err := cwire.NewChannel(symKey(), symKey(), "datagram")
-	if err != nil {
-		t.Fatal(err)
-	}
-	chB, err := cwire.NewChannel(symKey(), symKey(), "datagram")
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	dgs := []cwire.DatagramChannel{
 		{Name: "ping", ID: 1},
 		{Name: "metric", ID: 2},
 	}
-
-	// Under T45 both peers are symmetric — the datagram wire is just
-	// AEAD([varint channel-id][payload]) with no tag prefix.
-	sA, err := cwire.NewLoopbackSession(la, chA, dgs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sA.Close()
-	sB, err := cwire.NewLoopbackSession(lb, chB, dgs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sB.Close()
+	sA, sB := newLoopbackPair(t, dgs)
 
 	pingA, err := sA.Datagram("ping")
 	if err != nil {
 		t.Fatal(err)
 	}
 	pingB, err := sB.Datagram("ping")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metricB, err := sB.Datagram("metric")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,5 +157,13 @@ func TestSessionDatagramRoundTripViaCgo(t *testing.T) {
 	}
 	if !bytes.Equal(got, []byte("p2")) {
 		t.Fatalf("ping recv: got %q", got)
+	}
+
+	// The channel ID travels inside the ciphertext; the receiver sorts.
+	if err := pingA.Send([]byte("p3")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := metricB.Recv(); !errors.Is(err, cwire.ErrWrongChannel) {
+		t.Fatalf("metric recv of a ping datagram: got %v, want ErrWrongChannel", err)
 	}
 }

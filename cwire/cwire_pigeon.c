@@ -16,18 +16,33 @@
 #include <string.h>
 #include <stdlib.h>
 
-// Heap-allocate a zero-initialised pigeon_session / pigeon_channel.
+// Heap-allocate a zero-initialised v1 pigeon_channel (cwire.Channel).
 // Defined here (non-static) so multiple cgo .go files can share the
 // helper — cgo's per-file preamble can't define static helpers more
 // than once across files in the same package, and stdlib calloc() +
 // sizeof(struct) sometimes confuses cgo's parser.
-void *cwire_calloc_session(void)
-{
-    return calloc(1, sizeof(pigeon_session));
-}
 void *cwire_calloc_channel(void)
 {
     return calloc(1, sizeof(pigeon_channel));
+}
+
+// Runs pigeon_test_session_pair with its args struct on the C stack: a
+// Go-allocated args struct would hold Go pointers to the transports,
+// which cgo forbids.
+int cwire_test_session_pair(const pigeon_transport *initiator,
+                            const pigeon_transport *responder,
+                            const pigeon_dgchannel_def *datagrams,
+                            size_t datagram_count,
+                            pigeon_session **out_initiator,
+                            pigeon_session **out_responder)
+{
+    pigeon_test_session_pair_args args = {
+        .initiator = initiator,
+        .responder = responder,
+        .datagrams = datagrams,
+        .datagram_count = datagram_count,
+    };
+    return pigeon_test_session_pair(&args, out_initiator, out_responder);
 }
 
 // User-data box for the Go transport bridge. We can't pass a
@@ -72,7 +87,7 @@ extern int cwireGoRecvDatagram(void *udata, uint8_t *buf, size_t buf_len,
 // Populate a pigeon_transport vtable with the //export'd Go
 // callbacks. `udata` is the cgo.Handle (uintptr cast to void*) for
 // the Go transport instance. cwire/gotransport.go calls this from
-// NewGoSession.
+// NewGoSessionPair, Connect and AcceptOnTransport.
 void cwire_make_go_transport(void *udata, pigeon_transport *out)
 {
     memset(out, 0, sizeof(*out));

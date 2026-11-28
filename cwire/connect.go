@@ -6,10 +6,10 @@ package cwire
 // #include <stdlib.h>
 // #include <string.h>
 // #include "pigeon.h"
+// #include "v1_internal.h"
 //
 // // Defined in cwire_pigeon.c.
 // extern void cwire_make_go_transport(void *udata, pigeon_transport *out);
-// extern void *cwire_calloc_session(void);
 //
 // // cwire_go_udata is defined in gotransport.go's preamble; forward-declare
 // // here so we can use pointer-to it without redefining the struct.
@@ -42,6 +42,23 @@ package cwire
 //                                          out_nonce,
 //                                          out_route, out_route_cap);
 // }
+//
+// static int cwire_v1_accept_on_transport(
+//     const pigeon_transport *t,
+//     pigeon_stream_handle *primary,
+//     void *resolve_udata,
+//     const pigeon_dgchannel_def *datagrams, size_t datagram_count,
+//     char *out_device_id, size_t out_device_id_cap,
+//     char *out_route, size_t out_route_cap,
+//     pigeon_session **out_session)
+// {
+//     return pigeon_v1_accept_on_transport(t, primary,
+//                                          cwire_resolve_trampoline, resolve_udata,
+//                                          datagrams, datagram_count,
+//                                          out_device_id, out_device_id_cap,
+//                                          out_route, out_route_cap,
+//                                          out_session);
+// }
 import "C"
 
 import (
@@ -73,22 +90,19 @@ type ConnectArgs struct {
 	Ref *GoTransportRef
 
 	// Primary is the already-opened primary stream handle (obtained via
-	// tr.OpenStream()). pigeon_connect_on_transport writes the empty-name
-	// stream header on this handle and runs client activation over it.
-	// In activation mode the handle is consumed by the handshake; in
-	// pairing mode the caller drives the ceremony via Session.Primary.
+	// tr.OpenStream()). pigeon_connect_on_transport runs v1 client
+	// activation over it; the v2 session then owns its records.
 	Primary StreamHandle
 
 	// PeerInstanceID is the relay instance ID of the backend peer.
 	PeerInstanceID string
 
-	// DeviceID identifies this client to the backend (activation mode).
-	// Must be empty when Record is nil (pairing mode).
+	// DeviceID identifies this client to the backend. Required.
 	DeviceID string
 
-	// Record is the PairingRecord used to derive the AEAD channel keys.
-	// Pass nil to enter pairing mode (activation is skipped; the session's
-	// channel stays unestablished until the pairing ceremony completes).
+	// Record is the PairingRecord the v1 activation keys derive from.
+	// Required: there is no key-less session (pairing runs on a pairing
+	// pipe, not a session).
 	Record *PairingRecord
 
 	// Datagrams lists the pre-agreed name→id datagram channels. Both
@@ -96,14 +110,10 @@ type ConnectArgs struct {
 	Datagrams []DatagramChannel
 }
 
-// Connect runs the client-side activation handshake (or skips it in pairing
-// mode) on top of a Go-implemented transport. The caller has already opened
-// the primary stream via tr.OpenStream() and passes the resulting handle as
-// args.Primary.
-//
-// Pass args.Record = nil to enter pairing mode; the caller then drives the
-// pairing ceremony over the returned session's primary stream and re-derives
-// the channel from the resulting PairingRecord.
+// Connect runs the client-side v1 activation on top of a Go-implemented
+// transport and returns the client's v2 session (whose confirm record it
+// has sent). The caller has already opened the primary stream via
+// tr.OpenStream() and passes the resulting handle as args.Primary.
 func Connect(args *ConnectArgs) (*Session, error) {
 	if args == nil {
 		return nil, errors.New("cwire: Connect: args is nil")
@@ -117,11 +127,11 @@ func Connect(args *ConnectArgs) (*Session, error) {
 	if args.PeerInstanceID == "" {
 		return nil, errors.New("cwire: Connect: PeerInstanceID required")
 	}
-	if args.Record != nil && args.DeviceID == "" {
-		return nil, errors.New("cwire: Connect: DeviceID required in activation mode")
+	if args.Record == nil {
+		return nil, errors.New("cwire: Connect: Record required (no key-less session)")
 	}
-	if args.Record == nil && args.DeviceID != "" {
-		return nil, errors.New("cwire: Connect: DeviceID must be empty in pairing mode")
+	if args.DeviceID == "" {
+		return nil, errors.New("cwire: Connect: DeviceID required")
 	}
 	if len(args.Datagrams) > 16 {
 		return nil, errors.New("cwire: Connect: too many datagram channels")
@@ -133,16 +143,13 @@ func Connect(args *ConnectArgs) (*Session, error) {
 	cPeerIID := C.CString(args.PeerInstanceID)
 	defer C.free(unsafe.Pointer(cPeerIID))
 
-	var cDeviceID *C.char
-	if args.DeviceID != "" {
-		cDeviceID = C.CString(args.DeviceID)
-		defer C.free(unsafe.Pointer(cDeviceID))
-	}
+	cDeviceID := C.CString(args.DeviceID)
+	defer C.free(unsafe.Pointer(cDeviceID))
 
-	// Marshal the Go PairingRecord to a C struct if present.
+	// Marshal the Go PairingRecord to a C struct; wiped after use.
 	var cRec C.pigeon_pairing_record
-	var cRecPtr *C.pigeon_pairing_record
-	if args.Record != nil {
+	defer C.pigeon_secure_zero(unsafe.Pointer(&cRec), C.sizeof_pigeon_pairing_record)
+	{
 		r := args.Record
 		if len(r.LocalPrivKey) != 32 || len(r.LocalPubKey) != 32 || len(r.PeerPubKey) != 32 {
 			return nil, errors.New("cwire: Connect: PairingRecord keys must be 32 bytes")
@@ -158,41 +165,93 @@ func Connect(args *ConnectArgs) (*Session, error) {
 		copy((*[32]byte)(unsafe.Pointer(&cRec.local_private_key[0]))[:], r.LocalPrivKey)
 		copy((*[32]byte)(unsafe.Pointer(&cRec.local_public_key[0]))[:], r.LocalPubKey)
 		copy((*[32]byte)(unsafe.Pointer(&cRec.peer_public_key[0]))[:], r.PeerPubKey)
-		cRecPtr = &cRec
 	}
 
-	// Marshal the datagram channel definitions.
-	var defs [16]C.pigeon_dgchannel_def
-	for i, dc := range args.Datagrams {
-		if len(dc.Name) >= 64 {
-			return nil, errors.New("cwire: Connect: datagram channel name too long")
-		}
-		for j := range dc.Name {
-			defs[i].name[j] = C.char(dc.Name[j])
-		}
-		defs[i].channel_id = C.uint64_t(dc.ID)
+	defs, err := datagramDefs(args.Datagrams)
+	if err != nil {
+		return nil, err
 	}
 	var defsPtr *C.pigeon_dgchannel_def
 	if len(args.Datagrams) > 0 {
 		defsPtr = &defs[0]
 	}
 
-	s := &Session{c: (*C.pigeon_session)(C.cwire_calloc_session())}
+	s := &Session{}
 	rv := C.pigeon_connect_on_transport(
 		&t,
 		(*C.pigeon_stream_handle)(args.Primary),
 		cPeerIID,
 		cDeviceID,
-		cRecPtr,
+		&cRec,
 		defsPtr, C.size_t(len(args.Datagrams)),
-		s.c,
+		&s.c,
 	)
 	if rv != 0 {
-		C.free(unsafe.Pointer(s.c))
 		return nil, errors.New("cwire: pigeon_connect_on_transport failed")
 	}
-	s.open = true
 	return s, nil
+}
+
+// AcceptOnTransportArgs bundles inputs for AcceptOnTransport.
+type AcceptOnTransportArgs struct {
+	// Ref is the cgo handle for the backend's Go transport.
+	Ref *GoTransportRef
+
+	// Primary is the accepted primary stream (the client's first stream).
+	Primary StreamHandle
+
+	// ResolveFn looks up a client's PairingRecord by device ID.
+	// Return (record, true) to accept, (nil, false) to reject.
+	ResolveFn func(deviceID string) (*PairingRecord, bool)
+
+	// Datagrams lists the pre-agreed name→id datagram channels.
+	Datagrams []DatagramChannel
+}
+
+// AcceptOnTransport is the backend mirror of Connect: it runs the v1
+// activation (pigeon_v1_accept_on_transport, the same code path as
+// pigeon_listener_accept) and returns the backend's v2 session, which
+// exists only after the client's confirm record verified. Also returns
+// the device ID and route the client presented. 🎯T73.4 replaces the
+// v1 activation with the session handshake.
+func AcceptOnTransport(args *AcceptOnTransportArgs) (*Session, string, string, error) {
+	if args == nil || args.Ref == nil || args.Ref.cudata == nil {
+		return nil, "", "", errors.New("cwire: AcceptOnTransport: nil GoTransportRef")
+	}
+	if args.Primary == nil || args.ResolveFn == nil {
+		return nil, "", "", errors.New("cwire: AcceptOnTransport: Primary and ResolveFn required")
+	}
+	defs, err := datagramDefs(args.Datagrams)
+	if err != nil {
+		return nil, "", "", err
+	}
+	var defsPtr *C.pigeon_dgchannel_def
+	if len(args.Datagrams) > 0 {
+		defsPtr = &defs[0]
+	}
+	var ct C.pigeon_transport
+	C.cwire_make_go_transport(unsafe.Pointer(args.Ref.cudata), &ct)
+
+	resolveH := newResolveHandle(PairingResolver(args.ResolveFn))
+	defer resolveH.delete()
+
+	var outDeviceID [129]C.char
+	var outRoute [maxRoute + 1]C.char
+	s := &Session{}
+	rv := C.cwire_v1_accept_on_transport(&ct, (*C.pigeon_stream_handle)(args.Primary),
+		resolveH.ptr(), defsPtr, C.size_t(len(args.Datagrams)),
+		&outDeviceID[0], C.size_t(len(outDeviceID)),
+		&outRoute[0], C.size_t(len(outRoute)),
+		&s.c)
+	deviceID := C.GoString(&outDeviceID[0])
+	switch rv {
+	case 0:
+		return s, deviceID, C.GoString(&outRoute[0]), nil
+	case 1:
+		return nil, deviceID, "", fmt.Errorf("cwire: AcceptOnTransport: device %q rejected", deviceID)
+	default:
+		return nil, deviceID, "", errors.New("cwire: AcceptOnTransport: activation or key confirmation failed")
+	}
 }
 
 // BackendActivationResult carries the outputs of RunBackendActivation.
@@ -397,7 +456,7 @@ func (m *SessionMaterial) StreamChannel(name string) (*Channel, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewChannel(sk, rk, "stream")
+	return newChannel(sk, rk, "stream")
 }
 
 // DatagramChannel returns a ModeDatagrams AEAD channel for all
@@ -414,7 +473,7 @@ func (m *SessionMaterial) DatagramChannel() (*Channel, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewChannel(sk, rk, "datagram")
+	return newChannel(sk, rk, "datagram")
 }
 
 // DeriveSessionMaterial derives directional session keys from a
@@ -475,18 +534,15 @@ func DeriveSessionMaterial(rec *PairingRecord, isBackend bool, nonce []byte) (*S
 	}, nil
 }
 
-// DeriveSessionChannel returns a ModeStrict Channel holding the raw
-// ECDH session keys (direction||nonce). Hand that Channel to
-// pigeon_session_init / NewLoopbackSession / NewGoSession — they fork
-// per-stream and datagram sub-channels via pigeon_diversify_key (🎯T53).
-// Prefer DeriveSessionMaterial + StreamChannel/DatagramChannel when
-// building AEAD channels in pure Go without a C session.
+// DeriveSessionChannel returns a v1 ModeStrict Channel holding the raw
+// ECDH session keys (direction||nonce). Prefer DeriveSessionMaterial +
+// StreamChannel/DatagramChannel; no session can be built from a Channel.
 func DeriveSessionChannel(rec *PairingRecord, isBackend bool, nonce []byte) (*Channel, error) {
 	m, err := DeriveSessionMaterial(rec, isBackend, nonce)
 	if err != nil {
 		return nil, err
 	}
-	return NewChannel(m.SendKey, m.RecvKey, "stream")
+	return newChannel(m.SendKey, m.RecvKey, "stream")
 }
 
 // cwireGoResolve / resolveHandle / newResolveHandle live in listener.go —

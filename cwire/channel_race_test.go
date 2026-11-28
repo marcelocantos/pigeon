@@ -30,9 +30,9 @@ func TestChannelConcurrentEncryptDistinctNonces(t *testing.T) {
 		sendKey[i] = byte(i + 1)
 		recvKey[i] = byte(i + 100)
 	}
-	ch, err := NewChannel(sendKey, recvKey, "stream")
+	ch, err := newChannel(sendKey, recvKey, "stream")
 	if err != nil {
-		t.Fatalf("NewChannel: %v", err)
+		t.Fatalf("newChannel: %v", err)
 	}
 
 	const (

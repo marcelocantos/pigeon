@@ -136,49 +136,34 @@ func (t *pipeTransport) RecvDatagram() ([]byte, error) {
 }
 
 // TestGoTransportStreamRoundTrip drives the C pigeon_session through
-// a Go-implemented transport and confirms the wire framing
-// (encode_stream_header + AEAD-encrypted message) round-trips
-// correctly across the cgo boundary in both directions.
+// a Go-implemented transport: an in-memory Noise handshake over the Go
+// transports, then sealed records in both directions across the cgo
+// boundary.
 func TestGoTransportStreamRoundTrip(t *testing.T) {
-	master := bytes32(0xAB)
-	chA, err := cwire.NewChannel(master, master, "stream")
-	if err != nil {
-		t.Fatal(err)
-	}
-	chB, err := cwire.NewChannel(master, master, "stream")
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	pa, pb := newPipeTransports()
 	refA := cwire.NewGoTransportRef(pa)
 	defer refA.Close()
 	refB := cwire.NewGoTransportRef(pb)
 	defer refB.Close()
 
-	sa, err := cwire.NewGoSession(refA, chA, nil)
+	sa, sb, err := cwire.NewGoSessionPair(refA, refB, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sa.Close()
-	sb, err := cwire.NewGoSession(refB, chB, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer sb.Close()
 
-	// A opens "control"; B accepts and reads the header.
+	// A opens "control"; B accepts it by name.
 	saStream, err := sa.OpenStream("control")
 	if err != nil {
 		t.Fatalf("OpenStream: %v", err)
 	}
-	sbStream, name, err := sb.AcceptStreamFromGo(refB)
+	defer saStream.Free()
+	sbStream, err := sb.AcceptIncomingStream("control")
 	if err != nil {
-		t.Fatalf("AcceptStream: %v", err)
+		t.Fatalf("AcceptIncomingStream: %v", err)
 	}
-	if name != "control" {
-		t.Fatalf("got name %q, want control", name)
-	}
+	defer sbStream.Free()
 
 	if err := saStream.Send([]byte("hello from A")); err != nil {
 		t.Fatalf("A.Send: %v", err)
@@ -206,16 +191,6 @@ func TestGoTransportStreamRoundTrip(t *testing.T) {
 // TestGoTransportDatagramRoundTrip exercises the datagram half of
 // the vtable.
 func TestGoTransportDatagramRoundTrip(t *testing.T) {
-	master := bytes32(0xCD)
-	chA, err := cwire.NewChannel(master, master, "datagram")
-	if err != nil {
-		t.Fatal(err)
-	}
-	chB, err := cwire.NewChannel(master, master, "datagram")
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	pa, pb := newPipeTransports()
 	refA := cwire.NewGoTransportRef(pa)
 	defer refA.Close()
@@ -223,19 +198,11 @@ func TestGoTransportDatagramRoundTrip(t *testing.T) {
 	defer refB.Close()
 
 	dgChans := []cwire.DatagramChannel{{Name: "telemetry", ID: 7}}
-
-	// Under T45 both peers are symmetric — the datagram wire has no
-	// tag prefix. The smoke test isn't modelling a relay between them —
-	// it's exercising the cgo callbacks for send_datagram / recv_datagram.
-	sa, err := cwire.NewGoSession(refA, chA, dgChans)
+	sa, sb, err := cwire.NewGoSessionPair(refA, refB, dgChans)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sa.Close()
-	sb, err := cwire.NewGoSession(refB, chB, dgChans)
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer sb.Close()
 
 	dgA, err := sa.Datagram("telemetry")
@@ -268,12 +235,4 @@ func TestGoTransportDatagramRoundTrip(t *testing.T) {
 	if string(got) != "pong" {
 		t.Fatalf("got %q", got)
 	}
-}
-
-func bytes32(b byte) []byte {
-	out := make([]byte, 32)
-	for i := range out {
-		out[i] = b
-	}
-	return out
 }

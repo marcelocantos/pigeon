@@ -2,16 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package cwire is the cgo bridge to libpigeon: wire-format helpers
-// (varint, stream-header, AEAD-channel-id datagram framing) plus
-// connect, pairing, session, and listener wrappers over the C peer
-// library.
+// (varint, stream-header) plus connect, pairing, session, and listener
+// wrappers over the C peer library. Sessions use the C v2 record layer
+// (docs/protocol-v2.md sections 11-12) and are built only from a
+// completed handshake.
 //
 // Build mode: cgo. Compiles the shipped dist/pigeon.c and links against
 // system libsodium (pkg-config libsodium). Consumers need the libsodium
 // development package; c/vendor/build is only for source-tree C SDK builds.
 package cwire
 
-// #cgo CFLAGS: -I${SRCDIR}/../dist -DPIGEON_CRYPTO_LIBSODIUM
+// #cgo CFLAGS: -I${SRCDIR}/../dist -I${SRCDIR}/../c/src -DPIGEON_CRYPTO_LIBSODIUM
 // #cgo pkg-config: libsodium
 // #include <stdlib.h>
 // #include <string.h>
@@ -103,62 +104,4 @@ func DecodeStreamHeader(buf []byte) (string, int, error) {
 	}
 	name := C.GoStringN(&nameBuf[0], C.int(nameLen))
 	return name, int(n), nil
-}
-
-// EncodeDatagram composes the AEAD-encrypted datagram body
-// (AEAD([varint channel-id][payload])). The supplied (sendKey,
-// recvKey) is used to construct a fresh pigeon_channel.
-//
-// This is a thin wrapper for cross-language byte-parity testing — Go
-// callers that already have a *crypto.Channel should encrypt and
-// frame in Go directly.
-func EncodeDatagram(sendKey, recvKey []byte, channelID uint64, payload []byte) ([]byte, error) {
-	if len(sendKey) != 32 || len(recvKey) != 32 {
-		return nil, errors.New("cwire: keys must be 32 bytes")
-	}
-	var ch C.pigeon_channel
-	C.pigeon_channel_init(&ch,
-		(*C.uint8_t)(unsafe.Pointer(&sendKey[0])),
-		(*C.uint8_t)(unsafe.Pointer(&recvKey[0])),
-		C.PIGEON_MODE_DATAGRAMS)
-
-	out := make([]byte, len(payload)+128)
-	var pPayload *C.uint8_t
-	if len(payload) > 0 {
-		pPayload = (*C.uint8_t)(unsafe.Pointer(&payload[0]))
-	}
-	n := C.pigeon_encode_datagram(&ch,
-		C.uint64_t(channelID), pPayload, C.size_t(len(payload)),
-		(*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)))
-	if n < 0 {
-		return nil, errors.New("cwire: encode_datagram failed")
-	}
-	return out[:int(n)], nil
-}
-
-// DecodeDatagram inverts EncodeDatagram. Returns the decoded channel
-// ID, the application payload, or an error.
-func DecodeDatagram(sendKey, recvKey []byte, wire []byte) (uint64, []byte, error) {
-	if len(sendKey) != 32 || len(recvKey) != 32 {
-		return 0, nil, errors.New("cwire: keys must be 32 bytes")
-	}
-	if len(wire) == 0 {
-		return 0, nil, errors.New("cwire: empty wire")
-	}
-	var ch C.pigeon_channel
-	C.pigeon_channel_init(&ch,
-		(*C.uint8_t)(unsafe.Pointer(&sendKey[0])),
-		(*C.uint8_t)(unsafe.Pointer(&recvKey[0])),
-		C.PIGEON_MODE_DATAGRAMS)
-
-	var cid C.uint64_t
-	out := make([]byte, len(wire))
-	n := C.pigeon_decode_datagram(&ch,
-		(*C.uint8_t)(unsafe.Pointer(&wire[0])), C.size_t(len(wire)),
-		&cid,
-		(*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)))
-	if n < 0 {
-		return 0, nil, errors.New("cwire: decode_datagram failed")
-	}
-	return uint64(cid), out[:int(n)], nil
 }
