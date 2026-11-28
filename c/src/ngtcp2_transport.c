@@ -1717,7 +1717,7 @@ void pigeon_ngtcp2_transport_close(pigeon_ngtcp2_transport *t)
         t->dgram_head = (t->dgram_head + 1) % PIGEON_NGTCP2_DGRAM_QUEUE;
         t->dgram_count--;
     }
-    OPENSSL_cleanse(t->listen_capability, sizeof(t->listen_capability));
+    sodium_memzero(t->listen_capability, sizeof(t->listen_capability));
     t->has_listen_capability = false;
     if (t->io_ready) pthread_mutex_unlock(&t->io_mu);
 }

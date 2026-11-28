@@ -764,6 +764,8 @@ void pigeon_relay_machine_init(pigeon_relay_machine *m)
 
 int pigeon_relay_handle_message(pigeon_relay_machine *m, session_msg_type msg)
 {
+	(void)m;
+	(void)msg;
 	return 0;
 }
 

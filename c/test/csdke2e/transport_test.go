@@ -268,3 +268,103 @@ func TestCSDKListenerHandshakeDeadline(t *testing.T) {
 		t.Fatal("the listener is still stalled after 30 s")
 	}
 }
+
+// A sender blocked on flow-control credit (the backend never reads) is
+// interrupted by a reset of its stream from another goroutine: the reset
+// does not wait for the send, and the send fails promptly.
+func TestCSDKResetInterruptsBlockedSend(t *testing.T) {
+	relay := startRelay(t)
+	defer relay.stop()
+	p := mintBond(t, t.TempDir(), relay.url, "stuck")
+
+	backendReady := make(chan struct{}, 1)
+	accepted := make(chan struct{}, 1)
+	shutdown := make(chan struct{})
+	backendDone := make(chan error, 1)
+	go func() {
+		resolver := func(id string) (*PairingRecord, bool) {
+			return p.backendView, id == p.clientID.InstanceID()
+		}
+		l, err := registerBackend(relay.host, relay.port, p.backendID.InstanceID(), nil, resolver)
+		backendReady <- struct{}{}
+		if err != nil {
+			backendDone <- err
+			return
+		}
+		defer l.Close()
+		sess, err := l.Accept()
+		if err != nil {
+			backendDone <- err
+			return
+		}
+		defer sess.Close()
+		st, err := sess.acceptStream("stuck")
+		if err != nil {
+			backendDone <- err
+			return
+		}
+		accepted <- struct{}{}
+		<-shutdown // never reads: the client's sends run out of credit
+		st.Free()
+		backendDone <- nil
+	}()
+	<-backendReady
+
+	conn, err := connectClient(relay.host, relay.port, p.backendID.InstanceID(),
+		p.clientID.InstanceID(), p.clientView, nil)
+	if err != nil {
+		t.Fatalf("connectClient: %v", err)
+	}
+	defer conn.Close()
+	st, err := conn.Session().openStream("stuck")
+	if err != nil {
+		t.Fatalf("openStream: %v", err)
+	}
+	if err := st.Send([]byte("hello")); err != nil {
+		t.Fatalf("first send: %v", err)
+	}
+	<-accepted
+
+	sendErr := make(chan error, 1)
+	go func() {
+		// Far more than every window on the path: this blocks.
+		for i := 0; i < 64; i++ {
+			if err := st.Send(largeMessage(i)); err != nil {
+				sendErr <- err
+				return
+			}
+		}
+		sendErr <- nil
+	}()
+	select {
+	case err := <-sendErr:
+		t.Fatalf("sends finished without the backend reading (err %v): nothing blocked", err)
+	case <-time.After(1 * time.Second):
+	}
+
+	resetDone := make(chan error, 1)
+	start := time.Now()
+	go func() { resetDone <- st.Reset() }()
+	select {
+	case err := <-resetDone:
+		if err != nil {
+			t.Fatalf("reset: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("reset waited for the blocked sender")
+	}
+	select {
+	case err := <-sendErr:
+		if err == nil {
+			t.Fatal("the blocked send succeeded after the reset")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the blocked send did not return after the reset")
+	}
+	t.Logf("reset and the interrupted send returned in %v", time.Since(start))
+	st.Free()
+	close(shutdown)
+	if err := <-backendDone; err != nil {
+		t.Fatalf("backend: %v", err)
+	}
+}

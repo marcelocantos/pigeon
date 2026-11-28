@@ -29,7 +29,7 @@
 #include "pigeon/pairing.h"
 #include "pigeon/connect.h"
 
-#include <openssl/crypto.h>
+#include <sodium.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,7 +83,7 @@ typedef struct {
 static void listen_dial_ctx_free(void *p)
 {
     if (!p) return;
-    OPENSSL_cleanse(p, sizeof(listen_dial_ctx));
+    sodium_memzero(p, sizeof(listen_dial_ctx));
     free(p);
 }
 
@@ -253,7 +253,7 @@ int pigeon_connect(const pigeon_connect_args *a, pigeon_connection **out_conn)
     c->identity = *a->identity;
     c->transport = (pigeon_ngtcp2_transport *)calloc(1, sizeof(*c->transport));
     if (!c->transport) {
-        OPENSSL_cleanse(c, sizeof(*c));
+        sodium_memzero(c, sizeof(*c));
         free(c);
         return -1;
     }
@@ -272,7 +272,7 @@ int pigeon_connect(const pigeon_connect_args *a, pigeon_connection **out_conn)
     };
     if (pigeon_ngtcp2_transport_init(c->transport, &cfg) != 0) {
         free(c->transport);
-        OPENSSL_cleanse(c, sizeof(*c));
+        sodium_memzero(c, sizeof(*c));
         free(c);
         return -1;
     }
@@ -293,7 +293,7 @@ int pigeon_connect(const pigeon_connect_args *a, pigeon_connection **out_conn)
     if (rv != PIGEON_OK) {
         pigeon_ngtcp2_transport_close(c->transport);
         free(c->transport);
-        OPENSSL_cleanse(c, sizeof(*c));
+        sodium_memzero(c, sizeof(*c));
         free(c);
         return rv;
     }
@@ -322,6 +322,6 @@ void pigeon_connect_close(pigeon_connection *c)
         free(c->transport);
         c->transport = NULL;
     }
-    OPENSSL_cleanse(c, sizeof(*c));
+    sodium_memzero(c, sizeof(*c));
     free(c);
 }

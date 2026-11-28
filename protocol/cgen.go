@@ -386,6 +386,10 @@ func (p *Protocol) ExportCImpl(w io.Writer) error {
 				b.WriteString("\t\treturn 1;\n")
 				b.WriteString("\t}\n")
 			}
+		} else {
+			// An actor that receives nothing still has the entry point;
+			// keep -Wextra quiet about its parameters.
+			b.WriteString("\t(void)m;\n\t(void)msg;\n")
 		}
 
 		b.WriteString("\treturn 0;\n}\n\n")
@@ -421,6 +425,10 @@ func (p *Protocol) ExportCImpl(w io.Writer) error {
 				b.WriteString("\t\treturn 1;\n")
 				b.WriteString("\t}\n")
 			}
+		} else {
+			// An actor that receives nothing still has the entry point;
+			// keep -Wextra quiet about its parameters.
+			b.WriteString("\t(void)m;\n\t(void)msg;\n")
 		}
 
 		b.WriteString("\treturn 0;\n}\n\n")
@@ -495,6 +503,8 @@ func writeCComposedActorImpl(b *strings.Builder, p *Protocol, a Actor, prefix, a
 				b.WriteString("\t\treturn 1;\n")
 				b.WriteString("\t}\n")
 			}
+		} else {
+			b.WriteString("\t(void)m;\n\t(void)msg;\n")
 		}
 		b.WriteString("\treturn 0;\n}\n\n")
 
@@ -527,6 +537,8 @@ func writeCComposedActorImpl(b *strings.Builder, p *Protocol, a Actor, prefix, a
 				b.WriteString("\t\treturn 1;\n")
 				b.WriteString("\t}\n")
 			}
+		} else {
+			b.WriteString("\t(void)m;\n\t(void)msg;\n")
 		}
 		b.WriteString("\treturn 0;\n}\n\n")
 	}

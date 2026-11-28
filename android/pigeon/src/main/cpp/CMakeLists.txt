@@ -80,6 +80,21 @@ target_compile_definitions(pigeon-jni PRIVATE
     PIGEON_CRYPTO_LIBSODIUM
 )
 
+# Hardening (🎯T73.12). Hidden visibility keeps the core's pigeon_*
+# symbols out of the .so's dynamic table: Kotlin reaches only the JNI
+# entry points, which jni.h's JNIEXPORT marks visibility("default"), as
+# it does JNI_OnLoad. _FORTIFY_SOURCE needs optimisation, so it is off
+# in Debug.
+target_compile_options(pigeon-jni PRIVATE
+    -fvisibility=hidden
+    -Wall -Wextra
+    -fstack-protector-strong
+    $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=2>
+)
+# The vendored static libraries (libsodium, OpenSSL, ngtcp2) were built
+# with default visibility; keep their symbols out of the dynamic table too.
+target_link_options(pigeon-jni PRIVATE "-Wl,--exclude-libs,ALL")
+
 target_include_directories(pigeon-jni PRIVATE
     "${PIGEON_DIST_DIR}"
     "${PIGEON_REPO_ROOT}/c/include"

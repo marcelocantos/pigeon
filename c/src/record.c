@@ -552,7 +552,8 @@ int pigeon_record_datagram_open(const uint8_t key[PIGEON_RECORD_KEY_LEN],
     if (record_aead_decrypt(plain, &m_len,
                             in + PIGEON_RECORD_DATAGRAM_SEQ_LEN, c_len,
                             in, PIGEON_RECORD_DATAGRAM_SEQ_LEN, nonce, key) != 0) {
-        free(plain); // nothing was written: the tag did not verify
+        sodium_memzero(plain, p_len > 0 ? p_len : 1);
+        free(plain);
         return PIGEON_RECORD_ERR_AUTH;
     }
     // The tag verified: only now may the window change. commit() repeats

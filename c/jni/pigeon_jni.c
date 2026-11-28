@@ -196,6 +196,7 @@ static int identity_from_jba(JNIEnv *env, jbyteArray priv, pigeon_keypair *kp)
 {
     uint8_t raw[sizeof(kp->private_key)];
     if (copy_exact(env, priv, raw, sizeof(raw), "identity private key must be 32 bytes") != 0) {
+        pigeon_secure_zero(raw, sizeof(raw)); // a failed copy may have written part of it
         return -1;
     }
     int rv = pigeon_keypair_from_private(kp, raw);
@@ -609,6 +610,7 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_streamRecv(
     if (!buf) { throw_runtime(env, "alloc failed"); return NULL; }
     int n = pigeon_stream_recv(s, buf, PIGEON_MAX_MSG);
     if (n < 0) {
+        pigeon_secure_zero(buf, PIGEON_MAX_MSG);
         free(buf);
         throw_pigeon(env, "stream recv", n);
         return NULL;
@@ -710,6 +712,7 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_datagramRecv(
     pigeon_datagram_part part;
     int n = pigeon_datagram_recv(d, buf, PIGEON_MAX_MSG, &part);
     if (n < 0) {
+        pigeon_secure_zero(buf, PIGEON_MAX_MSG);
         free(buf);
         throw_pigeon(env, "datagram recv", n);
         return NULL;
@@ -1044,6 +1047,7 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionOpen(
         copy_exact(env, listenCapability, capability, sizeof(capability),
                    "listenCapability must be 32 bytes") != 0) {
         pigeon_secure_zero(&identity, sizeof(identity));
+        pigeon_secure_zero(capability, sizeof(capability));
         return 0;
     }
     const char *h = (*env)->GetStringUTFChars(env, host, NULL);

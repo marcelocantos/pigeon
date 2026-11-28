@@ -1,6 +1,7 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
+#include "pigeon/pigeon.h" // the generated machine types
 #include "pigeon/pairing_driver_fsm.h"
 
 // The generated step()/handle_message() return 1 when a transition fired.
