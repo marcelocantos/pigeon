@@ -7,202 +7,112 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
-	"encoding/json"
-	"fmt"
+	"errors"
+	"io"
+	"path/filepath"
+	"sync"
 	"testing"
-	"unsafe"
+	"time"
 
 	"github.com/marcelocantos/pigeon/crypto"
 	"github.com/marcelocantos/pigeon/cwire"
 	"github.com/marcelocantos/pigeon/pairing"
 )
 
-// TestAcceptorFSMMatchesGo drives the Go reference FSM and the C-side
-// production driver trace (pairing_driver_fsm.c) in lockstep (🎯T60.4).
-func TestAcceptorFSMMatchesGo(t *testing.T) {
-	cm := cwire.NewAcceptorMachine()
-	gm := pairing.NewPairingCeremonyProtocolAcceptorMachine()
+// step pairs a C-driver step with the Go reference machine's step.
+type step struct {
+	name string
+	c    func() error
+	gofn func() error
+}
 
-	steps := []struct {
-		name string
-		fire func() error
-	}{
-		{"Setup", func() error {
-			if err := cm.DriverSetup(); err != nil {
+func goStep(ok bool, err error) error {
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("Go machine rejected the step")
+	}
+	return nil
+}
+
+// TestResponderFSMMatchesGo drives the Go reference FSM and the C-side
+// production driver steps (pairing_driver_fsm.c) in lockstep (🎯T60.4).
+func TestResponderFSMMatchesGo(t *testing.T) {
+	cm := cwire.NewResponderMachine()
+	defer cm.Free()
+	gm := pairing.NewPairingCeremonyProtocolResponderMachine()
+	steps := []step{
+		{"setup", cm.DriverSetup, func() error {
+			if err := goStep(gm.Step(pairing.PairingCeremonyProtocolEventPairBegin)); err != nil {
 				return err
 			}
-			_, err := gm.Step(pairing.PairingCeremonyProtocolEventPairBegin)
-			if err != nil {
-				return err
-			}
-			_, err = gm.Step(pairing.PairingCeremonyProtocolEventEphemeralReady)
-			if err != nil {
-				return err
-			}
-			_, err = gm.Step(pairing.PairingCeremonyProtocolEventRelayRegistered)
-			if err != nil {
-				return err
-			}
-			return nil
+			return goStep(gm.Step(pairing.PairingCeremonyProtocolEventRelayRegistered))
 		}},
-		{"recv Hello", func() error {
-			if err := cm.DriverOnHello(); err != nil {
-				return err
-			}
-			_, err := gm.HandleMessage(pairing.PairingCeremonyProtocolMsgHello)
-			if err != nil {
-				return err
-			}
-			return nil
+		{"message1", cm.DriverOnMessage1, func() error {
+			return goStep(gm.HandleMessage(pairing.PairingCeremonyProtocolMsgMessage1))
 		}},
-		{"recv Reveal", func() error {
-			if err := cm.DriverOnRevealOK(); err != nil {
-				return err
-			}
-			_, err := gm.HandleMessage(pairing.PairingCeremonyProtocolMsgReveal)
-			if err != nil {
-				return err
-			}
-			return nil
+		{"confirm", cm.DriverOnConfirm, func() error {
+			return goStep(gm.HandleMessage(pairing.PairingCeremonyProtocolMsgConfirm))
 		}},
-		{"CodeReady", func() error {
-			if err := cm.DriverAfterCodeDerived(); err != nil {
-				return err
-			}
-			_, err := gm.Step(pairing.PairingCeremonyProtocolEventCodeReady)
-			if err != nil {
-				return err
-			}
-			return nil
+		{"user accept", func() error { return cm.DriverUserVerdict(true) }, func() error {
+			return goStep(gm.Step(pairing.PairingCeremonyProtocolEventUserAccept))
 		}},
-		{"UserConfirm", func() error {
-			if err := cm.DriverAfterUserConfirm(); err != nil {
-				return err
-			}
-			_, err := gm.Step(pairing.PairingCeremonyProtocolEventUserConfirm)
-			if err != nil {
-				return err
-			}
-			return nil
-		}},
-		{"recv ConfirmToAcceptor", func() error {
-			if err := cm.DriverOnPeerConfirm(); err != nil {
-				return err
-			}
-			_, err := gm.HandleMessage(pairing.PairingCeremonyProtocolMsgConfirmToAcceptor)
-			if err != nil {
-				return err
-			}
-			return nil
+		{"peer accept", func() error { return cm.DriverPeerVerdict(true) }, func() error {
+			return goStep(gm.HandleMessage(pairing.PairingCeremonyProtocolMsgAcceptToResponder))
 		}},
 	}
-
 	for _, s := range steps {
-		if err := s.fire(); err != nil {
-			t.Fatalf("%s: %v", s.name, err)
+		if err := s.c(); err != nil {
+			t.Fatalf("%s: C: %v", s.name, err)
+		}
+		if err := s.gofn(); err != nil {
+			t.Fatalf("%s: Go: %v", s.name, err)
 		}
 		if cm.State().String() != string(gm.State) {
 			t.Fatalf("%s: C state %q != Go state %q", s.name, cm.State(), gm.State)
 		}
 	}
-	if cm.State() != cwire.AcceptorPaired {
-		t.Fatalf("expected AcceptorPaired, got %v", cm.State())
+	if cm.State() != cwire.ResponderPaired {
+		t.Fatalf("expected ResponderPaired, got %v", cm.State())
 	}
 }
 
 // TestInitiatorFSMMatchesGo is the symmetric drive for the initiator FSM.
 func TestInitiatorFSMMatchesGo(t *testing.T) {
 	cm := cwire.NewInitiatorMachine()
+	defer cm.Free()
 	gm := pairing.NewPairingCeremonyProtocolInitiatorMachine()
-
-	steps := []struct {
-		name string
-		fire func() error
-	}{
-		{"Setup", func() error {
-			if err := cm.DriverSetup(); err != nil {
-				return err
-			}
-			_, err := gm.Step(pairing.PairingCeremonyProtocolEventTokenReceived)
-			if err != nil {
-				return err
-			}
-			_, err = gm.Step(pairing.PairingCeremonyProtocolEventTokenDecoded)
-			if err != nil {
-				return err
-			}
-			_, err = gm.Step(pairing.PairingCeremonyProtocolEventEphemeralReady)
-			if err != nil {
-				return err
-			}
-			return nil
+	steps := []step{
+		{"setup", cm.DriverSetup, func() error {
+			return goStep(gm.Step(pairing.PairingCeremonyProtocolEventTokenAccepted))
 		}},
-		{"RelayConnected", func() error {
-			if err := cm.DriverBeforeHello(); err != nil {
-				return err
-			}
-			_, err := gm.Step(pairing.PairingCeremonyProtocolEventRelayConnected)
-			if err != nil {
-				return err
-			}
-			return nil
+		{"message1", cm.DriverBeforeMessage1, func() error {
+			return goStep(gm.Step(pairing.PairingCeremonyProtocolEventRelayConnected))
 		}},
-		{"recv Welcome", func() error {
-			if err := cm.DriverOnWelcome(); err != nil {
-				return err
-			}
-			_, err := gm.HandleMessage(pairing.PairingCeremonyProtocolMsgWelcome)
-			if err != nil {
-				return err
-			}
-			return nil
+		{"message2", cm.DriverOnMessage2, func() error {
+			return goStep(gm.HandleMessage(pairing.PairingCeremonyProtocolMsgMessage2))
 		}},
-		{"RevealSent+CodeReady", func() error {
-			if err := cm.DriverAfterRevealSent(); err != nil {
-				return err
-			}
-			_, err := gm.Step(pairing.PairingCeremonyProtocolEventRevealSent)
-			if err != nil {
-				return err
-			}
-			_, err = gm.Step(pairing.PairingCeremonyProtocolEventCodeReady)
-			if err != nil {
-				return err
-			}
-			return nil
-		}},
-		{"UserConfirm", func() error {
-			if err := cm.DriverAfterUserConfirm(); err != nil {
-				return err
-			}
-			_, err := gm.Step(pairing.PairingCeremonyProtocolEventUserConfirm)
-			if err != nil {
-				return err
-			}
-			return nil
-		}},
-		{"recv ConfirmToInitiator", func() error {
-			if err := cm.DriverOnPeerConfirm(); err != nil {
-				return err
-			}
-			_, err := gm.HandleMessage(pairing.PairingCeremonyProtocolMsgConfirmToInitiator)
-			if err != nil {
-				return err
-			}
-			return nil
+		{"user reject", func() error { return cm.DriverUserVerdict(false) }, func() error {
+			return goStep(gm.Step(pairing.PairingCeremonyProtocolEventUserReject))
 		}},
 	}
-
 	for _, s := range steps {
-		if err := s.fire(); err != nil {
-			t.Fatalf("%s: %v", s.name, err)
+		if err := s.c(); err != nil {
+			t.Fatalf("%s: C: %v", s.name, err)
+		}
+		if err := s.gofn(); err != nil {
+			t.Fatalf("%s: Go: %v", s.name, err)
 		}
 		if cm.State().String() != string(gm.State) {
 			t.Fatalf("%s: C state %q != Go state %q", s.name, cm.State(), gm.State)
 		}
 	}
-	if cm.State() != cwire.InitiatorPaired {
-		t.Fatalf("expected InitiatorPaired, got %v", cm.State())
+	if cm.State() != cwire.InitiatorRejected {
+		t.Fatalf("expected InitiatorRejected, got %v", cm.State())
+	}
+	if err := cm.DriverAbort(); err == nil {
+		t.Fatal("Rejected must be terminal")
 	}
 }
 
@@ -212,401 +122,394 @@ func TestPairingDriverReplayHappyPath(t *testing.T) {
 	}
 }
 
-// TestConfirmationCodeMatchesGo proves the C
-// pigeon_derive_confirmation_code emits the same 6-digit code as the
-// Go crypto.DeriveConfirmationCode for the same pair of ephemeral
-// public keys. This is the specific test the cmd/crypto-peer ↔ Swift
-// E2E exercises across-process; here we exercise it within one
-// process via cgo.
+// TestConfirmationCodeMatchesGo proves the PROTOCOL v1 code still shared
+// by the Kotlin SDK and the cross-language fixtures (removed by 🎯T73.8)
+// matches between C and Go and is order-independent.
 func TestConfirmationCodeMatchesGo(t *testing.T) {
-	a, err := ecdh.X25519().GenerateKey(rand.Reader)
+	a, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	b, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	want, err := crypto.DeriveConfirmationCode(a.PublicKey(), b.PublicKey())
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	pubA := a.PublicKey().Bytes()
-	pubB := b.PublicKey().Bytes()
-
-	cCode, err := cwire.DeriveConfirmationCode(pubA, pubB)
-	if err != nil {
-		t.Fatal(err)
-	}
-	goCode, err := crypto.DeriveConfirmationCode(a.PublicKey(), b.PublicKey())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cCode != goCode {
-		t.Fatalf("code mismatch: C=%q Go=%q", cCode, goCode)
-	}
-	if len(cCode) != 6 {
-		t.Fatalf("unexpected code length %d (want 6)", len(cCode))
-	}
-
-	// Order-independence: derive(B, A) must equal derive(A, B).
-	swap, err := cwire.DeriveConfirmationCode(pubB, pubA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if swap != cCode {
-		t.Fatalf("order dependence: derive(A,B)=%q derive(B,A)=%q", cCode, swap)
+	for _, pair := range [][2][]byte{
+		{a.PublicKey().Bytes(), b.PublicKey().Bytes()},
+		{b.PublicKey().Bytes(), a.PublicKey().Bytes()},
+	} {
+		got, err := cwire.DeriveConfirmationCode(pair[0], pair[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("C code %q != Go code %q", got, want)
+		}
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Wire-parity tests
-//
-// Each sub-test pairs one Go-side driver with one C-side driver over an
-// in-process blocking channel transport. The C driver is exercised via
-// cwire.RunAcceptor / cwire.RunInitiator; the Go driver is a minimal inline
-// hello/welcome/confirm loop. Both sides block-wait on each other, avoiding
-// the ordering hazard of the non-blocking pipeTransport.
-//
-// Acceptance criterion: both sides derive the same 6-digit confirmation code.
-// ---------------------------------------------------------------------------
+// --- In-memory frame pipes ---
 
-// pairingMsg is the JSON structure the Go/C pairing drivers send on the wire
-// after 🎯T52 (commit-then-reveal).
-type pairingMsg struct {
-	Kind        string `json:"kind"`
-	Commit      []byte `json:"commit,omitempty"`
-	EphPub      []byte `json:"eph_pub,omitempty"`
-	Blind       []byte `json:"blind,omitempty"`
-	IdentityPub []byte `json:"identity_pub,omitempty"`
-	InstanceID  string `json:"instance_id,omitempty"`
+// memPipe is one end of an in-memory framed pipe. A non-nil tamper
+// function rewrites the frames this end sends, as a hostile relay could.
+type memPipe struct {
+	in     <-chan []byte
+	out    chan<- []byte
+	closed chan struct{} // closed by Close: unblocks reads and writes
+	once   sync.Once
+	wonce  sync.Once
+	sent   int
+	tamper func(index int, frame []byte) []byte
 }
 
-// newEphKey generates a fresh X25519 ephemeral key pair, fatal on error.
-func newEphKey(t *testing.T) (*ecdh.PrivateKey, *ecdh.PublicKey) {
-	t.Helper()
-	k, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("keygen: %v", err)
+func newMemPipePair() (*memPipe, *memPipe) {
+	ab := make(chan []byte, 16)
+	ba := make(chan []byte, 16)
+	closed := make(chan struct{})
+	a := &memPipe{in: ba, out: ab, closed: closed}
+	b := &memPipe{in: ab, out: ba, closed: closed}
+	return a, b
+}
+
+func (p *memPipe) ReadFrame() ([]byte, error) {
+	select {
+	case f, ok := <-p.in:
+		if !ok {
+			return nil, io.EOF
+		}
+		return f, nil
+	case <-p.closed:
+		return nil, io.ErrClosedPipe
 	}
-	return k, k.PublicKey()
 }
 
-// chanTransport is a simple blocking in-memory transport for pairing tests.
-// Two endpoints (A and B) share one bidirectional channel wire. Each endpoint
-// has a dedicated send and recv channel so messages from A→B flow through
-// aToB and messages from B→A flow through bToA. Stream opens are signalled
-// on a shared acceptCh; the opener sends a handle and the acceptor reads it.
-type chanTransport struct {
-	send     chan []byte         // messages I write (lands in peer's recv)
-	recv     chan []byte         // messages I read (from peer's send)
-	acceptCh chan unsafe.Pointer // I write here on OpenStream; peer reads on AcceptStream
-	// acceptRecv is the channel I read from on AcceptStream.
-	acceptRecv chan unsafe.Pointer
-}
-
-// newChanTransportPair creates two paired chanTransports. A opens streams
-// (sends handles to B's acceptRecv); B opens streams (sends handles to A's
-// acceptRecv).
-func newChanTransportPair() (a, b *chanTransport) {
-	aToB := make(chan []byte, 64)
-	bToA := make(chan []byte, 64)
-	aAccepts := make(chan unsafe.Pointer, 8) // B opens → A accepts
-	bAccepts := make(chan unsafe.Pointer, 8) // A opens → B accepts
-
-	a = &chanTransport{
-		send:       aToB,
-		recv:       bToA,
-		acceptCh:   bAccepts, // A.OpenStream puts handles in bAccepts (B reads)
-		acceptRecv: aAccepts, // A.AcceptStream reads from aAccepts (B puts there)
+func (p *memPipe) WriteFrame(f []byte) error {
+	c := append([]byte(nil), f...)
+	if p.tamper != nil {
+		c = p.tamper(p.sent, c)
 	}
-	b = &chanTransport{
-		send:       bToA,
-		recv:       aToB,
-		acceptCh:   aAccepts, // B.OpenStream puts handles in aAccepts (A reads)
-		acceptRecv: bAccepts, // B.AcceptStream reads from bAccepts (A puts there)
+	p.sent++
+	select {
+	case p.out <- c:
+		return nil
+	case <-p.closed:
+		return io.ErrClosedPipe
 	}
-	return
 }
 
-// chanHandle is an opaque pointer per stream. One global store, address is stable.
-var chanHandleStore [256]byte
-var chanHandleIdx int
-
-func mintChanHandle() unsafe.Pointer {
-	i := chanHandleIdx
-	chanHandleIdx++
-	if chanHandleIdx >= len(chanHandleStore) {
-		chanHandleIdx = 0
-	}
-	return unsafe.Pointer(&chanHandleStore[i])
-}
-
-func (t *chanTransport) OpenStream() (unsafe.Pointer, error) {
-	h := mintChanHandle()
-	t.acceptCh <- h
-	return h, nil
-}
-
-func (t *chanTransport) AcceptStream() (unsafe.Pointer, error) {
-	return <-t.acceptRecv, nil
-}
-
-func (t *chanTransport) SendOnStream(_ unsafe.Pointer, msg []byte) error {
-	cp := make([]byte, len(msg))
-	copy(cp, msg)
-	t.send <- cp
+func (p *memPipe) CloseWrite() error {
+	p.wonce.Do(func() { close(p.out) })
 	return nil
 }
 
-func (t *chanTransport) RecvOnStream(_ unsafe.Pointer) ([]byte, error) {
-	return <-t.recv, nil
+func (p *memPipe) Close() { p.once.Do(func() { close(p.closed) }) }
+
+func newIdentity(t *testing.T, name string) crypto.Identity {
+	t.Helper()
+	id, err := crypto.NewFileIdentity(filepath.Join(t.TempDir(), name+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
 }
 
-func (t *chanTransport) CloseStream(_ unsafe.Pointer) error { return nil }
-func (t *chanTransport) SendDatagram(payload []byte) error  { return nil }
-func (t *chanTransport) RecvDatagram() ([]byte, error)      { return nil, nil }
+const testRelayID = "0123456789abcdef0123456789abcdef"
 
-// TestWireParityGoAcceptorCInitiator: Go acceptor ↔ C initiator.
-//
-// The C initiator (RunInitiator) calls transport->open_stream internally and
-// then runs hello→welcome→confirm. The Go acceptor blocks on AcceptStream
-// (via the channel transport) and runs the ceremony in parallel. Both sides
-// must derive the same confirmation code.
-func TestWireParityGoAcceptorCInitiator(t *testing.T) {
-	t.Parallel()
-
-	_, accEphPub := newEphKey(t)
-	initEphPriv, initEphPub := newEphKey(t)
-
-	accIdPub := make([]byte, 32)
-	initIdPub := make([]byte, 32)
-
-	// ca = acceptor side (Go), cb = initiator side (C).
-	ca, cb := newChanTransportPair()
-	refB := cwire.NewGoTransportRef(cb)
-	defer refB.Close()
-
-	type result struct {
-		code string
-		err  error
+func newToken(t *testing.T, responder crypto.Identity, ttl time.Duration) *cwire.PairingToken {
+	t.Helper()
+	tok, err := cwire.NewPairingToken(&cwire.NewPairingTokenArgs{
+		ResponderStaticPublic: responder.PublicKey(),
+		RelayInstanceID:       testRelayID,
+		RelayURL:              "https://relay.example.com",
+		Expiry:                time.Now().Add(ttl),
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	cCh := make(chan result, 1)
-	goCh := make(chan result, 1)
-
-	// C initiator goroutine.
-	go func() {
-		_, code, err := cwire.RunInitiator(&cwire.RunInitiatorArgs{
-			Ref:          refB,
-			LocalEphPriv: initEphPriv.Bytes(),
-			LocalEphPub:  initEphPub.Bytes(),
-			IdentityPub:  initIdPub,
-			InstanceID:   "c-initiator",
-			AccEphPub:    accEphPub.Bytes(),
-			AccInstance:  "go-acceptor",
-			ConfirmFn:    func(code string) bool { return true },
-		})
-		cCh <- result{code: code, err: err}
-	}()
-
-	// Go acceptor goroutine: blocks on AcceptStream; commit/reveal/confirm.
-	go func() {
-		h, err := ca.AcceptStream()
-		if err != nil {
-			goCh <- result{err: err}
-			return
-		}
-		raw, err := ca.RecvOnStream(h)
-		if err != nil {
-			goCh <- result{err: err}
-			return
-		}
-		var hello pairingMsg
-		if err := json.Unmarshal(raw, &hello); err != nil || hello.Kind != "hello" {
-			goCh <- result{err: fmt.Errorf("hello: %w", err)}
-			return
-		}
-		if len(hello.Commit) != 32 {
-			goCh <- result{err: fmt.Errorf("hello missing 32-byte commit")}
-			return
-		}
-		wb, _ := json.Marshal(pairingMsg{Kind: "welcome", EphPub: accEphPub.Bytes(), IdentityPub: accIdPub, InstanceID: "go-acceptor"})
-		if err := ca.SendOnStream(h, wb); err != nil {
-			goCh <- result{err: err}
-			return
-		}
-		raw, err = ca.RecvOnStream(h)
-		if err != nil {
-			goCh <- result{err: err}
-			return
-		}
-		var reveal pairingMsg
-		if err := json.Unmarshal(raw, &reveal); err != nil || reveal.Kind != "reveal" {
-			goCh <- result{err: fmt.Errorf("reveal: %w", err)}
-			return
-		}
-		if !crypto.SASCommitVerify(reveal.EphPub, reveal.Blind, hello.Commit) {
-			goCh <- result{err: fmt.Errorf("reveal does not open commit")}
-			return
-		}
-		initEphPubParsed, err := ecdh.X25519().NewPublicKey(reveal.EphPub)
-		if err != nil {
-			goCh <- result{err: err}
-			return
-		}
-		code, err := crypto.DeriveConfirmationCode(accEphPub, initEphPubParsed)
-		if err != nil {
-			goCh <- result{err: err}
-			return
-		}
-		cb, _ := json.Marshal(pairingMsg{Kind: "confirm"})
-		if err := ca.SendOnStream(h, cb); err != nil {
-			goCh <- result{err: err}
-			return
-		}
-		raw, err = ca.RecvOnStream(h)
-		if err != nil {
-			goCh <- result{err: err}
-			return
-		}
-		var conf pairingMsg
-		if err := json.Unmarshal(raw, &conf); err != nil || conf.Kind != "confirm" {
-			goCh <- result{err: fmt.Errorf("confirm: %w", err)}
-			return
-		}
-		goCh <- result{code: code}
-	}()
-
-	cRes := <-cCh
-	goRes := <-goCh
-	if cRes.err != nil {
-		t.Fatalf("C initiator error: %v", cRes.err)
-	}
-	if goRes.err != nil {
-		t.Fatalf("Go acceptor error: %v", goRes.err)
-	}
-	if goRes.code != cRes.code {
-		t.Fatalf("code mismatch: Go acceptor=%q C initiator=%q", goRes.code, cRes.code)
-	}
-	if len(goRes.code) != 6 {
-		t.Fatalf("unexpected code length %d", len(goRes.code))
-	}
-	t.Logf("confirmation code: %s", goRes.code)
+	t.Cleanup(tok.Free)
+	return tok
 }
 
-// TestWireParityCAcceptorGoInitiator: C acceptor ↔ Go initiator.
-//
-// The Go initiator opens the stream itself and runs hello→welcome→confirm.
-// The C acceptor (RunAcceptor) blocks on transport->accept_stream internally
-// and then runs the ceremony. Both sides must derive the same confirmation code.
-func TestWireParityCAcceptorGoInitiator(t *testing.T) {
-	t.Parallel()
-
-	accEphPriv, accEphPub := newEphKey(t)
-	_, initEphPub := newEphKey(t)
-
-	accIdPub := make([]byte, 32)
-	initIdPub := make([]byte, 32)
-
-	// ca = acceptor side (C), cb = initiator side (Go).
-	ca, cb := newChanTransportPair()
-	refA := cwire.NewGoTransportRef(ca)
-	defer refA.Close()
-
-	type result struct {
-		code string
-		err  error
+func decodeToken(t *testing.T, tok *cwire.PairingToken) *cwire.PairingToken {
+	t.Helper()
+	text, err := tok.Text()
+	if err != nil {
+		t.Fatal(err)
 	}
-	cCh := make(chan result, 1)
-	goCh := make(chan result, 1)
+	out, err := cwire.DecodePairingToken(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(out.Free)
+	return out
+}
 
-	// C acceptor goroutine: blocks on accept_stream internally.
-	go func() {
-		_, code, err := cwire.RunAcceptor(&cwire.RunAcceptorArgs{
-			Ref:          refA,
-			LocalEphPriv: accEphPriv.Bytes(),
-			LocalEphPub:  accEphPub.Bytes(),
-			IdentityPub:  accIdPub,
-			InstanceID:   "c-acceptor",
-			ConfirmFn:    func(code string) bool { return true },
+type side struct {
+	code string
+	rec  *crypto.PairingRecord
+	err  error
+}
+
+// runSide runs one side's handshake and finish with the given verdict.
+func runSide(p *cwire.Pairing, accept bool, local []byte) side {
+	if err := p.Handshake(); err != nil {
+		return side{err: err}
+	}
+	code, err := p.Code()
+	if err != nil {
+		return side{err: err}
+	}
+	rec, err := p.Finish(accept, local)
+	return side{code: code, rec: rec, err: err}
+}
+
+func TestPairingOverGoIdentities(t *testing.T) {
+	resID := newIdentity(t, "responder")
+	iniID := newIdentity(t, "initiator")
+	resTok := newToken(t, resID, time.Minute)
+	iniTok := decodeToken(t, resTok)
+	ip, rp := newMemPipePair()
+	defer ip.Close()
+
+	ini, err := cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: ip, Token: iniTok, Identity: iniID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ini.Free()
+	res, err := cwire.NewPairingResponder(&cwire.PairingArgs{Pipe: rp, Token: resTok, Identity: resID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Free()
+	if _, err := ini.Code(); !errors.Is(err, cwire.ErrPairingState) {
+		t.Fatalf("Code before the handshake: got %v, want ErrPairingState", err)
+	}
+
+	resCh := make(chan side, 1)
+	go func() { resCh <- runSide(res, true, resID.PublicKey()) }()
+	is := runSide(ini, true, iniID.PublicKey())
+	rs := <-resCh
+	if is.err != nil || rs.err != nil {
+		t.Fatalf("initiator %v, responder %v", is.err, rs.err)
+	}
+	if is.code != rs.code || len(is.code) != 6 {
+		t.Fatalf("codes %q / %q", is.code, rs.code)
+	}
+	if is.rec.PeerInstanceID != resID.InstanceID() || rs.rec.PeerInstanceID != iniID.InstanceID() {
+		t.Fatalf("peer instance IDs %q / %q", is.rec.PeerInstanceID, rs.rec.PeerInstanceID)
+	}
+	if is.rec.Role != crypto.RoleInitiator || rs.rec.Role != crypto.RoleResponder {
+		t.Fatalf("roles %d / %d", is.rec.Role, rs.rec.Role)
+	}
+	if !bytes.Equal(is.rec.PairingSecret, rs.rec.PairingSecret) {
+		t.Fatal("pairing secrets differ")
+	}
+	if !resTok.Used() {
+		t.Fatal("responder token not consumed")
+	}
+}
+
+func TestPairingTamperedMessagesFailBothSides(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		initiator bool // tamper what the initiator sends (message 1)
+		offset    int
+	}{
+		{"message 1 ephemeral", true, 0},
+		{"message 1 static", true, 40},
+		{"message 1 tag", true, 95},
+		{"message 2 ephemeral", false, 0},
+		{"message 2 secret", false, 40},
+		{"message 2 tag", false, 79},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resID := newIdentity(t, "responder")
+			iniID := newIdentity(t, "initiator")
+			resTok := newToken(t, resID, time.Minute)
+			iniTok := decodeToken(t, resTok)
+			ip, rp := newMemPipePair()
+			flip := func(index int, f []byte) []byte {
+				if index == 0 {
+					f[tc.offset] ^= 1
+				}
+				return f
+			}
+			if tc.initiator {
+				ip.tamper = flip
+			} else {
+				rp.tamper = flip
+			}
+			ini, err := cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: ip, Token: iniTok, Identity: iniID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ini.Free()
+			res, err := cwire.NewPairingResponder(&cwire.PairingArgs{Pipe: rp, Token: resTok, Identity: resID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Free()
+			resErr := make(chan error, 1)
+			go func() {
+				err := res.Handshake()
+				ip.Close() // a failed side aborts the connection
+				resErr <- err
+			}()
+			iErr := ini.Handshake()
+			ip.Close()
+			rErr := <-resErr
+			if iErr == nil || rErr == nil {
+				t.Fatalf("initiator %v, responder %v: both must fail", iErr, rErr)
+			}
+			if resTok.Used() {
+				t.Fatal("a failed handshake consumed the psk")
+			}
 		})
-		cCh <- result{code: code, err: err}
-	}()
+	}
+}
 
-	// Go initiator goroutine: commit → welcome → reveal → confirm.
+func TestPairingRejectStoresNothing(t *testing.T) {
+	for _, rejecter := range []string{"initiator", "responder"} {
+		t.Run(rejecter, func(t *testing.T) {
+			resID := newIdentity(t, "responder")
+			iniID := newIdentity(t, "initiator")
+			resTok := newToken(t, resID, time.Minute)
+			iniTok := decodeToken(t, resTok)
+			ip, rp := newMemPipePair()
+			defer ip.Close()
+			ini, err := cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: ip, Token: iniTok, Identity: iniID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ini.Free()
+			res, err := cwire.NewPairingResponder(&cwire.PairingArgs{Pipe: rp, Token: resTok, Identity: resID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Free()
+			resCh := make(chan side, 1)
+			go func() { resCh <- runSide(res, rejecter != "responder", resID.PublicKey()) }()
+			is := runSide(ini, rejecter != "initiator", iniID.PublicKey())
+			rs := <-resCh
+			for name, s := range map[string]side{"initiator": is, "responder": rs} {
+				if !errors.Is(s.err, cwire.ErrPairingRejected) || s.rec != nil {
+					t.Errorf("%s: got record %v, err %v; want no record and ErrPairingRejected", name, s.rec, s.err)
+				}
+			}
+		})
+	}
+}
+
+func TestPairingTokenBinaryRoundTrip(t *testing.T) {
+	resID := newIdentity(t, "responder")
+	tok := newToken(t, resID, time.Minute)
+	bin, err := tok.Binary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := cwire.DecodePairingTokenBinary(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer back.Free()
+	if back.RelayInstanceID() != testRelayID || !bytes.Equal(back.ResponderStatic(), resID.PublicKey()) ||
+		back.Expiry().Unix() != tok.Expiry().Unix() {
+		t.Fatalf("decoded token fields differ: %q", back.RelayInstanceID())
+	}
+	if _, err := cwire.DecodePairingToken("not+base64url"); !errors.Is(err, cwire.ErrTokenMalformed) {
+		t.Fatalf("bad text: got %v", err)
+	}
+}
+
+// TestPairingAttackerWithTokenCannotImpersonateResponder: an attacker
+// holding the token (so the psk) but not the responder's private key
+// sits where the responder should be. It cannot decrypt message 1, and
+// its best forgery of message 2 does not make the initiator complete.
+func TestPairingAttackerWithTokenCannotImpersonateResponder(t *testing.T) {
+	resID := newIdentity(t, "responder")
+	iniID := newIdentity(t, "initiator")
+	resTok := newToken(t, resID, time.Minute)
+	iniTok := decodeToken(t, resTok)
+	ip, attacker := newMemPipePair()
+	defer ip.Close()
+
+	ini, err := cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: ip, Token: iniTok, Identity: iniID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ini.Free()
 	go func() {
-		h, err := cb.OpenStream()
-		if err != nil {
-			goCh <- result{err: err}
+		if m1, err := attacker.ReadFrame(); err != nil || len(m1) != 96 {
 			return
 		}
-		blind := make([]byte, 32)
-		if _, err := rand.Read(blind); err != nil {
-			goCh <- result{err: err}
-			return
-		}
-		commit, err := crypto.SASCommit(initEphPub.Bytes(), blind)
-		if err != nil {
-			goCh <- result{err: err}
-			return
-		}
-		hb, _ := json.Marshal(pairingMsg{Kind: "hello", Commit: commit, IdentityPub: initIdPub, InstanceID: "go-initiator"})
-		if err := cb.SendOnStream(h, hb); err != nil {
-			goCh <- result{err: err}
-			return
-		}
-		raw, err := cb.RecvOnStream(h)
-		if err != nil {
-			goCh <- result{err: err}
-			return
-		}
-		var welcome pairingMsg
-		if err := json.Unmarshal(raw, &welcome); err != nil || welcome.Kind != "welcome" {
-			goCh <- result{err: fmt.Errorf("welcome: %w", err)}
-			return
-		}
-		if !bytes.Equal(welcome.EphPub, accEphPub.Bytes()) {
-			goCh <- result{err: fmt.Errorf("welcome eph mismatch vs expected acceptor key")}
-			return
-		}
-		rb, _ := json.Marshal(pairingMsg{Kind: "reveal", EphPub: initEphPub.Bytes(), Blind: blind})
-		if err := cb.SendOnStream(h, rb); err != nil {
-			goCh <- result{err: err}
-			return
-		}
-		code, err := crypto.DeriveConfirmationCode(accEphPub, initEphPub)
-		if err != nil {
-			goCh <- result{err: err}
-			return
-		}
-		cb2, _ := json.Marshal(pairingMsg{Kind: "confirm"})
-		if err := cb.SendOnStream(h, cb2); err != nil {
-			goCh <- result{err: err}
-			return
-		}
-		raw, err = cb.RecvOnStream(h)
-		if err != nil {
-			goCh <- result{err: err}
-			return
-		}
-		var conf pairingMsg
-		if err := json.Unmarshal(raw, &conf); err != nil || conf.Kind != "confirm" {
-			goCh <- result{err: fmt.Errorf("confirm: %w", err)}
-			return
-		}
-		goCh <- result{code: code}
+		forged := make([]byte, 80)
+		_, _ = rand.Read(forged)
+		_ = attacker.WriteFrame(forged)
 	}()
+	if err := ini.Handshake(); !errors.Is(err, cwire.ErrPairingHandshake) {
+		t.Fatalf("initiator against a forged message 2: got %v, want ErrPairingHandshake", err)
+	}
+	if _, err := ini.Code(); err == nil {
+		t.Fatal("initiator has a code after a forged message 2")
+	}
+}
 
-	cRes := <-cCh
-	goRes := <-goCh
-	if cRes.err != nil {
-		t.Fatalf("C acceptor error: %v", cRes.err)
+// TestPairingAttackerWithoutTokenCannotCompleteResponder: an attacker
+// that knows the responder's static key and P (both public) but not the
+// psk gets message 2 but cannot read it, so it cannot send a valid
+// confirm record; the responder never completes and its psk survives
+// for the genuine initiator.
+func TestPairingAttackerWithoutTokenCannotCompleteResponder(t *testing.T) {
+	resID := newIdentity(t, "responder")
+	resTok := newToken(t, resID, time.Minute)
+	forged := newToken(t, resID, time.Minute) // same key and P, a psk of its own
+	evilID := newIdentity(t, "attacker")
+
+	ap, rp := newMemPipePair()
+	res, err := cwire.NewPairingResponder(&cwire.PairingArgs{Pipe: rp, Token: resTok, Identity: resID})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if goRes.err != nil {
-		t.Fatalf("Go initiator error: %v", goRes.err)
+	defer res.Free()
+	evil, err := cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: ap, Token: decodeToken(t, forged), Identity: evilID})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if goRes.code != cRes.code {
-		t.Fatalf("code mismatch: Go initiator=%q C acceptor=%q", goRes.code, cRes.code)
+	defer evil.Free()
+	resErr := make(chan error, 1)
+	go func() { resErr <- res.Handshake() }()
+	if err := evil.Handshake(); !errors.Is(err, cwire.ErrPairingHandshake) {
+		t.Fatalf("attacker initiator: got %v, want ErrPairingHandshake", err)
 	}
-	if len(goRes.code) != 6 {
-		t.Fatalf("unexpected code length %d", len(goRes.code))
+	// Its best effort: a forged confirm record.
+	confirm := make([]byte, 17)
+	_, _ = rand.Read(confirm)
+	confirm[0] = 0x01
+	_ = ap.WriteFrame(confirm)
+	if err := <-resErr; !errors.Is(err, cwire.ErrPairingHandshake) {
+		t.Fatalf("responder against a forged confirm: got %v, want ErrPairingHandshake", err)
 	}
-	t.Logf("confirmation code: %s", goRes.code)
+	ap.Close()
+	if resTok.Used() {
+		t.Fatal("a failed attempt consumed the psk")
+	}
+
+	// The genuine initiator still pairs with the same token.
+	iniID := newIdentity(t, "initiator")
+	ip, rp2 := newMemPipePair()
+	defer ip.Close()
+	ini, err := cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: ip, Token: decodeToken(t, resTok), Identity: iniID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ini.Free()
+	res2, err := cwire.NewPairingResponder(&cwire.PairingArgs{Pipe: rp2, Token: resTok, Identity: resID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res2.Free()
+	resCh := make(chan side, 1)
+	go func() { resCh <- runSide(res2, true, resID.PublicKey()) }()
+	is := runSide(ini, true, iniID.PublicKey())
+	if rs := <-resCh; is.err != nil || rs.err != nil {
+		t.Fatalf("genuine pairing after the attack: initiator %v, responder %v", is.err, rs.err)
+	}
 }

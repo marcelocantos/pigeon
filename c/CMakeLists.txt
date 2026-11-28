@@ -21,6 +21,8 @@ add_library(pigeon STATIC
     src/session_gen.c
     src/activation.c
     src/listener.c
+    src/pairing.c
+    src/pairing_driver_fsm.c
 )
 
 target_include_directories(pigeon PUBLIC include)

@@ -4,74 +4,68 @@
 // Auto-generated from protocol definition. Do not edit.
 // Source of truth: protocol/*.yaml
 
-export enum PairingCeremonyAcceptorState {
+export enum PairingCeremonyResponderState {
     Idle = "Idle",
-    GeneratingEphemeral = "GeneratingEphemeral",
     RegisteringRelay = "RegisteringRelay",
-    WaitingForHello = "WaitingForHello",
-    WaitingForReveal = "WaitingForReveal",
-    DerivingCode = "DerivingCode",
-    AwaitingUserConfirm = "AwaitingUserConfirm",
-    AwaitingPeerConfirm = "AwaitingPeerConfirm",
+    WaitingForMessage1 = "WaitingForMessage1",
+    AwaitingConfirm = "AwaitingConfirm",
+    AwaitingUserVerdict = "AwaitingUserVerdict",
+    AwaitingPeerVerdict = "AwaitingPeerVerdict",
+    Rejected = "Rejected",
     Paired = "Paired",
     Aborted = "Aborted",
 }
 
 export enum PairingCeremonyInitiatorState {
     Idle = "Idle",
-    DecodingToken = "DecodingToken",
-    GeneratingEphemeral = "GeneratingEphemeral",
     ConnectingRelay = "ConnectingRelay",
-    AwaitingWelcome = "AwaitingWelcome",
-    Revealing = "Revealing",
-    DerivingCode = "DerivingCode",
-    AwaitingUserConfirm = "AwaitingUserConfirm",
-    AwaitingPeerConfirm = "AwaitingPeerConfirm",
-    Paired = "Paired",
     Aborted = "Aborted",
+    AwaitingMessage2 = "AwaitingMessage2",
+    AwaitingUserVerdict = "AwaitingUserVerdict",
+    AwaitingPeerVerdict = "AwaitingPeerVerdict",
+    Rejected = "Rejected",
+    Paired = "Paired",
 }
 
 /** The protocol transition table and shared type enums. */
 export namespace PairingCeremonyProtocol {
 
     export enum MessageType {
-        Hello = "hello",
-        Welcome = "welcome",
-        Reveal = "reveal",
-        ConfirmToInitiator = "confirm_to_initiator",
-        ConfirmToAcceptor = "confirm_to_acceptor",
+        Message1 = "message1",
+        Message2 = "message2",
+        Confirm = "confirm",
+        AcceptToInitiator = "accept_to_initiator",
+        RejectToInitiator = "reject_to_initiator",
+        AcceptToResponder = "accept_to_responder",
+        RejectToResponder = "reject_to_responder",
     }
 
     export enum ActionID {
-        GenEphemeral = "gen_ephemeral",
         RegisterRelay = "register_relay",
-        EmitToken = "emit_token",
-        StoreCommit = "store_commit",
-        VerifyCommitAndDerive = "verify_commit_and_derive",
+        MintToken = "mint_token",
+        WriteMessage2 = "write_message2",
+        VerifyConfirm = "verify_confirm",
         StoreRecord = "store_record",
         DecodeToken = "decode_token",
-        DialRelay = "dial_relay",
-        SendReveal = "send_reveal",
-        DeriveCode = "derive_code",
+        WriteMessage1 = "write_message1",
+        ReadMessage2 = "read_message2",
     }
 
     export enum EventID {
         PairBegin = "pair_begin",
-        EphemeralReady = "ephemeral_ready",
         RelayRegistered = "relay_registered",
-        CodeReady = "code_ready",
-        UserConfirm = "user_confirm",
-        UserCancel = "user_cancel",
-        CommitFail = "commit_fail",
-        TokenReceived = "token_received",
-        TokenDecoded = "token_decoded",
+        UserAccept = "user_accept",
+        UserReject = "user_reject",
+        Abort = "abort",
+        TokenAccepted = "token_accepted",
         RelayConnected = "relay_connected",
-        RevealSent = "reveal_sent",
-        RecvHello = "recv_hello",
-        RecvReveal = "recv_reveal",
-        RecvConfirmToAcceptor = "recv_confirm_to_acceptor",
-        RecvWelcome = "recv_welcome",
-        RecvConfirmToInitiator = "recv_confirm_to_initiator",
+        RecvMessage1 = "recv_message1",
+        RecvConfirm = "recv_confirm",
+        RecvAcceptToResponder = "recv_accept_to_responder",
+        RecvRejectToResponder = "recv_reject_to_responder",
+        RecvMessage2 = "recv_message2",
+        RecvAcceptToInitiator = "recv_accept_to_initiator",
+        RecvRejectToInitiator = "recv_reject_to_initiator",
     }
 
     export interface Transition {
@@ -89,21 +83,23 @@ export namespace PairingCeremonyProtocol {
         readonly transitions: ReadonlyArray<Transition>;
     }
 
-    /** acceptor transition table. */
-    export const acceptorTable: ActorTable = {
-        initial: PairingCeremonyAcceptorState.Idle,
+    /** responder transition table. */
+    export const responderTable: ActorTable = {
+        initial: PairingCeremonyResponderState.Idle,
         transitions: [
-            { from: "Idle", to: "GeneratingEphemeral", on: "pair_begin", onKind: "internal", action: "gen_ephemeral" },
-            { from: "GeneratingEphemeral", to: "RegisteringRelay", on: "ephemeral_ready", onKind: "internal", action: "register_relay" },
-            { from: "RegisteringRelay", to: "WaitingForHello", on: "relay_registered", onKind: "internal", action: "emit_token" },
-            { from: "WaitingForHello", to: "WaitingForReveal", on: "hello", onKind: "recv", action: "store_commit", sends: [{ to: "initiator", msg: "welcome" }] },
-            { from: "WaitingForReveal", to: "DerivingCode", on: "reveal", onKind: "recv", action: "verify_commit_and_derive" },
-            { from: "DerivingCode", to: "AwaitingUserConfirm", on: "code_ready", onKind: "internal" },
-            { from: "AwaitingUserConfirm", to: "AwaitingPeerConfirm", on: "user_confirm", onKind: "internal", sends: [{ to: "initiator", msg: "confirm_to_initiator" }] },
-            { from: "AwaitingPeerConfirm", to: "Paired", on: "confirm_to_acceptor", onKind: "recv", action: "store_record" },
-            { from: "AwaitingUserConfirm", to: "Aborted", on: "user_cancel", onKind: "internal" },
-            { from: "AwaitingPeerConfirm", to: "Aborted", on: "user_cancel", onKind: "internal" },
-            { from: "WaitingForReveal", to: "Aborted", on: "commit_fail", onKind: "internal" },
+            { from: "Idle", to: "RegisteringRelay", on: "pair_begin", onKind: "internal", action: "register_relay" },
+            { from: "RegisteringRelay", to: "WaitingForMessage1", on: "relay_registered", onKind: "internal", action: "mint_token" },
+            { from: "WaitingForMessage1", to: "AwaitingConfirm", on: "message1", onKind: "recv", action: "write_message2", sends: [{ to: "initiator", msg: "message2" }] },
+            { from: "AwaitingConfirm", to: "AwaitingUserVerdict", on: "confirm", onKind: "recv", action: "verify_confirm" },
+            { from: "AwaitingUserVerdict", to: "AwaitingPeerVerdict", on: "user_accept", onKind: "internal", sends: [{ to: "initiator", msg: "accept_to_initiator" }] },
+            { from: "AwaitingUserVerdict", to: "Rejected", on: "user_reject", onKind: "internal", sends: [{ to: "initiator", msg: "reject_to_initiator" }] },
+            { from: "AwaitingPeerVerdict", to: "Paired", on: "accept_to_responder", onKind: "recv", action: "store_record" },
+            { from: "AwaitingPeerVerdict", to: "Rejected", on: "reject_to_responder", onKind: "recv" },
+            { from: "RegisteringRelay", to: "Aborted", on: "abort", onKind: "internal" },
+            { from: "WaitingForMessage1", to: "Aborted", on: "abort", onKind: "internal" },
+            { from: "AwaitingConfirm", to: "Aborted", on: "abort", onKind: "internal" },
+            { from: "AwaitingUserVerdict", to: "Aborted", on: "abort", onKind: "internal" },
+            { from: "AwaitingPeerVerdict", to: "Aborted", on: "abort", onKind: "internal" },
         ],
     };
 
@@ -111,100 +107,108 @@ export namespace PairingCeremonyProtocol {
     export const initiatorTable: ActorTable = {
         initial: PairingCeremonyInitiatorState.Idle,
         transitions: [
-            { from: "Idle", to: "DecodingToken", on: "token_received", onKind: "internal", action: "decode_token" },
-            { from: "DecodingToken", to: "GeneratingEphemeral", on: "token_decoded", onKind: "internal", action: "gen_ephemeral" },
-            { from: "GeneratingEphemeral", to: "ConnectingRelay", on: "ephemeral_ready", onKind: "internal", action: "dial_relay" },
-            { from: "ConnectingRelay", to: "AwaitingWelcome", on: "relay_connected", onKind: "internal", sends: [{ to: "acceptor", msg: "hello" }] },
-            { from: "AwaitingWelcome", to: "Revealing", on: "welcome", onKind: "recv", action: "send_reveal", sends: [{ to: "acceptor", msg: "reveal" }] },
-            { from: "Revealing", to: "DerivingCode", on: "reveal_sent", onKind: "internal", action: "derive_code" },
-            { from: "DerivingCode", to: "AwaitingUserConfirm", on: "code_ready", onKind: "internal" },
-            { from: "AwaitingUserConfirm", to: "AwaitingPeerConfirm", on: "user_confirm", onKind: "internal", sends: [{ to: "acceptor", msg: "confirm_to_acceptor" }] },
-            { from: "AwaitingPeerConfirm", to: "Paired", on: "confirm_to_initiator", onKind: "recv", action: "store_record" },
-            { from: "AwaitingUserConfirm", to: "Aborted", on: "user_cancel", onKind: "internal" },
-            { from: "AwaitingPeerConfirm", to: "Aborted", on: "user_cancel", onKind: "internal" },
+            { from: "Idle", to: "ConnectingRelay", on: "token_accepted", onKind: "internal", action: "decode_token" },
+            { from: "Idle", to: "Aborted", on: "abort", onKind: "internal" },
+            { from: "ConnectingRelay", to: "AwaitingMessage2", on: "relay_connected", onKind: "internal", action: "write_message1", sends: [{ to: "responder", msg: "message1" }] },
+            { from: "AwaitingMessage2", to: "AwaitingUserVerdict", on: "message2", onKind: "recv", action: "read_message2", sends: [{ to: "responder", msg: "confirm" }] },
+            { from: "AwaitingUserVerdict", to: "AwaitingPeerVerdict", on: "user_accept", onKind: "internal", sends: [{ to: "responder", msg: "accept_to_responder" }] },
+            { from: "AwaitingUserVerdict", to: "Rejected", on: "user_reject", onKind: "internal", sends: [{ to: "responder", msg: "reject_to_responder" }] },
+            { from: "AwaitingPeerVerdict", to: "Paired", on: "accept_to_initiator", onKind: "recv", action: "store_record" },
+            { from: "AwaitingPeerVerdict", to: "Rejected", on: "reject_to_initiator", onKind: "recv" },
+            { from: "ConnectingRelay", to: "Aborted", on: "abort", onKind: "internal" },
+            { from: "AwaitingMessage2", to: "Aborted", on: "abort", onKind: "internal" },
+            { from: "AwaitingUserVerdict", to: "Aborted", on: "abort", onKind: "internal" },
+            { from: "AwaitingPeerVerdict", to: "Aborted", on: "abort", onKind: "internal" },
         ],
     };
 
 }
 
-/** PairingCeremonyAcceptorMachine is the generated state machine for the acceptor actor. */
-export class PairingCeremonyAcceptorMachine {
+/** PairingCeremonyResponderMachine is the generated state machine for the responder actor. */
+export class PairingCeremonyResponderMachine {
     readonly protocol = PairingCeremonyProtocol;
-    state: PairingCeremonyAcceptorState;
-    acceptorEphPub: string = "none"; // acceptor's ephemeral X25519 public key
-    acceptorReceivedCommit: string = "none"; // SAS commit from hello (binds peer eph before reveal)
-    acceptorReceivedEphPub: string = "none"; // ephemeral pubkey acceptor saw in reveal (may be adversary's)
-    acceptorReceivedIdentity: string = "none"; // identity pubkey acceptor saw in hello
-    acceptorReceivedInstance: string = "none"; // instance ID acceptor saw in hello
-    acceptorCommitOk: string = "false"; // did the reveal open the hello commit? "true" only after CommitMatches
-    acceptorCode: string = ""; // confirmation code acceptor derived from its (ephA, ephB) view
-    acceptorUserConfirmed: string = "false"; // has the acceptor's local human pressed y?
-    acceptorReceivedConfirm: string = "false"; // has the acceptor received initiator's confirm message?
+    state: PairingCeremonyResponderState;
+    responderTokenPsk: string = "none"; // one-time psk the responder minted into the token
+    responderPskConsumed: string = "false"; // has a confirm record verified (consuming the psk)?
+    responderPeerStatic: string = "none"; // initiator static key the responder authenticated from message 1
+    responderPeerEph: string = "none"; // initiator ephemeral key from message 1
+    responderSecret: string = "none"; // pairing secret the responder sent in message 2
+    responderCode: string = ""; // confirmation code from the responder's final handshake hash
+    responderVerdict: string = "none"; // the responder user's verdict
+    responderPeerVerdict: string = "none"; // the initiator's verdict as the responder received it
     actions: Map<PairingCeremonyProtocol.ActionID, () => void> = new Map();
 
     constructor() {
-        this.state = PairingCeremonyAcceptorState.Idle;
+        this.state = PairingCeremonyResponderState.Idle;
     }
 
     handleEvent(ev: PairingCeremonyProtocol.EventID): string[] {
         switch (true) {
-            case this.state === PairingCeremonyAcceptorState.Idle && ev === PairingCeremonyProtocol.EventID.PairBegin: {
-                this.actions.get(PairingCeremonyProtocol.ActionID.GenEphemeral)?.();
-                this.acceptorEphPub = "acceptor_eph";
-                this.state = PairingCeremonyAcceptorState.GeneratingEphemeral;
-                return [];
-            }
-            case this.state === PairingCeremonyAcceptorState.GeneratingEphemeral && ev === PairingCeremonyProtocol.EventID.EphemeralReady: {
+            case this.state === PairingCeremonyResponderState.Idle && ev === PairingCeremonyProtocol.EventID.PairBegin: {
                 this.actions.get(PairingCeremonyProtocol.ActionID.RegisterRelay)?.();
-                this.state = PairingCeremonyAcceptorState.RegisteringRelay;
+                this.state = PairingCeremonyResponderState.RegisteringRelay;
                 return [];
             }
-            case this.state === PairingCeremonyAcceptorState.RegisteringRelay && ev === PairingCeremonyProtocol.EventID.RelayRegistered: {
-                this.actions.get(PairingCeremonyProtocol.ActionID.EmitToken)?.();
-                this.state = PairingCeremonyAcceptorState.WaitingForHello;
+            case this.state === PairingCeremonyResponderState.RegisteringRelay && ev === PairingCeremonyProtocol.EventID.RelayRegistered: {
+                this.actions.get(PairingCeremonyProtocol.ActionID.MintToken)?.();
+                this.responderTokenPsk = "psk";
+                this.state = PairingCeremonyResponderState.WaitingForMessage1;
                 return [];
             }
-            case this.state === PairingCeremonyAcceptorState.WaitingForHello && ev === PairingCeremonyProtocol.EventID.RecvHello: {
-                this.actions.get(PairingCeremonyProtocol.ActionID.StoreCommit)?.();
-                // acceptor_received_commit: recv_msg.commit (set by action)
-                // acceptor_received_identity: recv_msg.identity_pub (set by action)
-                // acceptor_received_instance: recv_msg.instance_id (set by action)
-                this.state = PairingCeremonyAcceptorState.WaitingForReveal;
+            case this.state === PairingCeremonyResponderState.WaitingForMessage1 && ev === PairingCeremonyProtocol.EventID.RecvMessage1: {
+                this.actions.get(PairingCeremonyProtocol.ActionID.WriteMessage2)?.();
+                // responder_peer_static: recv_msg.static (set by action)
+                // responder_peer_eph: recv_msg.eph (set by action)
+                this.responderSecret = "pairing_secret";
+                this.state = PairingCeremonyResponderState.AwaitingConfirm;
                 return [];
             }
-            case this.state === PairingCeremonyAcceptorState.WaitingForReveal && ev === PairingCeremonyProtocol.EventID.RecvReveal: {
-                this.actions.get(PairingCeremonyProtocol.ActionID.VerifyCommitAndDerive)?.();
-                // acceptor_received_eph_pub: recv_msg.eph_pub (set by action)
-                // acceptor_commit_ok: IF CommitMatches(acceptor_received_commit, recv_msg.eph_pub) THEN "true" ELSE "false" (set by action)
-                // acceptor_code: IF CommitMatches(acceptor_received_commit, recv_msg.eph_pub) THEN DeriveCode(acceptor_eph_pub, recv_msg.eph_pub) ELSE <<"none">> (set by action)
-                this.state = PairingCeremonyAcceptorState.DerivingCode;
+            case this.state === PairingCeremonyResponderState.AwaitingConfirm && ev === PairingCeremonyProtocol.EventID.RecvConfirm: {
+                this.actions.get(PairingCeremonyProtocol.ActionID.VerifyConfirm)?.();
+                this.responderPskConsumed = "true";
+                // responder_code: DeriveCode(HandshakeHash(responder_peer_static, responder_peer_eph, responder_static_pub, "responder_eph", responder_token_psk)) (set by action)
+                this.state = PairingCeremonyResponderState.AwaitingUserVerdict;
                 return [];
             }
-            case this.state === PairingCeremonyAcceptorState.DerivingCode && ev === PairingCeremonyProtocol.EventID.CodeReady: {
-                this.state = PairingCeremonyAcceptorState.AwaitingUserConfirm;
+            case this.state === PairingCeremonyResponderState.AwaitingUserVerdict && ev === PairingCeremonyProtocol.EventID.UserAccept: {
+                this.responderVerdict = "accept";
+                this.state = PairingCeremonyResponderState.AwaitingPeerVerdict;
                 return [];
             }
-            case this.state === PairingCeremonyAcceptorState.AwaitingUserConfirm && ev === PairingCeremonyProtocol.EventID.UserConfirm: {
-                this.acceptorUserConfirmed = "true";
-                this.state = PairingCeremonyAcceptorState.AwaitingPeerConfirm;
+            case this.state === PairingCeremonyResponderState.AwaitingUserVerdict && ev === PairingCeremonyProtocol.EventID.UserReject: {
+                this.responderVerdict = "reject";
+                this.state = PairingCeremonyResponderState.Rejected;
                 return [];
             }
-            case this.state === PairingCeremonyAcceptorState.AwaitingPeerConfirm && ev === PairingCeremonyProtocol.EventID.RecvConfirmToAcceptor: {
+            case this.state === PairingCeremonyResponderState.AwaitingPeerVerdict && ev === PairingCeremonyProtocol.EventID.RecvAcceptToResponder: {
                 this.actions.get(PairingCeremonyProtocol.ActionID.StoreRecord)?.();
-                this.acceptorReceivedConfirm = "true";
-                this.state = PairingCeremonyAcceptorState.Paired;
+                this.responderPeerVerdict = "accept";
+                this.state = PairingCeremonyResponderState.Paired;
                 return [];
             }
-            case this.state === PairingCeremonyAcceptorState.AwaitingUserConfirm && ev === PairingCeremonyProtocol.EventID.UserCancel: {
-                this.state = PairingCeremonyAcceptorState.Aborted;
+            case this.state === PairingCeremonyResponderState.AwaitingPeerVerdict && ev === PairingCeremonyProtocol.EventID.RecvRejectToResponder: {
+                this.responderPeerVerdict = "reject";
+                this.state = PairingCeremonyResponderState.Rejected;
                 return [];
             }
-            case this.state === PairingCeremonyAcceptorState.AwaitingPeerConfirm && ev === PairingCeremonyProtocol.EventID.UserCancel: {
-                this.state = PairingCeremonyAcceptorState.Aborted;
+            case this.state === PairingCeremonyResponderState.RegisteringRelay && ev === PairingCeremonyProtocol.EventID.Abort: {
+                this.state = PairingCeremonyResponderState.Aborted;
                 return [];
             }
-            case this.state === PairingCeremonyAcceptorState.WaitingForReveal && ev === PairingCeremonyProtocol.EventID.CommitFail: {
-                this.state = PairingCeremonyAcceptorState.Aborted;
+            case this.state === PairingCeremonyResponderState.WaitingForMessage1 && ev === PairingCeremonyProtocol.EventID.Abort: {
+                this.state = PairingCeremonyResponderState.Aborted;
+                return [];
+            }
+            case this.state === PairingCeremonyResponderState.AwaitingConfirm && ev === PairingCeremonyProtocol.EventID.Abort: {
+                this.state = PairingCeremonyResponderState.Aborted;
+                return [];
+            }
+            case this.state === PairingCeremonyResponderState.AwaitingUserVerdict && ev === PairingCeremonyProtocol.EventID.Abort: {
+                this.state = PairingCeremonyResponderState.Aborted;
+                return [];
+            }
+            case this.state === PairingCeremonyResponderState.AwaitingPeerVerdict && ev === PairingCeremonyProtocol.EventID.Abort: {
+                this.state = PairingCeremonyResponderState.Aborted;
                 return [];
             }
         }
@@ -216,17 +220,13 @@ export class PairingCeremonyAcceptorMachine {
 export class PairingCeremonyInitiatorMachine {
     readonly protocol = PairingCeremonyProtocol;
     state: PairingCeremonyInitiatorState;
-    initiatorEphPub: string = "none"; // initiator's ephemeral X25519 public key
-    initiatorCommit: string = "none"; // SHA256("pigeon-sas-commit"||eph||blind) for initiator_eph_pub
-    receivedAcceptorEphPub: string = "none"; // acceptor ephemeral pubkey from token (trusted, out-of-band)
-    receivedAcceptorIdentity: string = "none"; // acceptor identity pubkey from token
-    receivedAcceptorInstance: string = "none"; // acceptor instance ID from token
-    initiatorReceivedEphPub: string = "none"; // ephemeral pubkey initiator saw in welcome (may be adversary's)
-    initiatorReceivedIdentity: string = "none"; // identity pubkey initiator saw in welcome
-    initiatorReceivedInstance: string = "none"; // instance ID initiator saw in welcome
-    initiatorCode: string = ""; // confirmation code initiator derived from its (ephA, ephB) view
-    initiatorUserConfirmed: string = "false"; // has the initiator's local human pressed y?
-    initiatorReceivedConfirm: string = "false"; // has the initiator received acceptor's confirm message?
+    initiatorTokenStatic: string = "none"; // responder static key from the token
+    initiatorTokenPsk: string = "none"; // psk from the token
+    initiatorPeerEph: string = "none"; // responder ephemeral key from message 2
+    initiatorSecret: string = "none"; // pairing secret decrypted from message 2
+    initiatorCode: string = ""; // confirmation code from the initiator's final handshake hash
+    initiatorVerdict: string = "none"; // the initiator user's verdict
+    initiatorPeerVerdict: string = "none"; // the responder's verdict as the initiator received it
     actions: Map<PairingCeremonyProtocol.ActionID, () => void> = new Map();
 
     constructor() {
@@ -235,64 +235,64 @@ export class PairingCeremonyInitiatorMachine {
 
     handleEvent(ev: PairingCeremonyProtocol.EventID): string[] {
         switch (true) {
-            case this.state === PairingCeremonyInitiatorState.Idle && ev === PairingCeremonyProtocol.EventID.TokenReceived: {
+            case this.state === PairingCeremonyInitiatorState.Idle && ev === PairingCeremonyProtocol.EventID.TokenAccepted: {
                 this.actions.get(PairingCeremonyProtocol.ActionID.DecodeToken)?.();
-                this.receivedAcceptorEphPub = "acceptor_eph";
-                this.receivedAcceptorIdentity = "acceptor_id";
-                this.receivedAcceptorInstance = "acceptor_instance";
-                this.state = PairingCeremonyInitiatorState.DecodingToken;
-                return [];
-            }
-            case this.state === PairingCeremonyInitiatorState.DecodingToken && ev === PairingCeremonyProtocol.EventID.TokenDecoded: {
-                this.actions.get(PairingCeremonyProtocol.ActionID.GenEphemeral)?.();
-                this.initiatorEphPub = "initiator_eph";
-                this.initiatorCommit = "initiator_commit";
-                this.state = PairingCeremonyInitiatorState.GeneratingEphemeral;
-                return [];
-            }
-            case this.state === PairingCeremonyInitiatorState.GeneratingEphemeral && ev === PairingCeremonyProtocol.EventID.EphemeralReady: {
-                this.actions.get(PairingCeremonyProtocol.ActionID.DialRelay)?.();
+                this.initiatorTokenStatic = "responder_static";
+                this.initiatorTokenPsk = "psk";
                 this.state = PairingCeremonyInitiatorState.ConnectingRelay;
                 return [];
             }
-            case this.state === PairingCeremonyInitiatorState.ConnectingRelay && ev === PairingCeremonyProtocol.EventID.RelayConnected: {
-                this.state = PairingCeremonyInitiatorState.AwaitingWelcome;
-                return [];
-            }
-            case this.state === PairingCeremonyInitiatorState.AwaitingWelcome && ev === PairingCeremonyProtocol.EventID.RecvWelcome: {
-                this.actions.get(PairingCeremonyProtocol.ActionID.SendReveal)?.();
-                // initiator_received_eph_pub: recv_msg.eph_pub (set by action)
-                // initiator_received_identity: recv_msg.identity_pub (set by action)
-                // initiator_received_instance: recv_msg.instance_id (set by action)
-                this.state = PairingCeremonyInitiatorState.Revealing;
-                return [];
-            }
-            case this.state === PairingCeremonyInitiatorState.Revealing && ev === PairingCeremonyProtocol.EventID.RevealSent: {
-                this.actions.get(PairingCeremonyProtocol.ActionID.DeriveCode)?.();
-                // initiator_code: DeriveCode(initiator_eph_pub, initiator_received_eph_pub) (set by action)
-                this.state = PairingCeremonyInitiatorState.DerivingCode;
-                return [];
-            }
-            case this.state === PairingCeremonyInitiatorState.DerivingCode && ev === PairingCeremonyProtocol.EventID.CodeReady: {
-                this.state = PairingCeremonyInitiatorState.AwaitingUserConfirm;
-                return [];
-            }
-            case this.state === PairingCeremonyInitiatorState.AwaitingUserConfirm && ev === PairingCeremonyProtocol.EventID.UserConfirm: {
-                this.initiatorUserConfirmed = "true";
-                this.state = PairingCeremonyInitiatorState.AwaitingPeerConfirm;
-                return [];
-            }
-            case this.state === PairingCeremonyInitiatorState.AwaitingPeerConfirm && ev === PairingCeremonyProtocol.EventID.RecvConfirmToInitiator: {
-                this.actions.get(PairingCeremonyProtocol.ActionID.StoreRecord)?.();
-                this.initiatorReceivedConfirm = "true";
-                this.state = PairingCeremonyInitiatorState.Paired;
-                return [];
-            }
-            case this.state === PairingCeremonyInitiatorState.AwaitingUserConfirm && ev === PairingCeremonyProtocol.EventID.UserCancel: {
+            case this.state === PairingCeremonyInitiatorState.Idle && ev === PairingCeremonyProtocol.EventID.Abort: {
                 this.state = PairingCeremonyInitiatorState.Aborted;
                 return [];
             }
-            case this.state === PairingCeremonyInitiatorState.AwaitingPeerConfirm && ev === PairingCeremonyProtocol.EventID.UserCancel: {
+            case this.state === PairingCeremonyInitiatorState.ConnectingRelay && ev === PairingCeremonyProtocol.EventID.RelayConnected: {
+                this.actions.get(PairingCeremonyProtocol.ActionID.WriteMessage1)?.();
+                this.state = PairingCeremonyInitiatorState.AwaitingMessage2;
+                return [];
+            }
+            case this.state === PairingCeremonyInitiatorState.AwaitingMessage2 && ev === PairingCeremonyProtocol.EventID.RecvMessage2: {
+                this.actions.get(PairingCeremonyProtocol.ActionID.ReadMessage2)?.();
+                // initiator_peer_eph: recv_msg.eph (set by action)
+                // initiator_secret: recv_msg.secret (set by action)
+                // initiator_code: DeriveCode(HandshakeHash(initiator_static_pub, "initiator_eph", initiator_token_static, recv_msg.eph, initiator_token_psk)) (set by action)
+                this.state = PairingCeremonyInitiatorState.AwaitingUserVerdict;
+                return [];
+            }
+            case this.state === PairingCeremonyInitiatorState.AwaitingUserVerdict && ev === PairingCeremonyProtocol.EventID.UserAccept: {
+                this.initiatorVerdict = "accept";
+                this.state = PairingCeremonyInitiatorState.AwaitingPeerVerdict;
+                return [];
+            }
+            case this.state === PairingCeremonyInitiatorState.AwaitingUserVerdict && ev === PairingCeremonyProtocol.EventID.UserReject: {
+                this.initiatorVerdict = "reject";
+                this.state = PairingCeremonyInitiatorState.Rejected;
+                return [];
+            }
+            case this.state === PairingCeremonyInitiatorState.AwaitingPeerVerdict && ev === PairingCeremonyProtocol.EventID.RecvAcceptToInitiator: {
+                this.actions.get(PairingCeremonyProtocol.ActionID.StoreRecord)?.();
+                this.initiatorPeerVerdict = "accept";
+                this.state = PairingCeremonyInitiatorState.Paired;
+                return [];
+            }
+            case this.state === PairingCeremonyInitiatorState.AwaitingPeerVerdict && ev === PairingCeremonyProtocol.EventID.RecvRejectToInitiator: {
+                this.initiatorPeerVerdict = "reject";
+                this.state = PairingCeremonyInitiatorState.Rejected;
+                return [];
+            }
+            case this.state === PairingCeremonyInitiatorState.ConnectingRelay && ev === PairingCeremonyProtocol.EventID.Abort: {
+                this.state = PairingCeremonyInitiatorState.Aborted;
+                return [];
+            }
+            case this.state === PairingCeremonyInitiatorState.AwaitingMessage2 && ev === PairingCeremonyProtocol.EventID.Abort: {
+                this.state = PairingCeremonyInitiatorState.Aborted;
+                return [];
+            }
+            case this.state === PairingCeremonyInitiatorState.AwaitingUserVerdict && ev === PairingCeremonyProtocol.EventID.Abort: {
+                this.state = PairingCeremonyInitiatorState.Aborted;
+                return [];
+            }
+            case this.state === PairingCeremonyInitiatorState.AwaitingPeerVerdict && ev === PairingCeremonyProtocol.EventID.Abort: {
                 this.state = PairingCeremonyInitiatorState.Aborted;
                 return [];
             }

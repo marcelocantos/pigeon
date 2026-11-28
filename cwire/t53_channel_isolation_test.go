@@ -25,14 +25,14 @@ func TestT53StreamAndDatagramIndependentCounters(t *testing.T) {
 		t.Fatalf("GenerateKeypair peer: %v", err)
 	}
 	nonce := bytes.Repeat([]byte{0xab}, 16)
-	client, err := cwire.DeriveSessionMaterial(&cwire.PairingRecord{
+	client, err := cwire.DeriveSessionMaterial(&cwire.PairingRecordV1{
 		LocalPrivKey: kp.PrivKey,
 		PeerPubKey:   peer.PubKey,
 	}, false, nonce)
 	if err != nil {
 		t.Fatalf("client material: %v", err)
 	}
-	backend, err := cwire.DeriveSessionMaterial(&cwire.PairingRecord{
+	backend, err := cwire.DeriveSessionMaterial(&cwire.PairingRecordV1{
 		LocalPrivKey: peer.PrivKey,
 		PeerPubKey:   kp.PubKey,
 	}, true, nonce)

@@ -285,6 +285,10 @@ static int noise_mix_dh(noise_symmetric *ss,
 
 // --- HandshakeState (Noise section 5.3) ---
 
+struct pigeon_noise_handshake;
+static int noise_mix_static_dh(struct pigeon_noise_handshake *hs,
+                               const uint8_t pub[PIGEON_NOISE_KEY_LEN]);
+
 typedef enum {
     NOISE_HS_INITIATOR_WRITE_MESSAGE1,
     NOISE_HS_INITIATOR_READ_MESSAGE2,
@@ -300,6 +304,10 @@ struct pigeon_noise_handshake {
     bool has_remote_static;
     bool ephemeral_fixed; // test hook only
     noise_symmetric ss;
+    // The static key: s_priv held here, or an identity store's DH
+    // callback (external_static) when the private key stays outside.
+    bool external_static;
+    pigeon_noise_static_key external;
     uint8_t s_priv[PIGEON_NOISE_KEY_LEN];
     uint8_t s_pub[PIGEON_NOISE_KEY_LEN];
     uint8_t e_priv[PIGEON_NOISE_KEY_LEN];
@@ -324,14 +332,18 @@ static void noise_handshake_end(pigeon_noise_handshake *hs)
     hs->state = NOISE_HS_ENDED;
 }
 
+// Exactly one of static_private and static_key is set.
 static int noise_handshake_new(pigeon_noise_handshake **out, bool initiator,
-                               const uint8_t static_private[PIGEON_NOISE_KEY_LEN],
+                               const uint8_t *static_private,
+                               const pigeon_noise_static_key *static_key,
                                const uint8_t *responder_static_public,
                                const uint8_t *prologue, size_t prologue_len)
 {
     if (!out) return PIGEON_NOISE_ERR_ARGUMENT;
     *out = NULL;
-    if (!static_private || (prologue_len > 0 && !prologue)) return PIGEON_NOISE_ERR_ARGUMENT;
+    if ((static_private == NULL) == (static_key == NULL)) return PIGEON_NOISE_ERR_ARGUMENT;
+    if (static_key && !static_key->dh) return PIGEON_NOISE_ERR_ARGUMENT;
+    if (prologue_len > 0 && !prologue) return PIGEON_NOISE_ERR_ARGUMENT;
     if (initiator && !responder_static_public) return PIGEON_NOISE_ERR_ARGUMENT;
 
     // The library's first use: sodium_init is idempotent and thread-safe.
@@ -340,10 +352,16 @@ static int noise_handshake_new(pigeon_noise_handshake **out, bool initiator,
     pigeon_noise_handshake *hs = calloc(1, sizeof(*hs));
     if (!hs) return PIGEON_NOISE_ERR_NOMEM;
     hs->initiator = initiator;
-    memcpy(hs->s_priv, static_private, PIGEON_NOISE_KEY_LEN);
-    if (crypto_scalarmult_base(hs->s_pub, hs->s_priv) != 0) {
-        pigeon_noise_handshake_free(hs);
-        return PIGEON_NOISE_ERR_DH;
+    if (static_key) {
+        hs->external_static = true;
+        hs->external = *static_key;
+        memcpy(hs->s_pub, static_key->public_key, PIGEON_NOISE_KEY_LEN);
+    } else {
+        memcpy(hs->s_priv, static_private, PIGEON_NOISE_KEY_LEN);
+        if (crypto_scalarmult_base(hs->s_pub, hs->s_priv) != 0) {
+            pigeon_noise_handshake_free(hs);
+            return PIGEON_NOISE_ERR_DH;
+        }
     }
 
     // InitializeSymmetric(protocol_name): h = HASH(name), ck = h.
@@ -372,7 +390,8 @@ int pigeon_noise_initiator_new(pigeon_noise_handshake **out,
                                const uint8_t responder_static_public[PIGEON_NOISE_KEY_LEN],
                                const uint8_t *prologue, size_t prologue_len)
 {
-    return noise_handshake_new(out, true, static_private, responder_static_public,
+    if (!static_private) return PIGEON_NOISE_ERR_ARGUMENT;
+    return noise_handshake_new(out, true, static_private, NULL, responder_static_public,
                                prologue, prologue_len);
 }
 
@@ -380,7 +399,44 @@ int pigeon_noise_responder_new(pigeon_noise_handshake **out,
                                const uint8_t static_private[PIGEON_NOISE_KEY_LEN],
                                const uint8_t *prologue, size_t prologue_len)
 {
-    return noise_handshake_new(out, false, static_private, NULL, prologue, prologue_len);
+    if (!static_private) return PIGEON_NOISE_ERR_ARGUMENT;
+    return noise_handshake_new(out, false, static_private, NULL, NULL, prologue, prologue_len);
+}
+
+int pigeon_noise_initiator_new_with_static(pigeon_noise_handshake **out,
+                                           const pigeon_noise_static_key *static_key,
+                                           const uint8_t responder_static_public[PIGEON_NOISE_KEY_LEN],
+                                           const uint8_t *prologue, size_t prologue_len)
+{
+    if (!static_key) return PIGEON_NOISE_ERR_ARGUMENT;
+    return noise_handshake_new(out, true, NULL, static_key, responder_static_public,
+                               prologue, prologue_len);
+}
+
+int pigeon_noise_responder_new_with_static(pigeon_noise_handshake **out,
+                                           const pigeon_noise_static_key *static_key,
+                                           const uint8_t *prologue, size_t prologue_len)
+{
+    if (!static_key) return PIGEON_NOISE_ERR_ARGUMENT;
+    return noise_handshake_new(out, false, NULL, static_key, NULL, prologue, prologue_len);
+}
+
+// MixKey(DH(s, pub)) for this side's static key, through the identity
+// store's callback when the private key is held outside. An all-zero
+// result is rejected exactly as for an in-core key.
+static int noise_mix_static_dh(pigeon_noise_handshake *hs,
+                               const uint8_t pub[PIGEON_NOISE_KEY_LEN])
+{
+    if (!hs->external_static) return noise_mix_dh(&hs->ss, hs->s_priv, pub);
+    uint8_t dh[NOISE_DHLEN];
+    if (hs->external.dh(hs->external.userdata, pub, dh) != 0 ||
+        sodium_is_zero(dh, sizeof(dh))) {
+        sodium_memzero(dh, sizeof(dh));
+        return PIGEON_NOISE_ERR_DH;
+    }
+    noise_mix_key(&hs->ss, dh);
+    sodium_memzero(dh, sizeof(dh));
+    return PIGEON_NOISE_OK;
 }
 
 void pigeon_noise_handshake_free(pigeon_noise_handshake *hs)
@@ -436,7 +492,7 @@ int pigeon_noise_write_message1(pigeon_noise_handshake *hs,
     if (rv != PIGEON_NOISE_OK) goto fail;
 
     // ss
-    rv = noise_mix_dh(&hs->ss, hs->s_priv, hs->rs);
+    rv = noise_mix_static_dh(hs, hs->rs);
     if (rv != PIGEON_NOISE_OK) goto fail;
 
     // payload
@@ -481,7 +537,7 @@ int pigeon_noise_read_message1(pigeon_noise_handshake *hs,
     noise_mix_key(&hs->ss, hs->re);
 
     // es
-    rv = noise_mix_dh(&hs->ss, hs->s_priv, hs->re);
+    rv = noise_mix_static_dh(hs, hs->re);
     if (rv != PIGEON_NOISE_OK) goto fail;
 
     // s
@@ -491,7 +547,7 @@ int pigeon_noise_read_message1(pigeon_noise_handshake *hs,
     hs->has_remote_static = true;
 
     // ss
-    rv = noise_mix_dh(&hs->ss, hs->s_priv, hs->rs);
+    rv = noise_mix_static_dh(hs, hs->rs);
     if (rv != PIGEON_NOISE_OK) goto fail;
 
     // payload
@@ -569,6 +625,7 @@ int pigeon_noise_write_message2(pigeon_noise_handshake *hs,
     *out_len = msg_len;
     sodium_memzero(hs->e_priv, sizeof(hs->e_priv));
     sodium_memzero(hs->s_priv, sizeof(hs->s_priv));
+    sodium_memzero(&hs->external, sizeof(hs->external)); // last use of the static key
     hs->state = NOISE_HS_COMPLETE;
     return PIGEON_NOISE_OK;
 
@@ -609,7 +666,7 @@ int pigeon_noise_read_message2(pigeon_noise_handshake *hs,
     if (rv != PIGEON_NOISE_OK) goto fail;
 
     // se: the initiator's static with the responder's ephemeral
-    rv = noise_mix_dh(&hs->ss, hs->s_priv, hs->re);
+    rv = noise_mix_static_dh(hs, hs->re);
     if (rv != PIGEON_NOISE_OK) goto fail;
 
     // psk
@@ -624,6 +681,7 @@ int pigeon_noise_read_message2(pigeon_noise_handshake *hs,
     *payload_len = n;
     sodium_memzero(hs->e_priv, sizeof(hs->e_priv));
     sodium_memzero(hs->s_priv, sizeof(hs->s_priv));
+    sodium_memzero(&hs->external, sizeof(hs->external)); // last use of the static key
     hs->state = NOISE_HS_COMPLETE;
     return PIGEON_NOISE_OK;
 

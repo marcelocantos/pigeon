@@ -108,6 +108,14 @@ rm -f "$OUTDIR/.wire_fragment.h"
         -e '/^\/\/ SPDX/d' \
         "$SRCDIR/include/pigeon/noise.h"
     echo ""
+    echo "// --- Protocol v2 pairing (from pairing.h) ---"
+    echo ""
+    sed -e '/^\/\/ Copyright/d' \
+        -e '/^\/\/ SPDX/d' \
+        -e '/#include "pigeon.h"/d' \
+        -e '/#include "noise.h"/d' \
+        "$SRCDIR/include/pigeon/pairing.h"
+    echo ""
     echo "#endif // PIGEON_H_AMALGAMATED_EXTRAS"
 } >> "$OUTDIR/pigeon.h"
 

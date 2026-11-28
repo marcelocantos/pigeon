@@ -137,14 +137,14 @@ func TestConnectActivationRoundTrip(t *testing.T) {
 	}
 
 	// Client's PairingRecord: local = client keys, peer = backend pubkey.
-	clientRec := &cwire.PairingRecord{
+	clientRec := &cwire.PairingRecordV1{
 		PeerInstanceID: "backend-001",
 		LocalPrivKey:   clientKP.PrivKey,
 		LocalPubKey:    clientKP.PubKey,
 		PeerPubKey:     backendKP.PubKey,
 	}
 	// Backend's PairingRecord: local = backend keys, peer = client pubkey.
-	backendRec := &cwire.PairingRecord{
+	backendRec := &cwire.PairingRecordV1{
 		PeerInstanceID: "client-001",
 		LocalPrivKey:   backendKP.PrivKey,
 		LocalPubKey:    backendKP.PubKey,
@@ -203,7 +203,7 @@ func TestConnectActivationRoundTrip(t *testing.T) {
 			Primary: stream,
 			// Under T45 activation mode writes no primary header — the
 			// client's auth_request is the first message on the pipe.
-			ResolveFn: func(id string) (*cwire.PairingRecord, bool) {
+			ResolveFn: func(id string) (*cwire.PairingRecordV1, bool) {
 				if id == deviceID {
 					return backendRec, true
 				}

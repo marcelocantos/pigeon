@@ -27,7 +27,7 @@ func TestDeriveSessionChannelPerNonceDistinct(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateKeypair (peer): %v", err)
 	}
-	rec := &cwire.PairingRecord{
+	rec := &cwire.PairingRecordV1{
 		PeerInstanceID: "peer-001",
 		LocalPrivKey:   localKP.PrivKey,
 		LocalPubKey:    localKP.PubKey,

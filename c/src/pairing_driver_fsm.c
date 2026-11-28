@@ -3,119 +3,115 @@
 
 #include "pigeon/pairing_driver_fsm.h"
 
+// The generated step()/handle_message() return 1 when a transition fired.
 static int step_ok(int rv)
 {
 	return rv == 1 ? 0 : -1;
 }
 
-int pigeon_pair_driver_acceptor_setup(pigeon_acceptor_machine *m)
+// --- Responder ---
+
+int pigeon_pair_driver_responder_setup(pigeon_responder_machine *m)
 {
 	if (!m) return -1;
-	if (step_ok(pigeon_acceptor_step(m, PIGEON_PAIRINGCEREMONY_EVENT_PAIR_BEGIN)) != 0) return -1;
-	if (step_ok(pigeon_acceptor_step(m, PIGEON_PAIRINGCEREMONY_EVENT_EPHEMERAL_READY)) != 0) return -1;
-	if (step_ok(pigeon_acceptor_step(m, PIGEON_PAIRINGCEREMONY_EVENT_RELAY_REGISTERED)) != 0) return -1;
-	return 0;
+	if (step_ok(pigeon_responder_step(m, PIGEON_PAIRINGCEREMONY_EVENT_PAIR_BEGIN)) != 0) return -1;
+	return step_ok(pigeon_responder_step(m, PIGEON_PAIRINGCEREMONY_EVENT_RELAY_REGISTERED));
 }
 
-int pigeon_pair_driver_acceptor_on_hello(pigeon_acceptor_machine *m)
+int pigeon_pair_driver_responder_on_message1(pigeon_responder_machine *m)
 {
 	if (!m) return -1;
-	return step_ok(pigeon_acceptor_handle_message(m, PIGEON_PAIRINGCEREMONY_MSG_HELLO));
+	return step_ok(pigeon_responder_handle_message(m, PIGEON_PAIRINGCEREMONY_MSG_MESSAGE1));
 }
 
-int pigeon_pair_driver_acceptor_on_reveal_ok(pigeon_acceptor_machine *m)
+int pigeon_pair_driver_responder_on_confirm(pigeon_responder_machine *m)
 {
 	if (!m) return -1;
-	return step_ok(pigeon_acceptor_handle_message(m, PIGEON_PAIRINGCEREMONY_MSG_REVEAL));
+	return step_ok(pigeon_responder_handle_message(m, PIGEON_PAIRINGCEREMONY_MSG_CONFIRM));
 }
 
-int pigeon_pair_driver_acceptor_on_commit_fail(pigeon_acceptor_machine *m)
+int pigeon_pair_driver_responder_user_verdict(pigeon_responder_machine *m, bool accept)
 {
 	if (!m) return -1;
-	return step_ok(pigeon_acceptor_step(m, PIGEON_PAIRINGCEREMONY_EVENT_COMMIT_FAIL));
+	return step_ok(pigeon_responder_step(m, accept ? PIGEON_PAIRINGCEREMONY_EVENT_USER_ACCEPT
+	                                               : PIGEON_PAIRINGCEREMONY_EVENT_USER_REJECT));
 }
 
-int pigeon_pair_driver_acceptor_after_code_derived(pigeon_acceptor_machine *m)
+int pigeon_pair_driver_responder_peer_verdict(pigeon_responder_machine *m, bool accept)
 {
 	if (!m) return -1;
-	return step_ok(pigeon_acceptor_step(m, PIGEON_PAIRINGCEREMONY_EVENT_CODE_READY));
+	return step_ok(pigeon_responder_handle_message(
+		m, accept ? PIGEON_PAIRINGCEREMONY_MSG_ACCEPT_TO_RESPONDER
+		          : PIGEON_PAIRINGCEREMONY_MSG_REJECT_TO_RESPONDER));
 }
 
-int pigeon_pair_driver_acceptor_after_user_confirm(pigeon_acceptor_machine *m)
+int pigeon_pair_driver_responder_abort(pigeon_responder_machine *m)
 {
 	if (!m) return -1;
-	return step_ok(pigeon_acceptor_step(m, PIGEON_PAIRINGCEREMONY_EVENT_USER_CONFIRM));
+	return step_ok(pigeon_responder_step(m, PIGEON_PAIRINGCEREMONY_EVENT_ABORT));
 }
 
-int pigeon_pair_driver_acceptor_on_peer_confirm(pigeon_acceptor_machine *m)
-{
-	if (!m) return -1;
-	return step_ok(pigeon_acceptor_handle_message(m, PIGEON_PAIRINGCEREMONY_MSG_CONFIRM_TO_ACCEPTOR));
-}
+// --- Initiator ---
 
 int pigeon_pair_driver_initiator_setup(pigeon_initiator_machine *m)
 {
 	if (!m) return -1;
-	if (step_ok(pigeon_initiator_step(m, PIGEON_PAIRINGCEREMONY_EVENT_TOKEN_RECEIVED)) != 0) return -1;
-	if (step_ok(pigeon_initiator_step(m, PIGEON_PAIRINGCEREMONY_EVENT_TOKEN_DECODED)) != 0) return -1;
-	if (step_ok(pigeon_initiator_step(m, PIGEON_PAIRINGCEREMONY_EVENT_EPHEMERAL_READY)) != 0) return -1;
-	return 0;
+	return step_ok(pigeon_initiator_step(m, PIGEON_PAIRINGCEREMONY_EVENT_TOKEN_ACCEPTED));
 }
 
-int pigeon_pair_driver_initiator_before_hello(pigeon_initiator_machine *m)
+int pigeon_pair_driver_initiator_before_message1(pigeon_initiator_machine *m)
 {
 	if (!m) return -1;
 	return step_ok(pigeon_initiator_step(m, PIGEON_PAIRINGCEREMONY_EVENT_RELAY_CONNECTED));
 }
 
-int pigeon_pair_driver_initiator_on_welcome(pigeon_initiator_machine *m)
+int pigeon_pair_driver_initiator_on_message2(pigeon_initiator_machine *m)
 {
 	if (!m) return -1;
-	return step_ok(pigeon_initiator_handle_message(m, PIGEON_PAIRINGCEREMONY_MSG_WELCOME));
+	return step_ok(pigeon_initiator_handle_message(m, PIGEON_PAIRINGCEREMONY_MSG_MESSAGE2));
 }
 
-int pigeon_pair_driver_initiator_after_reveal_sent(pigeon_initiator_machine *m)
+int pigeon_pair_driver_initiator_user_verdict(pigeon_initiator_machine *m, bool accept)
 {
 	if (!m) return -1;
-	if (step_ok(pigeon_initiator_step(m, PIGEON_PAIRINGCEREMONY_EVENT_REVEAL_SENT)) != 0) return -1;
-	return step_ok(pigeon_initiator_step(m, PIGEON_PAIRINGCEREMONY_EVENT_CODE_READY));
+	return step_ok(pigeon_initiator_step(m, accept ? PIGEON_PAIRINGCEREMONY_EVENT_USER_ACCEPT
+	                                               : PIGEON_PAIRINGCEREMONY_EVENT_USER_REJECT));
 }
 
-int pigeon_pair_driver_initiator_after_user_confirm(pigeon_initiator_machine *m)
+int pigeon_pair_driver_initiator_peer_verdict(pigeon_initiator_machine *m, bool accept)
 {
 	if (!m) return -1;
-	return step_ok(pigeon_initiator_step(m, PIGEON_PAIRINGCEREMONY_EVENT_USER_CONFIRM));
+	return step_ok(pigeon_initiator_handle_message(
+		m, accept ? PIGEON_PAIRINGCEREMONY_MSG_ACCEPT_TO_INITIATOR
+		          : PIGEON_PAIRINGCEREMONY_MSG_REJECT_TO_INITIATOR));
 }
 
-int pigeon_pair_driver_initiator_on_peer_confirm(pigeon_initiator_machine *m)
+int pigeon_pair_driver_initiator_abort(pigeon_initiator_machine *m)
 {
 	if (!m) return -1;
-	return step_ok(pigeon_initiator_handle_message(m, PIGEON_PAIRINGCEREMONY_MSG_CONFIRM_TO_INITIATOR));
+	return step_ok(pigeon_initiator_step(m, PIGEON_PAIRINGCEREMONY_EVENT_ABORT));
 }
 
 int pigeon_pair_driver_replay_happy_path(void)
 {
-	pigeon_acceptor_machine acc;
-	pigeon_initiator_machine init;
+	pigeon_responder_machine res;
+	pigeon_initiator_machine ini;
 
-	pigeon_acceptor_machine_init(&acc);
-	pigeon_initiator_machine_init(&init);
+	pigeon_responder_machine_init(&res);
+	pigeon_initiator_machine_init(&ini);
 
-	if (pigeon_pair_driver_acceptor_setup(&acc) != 0) return -1;
-	if (pigeon_pair_driver_acceptor_on_hello(&acc) != 0) return -1;
-	if (pigeon_pair_driver_acceptor_on_reveal_ok(&acc) != 0) return -1;
-	if (pigeon_pair_driver_acceptor_after_code_derived(&acc) != 0) return -1;
-	if (pigeon_pair_driver_acceptor_after_user_confirm(&acc) != 0) return -1;
-	if (pigeon_pair_driver_acceptor_on_peer_confirm(&acc) != 0) return -1;
-	if (acc.state != PIGEON_ACCEPTOR_PAIRED) return -1;
-
-	if (pigeon_pair_driver_initiator_setup(&init) != 0) return -1;
-	if (pigeon_pair_driver_initiator_before_hello(&init) != 0) return -1;
-	if (pigeon_pair_driver_initiator_on_welcome(&init) != 0) return -1;
-	if (pigeon_pair_driver_initiator_after_reveal_sent(&init) != 0) return -1;
-	if (pigeon_pair_driver_initiator_after_user_confirm(&init) != 0) return -1;
-	if (pigeon_pair_driver_initiator_on_peer_confirm(&init) != 0) return -1;
-	if (init.state != PIGEON_INITIATOR_PAIRED) return -1;
-
+	// The order the two drivers reach each step over a real connection.
+	if (pigeon_pair_driver_responder_setup(&res) != 0) return -1;
+	if (pigeon_pair_driver_initiator_setup(&ini) != 0) return -1;
+	if (pigeon_pair_driver_initiator_before_message1(&ini) != 0) return -1;
+	if (pigeon_pair_driver_responder_on_message1(&res) != 0) return -1;
+	if (pigeon_pair_driver_initiator_on_message2(&ini) != 0) return -1;
+	if (pigeon_pair_driver_responder_on_confirm(&res) != 0) return -1;
+	if (pigeon_pair_driver_responder_user_verdict(&res, true) != 0) return -1;
+	if (pigeon_pair_driver_initiator_user_verdict(&ini, true) != 0) return -1;
+	if (pigeon_pair_driver_initiator_peer_verdict(&ini, true) != 0) return -1;
+	if (pigeon_pair_driver_responder_peer_verdict(&res, true) != 0) return -1;
+	if (res.state != PIGEON_RESPONDER_PAIRED) return -1;
+	if (ini.state != PIGEON_INITIATOR_PAIRED) return -1;
 	return 0;
 }

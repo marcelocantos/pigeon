@@ -79,6 +79,36 @@ int pigeon_noise_responder_new(pigeon_noise_handshake **out,
                                const uint8_t static_private[PIGEON_NOISE_KEY_LEN],
                                const uint8_t *prologue, size_t prologue_len);
 
+// A long-term static key held outside the core: in an identity store
+// (crypto.Identity in Go, Keychain, Android Keystore) that performs the
+// X25519 operation without handing out the private key
+// (docs/protocol-v2.md section 3). dh writes X25519(static private,
+// peer_public) into out and returns 0, or returns nonzero on failure.
+// The handshake rejects an all-zero result itself.
+typedef int (*pigeon_noise_dh_fn)(void *userdata,
+                                  const uint8_t peer_public[PIGEON_NOISE_KEY_LEN],
+                                  uint8_t out[PIGEON_NOISE_KEY_LEN]);
+
+typedef struct {
+    uint8_t            public_key[PIGEON_NOISE_KEY_LEN];
+    pigeon_noise_dh_fn dh;
+    void              *userdata;
+} pigeon_noise_static_key;
+
+// As pigeon_noise_initiator_new and pigeon_noise_responder_new, with the
+// static key's DH done by the caller's identity store. The handshake
+// copies *static_key and calls dh synchronously from the message calls
+// on the calling thread; userdata must stay valid until the handshake
+// has written or read its last message.
+int pigeon_noise_initiator_new_with_static(pigeon_noise_handshake **out,
+                                           const pigeon_noise_static_key *static_key,
+                                           const uint8_t responder_static_public[PIGEON_NOISE_KEY_LEN],
+                                           const uint8_t *prologue, size_t prologue_len);
+
+int pigeon_noise_responder_new_with_static(pigeon_noise_handshake **out,
+                                           const pigeon_noise_static_key *static_key,
+                                           const uint8_t *prologue, size_t prologue_len);
+
 // Wipes and frees. NULL is ignored.
 void pigeon_noise_handshake_free(pigeon_noise_handshake *hs);
 

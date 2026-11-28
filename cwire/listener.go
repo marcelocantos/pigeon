@@ -31,7 +31,7 @@ import (
 
 // PairingResolver looks up the PairingRecord for a given device ID.
 // Return (nil, false) to reject the client.
-type PairingResolver func(deviceID string) (*PairingRecord, bool)
+type PairingResolver func(deviceID string) (*PairingRecordV1, bool)
 
 // AcceptIncomingStream pulls the next peer-opened sub-stream with the
 // given name off the session's own QUIC pipe (T45: each session owns
@@ -118,7 +118,7 @@ func ConnectOnTransport(
 	primaryHandle unsafe.Pointer,
 	peerInstanceID string,
 	deviceID string,
-	record *PairingRecord,
+	record *PairingRecordV1,
 	datagrams []DatagramChannel,
 ) (*Session, error) {
 	if ref == nil || ref.cudata == nil {

@@ -7,8 +7,8 @@
 //
 // Pair new clients with the sibling `pair` subcommand (./backend pair).
 // The CLI dials the daemon's local backchannel socket; the daemon
-// runs the acceptor-side pairing ceremony, writes the resulting
-// PairingRecord into pairings.json, and the in-memory pairings map is
+// runs the responder side of the pairing ceremony, writes the resulting
+// v2 PairingRecord into pairings.json, and the in-memory pairings map is
 // updated atomically — no fsnotify, no restart.
 //
 // Copyright 2026 Marcelo Cantos
@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -46,23 +47,52 @@ var dgChannels = map[string]uint64{
 // `pair` subcommand and the running daemon is how the CLI finds us.
 const appName = "echo-backend"
 
-func loadPairings(path string) (map[string]*crypto.PairingRecordV1, error) {
+// The store is a JSON object mapping each paired client's instance ID to
+// its v2 pairing record (docs/protocol-v2.md section 9), base64url-nopad.
+// The record holds the pairing secret but no private key; the file is
+// written 0600. Keys are the instance IDs computed from the
+// authenticated peer static keys, never names a client chose.
+
+func loadPairings(path string, identity crypto.Identity) (map[string]*crypto.PairingRecord, error) {
+	out := map[string]*crypto.PairingRecord{}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return map[string]*crypto.PairingRecordV1{}, nil
+			return out, nil
 		}
 		return nil, err
 	}
-	out := map[string]*crypto.PairingRecordV1{}
-	if err := json.Unmarshal(b, &out); err != nil {
+	stored := map[string]string{}
+	if err := json.Unmarshal(b, &stored); err != nil {
 		return nil, err
+	}
+	for id, text := range stored {
+		raw, err := base64.RawURLEncoding.DecodeString(text)
+		if err != nil {
+			return nil, fmt.Errorf("pairing %s: %w", id, err)
+		}
+		rec, err := crypto.UnmarshalPairingRecord(raw, identity.PublicKey())
+		if err != nil {
+			return nil, fmt.Errorf("pairing %s: %w", id, err)
+		}
+		if rec.PeerInstanceID != id || rec.Role != crypto.RoleResponder {
+			return nil, fmt.Errorf("pairing %s: record is for peer %s", id, rec.PeerInstanceID)
+		}
+		out[id] = rec
 	}
 	return out, nil
 }
 
-func savePairings(path string, pairings map[string]*crypto.PairingRecordV1) error {
-	b, err := json.MarshalIndent(pairings, "", "  ")
+func savePairings(path string, pairings map[string]*crypto.PairingRecord) error {
+	stored := make(map[string]string, len(pairings))
+	for id, rec := range pairings {
+		raw, err := rec.Marshal()
+		if err != nil {
+			return fmt.Errorf("pairing %s: %w", id, err)
+		}
+		stored[id] = base64.RawURLEncoding.EncodeToString(raw)
+	}
+	b, err := json.MarshalIndent(stored, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -89,7 +119,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	pairings, err := loadPairings(*store)
+	pairings, err := loadPairings(*store, identity)
 	if err != nil {
 		slog.Error("load store", "err", err)
 		os.Exit(1)
@@ -135,14 +165,18 @@ func main() {
 
 	lis, id, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: identity,
+		// pigeon.Register still runs the v1 activation, which needs a v1
+		// record; the v2 records pairing now stores serve sessions once
+		// 🎯T73.4 lands the v2 session handshake. Until then every
+		// paired client is refused here.
 		Pairing: func(clientID string) (*crypto.PairingRecordV1, error) {
 			mu.RLock()
-			defer mu.RUnlock()
-			rec, ok := pairings[clientID]
-			if !ok {
+			_, paired := pairings[clientID]
+			mu.RUnlock()
+			if !paired {
 				return nil, fmt.Errorf("unknown client %q", clientID)
 			}
-			return rec, nil
+			return nil, fmt.Errorf("client %q is paired, but reconnect with a v2 pairing record is re-enabled by T73.4", clientID)
 		},
 		Relay:     *relay,
 		Datagrams: dgChannels,

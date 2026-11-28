@@ -127,28 +127,13 @@ void pigeon_secure_zero(void *buf, size_t n);
 // per-session activation nonce (see PIGEON_AUTH_NONCE_LEN in activation.h).
 void pigeon_random_bytes(uint8_t *buf, size_t n);
 
-// Derive a 6-digit confirmation code from two public keys. Order-independent.
-// Writes null-terminated 7-byte string to out_code.
+// PROTOCOL v1 ONLY (removed by 🎯T73.8): the v1 6-digit code from two
+// sorted public keys, still used by the Kotlin SDK's v1 pairing. The v2
+// code comes from the final handshake hash (pigeon_pairing_code).
+// Order-independent. Writes a null-terminated 7-byte string to out_code.
 int pigeon_derive_confirmation_code(const uint8_t *pub_a,
                                     const uint8_t *pub_b,
                                     char *out_code);
-
-// SAS commitment (🎯T52): bind an ephemeral pubkey before reveal so a
-// relay MitM cannot grind eph keys after seeing the peer's key.
-//
-//   commit = SHA256("pigeon-sas-commit" || eph_pub[32] || blind[32])
-//
-// out_commit must be 32 bytes. Returns 0 on success, -1 on error.
-int pigeon_sas_commit(const uint8_t *eph_pub,
-                      const uint8_t *blind,
-                      uint8_t *out_commit);
-
-// Verify that (eph_pub, blind) open the given 32-byte commit.
-// Returns 0 if the commit matches, -1 on mismatch or error.
-// Comparison is constant-time.
-int pigeon_sas_commit_verify(const uint8_t *eph_pub,
-                             const uint8_t *blind,
-                             const uint8_t *commit);
 
 // --- Relay ownership proof (🎯T73.10) ---
 //
@@ -251,6 +236,11 @@ int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out);
 #define PIGEON_ERR_TOO_LARGE      (-11) // message over the record or datagram limit, or buffer too small
 #define PIGEON_ERR_HANDSHAKE      (-12) // key confirmation failed; no session was created
 #define PIGEON_ERR_SESSION_LOST   (-13) // the connection ended without a primary close record
+#define PIGEON_ERR_REJECTED       (-14) // pairing: a verdict was reject; nothing is stored
+#define PIGEON_ERR_TOKEN_EXPIRED  (-15) // pairing: the token has expired
+#define PIGEON_ERR_TOKEN_USED     (-16) // pairing: the token's psk was already consumed
+#define PIGEON_ERR_MALFORMED      (-17) // a token or stored record failed to decode or check
+#define PIGEON_ERR_STATE          (-18) // a call out of order (e.g. a pairing code before the handshake)
 
 // --- Sessions (protocol v2) ---
 //
@@ -458,11 +448,10 @@ int pigeon_connect_on_transport(const pigeon_transport *transport,
 
 // --- Pairing pipe ---
 //
-// The primary stream of a pairing connection, before any session
-// exists. It is a different type from a session stream and has no
-// record layer: it carries the pairing ceremony, which does its own
-// cryptography (pigeon_pair_* today; the v2 pairing handshake from
-// 🎯T73.5).
+// PROTOCOL v1 ONLY (removed by 🎯T73.7 / 🎯T73.8): the primary stream
+// of a v1 pairing connection, used by the Swift and Kotlin SDKs' v1 JSON
+// ceremony. It sends the v1 arrival marker, which v2 removed. v2 pairing
+// runs on the bridged primary stream directly (pigeon/pairing.h).
 
 typedef struct {
     pigeon_transport      transport;
@@ -483,55 +472,12 @@ int pigeon_pairing_pipe_send(const pigeon_pairing_pipe *p,
 int pigeon_pairing_pipe_recv(const pigeon_pairing_pipe *p,
                              uint8_t *buf, size_t buf_len);
 
-// --- Pairing ceremony wire driver ---
+// --- Pairing ceremony (protocol v2) ---
 //
-// 🎯T60.4: protocol/pairing.yaml → pairingceremony_gen.c is the transition
-// SSoT. pigeon_pair_* below is wire I/O; FSM stepping lives in
-// pairing_driver_fsm.c (conformance-replayed in c/test + cwire tests).
-//
-// These two functions implement the acceptor/initiator sides of the
-// hello/welcome/confirm wire exchange. They are wire-compatible with Go's
-// pairing.runAcceptor / runInitiator: messages are JSON with standard
-// base64-encoded byte fields, framed by the transport's send_on_stream /
-// recv_on_stream callbacks.
-//
-// transport: must have open_stream / accept_stream / send_on_stream /
-//   recv_on_stream populated. pigeon_pair_acceptor calls accept_stream to
-//   wait for the initiator; pigeon_pair_initiator calls open_stream.
-// local_eph_priv/pub: 32-byte X25519 key pair generated before the call.
-// identity_pub: 32-byte identity public key.
-// instance_id: NUL-terminated instance identifier string.
-// confirm_fn: called with (userdata, code) after the code is derived.
-//   Return 1 to confirm, 0 (or negative) to cancel.
-// out_record: filled on success with the new pairing record.
-// out_code: 7-byte buffer; receives the 6-digit code + NUL on success.
-// Returns 0 on success, -1 on any error.
-
-int pigeon_pair_acceptor(
-    const pigeon_transport *transport,
-    const uint8_t *local_eph_priv,
-    const uint8_t *local_eph_pub,
-    const uint8_t *identity_pub,
-    const char *instance_id,
-    int (*confirm_fn)(void *userdata, const char *code),
-    void *userdata,
-    pigeon_v1_pairing_record *out_record,
-    char *out_code);
-
-// acc_eph_pub: 32-byte acceptor ephemeral public key decoded from the token.
-// acc_instance: acceptor's instance ID decoded from the token.
-int pigeon_pair_initiator(
-    const pigeon_transport *transport,
-    const uint8_t *local_eph_priv,
-    const uint8_t *local_eph_pub,
-    const uint8_t *identity_pub,
-    const char *instance_id,
-    const uint8_t *acc_eph_pub,
-    const char *acc_instance,
-    int (*confirm_fn)(void *userdata, const char *code),
-    void *userdata,
-    pigeon_v1_pairing_record *out_record,
-    char *out_code);
+// See pigeon/pairing.h: tokens, the Noise_IKpsk2 "pair" handshake, the
+// confirmation code, verdicts and the stored pairing record. The
+// generated ceremony machines (pairingceremony_gen.h) are stepped by
+// pairing_driver_fsm.c.
 
 // --- v1 PairingRecord serialisation (PROTOCOL v1 ONLY; removed by 🎯T73.4) ---
 // Still read by the v1 activation path of the Kotlin SDK. The v2 record

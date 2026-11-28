@@ -1,432 +1,371 @@
-# Pairing ceremony protocol definition.
+# Pairing ceremony protocol definition (protocol v2, docs/protocol-v2.md
+# section 8).
 #
-# Source of truth for: Go runtime executor (pairing/), Swift runtime,
-# Kotlin runtime, TypeScript runtime, C runtime, TLA+ spec, PlantUML
-# diagram. All language implementations are regenerated from this file
-# by `go run ./cmd/protogen protocol/pairing.yaml`.
+# Source of truth for the pairing state machines: Go runtime executor
+# (protocol/ and pairing/), Swift, Kotlin, TypeScript and C runtimes,
+# the TLA+ spec and the PlantUML diagrams. Regenerate everything with
+# `make generate` (GOWORK=off).
 #
 # Two actors:
-#   acceptor  — long-lived backend listener that initiates a fresh
-#               pairing on demand; produces a base64-encoded rendezvous
-#               token containing its ephemeral pubkey, identity pubkey,
-#               instance ID, and relay URL.
-#   initiator — short-lived client that scans/pastes the rendezvous
-#               token, runs a commit-then-reveal SAS exchange, derives
-#               the same 6-digit confirmation code from both ephemeral
-#               pubkeys, awaits a local user "y", then exchanges confirm
-#               messages with the acceptor.
+#   responder — the device that shows the QR code. It registers a
+#               relay-assigned instance P, mints the token (its static
+#               public key, a one-time 32-byte psk, an expiry, P and the
+#               relay URL) and parks listens on P.
+#   initiator — the device that scans the QR code. It checks the
+#               token's version and expiry, dials connect:P and runs the
+#               handshake.
 #
-# The token itself is NOT a wire message — it travels out-of-band (QR
-# scan, paste, etc.). On-the-wire messages are hello, welcome, reveal,
-# confirm.
+# The token travels out of band (QR, paste); it is not a wire message.
+# On the wire, on the bridged primary stream, there are exactly:
 #
-# ── SAS commitment (🎯T52) ──────────────────────────────────────────
-# Without a commitment round a relay MitM can grind ephemeral keys after
-# seeing the peer's public key until both humans display the same ~20-bit
-# code. The fix is ZRTP-style commit-then-reveal on the initiator side
-# (the acceptor's eph is already bound by the OOB token):
+#   message1  initiator -> responder  Noise "-> e, es, s, ss", empty
+#                                     payload, 96 bytes
+#   message2  responder -> initiator  Noise "<- e, ee, se, psk", payload
+#                                     = 32-byte pairing secret, 80 bytes
+#   confirm   initiator -> responder  confirm record (section 7), 17 bytes
+#   verdict   each way                one data record, 0x01 accept or
+#                                     0x00 reject (section 8.6)
+#   close     each way                close record (not modelled: it
+#                                     carries no decision)
 #
-#   commit = SHA256("pigeon-sas-commit" || eph_pub || blind)
+# Handshake: Noise_IKpsk2_25519_ChaChaPoly_SHA256 with prologue
+# "pigeon/v2" || "pair" || P, rs = the token's responder static key and
+# psk = the token's psk. The psk and the static keys authenticate the
+# pairing; the 6-digit code (from the final handshake hash) is defence
+# in depth and exists only after the handshake completes: on the
+# initiator once message 2 decrypts, on the responder once the confirm
+# record verifies (which also consumes the psk). Each side stores the
+# pairing record only if its own user accepted and the peer's verdict
+# was accept.
 #
-#   1. Initiator mints (eph_I, blind_I), sends hello{commit_I, …}
-#   2. Acceptor stores commit_I, sends welcome{eph_A, …}
-#   3. Initiator checks welcome.eph_A == token.eph_A, sends reveal{eph_I, blind_I}
-#   4. Acceptor checks CommitOf(eph_I) == stored commit_I, then both derive SAS
-#
-# Because the MitM must fix eph_M1 (facing the acceptor) before the
-# initiator reveals eph_I, and must fix eph_M2 (facing the initiator) in
-# welcome before the reveal, offline grinding of a matching SAS is
-# infeasible. The 6-digit code remains adequate once keys are committed.
-#
-# Confirmation-code derivation is symmetric and order-independent:
-#   code = HKDF(min(eph_pub_a, eph_pub_b) ++ max(eph_pub_a, eph_pub_b))
-# so under honest conditions both sides arrive at the same 6-digit code.
-# Under MitM (adversary substituting its own ephemeral pubkey in transit),
-# each side derives a code from a different pair of pubkeys, so the codes
-# differ and the human comparison aborts the ceremony.
-#
-# Resource lifecycle (relay session, ephemeral keypair, channel state)
-# is modelled as state vars; the executors read state diffs and rebind.
+# Model: an honest run. protocol/tla.go emits no adversary actions, so
+# this spec checks that the honest flow is consistent (codes agree,
+# records are well formed and agree, nothing is stored without both
+# accepts). Security against an active attacker is checked symbolically
+# in formal/proverif/ (scripts/formal-proverif.sh). `abort` stands for
+# every failure: a bad or late message, an expired or used token, a
+# closed connection, or the application abandoning the ceremony.
 
 name: PairingCeremony
 one_shot: true     # pairing runs once; actors don't loop
-channel_bound: 3   # max pending messages per direction (real + adversary slack)
+channel_bound: 3   # max pending messages per direction
 
 messages:
-  hello:
+  message1:
     from: initiator
-    to: acceptor
-    desc: 'JSON {kind: "hello", commit, identity_pub, instance_id} — commit = SHA256("pigeon-sas-commit"||eph||blind); eph not yet revealed'
-  welcome:
-    from: acceptor
+    to: responder
+    desc: 'Noise message 1 "-> e, es, s, ss" with an empty payload: initiator ephemeral (cleartext) and encrypted initiator static key; exactly 96 bytes'
+  message2:
+    from: responder
     to: initiator
-    desc: 'JSON {kind: "welcome", eph_pub, identity_pub, instance_id}'
-  reveal:
+    desc: 'Noise message 2 "<- e, ee, se, psk": responder ephemeral (cleartext) and the encrypted 32-byte pairing secret; exactly 80 bytes'
+  confirm:
     from: initiator
-    to: acceptor
-    desc: 'JSON {kind: "reveal", eph_pub, blind} — opens the hello commit; acceptor verifies CommitOf(eph_pub)==stored commit'
-  confirm_to_initiator:
-    from: acceptor
+    to: responder
+    desc: 'confirm record: the first primary-stream record from the initiator, data type, empty plaintext; exactly 17 bytes (section 7)'
+  accept_to_initiator:
+    from: responder
     to: initiator
-    desc: 'JSON {kind: "confirm"} — sent after acceptor''s local user pressed y'
-  confirm_to_acceptor:
+    desc: 'verdict record 0x01 (accept): the responder''s first primary-stream record (counter 0)'
+  reject_to_initiator:
+    from: responder
+    to: initiator
+    desc: 'verdict record 0x00 (reject): the responder''s first primary-stream record (counter 0)'
+  accept_to_responder:
     from: initiator
-    to: acceptor
-    desc: 'JSON {kind: "confirm"} — sent after initiator''s local user pressed y'
+    to: responder
+    desc: 'verdict record 0x01 (accept): the initiator''s second primary-stream record (counter 1)'
+  reject_to_responder:
+    from: initiator
+    to: responder
+    desc: 'verdict record 0x00 (reject): the initiator''s second primary-stream record (counter 1)'
 
 actors:
 
-  acceptor:
+  responder:
     initial: Idle
     transitions:
-      # --- Token preparation ---
+      # --- Token ---
       - from: Idle
-        to: GeneratingEphemeral
-        on: pair_begin
-        do: gen_ephemeral
-        updates:
-          acceptor_eph_pub: '"acceptor_eph"'
-
-      - from: GeneratingEphemeral
         to: RegisteringRelay
-        on: ephemeral_ready
+        on: pair_begin
         do: register_relay
 
       - from: RegisteringRelay
-        to: WaitingForHello
+        to: WaitingForMessage1
         on: relay_registered
-        do: emit_token
+        do: mint_token
+        updates:
+          responder_token_psk: '"psk"'
 
-      # --- Receive hello (commitment only; eph not yet known) ---
-      - from: WaitingForHello
-        to: WaitingForReveal
-        on: recv hello
-        do: store_commit
+      # --- Handshake ---
+      - from: WaitingForMessage1
+        to: AwaitingConfirm
+        on: recv message1
+        do: write_message2
         sends:
           - to: initiator
-            msg: welcome
+            msg: message2
             fields:
-              eph_pub: acceptor_eph_pub
-              identity_pub: acceptor_identity_pub
-              instance_id: acceptor_instance_id
+              eph: '"responder_eph"'
+              secret: '"pairing_secret"'
         updates:
-          acceptor_received_commit: recv_msg.commit
-          acceptor_received_identity: recv_msg.identity_pub
-          acceptor_received_instance: recv_msg.instance_id
+          responder_peer_static: recv_msg.static
+          responder_peer_eph: recv_msg.eph
+          responder_secret: '"pairing_secret"'
 
-      # --- Receive reveal; verify commit then derive SAS ---
-      - from: WaitingForReveal
-        to: DerivingCode
-        on: recv reveal
-        do: verify_commit_and_derive
+      # Key confirmation consumes the psk and makes the code exist.
+      - from: AwaitingConfirm
+        to: AwaitingUserVerdict
+        on: recv confirm
+        do: verify_confirm
         updates:
-          acceptor_received_eph_pub: recv_msg.eph_pub
-          acceptor_commit_ok: 'IF CommitMatches(acceptor_received_commit, recv_msg.eph_pub) THEN "true" ELSE "false"'
-          acceptor_code: 'IF CommitMatches(acceptor_received_commit, recv_msg.eph_pub) THEN DeriveCode(acceptor_eph_pub, recv_msg.eph_pub) ELSE <<"none">>'
+          responder_psk_consumed: '"true"'
+          responder_code: 'DeriveCode(HandshakeHash(responder_peer_static, responder_peer_eph, responder_static_pub, "responder_eph", responder_token_psk))'
 
-      - from: DerivingCode
-        to: AwaitingUserConfirm
-        on: code_ready
-        # Implementations refuse code_ready when commit verification failed
-        # (acceptor_commit_ok = "false"); the TLA model encodes that as the
-        # code staying <<"none">>, so HonestPairingMatchesCodes still holds
-        # and MitM paths that break the commit never reach a shared code.
-
-      # --- User confirm flow ---
-      - from: AwaitingUserConfirm
-        to: AwaitingPeerConfirm
-        on: user_confirm
+      # --- Verdicts ---
+      - from: AwaitingUserVerdict
+        to: AwaitingPeerVerdict
+        on: user_accept
         sends:
           - to: initiator
-            msg: confirm_to_initiator
+            msg: accept_to_initiator
         updates:
-          acceptor_user_confirmed: '"true"'
+          responder_verdict: '"accept"'
 
-      - from: AwaitingPeerConfirm
+      - from: AwaitingUserVerdict
+        to: Rejected
+        on: user_reject
+        sends:
+          - to: initiator
+            msg: reject_to_initiator
+        updates:
+          responder_verdict: '"reject"'
+
+      - from: AwaitingPeerVerdict
         to: Paired
-        on: recv confirm_to_acceptor
+        on: recv accept_to_responder
         do: store_record
         updates:
-          acceptor_received_confirm: '"true"'
+          responder_peer_verdict: '"accept"'
 
-      # --- Abort paths ---
-      - from: AwaitingUserConfirm
-        to: Aborted
-        on: user_cancel
+      - from: AwaitingPeerVerdict
+        to: Rejected
+        on: recv reject_to_responder
+        updates:
+          responder_peer_verdict: '"reject"'
 
-      - from: AwaitingPeerConfirm
+      # --- Abort (any failure; nothing is stored) ---
+      - from: RegisteringRelay
         to: Aborted
-        on: user_cancel
-
-      # Commit mismatch: implementations abort; model exposes the flag so
-      # properties can require that a failed commit never yields Paired with
-      # a forged eph.
-      - from: WaitingForReveal
+        on: abort
+      - from: WaitingForMessage1
         to: Aborted
-        on: commit_fail
+        on: abort
+      - from: AwaitingConfirm
+        to: Aborted
+        on: abort
+      - from: AwaitingUserVerdict
+        to: Aborted
+        on: abort
+      - from: AwaitingPeerVerdict
+        to: Aborted
+        on: abort
 
   initiator:
     initial: Idle
     transitions:
-      # --- Token rendezvous ---
+      # --- Token (checked before any network I/O) ---
       - from: Idle
-        to: DecodingToken
-        on: token_received
+        to: ConnectingRelay
+        on: token_accepted
         do: decode_token
         updates:
-          received_acceptor_eph_pub: '"acceptor_eph"'
-          received_acceptor_identity: '"acceptor_id"'
-          received_acceptor_instance: '"acceptor_instance"'
+          initiator_token_static: '"responder_static"'
+          initiator_token_psk: '"psk"'
 
-      - from: DecodingToken
-        to: GeneratingEphemeral
-        on: token_decoded
-        do: gen_ephemeral
-        updates:
-          initiator_eph_pub: '"initiator_eph"'
-          initiator_commit: '"initiator_commit"'
+      - from: Idle
+        to: Aborted
+        on: abort
 
-      - from: GeneratingEphemeral
-        to: ConnectingRelay
-        on: ephemeral_ready
-        do: dial_relay
-
-      # --- Send hello (commitment only) ---
+      # --- Handshake ---
       - from: ConnectingRelay
-        to: AwaitingWelcome
+        to: AwaitingMessage2
         on: relay_connected
+        do: write_message1
         sends:
-          - to: acceptor
-            msg: hello
+          - to: responder
+            msg: message1
             fields:
-              commit: initiator_commit
-              identity_pub: initiator_identity_pub
-              instance_id: initiator_instance_id
+              eph: '"initiator_eph"'
+              static: initiator_static_pub
 
-      # --- Receive welcome, reveal eph under prior commit ---
-      - from: AwaitingWelcome
-        to: Revealing
-        on: recv welcome
-        do: send_reveal
+      # Message 2 decrypting completes the handshake on the initiator:
+      # it sends the confirm record at once and the code exists.
+      - from: AwaitingMessage2
+        to: AwaitingUserVerdict
+        on: recv message2
+        do: read_message2
         sends:
-          - to: acceptor
-            msg: reveal
-            fields:
-              eph_pub: initiator_eph_pub
-              blind: '"initiator_blind"'
+          - to: responder
+            msg: confirm
         updates:
-          initiator_received_eph_pub: recv_msg.eph_pub
-          initiator_received_identity: recv_msg.identity_pub
-          initiator_received_instance: recv_msg.instance_id
+          initiator_peer_eph: recv_msg.eph
+          initiator_secret: recv_msg.secret
+          initiator_code: 'DeriveCode(HandshakeHash(initiator_static_pub, "initiator_eph", initiator_token_static, recv_msg.eph, initiator_token_psk))'
 
-      - from: Revealing
-        to: DerivingCode
-        on: reveal_sent
-        do: derive_code
-        updates:
-          initiator_code: 'DeriveCode(initiator_eph_pub, initiator_received_eph_pub)'
-
-      - from: DerivingCode
-        to: AwaitingUserConfirm
-        on: code_ready
-
-      # --- User confirm flow ---
-      - from: AwaitingUserConfirm
-        to: AwaitingPeerConfirm
-        on: user_confirm
+      # --- Verdicts ---
+      - from: AwaitingUserVerdict
+        to: AwaitingPeerVerdict
+        on: user_accept
         sends:
-          - to: acceptor
-            msg: confirm_to_acceptor
+          - to: responder
+            msg: accept_to_responder
         updates:
-          initiator_user_confirmed: '"true"'
+          initiator_verdict: '"accept"'
 
-      - from: AwaitingPeerConfirm
+      - from: AwaitingUserVerdict
+        to: Rejected
+        on: user_reject
+        sends:
+          - to: responder
+            msg: reject_to_responder
+        updates:
+          initiator_verdict: '"reject"'
+
+      - from: AwaitingPeerVerdict
         to: Paired
-        on: recv confirm_to_initiator
+        on: recv accept_to_initiator
         do: store_record
         updates:
-          initiator_received_confirm: '"true"'
+          initiator_peer_verdict: '"accept"'
 
-      # --- Abort paths ---
-      - from: AwaitingUserConfirm
-        to: Aborted
-        on: user_cancel
+      - from: AwaitingPeerVerdict
+        to: Rejected
+        on: recv reject_to_initiator
+        updates:
+          initiator_peer_verdict: '"reject"'
 
-      - from: AwaitingPeerConfirm
+      # --- Abort (any failure; nothing is stored) ---
+      - from: ConnectingRelay
         to: Aborted
-        on: user_cancel
+        on: abort
+      - from: AwaitingMessage2
+        to: Aborted
+        on: abort
+      - from: AwaitingUserVerdict
+        to: Aborted
+        on: abort
+      - from: AwaitingPeerVerdict
+        to: Aborted
+        on: abort
 
 vars:
-  # Acceptor view.
-  acceptor_eph_pub:
+  # Long-term static public keys (each endpoint's identity, section 3).
+  responder_static_pub:
+    initial: '"responder_static"'
+    desc: responder's long-term X25519 static public key
+  initiator_static_pub:
+    initial: '"initiator_static"'
+    desc: initiator's long-term X25519 static public key
+
+  # Responder view.
+  responder_token_psk:
     initial: '"none"'
-    desc: acceptor's ephemeral X25519 public key
-  acceptor_identity_pub:
-    initial: '"acceptor_id"'
-    desc: acceptor's long-term Identity public key
-  acceptor_instance_id:
-    initial: '"acceptor_instance"'
-    desc: acceptor's stable instance ID
-  acceptor_received_commit:
-    initial: '"none"'
-    desc: SAS commit from hello (binds peer eph before reveal)
-  acceptor_received_eph_pub:
-    initial: '"none"'
-    desc: ephemeral pubkey acceptor saw in reveal (may be adversary's)
-  acceptor_received_identity:
-    initial: '"none"'
-    desc: identity pubkey acceptor saw in hello
-  acceptor_received_instance:
-    initial: '"none"'
-    desc: instance ID acceptor saw in hello
-  acceptor_commit_ok:
+    desc: one-time psk the responder minted into the token
+  responder_psk_consumed:
     initial: '"false"'
-    desc: 'did the reveal open the hello commit? "true" only after CommitMatches'
-  acceptor_code:
+    desc: 'has a confirm record verified (consuming the psk)?'
+  responder_peer_static:
+    initial: '"none"'
+    desc: initiator static key the responder authenticated from message 1
+  responder_peer_eph:
+    initial: '"none"'
+    desc: initiator ephemeral key from message 1
+  responder_secret:
+    initial: '"none"'
+    desc: pairing secret the responder sent in message 2
+  responder_code:
     initial: '<<"none">>'
-    desc: 'confirmation code acceptor derived from its (ephA, ephB) view'
-  acceptor_user_confirmed:
-    initial: '"false"'
-    desc: 'has the acceptor''s local human pressed y?'
-  acceptor_received_confirm:
-    initial: '"false"'
-    desc: 'has the acceptor received initiator''s confirm message?'
+    desc: confirmation code from the responder's final handshake hash
+  responder_verdict:
+    initial: '"none"'
+    desc: the responder user's verdict
+  responder_peer_verdict:
+    initial: '"none"'
+    desc: the initiator's verdict as the responder received it
 
   # Initiator view.
-  initiator_eph_pub:
+  initiator_token_static:
     initial: '"none"'
-    desc: initiator's ephemeral X25519 public key
-  initiator_commit:
+    desc: responder static key from the token
+  initiator_token_psk:
     initial: '"none"'
-    desc: 'SHA256("pigeon-sas-commit"||eph||blind) for initiator_eph_pub'
-  initiator_identity_pub:
-    initial: '"initiator_id"'
-    desc: initiator's long-term Identity public key
-  initiator_instance_id:
-    initial: '"initiator_instance"'
-    desc: initiator's stable instance ID
-  received_acceptor_eph_pub:
+    desc: psk from the token
+  initiator_peer_eph:
     initial: '"none"'
-    desc: acceptor ephemeral pubkey from token (trusted, out-of-band)
-  received_acceptor_identity:
+    desc: responder ephemeral key from message 2
+  initiator_secret:
     initial: '"none"'
-    desc: acceptor identity pubkey from token
-  received_acceptor_instance:
-    initial: '"none"'
-    desc: acceptor instance ID from token
-  initiator_received_eph_pub:
-    initial: '"none"'
-    desc: ephemeral pubkey initiator saw in welcome (may be adversary's)
-  initiator_received_identity:
-    initial: '"none"'
-    desc: identity pubkey initiator saw in welcome
-  initiator_received_instance:
-    initial: '"none"'
-    desc: instance ID initiator saw in welcome
+    desc: pairing secret decrypted from message 2
   initiator_code:
     initial: '<<"none">>'
-    desc: 'confirmation code initiator derived from its (ephA, ephB) view'
-  initiator_user_confirmed:
-    initial: '"false"'
-    desc: 'has the initiator''s local human pressed y?'
-  initiator_received_confirm:
-    initial: '"false"'
-    desc: 'has the initiator received acceptor''s confirm message?'
+    desc: confirmation code from the initiator's final handshake hash
+  initiator_verdict:
+    initial: '"none"'
+    desc: the initiator user's verdict
+  initiator_peer_verdict:
+    initial: '"none"'
+    desc: the responder's verdict as the initiator received it
 
-  # Adversary state (used only in TLA+ model checking).
-  adversary_keys:
-    initial: '{}'
-    desc: ephemeral pubkeys the adversary has injected
-  adv_eph_pub:
-    initial: '"adv_eph"'
-    desc: adversary's ephemeral X25519 public key
-  adv_commit:
-    initial: '"adv_commit"'
-    desc: adversary's SAS commit (CommitOf(adv_eph))
-  adv_saved_acceptor_eph:
-    initial: '"none"'
-    desc: real acceptor eph pubkey saved during MitM substitution
-  adv_saved_initiator_eph:
-    initial: '"none"'
-    desc: real initiator eph pubkey saved during MitM substitution
-  adv_saved_initiator_commit:
-    initial: '"none"'
-    desc: real initiator commit saved during MitM substitution of hello
   recv_msg:
     initial: '[type |-> "none"]'
     desc: last received message (staging slot)
 
 operators:
-  KeyRank:
-    params: k
-    expr: 'CASE k = "adv_eph" -> 0 [] k = "initiator_eph" -> 1 [] k = "acceptor_eph" -> 2 [] OTHER -> 3'
-    desc: 'Stable rank for symbolic pubkeys so DeriveCode is order-independent.'
+  HandshakeHash:
+    params: is, ie, rs, re, psk
+    expr: '<<"h", is, ie, rs, re, psk>>'
+    desc: 'Symbolic final handshake hash h: it covers both static keys, both ephemeral keys and the psk (section 8.5), in role order, so both sides of one handshake compute the same value.'
   DeriveCode:
-    params: a, b
-    expr: 'IF KeyRank(a) <= KeyRank(b) THEN <<"code", a, b>> ELSE <<"code", b, a>>'
-    desc: 'Confirmation code derived from both ephemeral pubkeys (order-independent).'
-  CommitOf:
-    params: eph
-    expr: 'CASE eph = "initiator_eph" -> "initiator_commit" [] eph = "adv_eph" -> "adv_commit" [] eph = "acceptor_eph" -> "acceptor_commit" [] OTHER -> "unknown_commit"'
-    desc: 'Symbolic commitment: commit = H(eph||blind). Models the binding that SHA256 provides in the implementation.'
-  CommitMatches:
-    params: commit, eph
-    expr: 'commit = CommitOf(eph)'
-    desc: 'True iff reveal(eph, blind) opens the previously received commit.'
+    params: h
+    expr: '<<"code", h>>'
+    desc: 'Confirmation code = KDF(h, "pigeon/v2/pair-code") reduced to 6 digits (section 8.5).'
+  InstanceIDOf:
+    params: k
+    expr: '<<"instance_id", k>>'
+    desc: 'InstanceID(S) = base64url-nopad(HASH(S)[0:16]) (section 3): a function of the static key alone.'
   ValidPairingRecord:
     params: r
-    expr: 'r.peer_instance_id /= "none" /\ r.peer_eph_pub /= "none"'
-    desc: 'Interface contract with SessionMachine: a PairingRecord is well-formed iff it carries a non-default peer instance ID and ephemeral pubkey. Pairing proves it as a postcondition (PairingProducesValidRecord); SessionMachine assumes it over its initial state.'
-
-adversary:
-  - name: MitM_hello
-    desc: intercept hello and substitute adversary commit (so a later reveal of adv_eph can open it)
-    code: |
-      await Len(chan_initiator_acceptor) > 0 /\ Head(chan_initiator_acceptor).type = MSG_hello;
-      adv_saved_initiator_commit := Head(chan_initiator_acceptor).commit;
-      adversary_keys := adversary_keys \union {adv_eph_pub};
-      chan_initiator_acceptor := <<[type |-> MSG_hello, commit |-> adv_commit, identity_pub |-> Head(chan_initiator_acceptor).identity_pub, instance_id |-> Head(chan_initiator_acceptor).instance_id]>> \o Tail(chan_initiator_acceptor);
-  - name: MitM_welcome
-    desc: intercept welcome and substitute adversary ephemeral pubkey
-    code: |
-      await Len(chan_acceptor_initiator) > 0 /\ Head(chan_acceptor_initiator).type = MSG_welcome;
-      adv_saved_acceptor_eph := Head(chan_acceptor_initiator).eph_pub;
-      adversary_keys := adversary_keys \union {adv_eph_pub};
-      chan_acceptor_initiator := <<[type |-> MSG_welcome, eph_pub |-> adv_eph_pub, identity_pub |-> Head(chan_acceptor_initiator).identity_pub, instance_id |-> Head(chan_acceptor_initiator).instance_id]>> \o Tail(chan_acceptor_initiator);
-  - name: MitM_reveal
-    desc: intercept reveal and substitute adversary eph (fails CommitMatches unless hello was also MitM'd with adv_commit)
-    code: |
-      await Len(chan_initiator_acceptor) > 0 /\ Head(chan_initiator_acceptor).type = MSG_reveal;
-      adv_saved_initiator_eph := Head(chan_initiator_acceptor).eph_pub;
-      adversary_keys := adversary_keys \union {adv_eph_pub};
-      chan_initiator_acceptor := <<[type |-> MSG_reveal, eph_pub |-> adv_eph_pub, blind |-> "adv_blind"]>> \o Tail(chan_initiator_acceptor);
+    expr: 'r.peer_static_pub /= "none" /\ r.pairing_secret /= "none" /\ r.peer_instance_id = InstanceIDOf(r.peer_static_pub)'
+    desc: 'Interface contract with SessionMachine: a v2 PairingRecord carries an authenticated peer static key, a pairing secret, and a peer instance ID computed from that key (sections 3 and 9).'
 
 properties:
-  - name: MitMDetectedByCodeMismatch
-    kind: invariant
-    expr: '(adv_eph_pub \in adversary_keys /\ acceptor_code /= <<"none">> /\ initiator_code /= <<"none">>) => acceptor_code /= initiator_code'
-    desc: 'If the adversary has injected its ephemeral pubkey AND both sides have computed codes, the codes differ — so the human comparison would catch the MitM.'
-  - name: MitMPreventsPairing
-    kind: invariant
-    expr: '(adv_eph_pub \in adversary_keys /\ acceptor_code /= initiator_code) => (acceptor_state /= acceptor_Paired \/ initiator_state /= initiator_Paired)'
-    desc: 'When codes differ (MitM detected), at least one side never reaches Paired (because the human cancels).'
   - name: HonestPairingMatchesCodes
     kind: invariant
-    expr: '(adversary_keys = {} /\ acceptor_code /= <<"none">> /\ initiator_code /= <<"none">>) => acceptor_code = initiator_code'
-    desc: 'Without adversary interference, both sides derive the same 6-digit code.'
+    expr: '(responder_code /= <<"none">> /\ initiator_code /= <<"none">>) => responder_code = initiator_code'
+    desc: 'In an honest run both sides derive the same confirmation code.'
   - name: HonestPairingCompletes
     kind: liveness
-    expr: 'acceptor_state = acceptor_Paired /\ initiator_state = initiator_Paired'
-    desc: 'Without adversary interference and with both users pressing y, both sides eventually reach Paired.'
+    expr: 'responder_state = responder_Paired /\ initiator_state = initiator_Paired'
+    desc: 'With both users accepting and nothing aborting, both sides eventually reach Paired.'
   - name: PairingProducesValidRecord
     kind: invariant
-    expr: '(acceptor_state = acceptor_Paired => ValidPairingRecord([peer_instance_id |-> acceptor_received_instance, peer_eph_pub |-> acceptor_received_eph_pub])) /\ (initiator_state = initiator_Paired => ValidPairingRecord([peer_instance_id |-> initiator_received_instance, peer_eph_pub |-> initiator_received_eph_pub]))'
-    desc: 'Postcondition: whenever either side reaches Paired, the implicit PairingRecord built from received-peer fields satisfies the ValidPairingRecord interface contract that SessionMachine assumes.'
-  - name: CodeRequiresCommit
+    expr: '(responder_state = responder_Paired => ValidPairingRecord([peer_static_pub |-> responder_peer_static, peer_instance_id |-> InstanceIDOf(responder_peer_static), pairing_secret |-> responder_secret])) /\ (initiator_state = initiator_Paired => ValidPairingRecord([peer_static_pub |-> initiator_token_static, peer_instance_id |-> InstanceIDOf(initiator_token_static), pairing_secret |-> initiator_secret]))'
+    desc: 'Postcondition: whenever a side reaches Paired, the record it stores satisfies the ValidPairingRecord contract; the peer instance ID is computed from the authenticated static key, never read from the wire.'
+  - name: PairedRecordsAgree
     kind: invariant
-    expr: 'acceptor_code /= <<"none">> => acceptor_commit_ok = "true"'
-    desc: 'Acceptor never derives a SAS code unless the reveal opened the hello commit — commitment binding (anti-grind).'
-  - name: RevealBoundByCommit
+    expr: '(responder_state = responder_Paired /\ initiator_state = initiator_Paired) => (responder_secret = initiator_secret /\ responder_peer_static = initiator_static_pub /\ initiator_token_static = responder_static_pub)'
+    desc: 'When both sides pair, they hold the same pairing secret and each holds the other''s static key.'
+  - name: PairedRequiresBothAccepts
     kind: invariant
-    expr: '(acceptor_received_eph_pub /= "none" /\ acceptor_commit_ok = "true") => CommitMatches(acceptor_received_commit, acceptor_received_eph_pub)'
-    desc: 'When commit verification succeeded, the revealed eph is exactly the one bound by the earlier hello commit; the acceptor cannot have been shown a ground key after the fact.'
+    expr: '(responder_state = responder_Paired => (responder_verdict = "accept" /\ initiator_verdict = "accept")) /\ (initiator_state = initiator_Paired => (initiator_verdict = "accept" /\ responder_verdict = "accept"))'
+    desc: 'A side stores a record only if its own user and the peer''s user both accepted.'
+  - name: RejectStoresNothing
+    kind: invariant
+    expr: '(responder_verdict = "reject" \/ initiator_verdict = "reject") => (responder_state /= responder_Paired /\ initiator_state /= initiator_Paired)'
+    desc: 'A reject verdict on either side means neither side stores a record.'
+  - name: CodeRequiresConfirm
+    kind: invariant
+    expr: 'responder_code /= <<"none">> => responder_psk_consumed = "true"'
+    desc: 'The responder derives (and shows) a code only after the confirm record verified, which consumes the psk.'

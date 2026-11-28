@@ -1,6 +1,6 @@
 // echo-client `pair` subcommand — runs one initiator-side pairing
 // ceremony against a token produced by `./backend pair`, prompts for
-// confirmation, and writes the resulting peer entry to peers.json.
+// confirmation, and writes the resulting v2 pairing record to peers.json.
 //
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
@@ -10,7 +10,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -65,7 +64,11 @@ func pairCmd(args []string) {
 
 	ans, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 	if strings.TrimSpace(strings.ToLower(ans)) != "y" {
-		slog.Info("ceremony cancelled")
+		// Send the reject verdict; neither side stores a record.
+		if err := cer.Reject(ctx); err != nil {
+			slog.Warn("reject", "err", err)
+		}
+		slog.Info("ceremony rejected")
 		return
 	}
 
@@ -75,17 +78,13 @@ func pairCmd(args []string) {
 		return
 	}
 
-	peers, err := loadPeers(*store)
+	peers, err := loadPeers(*store, identity)
 	if err != nil {
 		slog.Error("load store", "err", err)
 		return
 	}
-	peers[*name] = &peerEntry{
-		InstanceID: rec.PeerInstanceID,
-		Record:     rec,
-	}
-	b, _ := json.MarshalIndent(peers, "", "  ")
-	if err := os.WriteFile(*store, b, 0o600); err != nil {
+	peers[*name] = rec
+	if err := savePeers(*store, peers); err != nil {
 		slog.Error("save store", "err", err)
 		return
 	}

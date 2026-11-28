@@ -16,6 +16,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -35,25 +36,56 @@ var dgChannels = map[string]uint64{
 	"metric": 2,
 }
 
-// peerEntry bundles what the client needs to reach a paired backend.
-type peerEntry struct {
-	InstanceID string                  `json:"instance_id"`
-	Record     *crypto.PairingRecordV1 `json:"record"`
-}
+// The store is a JSON object mapping each backend's user-chosen name to
+// its v2 pairing record (docs/protocol-v2.md section 9), base64url-nopad.
+// The record names the backend by the instance ID computed from its
+// authenticated static key, and holds the relay URL and the pairing
+// secret (no private key); the file is written 0600.
 
-func loadPeers(path string) (map[string]*peerEntry, error) {
+func loadPeers(path string, identity crypto.Identity) (map[string]*crypto.PairingRecord, error) {
+	out := map[string]*crypto.PairingRecord{}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return map[string]*peerEntry{}, nil
+			return out, nil
 		}
 		return nil, err
 	}
-	out := map[string]*peerEntry{}
-	if err := json.Unmarshal(b, &out); err != nil {
+	stored := map[string]string{}
+	if err := json.Unmarshal(b, &stored); err != nil {
 		return nil, err
 	}
+	for name, text := range stored {
+		raw, err := base64.RawURLEncoding.DecodeString(text)
+		if err != nil {
+			return nil, fmt.Errorf("peer %s: %w", name, err)
+		}
+		rec, err := crypto.UnmarshalPairingRecord(raw, identity.PublicKey())
+		if err != nil {
+			return nil, fmt.Errorf("peer %s: %w", name, err)
+		}
+		if rec.Role != crypto.RoleInitiator {
+			return nil, fmt.Errorf("peer %s: not a client-side record", name)
+		}
+		out[name] = rec
+	}
 	return out, nil
+}
+
+func savePeers(path string, peers map[string]*crypto.PairingRecord) error {
+	stored := make(map[string]string, len(peers))
+	for name, rec := range peers {
+		raw, err := rec.Marshal()
+		if err != nil {
+			return fmt.Errorf("peer %s: %w", name, err)
+		}
+		stored[name] = base64.RawURLEncoding.EncodeToString(raw)
+	}
+	b, err := json.MarshalIndent(stored, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0o600)
 }
 
 func main() {
@@ -81,7 +113,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	peers, err := loadPeers(*store)
+	peers, err := loadPeers(*store, identity)
 	if err != nil {
 		slog.Error("load store", "err", err)
 		os.Exit(1)
@@ -92,15 +124,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	sess, err := pigeon.Connect(ctx, &pigeon.ConnectArgs{
-		InstanceID: entry.InstanceID,
-		Record:     entry.Record,
-		Identity:   identity,
-		Relay:      entry.Record.RelayURL,
-		Datagrams:  dgChannels,
-	})
+	// pigeon.Connect still runs the v1 activation, which needs a v1
+	// record; reconnecting with the v2 record pairing stores is
+	// re-enabled by 🎯T73.4 (the v2 session handshake). Until then the
+	// client stops here.
+	sess, err := connectV2(ctx, entry, identity)
 	if err != nil {
-		slog.Error("connect", "err", err)
+		slog.Error("connect", "peer", entry.PeerInstanceID, "err", err)
 		os.Exit(1)
 	}
 	defer sess.Close()
@@ -190,4 +220,10 @@ func main() {
 	if err := scanner.Err(); err != nil {
 		slog.Warn("stdin", "err", err)
 	}
+}
+
+// connectV2 is where the v2 session handshake on a v2 pairing record
+// plugs in (🎯T73.4). pigeon.Connect takes only v1 records today.
+func connectV2(_ context.Context, rec *crypto.PairingRecord, _ crypto.Identity) (*pigeon.Session, error) {
+	return nil, fmt.Errorf("reconnect to %s with a v2 pairing record is re-enabled by T73.4", rec.PeerInstanceID)
 }

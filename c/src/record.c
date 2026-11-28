@@ -241,7 +241,7 @@ int pigeon_record_open(pigeon_record_cipher *c,
 
 // Strict UTF-8 (RFC 3629): no overlong forms, no surrogates, nothing
 // above U+10FFFF.
-static bool record_utf8_valid(const uint8_t *s, size_t len)
+bool pigeon_record_utf8_valid(const uint8_t *s, size_t len)
 {
     size_t i = 0;
     while (i < len) {
@@ -270,7 +270,7 @@ bool pigeon_record_app_name_valid(const uint8_t *name, size_t len)
 {
     if (!name || len < PIGEON_RECORD_NAME_MIN || len > PIGEON_RECORD_NAME_MAX) return false;
     if (memchr(name, 0x00, len) != NULL) return false;
-    return record_utf8_valid(name, len);
+    return pigeon_record_utf8_valid(name, len);
 }
 
 bool pigeon_record_reserved_name(const uint8_t *name, size_t len)

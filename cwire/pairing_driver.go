@@ -9,8 +9,12 @@ package cwire
 import "C"
 import "errors"
 
-// PairingDriverReplayHappyPath replays the production pigeon_pair_* FSM trace
-// against the generated C machines (🎯T60.4 conformance oracle).
+// The production pairing driver's FSM steps (c/src/pairing_driver_fsm.c),
+// exposed so tests can replay them against the generated machines
+// (🎯T60.4 conformance oracle). pairing.c calls exactly these helpers.
+
+// PairingDriverReplayHappyPath replays the production pairing trace
+// against the generated C machines.
 func PairingDriverReplayHappyPath() error {
 	if C.pigeon_pair_driver_replay_happy_path() != 0 {
 		return errors.New("cwire: pairing driver trace rejected by generated machines")
@@ -18,94 +22,69 @@ func PairingDriverReplayHappyPath() error {
 	return nil
 }
 
-func (m *AcceptorMachine) driverErr() error {
-	return errors.New("cwire: acceptor: production driver trace rejected by generated machine")
-}
-
-func (m *AcceptorMachine) DriverSetup() error {
-	if C.pigeon_pair_driver_acceptor_setup(m.c) != 0 {
-		return m.driverErr()
+func driverResult(rv C.int, actor string) error {
+	if rv != 0 {
+		return errors.New("cwire: " + actor + ": production driver step rejected by generated machine")
 	}
 	return nil
 }
 
-func (m *AcceptorMachine) DriverOnHello() error {
-	if C.pigeon_pair_driver_acceptor_on_hello(m.c) != 0 {
-		return m.driverErr()
-	}
-	return nil
+// DriverSetup: token minted, listen parked.
+func (m *ResponderMachine) DriverSetup() error {
+	return driverResult(C.pigeon_pair_driver_responder_setup(m.c), "responder")
 }
 
-func (m *AcceptorMachine) DriverOnRevealOK() error {
-	if C.pigeon_pair_driver_acceptor_on_reveal_ok(m.c) != 0 {
-		return m.driverErr()
-	}
-	return nil
+// DriverOnMessage1: message 1 read, message 2 sent.
+func (m *ResponderMachine) DriverOnMessage1() error {
+	return driverResult(C.pigeon_pair_driver_responder_on_message1(m.c), "responder")
 }
 
-func (m *AcceptorMachine) DriverAfterCodeDerived() error {
-	if C.pigeon_pair_driver_acceptor_after_code_derived(m.c) != 0 {
-		return m.driverErr()
-	}
-	return nil
+// DriverOnConfirm: confirm record verified; the code exists.
+func (m *ResponderMachine) DriverOnConfirm() error {
+	return driverResult(C.pigeon_pair_driver_responder_on_confirm(m.c), "responder")
 }
 
-func (m *AcceptorMachine) DriverAfterUserConfirm() error {
-	if C.pigeon_pair_driver_acceptor_after_user_confirm(m.c) != 0 {
-		return m.driverErr()
-	}
-	return nil
+// DriverUserVerdict: this side's verdict sent.
+func (m *ResponderMachine) DriverUserVerdict(accept bool) error {
+	return driverResult(C.pigeon_pair_driver_responder_user_verdict(m.c, C.bool(accept)), "responder")
 }
 
-func (m *AcceptorMachine) DriverOnPeerConfirm() error {
-	if C.pigeon_pair_driver_acceptor_on_peer_confirm(m.c) != 0 {
-		return m.driverErr()
-	}
-	return nil
+// DriverPeerVerdict: the peer's verdict read.
+func (m *ResponderMachine) DriverPeerVerdict(accept bool) error {
+	return driverResult(C.pigeon_pair_driver_responder_peer_verdict(m.c, C.bool(accept)), "responder")
 }
 
-func (m *InitiatorMachine) driverErr() error {
-	return errors.New("cwire: initiator: production driver trace rejected by generated machine")
+// DriverAbort: any failure.
+func (m *ResponderMachine) DriverAbort() error {
+	return driverResult(C.pigeon_pair_driver_responder_abort(m.c), "responder")
 }
 
+// DriverSetup: token accepted (version and expiry checked).
 func (m *InitiatorMachine) DriverSetup() error {
-	if C.pigeon_pair_driver_initiator_setup(m.c) != 0 {
-		return m.driverErr()
-	}
-	return nil
+	return driverResult(C.pigeon_pair_driver_initiator_setup(m.c), "initiator")
 }
 
-func (m *InitiatorMachine) DriverBeforeHello() error {
-	if C.pigeon_pair_driver_initiator_before_hello(m.c) != 0 {
-		return m.driverErr()
-	}
-	return nil
+// DriverBeforeMessage1: relay connected; message 1 sent.
+func (m *InitiatorMachine) DriverBeforeMessage1() error {
+	return driverResult(C.pigeon_pair_driver_initiator_before_message1(m.c), "initiator")
 }
 
-func (m *InitiatorMachine) DriverOnWelcome() error {
-	if C.pigeon_pair_driver_initiator_on_welcome(m.c) != 0 {
-		return m.driverErr()
-	}
-	return nil
+// DriverOnMessage2: message 2 read, confirm sent; the code exists.
+func (m *InitiatorMachine) DriverOnMessage2() error {
+	return driverResult(C.pigeon_pair_driver_initiator_on_message2(m.c), "initiator")
 }
 
-func (m *InitiatorMachine) DriverAfterRevealSent() error {
-	if C.pigeon_pair_driver_initiator_after_reveal_sent(m.c) != 0 {
-		return m.driverErr()
-	}
-	return nil
+// DriverUserVerdict: this side's verdict sent.
+func (m *InitiatorMachine) DriverUserVerdict(accept bool) error {
+	return driverResult(C.pigeon_pair_driver_initiator_user_verdict(m.c, C.bool(accept)), "initiator")
 }
 
-func (m *InitiatorMachine) DriverAfterUserConfirm() error {
-	if C.pigeon_pair_driver_initiator_after_user_confirm(m.c) != 0 {
-		return m.driverErr()
-	}
-	return nil
+// DriverPeerVerdict: the peer's verdict read.
+func (m *InitiatorMachine) DriverPeerVerdict(accept bool) error {
+	return driverResult(C.pigeon_pair_driver_initiator_peer_verdict(m.c, C.bool(accept)), "initiator")
 }
 
-func (m *InitiatorMachine) DriverOnPeerConfirm() error {
-	if C.pigeon_pair_driver_initiator_on_peer_confirm(m.c) != 0 {
-		return m.driverErr()
-	}
-	return nil
+// DriverAbort: any failure.
+func (m *InitiatorMachine) DriverAbort() error {
+	return driverResult(C.pigeon_pair_driver_initiator_abort(m.c), "initiator")
 }

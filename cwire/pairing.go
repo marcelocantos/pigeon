@@ -7,93 +7,538 @@ package cwire
 // #include <stdlib.h>
 // #include <string.h>
 //
-// static void *cwire_calloc_acceptor(void) { return calloc(1, sizeof(pigeon_acceptor_machine));  }
-// static void *cwire_calloc_initiator(void){ return calloc(1, sizeof(pigeon_initiator_machine)); }
-//
-// // Trampoline defined in cwire_pigeon.c; bridges the C confirm callback to
-// // the //export'd cwireGoConfirm in gotransport.go.
-// extern int cwire_confirm_trampoline(void *udata, const char *code);
-//
-// // Defined in cwire_pigeon.c; also referenced by gotransport.go.
-// extern void cwire_make_go_transport(void *udata, pigeon_transport *out);
-//
 // typedef struct cwire_go_udata { uintptr_t handle; } cwire_go_udata;
 // extern cwire_go_udata *cwire_alloc_go_udata(uintptr_t handle);
 // extern void cwire_free_go_udata(cwire_go_udata *u);
+// extern void cwire_make_go_transport(void *udata, pigeon_transport *out);
+// extern int cwire_pairing_new(int responder, pigeon_pairing_token *token,
+//                              const uint8_t *static_public, void *identity_udata,
+//                              const pigeon_transport *transport, pigeon_pairing **out);
 //
-// // Wrappers that pass cwire_confirm_trampoline as the confirm_fn so we
-// // don't need to convert a C function pointer to *[0]byte on the Go side.
-// static int cwire_run_acceptor(
-//     const pigeon_transport *t,
-//     const uint8_t *priv, const uint8_t *pub,
-//     const uint8_t *idpub, const char *iid,
-//     void *udata,
-//     pigeon_v1_pairing_record *rec, char *code)
-// {
-//     return pigeon_pair_acceptor(t, priv, pub, idpub, iid,
-//                                 cwire_confirm_trampoline, udata, rec, code);
-// }
-// static int cwire_run_initiator(
-//     const pigeon_transport *t,
-//     const uint8_t *priv, const uint8_t *pub,
-//     const uint8_t *idpub, const char *iid,
-//     const uint8_t *accpub, const char *acciid,
-//     void *udata,
-//     pigeon_v1_pairing_record *rec, char *code)
-// {
-//     return pigeon_pair_initiator(t, priv, pub, idpub, iid,
-//                                  accpub, acciid,
-//                                  cwire_confirm_trampoline, udata, rec, code);
+// static void *cwire_calloc_responder(void) { return calloc(1, sizeof(pigeon_responder_machine)); }
+// static void *cwire_calloc_initiator(void) { return calloc(1, sizeof(pigeon_initiator_machine)); }
+//
+// // Token args built on the C stack (they would otherwise hold Go pointers).
+// static int cwire_pairing_token_new(const uint8_t *responder_static, const char *relay_id,
+//                                    const char *relay_url, uint64_t expiry,
+//                                    pigeon_pairing_token **out) {
+//     pigeon_pairing_token_args a = {
+//         .responder_static_public = responder_static,
+//         .relay_instance_id = relay_id,
+//         .relay_url = relay_url,
+//         .expiry = expiry,
+//     };
+//     return pigeon_pairing_token_new(&a, out);
 // }
 import "C"
 
 import (
 	"errors"
-	"runtime"
+	"fmt"
+	"runtime/cgo"
+	"sync"
+	"time"
 	"unsafe"
+
+	"github.com/marcelocantos/pigeon/crypto"
 )
 
-// AcceptorState mirrors pigeon_acceptor_state. State string values match
-// the YAML names so they round-trip across Go / C / TLA+.
-type AcceptorState int
+// Protocol v2 pairing (docs/protocol-v2.md section 8) over the C core:
+// tokens, the Noise_IKpsk2 "pair" handshake, the confirmation code,
+// verdicts and the stored pairing record. The handshake and every record
+// are implemented once, in c/src/pairing.c; this file only moves bytes
+// and maps errors.
+
+// staticKeyLen is the size of an X25519 public key.
+const staticKeyLen = C.PIGEON_NOISE_KEY_LEN
+
+// Errors from the pairing core. Each wraps the condition of
+// docs/protocol-v2.md section 14; none says which check failed.
+var (
+	ErrPairingRejected  = errors.New("pairing rejected")
+	ErrTokenExpired     = errors.New("pairing token expired")
+	ErrTokenUsed        = errors.New("pairing token already used")
+	ErrTokenMalformed   = errors.New("malformed pairing token")
+	ErrPairingHandshake = errors.New("pairing handshake failed")
+	ErrPairingState     = errors.New("pairing call out of order")
+	ErrPairingAborted   = errors.New("pairing aborted")
+	ErrPairingProtocol  = errors.New("pairing protocol error")
+)
+
+func pairingError(op string, rv C.int) error {
+	var base error
+	switch rv {
+	case C.PIGEON_ERR_REJECTED:
+		base = ErrPairingRejected
+	case C.PIGEON_ERR_TOKEN_EXPIRED:
+		base = ErrTokenExpired
+	case C.PIGEON_ERR_TOKEN_USED:
+		base = ErrTokenUsed
+	case C.PIGEON_ERR_MALFORMED:
+		base = ErrTokenMalformed
+	case C.PIGEON_ERR_HANDSHAKE:
+		base = ErrPairingHandshake
+	case C.PIGEON_ERR_STATE:
+		base = ErrPairingState
+	case C.PIGEON_ERR_ABORTED:
+		base = ErrPairingAborted
+	case C.PIGEON_ERR_PROTOCOL, C.PIGEON_ERR_AUTH:
+		base = ErrPairingProtocol
+	default:
+		return fmt.Errorf("cwire: %s failed (%d)", op, int(rv))
+	}
+	return fmt.Errorf("cwire: %s: %w", op, base)
+}
+
+// --- Token ---
+
+// PairingToken is the QR token (section 8.2). It owns its psk; Free
+// wipes it. A responder's token is consumed by the first pairing whose
+// confirm record verifies.
+type PairingToken struct {
+	mu sync.Mutex
+	c  *C.pigeon_pairing_token
+}
+
+// NewPairingTokenArgs configures NewPairingToken.
+type NewPairingTokenArgs struct {
+	ResponderStaticPublic []byte // the responder's Identity.PublicKey()
+	RelayInstanceID       string // the relay-assigned instance ID P
+	RelayURL              string
+	Expiry                time.Time
+}
+
+// NewPairingToken mints a token with a fresh psk from the C core's
+// CSPRNG.
+func NewPairingToken(args *NewPairingTokenArgs) (*PairingToken, error) {
+	if args == nil || len(args.ResponderStaticPublic) != staticKeyLen {
+		return nil, errors.New("cwire: NewPairingToken: responder static key must be 32 bytes")
+	}
+	if args.Expiry.Unix() <= 0 {
+		return nil, errors.New("cwire: NewPairingToken: expiry is required")
+	}
+	cid := C.CString(args.RelayInstanceID)
+	defer C.free(unsafe.Pointer(cid))
+	curl := C.CString(args.RelayURL)
+	defer C.free(unsafe.Pointer(curl))
+	var t *C.pigeon_pairing_token
+	rv := C.cwire_pairing_token_new((*C.uint8_t)(unsafe.Pointer(&args.ResponderStaticPublic[0])),
+		cid, curl, C.uint64_t(args.Expiry.Unix()), &t)
+	if rv != C.PIGEON_OK {
+		return nil, pairingError("pigeon_pairing_token_new", rv)
+	}
+	return &PairingToken{c: t}, nil
+}
+
+// DecodePairingToken decodes the base64url-nopad text of a token. It
+// does not check the expiry.
+func DecodePairingToken(text string) (*PairingToken, error) {
+	if text == "" {
+		return nil, fmt.Errorf("cwire: decode token: %w", ErrTokenMalformed)
+	}
+	ct := C.CString(text)
+	defer C.free(unsafe.Pointer(ct))
+	var t *C.pigeon_pairing_token
+	rv := C.pigeon_pairing_token_decode_text(ct, C.size_t(len(text)), &t)
+	if rv != C.PIGEON_OK {
+		return nil, pairingError("decode token", rv)
+	}
+	return &PairingToken{c: t}, nil
+}
+
+// DecodePairingTokenBinary decodes a token's binary form.
+func DecodePairingTokenBinary(b []byte) (*PairingToken, error) {
+	if len(b) == 0 {
+		return nil, fmt.Errorf("cwire: decode token: %w", ErrTokenMalformed)
+	}
+	var t *C.pigeon_pairing_token
+	rv := C.pigeon_pairing_token_decode((*C.uint8_t)(unsafe.Pointer(&b[0])), C.size_t(len(b)), &t)
+	if rv != C.PIGEON_OK {
+		return nil, pairingError("decode token", rv)
+	}
+	return &PairingToken{c: t}, nil
+}
+
+func (t *PairingToken) handle() (*C.pigeon_pairing_token, error) {
+	if t == nil || t.c == nil {
+		return nil, errors.New("cwire: pairing token freed")
+	}
+	return t.c, nil
+}
+
+// Text returns the base64url-nopad form the QR code carries.
+// ErrTokenUsed once the psk has been consumed.
+func (t *PairingToken) Text() (string, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	c, err := t.handle()
+	if err != nil {
+		return "", err
+	}
+	buf := (*C.char)(C.malloc(C.PIGEON_PAIRING_TOKEN_TEXT_CAP))
+	defer func() {
+		C.pigeon_secure_zero(unsafe.Pointer(buf), C.PIGEON_PAIRING_TOKEN_TEXT_CAP)
+		C.free(unsafe.Pointer(buf))
+	}()
+	rv := C.pigeon_pairing_token_encode_text(c, buf, C.PIGEON_PAIRING_TOKEN_TEXT_CAP)
+	if rv != C.PIGEON_OK {
+		return "", pairingError("encode token", rv)
+	}
+	return C.GoString(buf), nil
+}
+
+// Binary returns the token's binary form.
+func (t *PairingToken) Binary() ([]byte, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	c, err := t.handle()
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, C.PIGEON_PAIRING_TOKEN_MAX_LEN)
+	var n C.size_t
+	rv := C.pigeon_pairing_token_encode(c, (*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)), &n)
+	if rv != C.PIGEON_OK {
+		return nil, pairingError("encode token", rv)
+	}
+	return buf[:n], nil
+}
+
+// Expiry is the token's expiry.
+func (t *PairingToken) Expiry() time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.c == nil {
+		return time.Time{}
+	}
+	return time.Unix(int64(C.pigeon_pairing_token_expiry(t.c)), 0)
+}
+
+// Expired reports whether the token has expired at now.
+func (t *PairingToken) Expired(now time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.c == nil || bool(C.pigeon_pairing_token_expired(t.c, C.uint64_t(now.Unix())))
+}
+
+// Used reports whether the psk has been consumed.
+func (t *PairingToken) Used() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.c == nil || bool(C.pigeon_pairing_token_used(t.c))
+}
+
+// RelayInstanceID is the relay-assigned instance ID P.
+func (t *PairingToken) RelayInstanceID() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.c == nil {
+		return ""
+	}
+	return C.GoString(C.pigeon_pairing_token_relay_instance_id(t.c))
+}
+
+// RelayURL is the relay URL.
+func (t *PairingToken) RelayURL() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.c == nil {
+		return ""
+	}
+	return C.GoString(C.pigeon_pairing_token_relay_url(t.c))
+}
+
+// ResponderStatic is the responder's static public key.
+func (t *PairingToken) ResponderStatic() []byte {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.c == nil {
+		return nil
+	}
+	out := make([]byte, staticKeyLen)
+	C.pigeon_pairing_token_responder_static(t.c, (*C.uint8_t)(unsafe.Pointer(&out[0])))
+	return out
+}
+
+// Free wipes the psk and releases the token. Every ceremony using it
+// must have been freed first. Safe to call more than once.
+func (t *PairingToken) Free() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.c != nil {
+		C.pigeon_pairing_token_free(t.c)
+		t.c = nil
+	}
+}
+
+// --- Frame pipes ---
+
+// FramePipe is the bridged primary stream of a pairing connection
+// (pigeon.PairingPipe, or an in-memory pipe in tests): length-prefixed
+// frames. ReadFrame must refuse a frame over MaxPairingFrame without
+// allocating it, and return io.EOF for a clean end of the peer's
+// direction.
+type FramePipe interface {
+	ReadFrame() ([]byte, error)
+	WriteFrame([]byte) error
+	CloseWrite() error
+}
+
+// framePipeTransport serves one FramePipe as the single stream of a
+// GoTransport. The stream handle is a C allocation so it can live in C
+// memory (the ceremony keeps it).
+type framePipeTransport struct {
+	pipe   FramePipe
+	mu     sync.Mutex
+	handle unsafe.Pointer
+	served bool
+}
+
+func newFramePipeTransport(pipe FramePipe) *framePipeTransport {
+	return &framePipeTransport{pipe: pipe, handle: C.malloc(1)}
+}
+
+func (t *framePipeTransport) stream() (unsafe.Pointer, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.served || t.handle == nil {
+		return nil, errors.New("cwire: pairing pipe has one stream")
+	}
+	t.served = true
+	return t.handle, nil
+}
+
+func (t *framePipeTransport) OpenStream() (unsafe.Pointer, error)   { return t.stream() }
+func (t *framePipeTransport) AcceptStream() (unsafe.Pointer, error) { return t.stream() }
+
+func (t *framePipeTransport) SendOnStream(_ unsafe.Pointer, msg []byte) error {
+	return t.pipe.WriteFrame(msg)
+}
+
+func (t *framePipeTransport) RecvOnStream(_ unsafe.Pointer) ([]byte, error) {
+	return t.pipe.ReadFrame()
+}
+
+func (t *framePipeTransport) CloseStream(_ unsafe.Pointer) error { return t.pipe.CloseWrite() }
+
+func (t *framePipeTransport) SendDatagram(_ []byte) error {
+	return errors.New("cwire: no datagrams on a pairing pipe")
+}
+
+func (t *framePipeTransport) RecvDatagram() ([]byte, error) {
+	return nil, errors.New("cwire: no datagrams on a pairing pipe")
+}
+
+func (t *framePipeTransport) free() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.handle != nil {
+		C.free(t.handle)
+		t.handle = nil
+	}
+}
+
+// --- Ceremony ---
+
+// PairingArgs configures NewPairingInitiator and NewPairingResponder.
+type PairingArgs struct {
+	// Pipe is the bridged primary stream.
+	Pipe FramePipe
+	// Token: the decoded token on the initiator; the minted one on the
+	// responder (its psk is consumed by a successful confirm). It must
+	// outlive the Pairing.
+	Token *PairingToken
+	// Identity is this side's long-term static key. The C core calls its
+	// ECDH during the handshake; the private key never crosses into C.
+	Identity crypto.Identity
+}
+
+// Pairing is one pairing ceremony on one connection. Calls must not
+// overlap; Free after the last one has returned.
+type Pairing struct {
+	c        *C.pigeon_pairing
+	ref      *GoTransportRef
+	tr       *framePipeTransport
+	identity cgo.Handle
+	idBox    *C.cwire_go_udata
+}
+
+func newPairing(responder bool, args *PairingArgs) (*Pairing, error) {
+	if args == nil || args.Pipe == nil || args.Token == nil || args.Identity == nil {
+		return nil, errors.New("cwire: pairing: Pipe, Token and Identity are required")
+	}
+	pub := args.Identity.PublicKey()
+	if len(pub) != staticKeyLen {
+		return nil, errors.New("cwire: pairing: identity public key must be 32 bytes")
+	}
+	token, err := args.Token.handle()
+	if err != nil {
+		return nil, err
+	}
+	p := &Pairing{tr: newFramePipeTransport(args.Pipe)}
+	p.ref = NewGoTransportRef(p.tr)
+	p.identity = cgo.NewHandle(args.Identity)
+	p.idBox = C.cwire_alloc_go_udata(C.uintptr_t(p.identity))
+
+	var t C.pigeon_transport
+	C.cwire_make_go_transport(unsafe.Pointer(p.ref.cudata), &t)
+	role := C.int(0)
+	if responder {
+		role = 1
+	}
+	rv := C.cwire_pairing_new(role, token, (*C.uint8_t)(unsafe.Pointer(&pub[0])),
+		unsafe.Pointer(p.idBox), &t, &p.c)
+	if rv != C.PIGEON_OK {
+		p.Free()
+		return nil, pairingError("pairing new", rv)
+	}
+	return p, nil
+}
+
+// NewPairingInitiator starts the initiator side. It fails with
+// ErrTokenExpired before any I/O when the token has expired.
+func NewPairingInitiator(args *PairingArgs) (*Pairing, error) {
+	return newPairing(false, args)
+}
+
+// NewPairingResponder starts one responder handshake attempt.
+func NewPairingResponder(args *PairingArgs) (*Pairing, error) {
+	return newPairing(true, args)
+}
+
+// Handshake runs this side's handshake: messages 1 and 2 and the confirm
+// record. Afterwards the code exists (and, on the responder, the token's
+// psk is consumed).
+func (p *Pairing) Handshake() error {
+	if p == nil || p.c == nil {
+		return ErrPairingState
+	}
+	if rv := C.pigeon_pairing_handshake(p.c); rv != C.PIGEON_OK {
+		return pairingError("pairing handshake", rv)
+	}
+	return nil
+}
+
+// Code returns the 6-digit confirmation code; ErrPairingState before the
+// handshake has completed.
+func (p *Pairing) Code() (string, error) {
+	if p == nil || p.c == nil {
+		return "", ErrPairingState
+	}
+	var buf [C.PIGEON_PAIRING_CODE_LEN + 1]C.char
+	if rv := C.pigeon_pairing_code(p.c, &buf[0]); rv != C.PIGEON_OK {
+		return "", pairingError("pairing code", rv)
+	}
+	return C.GoString(&buf[0]), nil
+}
+
+// PeerStatic returns the peer's authenticated static public key.
+func (p *Pairing) PeerStatic() ([]byte, error) {
+	if p == nil || p.c == nil {
+		return nil, ErrPairingState
+	}
+	out := make([]byte, staticKeyLen)
+	if rv := C.pigeon_pairing_peer_static(p.c, (*C.uint8_t)(unsafe.Pointer(&out[0]))); rv != C.PIGEON_OK {
+		return nil, pairingError("pairing peer static", rv)
+	}
+	return out, nil
+}
+
+// Finish sends this side's verdict and, when it accepts, reads the
+// peer's, then closes the primary stream. It returns the pairing record
+// when both sides accepted, and ErrPairingRejected (nothing stored) when
+// either rejected. The record is produced by the C core's encoder and
+// checked by crypto.UnmarshalPairingRecord against localStaticPublic.
+func (p *Pairing) Finish(accept bool, localStaticPublic []byte) (*crypto.PairingRecord, error) {
+	if p == nil || p.c == nil {
+		return nil, ErrPairingState
+	}
+	rec := (*C.pigeon_pairing_record)(C.calloc(1, C.sizeof_pigeon_pairing_record))
+	defer func() {
+		C.pigeon_pairing_record_wipe(rec)
+		C.free(unsafe.Pointer(rec))
+	}()
+	if rv := C.pigeon_pairing_finish(p.c, C.bool(accept), rec); rv != C.PIGEON_OK {
+		return nil, pairingError("pairing finish", rv)
+	}
+	enc := (*C.uint8_t)(C.malloc(C.PIGEON_PAIRING_RECORD_MAX_LEN))
+	defer func() {
+		C.pigeon_secure_zero(unsafe.Pointer(enc), C.PIGEON_PAIRING_RECORD_MAX_LEN)
+		C.free(unsafe.Pointer(enc))
+	}()
+	var n C.size_t
+	if rv := C.pigeon_pairing_record_encode(rec, enc, C.PIGEON_PAIRING_RECORD_MAX_LEN, &n); rv != C.PIGEON_OK {
+		return nil, pairingError("pairing record encode", rv)
+	}
+	data := C.GoBytes(unsafe.Pointer(enc), C.int(n))
+	defer clear(data)
+	return crypto.UnmarshalPairingRecord(data, localStaticPublic)
+}
+
+// Aborted reports whether the ceremony has aborted.
+func (p *Pairing) Aborted() bool {
+	return p == nil || p.c == nil || bool(C.pigeon_pairing_aborted(p.c))
+}
+
+// Free wipes the ceremony's keys and releases it and its bridges. Safe
+// to call more than once.
+func (p *Pairing) Free() {
+	if p == nil {
+		return
+	}
+	if p.c != nil {
+		C.pigeon_pairing_free(p.c)
+		p.c = nil
+	}
+	if p.ref != nil {
+		p.ref.Close()
+		p.ref = nil
+	}
+	if p.tr != nil {
+		p.tr.free()
+		p.tr = nil
+	}
+	if p.idBox != nil {
+		C.cwire_free_go_udata(p.idBox)
+		p.idBox = nil
+	}
+	if p.identity != 0 {
+		p.identity.Delete()
+		p.identity = 0
+	}
+}
+
+// --- Generated ceremony machines (🎯T60.4 conformance) ---
+
+// ResponderState mirrors pigeon_responder_state. String values match the
+// YAML names so they round-trip across Go / C / TLA+.
+type ResponderState int
 
 const (
-	AcceptorIdle AcceptorState = iota
-	AcceptorGeneratingEphemeral
-	AcceptorRegisteringRelay
-	AcceptorWaitingForHello
-	AcceptorWaitingForReveal
-	AcceptorDerivingCode
-	AcceptorAwaitingUserConfirm
-	AcceptorAwaitingPeerConfirm
-	AcceptorPaired
-	AcceptorAborted
+	ResponderIdle ResponderState = iota
+	ResponderRegisteringRelay
+	ResponderWaitingForMessage1
+	ResponderAwaitingConfirm
+	ResponderAwaitingUserVerdict
+	ResponderAwaitingPeerVerdict
+	ResponderRejected
+	ResponderPaired
+	ResponderAborted
 )
 
-func (s AcceptorState) String() string {
-	switch s {
-	case AcceptorIdle:
-		return "Idle"
-	case AcceptorGeneratingEphemeral:
-		return "GeneratingEphemeral"
-	case AcceptorRegisteringRelay:
-		return "RegisteringRelay"
-	case AcceptorWaitingForHello:
-		return "WaitingForHello"
-	case AcceptorWaitingForReveal:
-		return "WaitingForReveal"
-	case AcceptorDerivingCode:
-		return "DerivingCode"
-	case AcceptorAwaitingUserConfirm:
-		return "AwaitingUserConfirm"
-	case AcceptorAwaitingPeerConfirm:
-		return "AwaitingPeerConfirm"
-	case AcceptorPaired:
-		return "Paired"
-	case AcceptorAborted:
-		return "Aborted"
+var responderStateNames = [...]string{
+	"Idle", "RegisteringRelay", "WaitingForMessage1", "AwaitingConfirm",
+	"AwaitingUserVerdict", "AwaitingPeerVerdict", "Rejected", "Paired", "Aborted",
+}
+
+func (s ResponderState) String() string {
+	if s < 0 || int(s) >= len(responderStateNames) {
+		return "Unknown"
 	}
-	return "Unknown"
+	return responderStateNames[s]
 }
 
 // InitiatorState mirrors pigeon_initiator_state.
@@ -101,165 +546,77 @@ type InitiatorState int
 
 const (
 	InitiatorIdle InitiatorState = iota
-	InitiatorDecodingToken
-	InitiatorGeneratingEphemeral
 	InitiatorConnectingRelay
-	InitiatorAwaitingWelcome
-	InitiatorRevealing
-	InitiatorDerivingCode
-	InitiatorAwaitingUserConfirm
-	InitiatorAwaitingPeerConfirm
-	InitiatorPaired
 	InitiatorAborted
+	InitiatorAwaitingMessage2
+	InitiatorAwaitingUserVerdict
+	InitiatorAwaitingPeerVerdict
+	InitiatorRejected
+	InitiatorPaired
 )
+
+var initiatorStateNames = [...]string{
+	"Idle", "ConnectingRelay", "Aborted", "AwaitingMessage2",
+	"AwaitingUserVerdict", "AwaitingPeerVerdict", "Rejected", "Paired",
+}
 
 func (s InitiatorState) String() string {
-	switch s {
-	case InitiatorIdle:
-		return "Idle"
-	case InitiatorDecodingToken:
-		return "DecodingToken"
-	case InitiatorGeneratingEphemeral:
-		return "GeneratingEphemeral"
-	case InitiatorConnectingRelay:
-		return "ConnectingRelay"
-	case InitiatorAwaitingWelcome:
-		return "AwaitingWelcome"
-	case InitiatorRevealing:
-		return "Revealing"
-	case InitiatorDerivingCode:
-		return "DerivingCode"
-	case InitiatorAwaitingUserConfirm:
-		return "AwaitingUserConfirm"
-	case InitiatorAwaitingPeerConfirm:
-		return "AwaitingPeerConfirm"
-	case InitiatorPaired:
-		return "Paired"
-	case InitiatorAborted:
-		return "Aborted"
+	if s < 0 || int(s) >= len(initiatorStateNames) {
+		return "Unknown"
 	}
-	return "Unknown"
+	return initiatorStateNames[s]
 }
 
-// CeremonyEvent is the Go mirror of pairing_ceremony_event_id.
-// Values must match the C enum order in pairingceremony_gen.h.
-type CeremonyEvent int
-
-const (
-	EvPairBegin CeremonyEvent = iota
-	EvEphemeralReady
-	EvRelayRegistered
-	EvCodeReady
-	EvUserConfirm
-	EvUserCancel
-	EvCommitFail
-	EvTokenReceived
-	EvTokenDecoded
-	EvRelayConnected
-	EvRevealSent
-	EvRecvHello
-	EvRecvReveal
-	EvRecvConfirmToAcceptor
-	EvRecvWelcome
-	EvRecvConfirmToInitiator
-)
-
-// CeremonyMessage mirrors pairing_ceremony_msg_type.
-type CeremonyMessage int
-
-const (
-	MsgHello CeremonyMessage = iota
-	MsgWelcome
-	MsgReveal
-	MsgConfirmToInitiator
-	MsgConfirmToAcceptor
-)
-
-// AcceptorMachine wraps pigeon_acceptor_machine.
-type AcceptorMachine struct {
-	c *C.pigeon_acceptor_machine
+// ResponderMachine wraps the generated pigeon_responder_machine.
+type ResponderMachine struct {
+	c *C.pigeon_responder_machine
 }
 
-func NewAcceptorMachine() *AcceptorMachine {
-	m := &AcceptorMachine{c: (*C.pigeon_acceptor_machine)(C.cwire_calloc_acceptor())}
-	C.pigeon_acceptor_machine_init(m.c)
-	runtime.SetFinalizer(m, func(m *AcceptorMachine) {
-		if m.c != nil {
-			C.free(unsafe.Pointer(m.c))
-			m.c = nil
-		}
-	})
+// NewResponderMachine allocates an initialised machine; Free releases it.
+func NewResponderMachine() *ResponderMachine {
+	m := &ResponderMachine{c: (*C.pigeon_responder_machine)(C.cwire_calloc_responder())}
+	C.pigeon_responder_machine_init(m.c)
 	return m
 }
 
 // State returns the current state.
-func (m *AcceptorMachine) State() AcceptorState {
-	return AcceptorState(m.c.state)
-}
+func (m *ResponderMachine) State() ResponderState { return ResponderState(m.c.state) }
 
-// Step dispatches an internal event.
-func (m *AcceptorMachine) Step(ev CeremonyEvent) error {
-	rv := C.pigeon_acceptor_step(m.c, C.pairing_ceremony_event_id(ev))
-	if rv != 1 {
-		return errors.New("cwire: acceptor: spec rejected event in current state")
+// Free releases the machine.
+func (m *ResponderMachine) Free() {
+	if m.c != nil {
+		C.free(unsafe.Pointer(m.c))
+		m.c = nil
 	}
-	return nil
 }
 
-// HandleMessage dispatches an inbound wire-message arrival.
-func (m *AcceptorMachine) HandleMessage(msg CeremonyMessage) error {
-	rv := C.pigeon_acceptor_handle_message(m.c, C.pairing_ceremony_msg_type(msg))
-	if rv != 1 {
-		return errors.New("cwire: acceptor: spec rejected message in current state")
-	}
-	return nil
-}
-
-// InitiatorMachine wraps pigeon_initiator_machine.
+// InitiatorMachine wraps the generated pigeon_initiator_machine.
 type InitiatorMachine struct {
 	c *C.pigeon_initiator_machine
 }
 
+// NewInitiatorMachine allocates an initialised machine; Free releases it.
 func NewInitiatorMachine() *InitiatorMachine {
 	m := &InitiatorMachine{c: (*C.pigeon_initiator_machine)(C.cwire_calloc_initiator())}
 	C.pigeon_initiator_machine_init(m.c)
-	runtime.SetFinalizer(m, func(m *InitiatorMachine) {
-		if m.c != nil {
-			C.free(unsafe.Pointer(m.c))
-			m.c = nil
-		}
-	})
 	return m
 }
 
 // State returns the current state.
-func (m *InitiatorMachine) State() InitiatorState {
-	return InitiatorState(m.c.state)
-}
+func (m *InitiatorMachine) State() InitiatorState { return InitiatorState(m.c.state) }
 
-// Step dispatches an internal event.
-func (m *InitiatorMachine) Step(ev CeremonyEvent) error {
-	rv := C.pigeon_initiator_step(m.c, C.pairing_ceremony_event_id(ev))
-	if rv != 1 {
-		return errors.New("cwire: initiator: spec rejected event in current state")
+// Free releases the machine.
+func (m *InitiatorMachine) Free() {
+	if m.c != nil {
+		C.free(unsafe.Pointer(m.c))
+		m.c = nil
 	}
-	return nil
 }
 
-// HandleMessage dispatches an inbound wire-message arrival.
-func (m *InitiatorMachine) HandleMessage(msg CeremonyMessage) error {
-	rv := C.pigeon_initiator_handle_message(m.c, C.pairing_ceremony_msg_type(msg))
-	if rv != 1 {
-		return errors.New("cwire: initiator: spec rejected message in current state")
-	}
-	return nil
-}
-
-// DeriveConfirmationCode wraps pigeon_derive_confirmation_code: the
-// 6-digit MitM-detection code computed from both ephemeral pubkeys.
-// pubA and pubB are 32-byte X25519 public keys.
+// DeriveConfirmationCode wraps the PROTOCOL v1 pigeon_derive_confirmation_code
+// (removed by 🎯T73.8). v2 codes come from Pairing.Code.
 func DeriveConfirmationCode(pubA, pubB []byte) (string, error) {
-	if len(pubA) != 32 || len(pubB) != 32 {
+	if len(pubA) != staticKeyLen || len(pubB) != staticKeyLen {
 		return "", errors.New("cwire: pubkeys must be 32 bytes")
 	}
 	var out [7]C.char // 6 digits + NUL
@@ -271,164 +628,4 @@ func DeriveConfirmationCode(pubA, pubB []byte) (string, error) {
 		return "", errors.New("cwire: derive_confirmation_code failed")
 	}
 	return C.GoString(&out[0]), nil
-}
-
-// PairingRecord mirrors pigeon_v1_pairing_record for return values from the
-// C pairing drivers. relay_url is not filled by the C driver (the caller
-// must supply the relay URL if needed).
-type PairingRecord struct {
-	PeerInstanceID string
-	LocalPrivKey   []byte // 32 bytes, X25519
-	LocalPubKey    []byte // 32 bytes, X25519
-	PeerPubKey     []byte // 32 bytes, X25519
-}
-
-// RunAcceptorArgs bundles the inputs for RunAcceptor so the signature
-// stays flat and extensible without functional-options.
-type RunAcceptorArgs struct {
-	// Ref provides the Go transport (open_stream / accept_stream /
-	// send_on_stream / recv_on_stream). pigeon_pair_acceptor calls
-	// accept_stream internally to wait for the initiator's stream.
-	Ref          *GoTransportRef
-	LocalEphPriv []byte // 32 bytes
-	LocalEphPub  []byte // 32 bytes
-	IdentityPub  []byte // 32 bytes
-	InstanceID   string
-	// ConfirmFn is called with the 6-digit code once it is derivable.
-	// Return true to confirm, false to abort.
-	ConfirmFn func(code string) bool
-}
-
-// RunAcceptor drives the C-side acceptor pairing driver. It blocks until
-// the initiator connects, the ceremony completes, and ConfirmFn returns.
-func RunAcceptor(args *RunAcceptorArgs) (*PairingRecord, string, error) {
-	if args == nil {
-		return nil, "", errors.New("cwire: RunAcceptor: args is nil")
-	}
-	if args.Ref == nil || args.Ref.cudata == nil {
-		return nil, "", errors.New("cwire: RunAcceptor: nil ref")
-	}
-	if len(args.LocalEphPriv) != 32 || len(args.LocalEphPub) != 32 || len(args.IdentityPub) != 32 {
-		return nil, "", errors.New("cwire: RunAcceptor: keys must be 32 bytes")
-	}
-	if args.ConfirmFn == nil {
-		return nil, "", errors.New("cwire: RunAcceptor: ConfirmFn required")
-	}
-	if args.InstanceID == "" {
-		return nil, "", errors.New("cwire: RunAcceptor: InstanceID required")
-	}
-
-	// Build a pigeon_transport vtable pointing at the Go transport.
-	var t C.pigeon_transport
-	C.cwire_make_go_transport(unsafe.Pointer(args.Ref.cudata), &t)
-
-	cInstanceID := C.CString(args.InstanceID)
-	defer C.free(unsafe.Pointer(cInstanceID))
-
-	var rec C.pigeon_v1_pairing_record
-	var code [7]C.char
-
-	// ConfirmFn is invoked synchronously from pigeon_pair_acceptor; bridge
-	// it through a cgo.Handle so the C callback can call back into Go.
-	confirmH := newConfirmHandle(args.ConfirmFn)
-	defer confirmH.delete()
-
-	rv := C.cwire_run_acceptor(
-		&t,
-		(*C.uint8_t)(unsafe.Pointer(&args.LocalEphPriv[0])),
-		(*C.uint8_t)(unsafe.Pointer(&args.LocalEphPub[0])),
-		(*C.uint8_t)(unsafe.Pointer(&args.IdentityPub[0])),
-		cInstanceID,
-		confirmH.ptr(),
-		&rec,
-		&code[0])
-	if rv != 0 {
-		return nil, "", errors.New("cwire: pigeon_pair_acceptor failed")
-	}
-
-	pr := recordFromC(&rec)
-	codeStr := C.GoString(&code[0])
-	return pr, codeStr, nil
-}
-
-// RunInitiatorArgs bundles the inputs for RunInitiator.
-type RunInitiatorArgs struct {
-	// Ref provides the Go transport. pigeon_pair_initiator calls
-	// open_stream internally to open a stream toward the acceptor.
-	Ref          *GoTransportRef
-	LocalEphPriv []byte
-	LocalEphPub  []byte
-	IdentityPub  []byte
-	InstanceID   string
-	// AccEphPub is the acceptor's ephemeral public key decoded from the token.
-	AccEphPub   []byte // 32 bytes
-	AccInstance string
-	ConfirmFn   func(code string) bool
-}
-
-// RunInitiator drives the C-side initiator pairing driver, blocking until
-// paired or error.
-func RunInitiator(args *RunInitiatorArgs) (*PairingRecord, string, error) {
-	if args == nil {
-		return nil, "", errors.New("cwire: RunInitiator: args is nil")
-	}
-	if args.Ref == nil || args.Ref.cudata == nil {
-		return nil, "", errors.New("cwire: RunInitiator: nil ref")
-	}
-	if len(args.LocalEphPriv) != 32 || len(args.LocalEphPub) != 32 ||
-		len(args.IdentityPub) != 32 || len(args.AccEphPub) != 32 {
-		return nil, "", errors.New("cwire: RunInitiator: keys must be 32 bytes")
-	}
-	if args.ConfirmFn == nil {
-		return nil, "", errors.New("cwire: RunInitiator: ConfirmFn required")
-	}
-	if args.InstanceID == "" || args.AccInstance == "" {
-		return nil, "", errors.New("cwire: RunInitiator: InstanceIDs required")
-	}
-
-	var t C.pigeon_transport
-	C.cwire_make_go_transport(unsafe.Pointer(args.Ref.cudata), &t)
-
-	cInstanceID := C.CString(args.InstanceID)
-	defer C.free(unsafe.Pointer(cInstanceID))
-	cAccInstance := C.CString(args.AccInstance)
-	defer C.free(unsafe.Pointer(cAccInstance))
-
-	var rec C.pigeon_v1_pairing_record
-	var code [7]C.char
-
-	confirmH := newConfirmHandle(args.ConfirmFn)
-	defer confirmH.delete()
-
-	rv := C.cwire_run_initiator(
-		&t,
-		(*C.uint8_t)(unsafe.Pointer(&args.LocalEphPriv[0])),
-		(*C.uint8_t)(unsafe.Pointer(&args.LocalEphPub[0])),
-		(*C.uint8_t)(unsafe.Pointer(&args.IdentityPub[0])),
-		cInstanceID,
-		(*C.uint8_t)(unsafe.Pointer(&args.AccEphPub[0])),
-		cAccInstance,
-		confirmH.ptr(),
-		&rec,
-		&code[0])
-	if rv != 0 {
-		return nil, "", errors.New("cwire: pigeon_pair_initiator failed")
-	}
-
-	pr := recordFromC(&rec)
-	codeStr := C.GoString(&code[0])
-	return pr, codeStr, nil
-}
-
-func recordFromC(rec *C.pigeon_v1_pairing_record) *PairingRecord {
-	pr := &PairingRecord{
-		PeerInstanceID: C.GoString(&rec.peer_instance_id[0]),
-		LocalPrivKey:   make([]byte, 32),
-		LocalPubKey:    make([]byte, 32),
-		PeerPubKey:     make([]byte, 32),
-	}
-	copy(pr.LocalPrivKey, (*[32]byte)(unsafe.Pointer(&rec.local_private_key[0]))[:])
-	copy(pr.LocalPubKey, (*[32]byte)(unsafe.Pointer(&rec.local_public_key[0]))[:])
-	copy(pr.PeerPubKey, (*[32]byte)(unsafe.Pointer(&rec.peer_public_key[0]))[:])
-	return pr
 }

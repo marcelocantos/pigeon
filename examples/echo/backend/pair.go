@@ -10,9 +10,10 @@
 //   - handlePairingCLI: the daemon-side handler for one accepted
 //     backchannel session. Runs a single pairer.Accept ceremony,
 //     emits token_response and waiting_for_code back to the CLI, waits
-//     for code_submit, persists the new PairingRecord into the
-//     in-memory map and pairings.json, and sends pair_status before
-//     closing.
+//     for code_submit, persists the new PairingRecord (keyed by the
+//     instance ID computed from the client's authenticated static key)
+//     into the in-memory map and pairings.json, and sends pair_status
+//     before closing.
 //
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
@@ -120,7 +121,7 @@ func pairCmd(args []string) {
 	}
 }
 
-// handlePairingCLI runs one acceptor-side ceremony on behalf of a
+// handlePairingCLI runs one responder-side ceremony on behalf of a
 // connected CLI. Exits when the ceremony resolves (success or abort)
 // or when sess closes.
 func handlePairingCLI(
@@ -128,7 +129,7 @@ func handlePairingCLI(
 	sess *backchannel.Session,
 	pairer *pairing.Pairer,
 	mu *sync.RWMutex,
-	pairings *map[string]*crypto.PairingRecordV1,
+	pairings *map[string]*crypto.PairingRecord,
 	storePath string,
 ) {
 	defer sess.Close()
@@ -186,7 +187,10 @@ func handlePairingCLI(
 		return
 	}
 	if submit.Status != "ok" {
-		// User rejected — Close on cer aborts the ceremony.
+		// User rejected: send the reject verdict; neither side stores a record.
+		if err := cer.Reject(ctx); err != nil {
+			slog.Warn("reject", "err", err)
+		}
 		_ = sess.Send(ctx, backchannel.Message{Type: backchannel.MsgPairStatus, Status: "aborted"})
 		return
 	}
@@ -199,7 +203,7 @@ func handlePairingCLI(
 
 	mu.Lock()
 	(*pairings)[rec.PeerInstanceID] = rec
-	snap := make(map[string]*crypto.PairingRecordV1, len(*pairings))
+	snap := make(map[string]*crypto.PairingRecord, len(*pairings))
 	for k, v := range *pairings {
 		snap[k] = v
 	}

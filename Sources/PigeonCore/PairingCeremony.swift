@@ -1,10 +1,12 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-// Swift-side pairing-ceremony driver.
+// PROTOCOL v1 ONLY (replaced by the v2 C core in 🎯T73.7): the Swift v1
+// pairing-ceremony driver. It no longer interoperates with Go or C, which
+// pair with protocol v2 (🎯T73.5); it pairs only with itself.
 //
-// Mirrors pairing/pairing.go's runAcceptor / runInitiator: drives the
-// generated PairingCeremonyAcceptorMachine / PairingCeremonyInitiatorMachine
+// Drives the frozen v1 machines PairingCeremonyV1AcceptorMachine /
+// PairingCeremonyV1InitiatorMachine (PairingCeremonyV1Machine.swift)
 // through the hello / welcome / confirm wire exchange, then returns a
 // PairingRecord whose `deriveChannel` is wire-compatible with the Go and
 // Kotlin SDKs.
@@ -267,7 +269,7 @@ public func pairAcceptor(
 ) async throws -> PairingCeremonyResult {
     precondition(acceptorEphPriv.count == 32 && acceptorEphPub.count == 32)
 
-    let m = PairingCeremonyAcceptorMachine()
+    let m = PairingCeremonyV1AcceptorMachine()
     // Setup-phase events have no wire I/O — they correspond to work the
     // caller has already done (keygen, relay registration, token emit).
     // Wire them as no-ops so the FSM advances through Idle → WaitingForHello.
@@ -365,7 +367,7 @@ public func pairInitiator(
 ) async throws -> PairingCeremonyResult {
     precondition(initiatorEphPriv.count == 32 && initiatorEphPub.count == 32 && acceptorEphPub.count == 32)
 
-    let m = PairingCeremonyInitiatorMachine()
+    let m = PairingCeremonyV1InitiatorMachine()
     m.actions[.decodeToken]  = {}
     m.actions[.genEphemeral] = {}
     m.actions[.dialRelay]    = {}

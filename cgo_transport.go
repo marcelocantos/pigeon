@@ -120,13 +120,13 @@ func (a *goTransportAdapter) adoptPrimary(rwc io.ReadWriteCloser) unsafe.Pointer
 
 // pairingRecordToCwire converts the pigeon-package crypto.PairingRecordV1
 // (used by the public RegisterArgs.Pairing / ConnectArgs.Record surface)
-// to the cwire.PairingRecord shape that libpigeon consumes. Returns nil
+// to the cwire.PairingRecordV1 shape that libpigeon consumes. Returns nil
 // when the input is nil.
-func pairingRecordToCwire(r *crypto.PairingRecordV1) *cwire.PairingRecord {
+func pairingRecordToCwire(r *crypto.PairingRecordV1) *cwire.PairingRecordV1 {
 	if r == nil {
 		return nil
 	}
-	return &cwire.PairingRecord{
+	return &cwire.PairingRecordV1{
 		PeerInstanceID: r.PeerInstanceID,
 		LocalPrivKey:   r.LocalPrivateKey,
 		LocalPubKey:    r.LocalPublicKey,

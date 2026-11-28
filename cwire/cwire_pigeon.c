@@ -101,19 +101,53 @@ void cwire_make_go_transport(void *udata, pigeon_transport *out)
     out->recv_datagram   = cwireGoRecvDatagram;
 }
 
-// --- Pairing confirm trampoline ---
+// --- Pairing (protocol v2) ---
 //
-// pigeon_pair_acceptor / pigeon_pair_initiator call confirm_fn(userdata, code)
-// synchronously when the confirmation code is ready. We bridge this to Go
-// via a //export'd callback; userdata carries a cwire_go_udata* (same box
-// pattern used by the transport bridge) holding a cgo.Handle for the Go
-// closure.
+// The C core performs the static-key X25519 of the pairing handshake
+// through a callback, so a crypto.Identity never hands its private key
+// to C. The callback's userdata is a cwire_go_udata box holding a
+// cgo.Handle for the Identity (same box pattern as the transport
+// bridge); cwireGoStaticDH (pairing.go) recovers it.
 
-extern int cwireGoConfirm(void *udata, const char *code);
+extern int cwireGoStaticDH(void *udata, uint8_t *peer_public, uint8_t *out);
 
-int cwire_confirm_trampoline(void *udata, const char *code)
+static int cwire_static_dh_trampoline(void *udata,
+                                      const uint8_t peer_public[PIGEON_NOISE_KEY_LEN],
+                                      uint8_t out[PIGEON_NOISE_KEY_LEN])
 {
-    return cwireGoConfirm(udata, code);
+    return cwireGoStaticDH(udata, (uint8_t *)peer_public, out);
+}
+
+// Builds the static key and the pairing args on the C stack (a
+// Go-allocated args struct would hold Go pointers, which cgo forbids),
+// takes the transport's one stream as the bridged primary, and creates
+// the ceremony. The handshake copies the static key.
+int cwire_pairing_new(int responder,
+                      pigeon_pairing_token *token,
+                      const uint8_t *static_public,
+                      void *identity_udata,
+                      const pigeon_transport *transport,
+                      pigeon_pairing **out)
+{
+    if (!token || !static_public || !transport || !out) return PIGEON_ERR;
+    pigeon_noise_static_key key;
+    memcpy(key.public_key, static_public, PIGEON_NOISE_KEY_LEN);
+    key.dh = cwire_static_dh_trampoline;
+    key.userdata = identity_udata;
+
+    pigeon_stream_handle *primary = NULL;
+    int got = responder ? transport->accept_stream(transport->userdata, &primary)
+                        : transport->open_stream(transport->userdata, &primary);
+    if (got != 0 || !primary) return PIGEON_ERR;
+
+    pigeon_pairing_args args = {
+        .token = token,
+        .identity = &key,
+        .transport = transport,
+        .primary = primary,
+    };
+    return responder ? pigeon_pairing_responder_new(&args, out)
+                     : pigeon_pairing_initiator_new(&args, out);
 }
 
 // cwire_resolve_trampoline (pigeon_resolve_device_fn bridge) lives in

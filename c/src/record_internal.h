@@ -125,6 +125,10 @@ int pigeon_record_open(pigeon_record_cipher *c,
                        uint8_t *out_type,
                        uint8_t *out, size_t out_cap, size_t *out_len);
 
+// Strict UTF-8 (RFC 3629): no overlong forms, no surrogates, nothing
+// above U+10FFFF. Shared with the pairing token and record decoders.
+bool pigeon_record_utf8_valid(const uint8_t *s, size_t len);
+
 // Application stream names: 1..64 bytes of UTF-8 without a 0x00 byte.
 bool pigeon_record_app_name_valid(const uint8_t *name, size_t len);
 

@@ -396,10 +396,10 @@ func (l *Listener) activate(tr *transport) (*Session, error) {
 		Ref:    ref,
 		Stream: cwirePrimary,
 		// Translate the public Pairing func ([id] → *crypto.PairingRecordV1, error)
-		// to the cwire resolver shape ([id] → *cwire.PairingRecord, bool) and
+		// to the cwire resolver shape ([id] → *cwire.PairingRecordV1, bool) and
 		// capture the matched *crypto.PairingRecordV1 for Go-side channel
 		// derivation below.
-		ResolveFn: func(deviceID string) (*cwire.PairingRecord, bool) {
+		ResolveFn: func(deviceID string) (*cwire.PairingRecordV1, bool) {
 			r, err := l.args.Pairing(deviceID)
 			if err != nil || r == nil {
 				return nil, false

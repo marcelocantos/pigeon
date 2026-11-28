@@ -129,6 +129,7 @@ demo:
 
 generate:
 	go run ./cmd/protogen protocol/pairing.yaml
+	go run ./cmd/protogen --root-pkg=pairing --root-out=pairing protocol/pairing.yaml
 	go run ./cmd/protogen --root-pkg=pigeon protocol/session.yaml
 	go run ./cmd/protogen protocol/pathswitch.yaml
 	go run ./cmd/protogen --wireformats protocol/wireformats.yaml
@@ -156,6 +157,7 @@ test-c-only: $(SODIUM_SENTINEL)
 	./c/test/test_pigeon
 	$(MAKE) --no-print-directory test-c-noise
 	$(MAKE) --no-print-directory test-c-record
+	$(MAKE) --no-print-directory test-c-pairing
 
 # Noise_IKpsk2 handshake (🎯T73.2): published vectors plus negative
 # tests, built twice from the amalgamation — plain, then under ASan +
@@ -208,6 +210,25 @@ test-c-record: $(SODIUM_SENTINEL)
 		dist/pigeon.c c/test/test_record.c $(SODIUM_LDFLAGS) -lpthread \
 		-o c/test/test_record_tsan
 	TSAN_OPTIONS=halt_on_error=1 ./c/test/test_record_tsan --concurrency
+
+# v2 pairing (🎯T73.5): token and record codecs, the "pair" handshake,
+# single use, expiry, verdicts, and the attacker and tampering cases,
+# built twice from the amalgamation: plain, then under ASan + UBSan.
+.PHONY: test-c-pairing
+test-c-pairing: $(SODIUM_SENTINEL)
+	clang $(RECORD_TEST_CFLAGS) \
+		dist/pigeon.c c/test/test_pairing.c $(SODIUM_LDFLAGS) -lpthread \
+		-o c/test/test_pairing
+	./c/test/test_pairing
+	clang -O1 -g -fno-omit-frame-pointer \
+		-fsanitize=address,undefined -fno-sanitize=function \
+		-fno-sanitize-recover=all \
+		$(RECORD_TEST_CFLAGS) \
+		dist/pigeon.c c/test/test_pairing.c $(SODIUM_LDFLAGS) -lpthread \
+		-o c/test/test_pairing_asan
+	ASAN_OPTIONS=detect_leaks=$(NOISE_ASAN_LEAKS):abort_on_error=1:halt_on_error=1 \
+		UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+		./c/test/test_pairing_asan
 
 # --- Sanitiser-instrumented C tests ---
 #

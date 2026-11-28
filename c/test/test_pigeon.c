@@ -113,42 +113,6 @@ static void test_confirmation_code(void)
     PASS();
 }
 
-// --- SAS commitment (🎯T52) ---
-
-static void test_sas_commit(void)
-{
-    TEST("SAS commit binds eph+blind (anti-grind)");
-    pigeon_keypair kp;
-    pigeon_generate_keypair(&kp);
-    uint8_t blind[32], commit[32], other_blind[32];
-    pigeon_random_bytes(blind, 32);
-    pigeon_random_bytes(other_blind, 32);
-
-    if (pigeon_sas_commit(kp.public_key, blind, commit) != 0) {
-        FAIL("commit failed"); return;
-    }
-    if (pigeon_sas_commit_verify(kp.public_key, blind, commit) != 0) {
-        FAIL("verify should accept matching reveal"); return;
-    }
-    // Wrong blind must fail.
-    if (pigeon_sas_commit_verify(kp.public_key, other_blind, commit) == 0) {
-        FAIL("verify should reject wrong blind"); return;
-    }
-    // Wrong eph must fail.
-    pigeon_keypair other;
-    pigeon_generate_keypair(&other);
-    if (pigeon_sas_commit_verify(other.public_key, blind, commit) == 0) {
-        FAIL("verify should reject wrong eph"); return;
-    }
-    // Commit is deterministic.
-    uint8_t commit2[32];
-    pigeon_sas_commit(kp.public_key, blind, commit2);
-    if (memcmp(commit, commit2, 32) != 0) {
-        FAIL("commit not deterministic"); return;
-    }
-    PASS();
-}
-
 // --- Relay ownership proof (🎯T73.10) ---
 //
 // Frozen cross-language vector shared with relay_auth_test.go
@@ -523,10 +487,10 @@ static void test_send_recv_datagram_encrypted(void)
 
 static void test_state_machine_init(void)
 {
-    TEST("pairing machine init (acceptor + initiator)");
-    pigeon_acceptor_machine acc;
-    pigeon_acceptor_machine_init(&acc);
-    if (acc.state != PIGEON_ACCEPTOR_IDLE) { FAIL("wrong acceptor initial state"); return; }
+    TEST("pairing machine init (responder + initiator)");
+    pigeon_responder_machine res;
+    pigeon_responder_machine_init(&res);
+    if (res.state != PIGEON_RESPONDER_IDLE) { FAIL("wrong responder initial state"); return; }
 
     pigeon_initiator_machine ini;
     pigeon_initiator_machine_init(&ini);
@@ -543,7 +507,7 @@ static void test_ctx_init(void)
     // Use static storage: pigeon_ctx with PIGEON_MAX_MSG=1MiB is too
     // large for the stack. The pairing FSM is no longer pre-allocated
     // inside pigeon_ctx — callers declare their own
-    // pigeon_acceptor_machine / pigeon_initiator_machine — so the only
+    // pigeon_responder_machine / pigeon_initiator_machine — so the only
     // post-init invariants to check are the channel state and the
     // zeroed transport pointers.
     static pigeon_ctx ctx;
@@ -679,117 +643,101 @@ static void test_buffer_too_small(void)
     PASS();
 }
 
-// --- State machine transitions for ios actor ---
+// --- State machine transitions (v2 pairing, protocol/pairing.yaml) ---
 
-// Counters incremented by hooked-in pairing-ceremony actions, used to
-// verify the spec dispatches the right action on each transition.
-static int s_gen_ephemeral_called;
 static int s_register_relay_called;
-static int s_emit_token_called;
-static int s_store_commit_called;
-static int s_verify_commit_called;
-static int s_derive_code_called;
+static int s_mint_token_called;
+static int s_write_message2_called;
+static int s_verify_confirm_called;
 static int s_store_record_called;
 static int s_decode_token_called;
-static int s_dial_relay_called;
-static int s_send_reveal_called;
+static int s_write_message1_called;
+static int s_read_message2_called;
 
-static int act_gen_ephemeral(void *ctx)   { (void)ctx; s_gen_ephemeral_called++;   return 0; }
-static int act_register_relay(void *ctx)  { (void)ctx; s_register_relay_called++;  return 0; }
-static int act_emit_token(void *ctx)      { (void)ctx; s_emit_token_called++;      return 0; }
-static int act_store_commit(void *ctx)    { (void)ctx; s_store_commit_called++;    return 0; }
-static int act_verify_commit(void *ctx)   { (void)ctx; s_verify_commit_called++;   return 0; }
-static int act_derive_code(void *ctx)     { (void)ctx; s_derive_code_called++;     return 0; }
-static int act_store_record(void *ctx)    { (void)ctx; s_store_record_called++;    return 0; }
-static int act_decode_token(void *ctx)    { (void)ctx; s_decode_token_called++;    return 0; }
-static int act_dial_relay(void *ctx)      { (void)ctx; s_dial_relay_called++;      return 0; }
-static int act_send_reveal(void *ctx)     { (void)ctx; s_send_reveal_called++;     return 0; }
+static int act_register_relay(void *ctx) { (void)ctx; s_register_relay_called++; return 0; }
+static int act_mint_token(void *ctx)     { (void)ctx; s_mint_token_called++;     return 0; }
+static int act_write_message2(void *ctx) { (void)ctx; s_write_message2_called++; return 0; }
+static int act_verify_confirm(void *ctx) { (void)ctx; s_verify_confirm_called++; return 0; }
+static int act_store_record(void *ctx)   { (void)ctx; s_store_record_called++;   return 0; }
+static int act_decode_token(void *ctx)   { (void)ctx; s_decode_token_called++;   return 0; }
+static int act_write_message1(void *ctx) { (void)ctx; s_write_message1_called++; return 0; }
+static int act_read_message2(void *ctx)  { (void)ctx; s_read_message2_called++;  return 0; }
 
 static void test_state_machine_transitions(void)
 {
-    TEST("acceptor + initiator full happy paths");
+    TEST("responder + initiator full happy paths");
 
-    s_gen_ephemeral_called = 0;
     s_register_relay_called = 0;
-    s_emit_token_called = 0;
-    s_store_commit_called = 0;
-    s_verify_commit_called = 0;
-    s_derive_code_called = 0;
+    s_mint_token_called = 0;
+    s_write_message2_called = 0;
+    s_verify_confirm_called = 0;
     s_store_record_called = 0;
     s_decode_token_called = 0;
-    s_dial_relay_called = 0;
-    s_send_reveal_called = 0;
+    s_write_message1_called = 0;
+    s_read_message2_called = 0;
 
-    // ----- acceptor (commit → reveal → code) -----
-    pigeon_acceptor_machine acc;
-    pigeon_acceptor_machine_init(&acc);
-    acc.actions[PIGEON_PAIRINGCEREMONY_ACTION_GEN_EPHEMERAL]           = act_gen_ephemeral;
-    acc.actions[PIGEON_PAIRINGCEREMONY_ACTION_REGISTER_RELAY]          = act_register_relay;
-    acc.actions[PIGEON_PAIRINGCEREMONY_ACTION_EMIT_TOKEN]              = act_emit_token;
-    acc.actions[PIGEON_PAIRINGCEREMONY_ACTION_STORE_COMMIT]            = act_store_commit;
-    acc.actions[PIGEON_PAIRINGCEREMONY_ACTION_VERIFY_COMMIT_AND_DERIVE] = act_verify_commit;
-    acc.actions[PIGEON_PAIRINGCEREMONY_ACTION_STORE_RECORD]            = act_store_record;
+    // ----- responder: token, message 1, confirm, verdicts -----
+    pigeon_responder_machine res;
+    pigeon_responder_machine_init(&res);
+    res.actions[PIGEON_PAIRINGCEREMONY_ACTION_REGISTER_RELAY] = act_register_relay;
+    res.actions[PIGEON_PAIRINGCEREMONY_ACTION_MINT_TOKEN]     = act_mint_token;
+    res.actions[PIGEON_PAIRINGCEREMONY_ACTION_WRITE_MESSAGE2] = act_write_message2;
+    res.actions[PIGEON_PAIRINGCEREMONY_ACTION_VERIFY_CONFIRM] = act_verify_confirm;
+    res.actions[PIGEON_PAIRINGCEREMONY_ACTION_STORE_RECORD]   = act_store_record;
 
-    if (acc.state != PIGEON_ACCEPTOR_IDLE) { FAIL("acceptor: expected IDLE"); return; }
-    if (pigeon_acceptor_step(&acc, PIGEON_PAIRINGCEREMONY_EVENT_PAIR_BEGIN) != 1) { FAIL("acceptor: step PAIR_BEGIN"); return; }
-    if (acc.state != PIGEON_ACCEPTOR_GENERATING_EPHEMERAL) { FAIL("acceptor: expected GENERATING_EPHEMERAL"); return; }
-    if (pigeon_acceptor_step(&acc, PIGEON_PAIRINGCEREMONY_EVENT_EPHEMERAL_READY) != 1) { FAIL("acceptor: step EPHEMERAL_READY"); return; }
-    if (acc.state != PIGEON_ACCEPTOR_REGISTERING_RELAY) { FAIL("acceptor: expected REGISTERING_RELAY"); return; }
-    if (pigeon_acceptor_step(&acc, PIGEON_PAIRINGCEREMONY_EVENT_RELAY_REGISTERED) != 1) { FAIL("acceptor: step RELAY_REGISTERED"); return; }
-    if (acc.state != PIGEON_ACCEPTOR_WAITING_FOR_HELLO) { FAIL("acceptor: expected WAITING_FOR_HELLO"); return; }
-    if (pigeon_acceptor_handle_message(&acc, PIGEON_PAIRINGCEREMONY_MSG_HELLO) != 1) { FAIL("acceptor: handle HELLO"); return; }
-    if (acc.state != PIGEON_ACCEPTOR_WAITING_FOR_REVEAL) { FAIL("acceptor: expected WAITING_FOR_REVEAL"); return; }
-    if (pigeon_acceptor_handle_message(&acc, PIGEON_PAIRINGCEREMONY_MSG_REVEAL) != 1) { FAIL("acceptor: handle REVEAL"); return; }
-    if (acc.state != PIGEON_ACCEPTOR_DERIVING_CODE) { FAIL("acceptor: expected DERIVING_CODE"); return; }
-    if (pigeon_acceptor_step(&acc, PIGEON_PAIRINGCEREMONY_EVENT_CODE_READY) != 1) { FAIL("acceptor: step CODE_READY"); return; }
-    if (acc.state != PIGEON_ACCEPTOR_AWAITING_USER_CONFIRM) { FAIL("acceptor: expected AWAITING_USER_CONFIRM"); return; }
-    if (pigeon_acceptor_step(&acc, PIGEON_PAIRINGCEREMONY_EVENT_USER_CONFIRM) != 1) { FAIL("acceptor: step USER_CONFIRM"); return; }
-    if (acc.state != PIGEON_ACCEPTOR_AWAITING_PEER_CONFIRM) { FAIL("acceptor: expected AWAITING_PEER_CONFIRM"); return; }
-    if (pigeon_acceptor_handle_message(&acc, PIGEON_PAIRINGCEREMONY_MSG_CONFIRM_TO_ACCEPTOR) != 1) { FAIL("acceptor: handle CONFIRM_TO_ACCEPTOR"); return; }
-    if (acc.state != PIGEON_ACCEPTOR_PAIRED) { FAIL("acceptor: expected PAIRED"); return; }
+    if (pigeon_responder_step(&res, PIGEON_PAIRINGCEREMONY_EVENT_PAIR_BEGIN) != 1) { FAIL("responder: step PAIR_BEGIN"); return; }
+    if (res.state != PIGEON_RESPONDER_REGISTERING_RELAY) { FAIL("responder: expected REGISTERING_RELAY"); return; }
+    if (pigeon_responder_step(&res, PIGEON_PAIRINGCEREMONY_EVENT_RELAY_REGISTERED) != 1) { FAIL("responder: step RELAY_REGISTERED"); return; }
+    if (res.state != PIGEON_RESPONDER_WAITING_FOR_MESSAGE1) { FAIL("responder: expected WAITING_FOR_MESSAGE1"); return; }
+    if (pigeon_responder_handle_message(&res, PIGEON_PAIRINGCEREMONY_MSG_MESSAGE1) != 1) { FAIL("responder: handle MESSAGE1"); return; }
+    if (res.state != PIGEON_RESPONDER_AWAITING_CONFIRM) { FAIL("responder: expected AWAITING_CONFIRM"); return; }
+    if (pigeon_responder_handle_message(&res, PIGEON_PAIRINGCEREMONY_MSG_CONFIRM) != 1) { FAIL("responder: handle CONFIRM"); return; }
+    if (res.state != PIGEON_RESPONDER_AWAITING_USER_VERDICT) { FAIL("responder: expected AWAITING_USER_VERDICT"); return; }
+    if (pigeon_responder_step(&res, PIGEON_PAIRINGCEREMONY_EVENT_USER_ACCEPT) != 1) { FAIL("responder: step USER_ACCEPT"); return; }
+    if (res.state != PIGEON_RESPONDER_AWAITING_PEER_VERDICT) { FAIL("responder: expected AWAITING_PEER_VERDICT"); return; }
+    if (pigeon_responder_handle_message(&res, PIGEON_PAIRINGCEREMONY_MSG_ACCEPT_TO_RESPONDER) != 1) { FAIL("responder: handle ACCEPT_TO_RESPONDER"); return; }
+    if (res.state != PIGEON_RESPONDER_PAIRED) { FAIL("responder: expected PAIRED"); return; }
+    if (pigeon_responder_step(&res, PIGEON_PAIRINGCEREMONY_EVENT_ABORT) != 0) { FAIL("responder: PAIRED must be terminal"); return; }
 
-    if (s_gen_ephemeral_called  != 1) { FAIL("acceptor: gen_ephemeral did not fire"); return; }
-    if (s_register_relay_called != 1) { FAIL("acceptor: register_relay did not fire"); return; }
-    if (s_emit_token_called     != 1) { FAIL("acceptor: emit_token did not fire"); return; }
-    if (s_store_commit_called   != 1) { FAIL("acceptor: store_commit did not fire"); return; }
-    if (s_verify_commit_called  != 1) { FAIL("acceptor: verify_commit_and_derive did not fire"); return; }
-    if (s_store_record_called   != 1) { FAIL("acceptor: store_record did not fire"); return; }
+    if (s_register_relay_called != 1) { FAIL("responder: register_relay did not fire"); return; }
+    if (s_mint_token_called     != 1) { FAIL("responder: mint_token did not fire"); return; }
+    if (s_write_message2_called != 1) { FAIL("responder: write_message2 did not fire"); return; }
+    if (s_verify_confirm_called != 1) { FAIL("responder: verify_confirm did not fire"); return; }
+    if (s_store_record_called   != 1) { FAIL("responder: store_record did not fire"); return; }
 
-    // ----- initiator (hello commit → welcome → reveal → code) -----
+    // ----- initiator: token, message 1, message 2 + confirm, verdicts -----
     pigeon_initiator_machine ini;
     pigeon_initiator_machine_init(&ini);
-    ini.actions[PIGEON_PAIRINGCEREMONY_ACTION_DECODE_TOKEN]  = act_decode_token;
-    ini.actions[PIGEON_PAIRINGCEREMONY_ACTION_GEN_EPHEMERAL] = act_gen_ephemeral;
-    ini.actions[PIGEON_PAIRINGCEREMONY_ACTION_DIAL_RELAY]    = act_dial_relay;
-    ini.actions[PIGEON_PAIRINGCEREMONY_ACTION_SEND_REVEAL]   = act_send_reveal;
-    ini.actions[PIGEON_PAIRINGCEREMONY_ACTION_DERIVE_CODE]   = act_derive_code;
-    ini.actions[PIGEON_PAIRINGCEREMONY_ACTION_STORE_RECORD]  = act_store_record;
+    ini.actions[PIGEON_PAIRINGCEREMONY_ACTION_DECODE_TOKEN]   = act_decode_token;
+    ini.actions[PIGEON_PAIRINGCEREMONY_ACTION_WRITE_MESSAGE1] = act_write_message1;
+    ini.actions[PIGEON_PAIRINGCEREMONY_ACTION_READ_MESSAGE2]  = act_read_message2;
+    ini.actions[PIGEON_PAIRINGCEREMONY_ACTION_STORE_RECORD]   = act_store_record;
 
-    if (pigeon_initiator_step(&ini, PIGEON_PAIRINGCEREMONY_EVENT_TOKEN_RECEIVED) != 1) { FAIL("initiator: step TOKEN_RECEIVED"); return; }
-    if (ini.state != PIGEON_INITIATOR_DECODING_TOKEN) { FAIL("initiator: expected DECODING_TOKEN"); return; }
-    if (pigeon_initiator_step(&ini, PIGEON_PAIRINGCEREMONY_EVENT_TOKEN_DECODED) != 1) { FAIL("initiator: step TOKEN_DECODED"); return; }
-    if (ini.state != PIGEON_INITIATOR_GENERATING_EPHEMERAL) { FAIL("initiator: expected GENERATING_EPHEMERAL"); return; }
-    if (pigeon_initiator_step(&ini, PIGEON_PAIRINGCEREMONY_EVENT_EPHEMERAL_READY) != 1) { FAIL("initiator: step EPHEMERAL_READY"); return; }
+    if (pigeon_initiator_step(&ini, PIGEON_PAIRINGCEREMONY_EVENT_TOKEN_ACCEPTED) != 1) { FAIL("initiator: step TOKEN_ACCEPTED"); return; }
     if (ini.state != PIGEON_INITIATOR_CONNECTING_RELAY) { FAIL("initiator: expected CONNECTING_RELAY"); return; }
     if (pigeon_initiator_step(&ini, PIGEON_PAIRINGCEREMONY_EVENT_RELAY_CONNECTED) != 1) { FAIL("initiator: step RELAY_CONNECTED"); return; }
-    if (ini.state != PIGEON_INITIATOR_AWAITING_WELCOME) { FAIL("initiator: expected AWAITING_WELCOME"); return; }
-    if (pigeon_initiator_handle_message(&ini, PIGEON_PAIRINGCEREMONY_MSG_WELCOME) != 1) { FAIL("initiator: handle WELCOME"); return; }
-    if (ini.state != PIGEON_INITIATOR_REVEALING) { FAIL("initiator: expected REVEALING"); return; }
-    if (pigeon_initiator_step(&ini, PIGEON_PAIRINGCEREMONY_EVENT_REVEAL_SENT) != 1) { FAIL("initiator: step REVEAL_SENT"); return; }
-    if (ini.state != PIGEON_INITIATOR_DERIVING_CODE) { FAIL("initiator: expected DERIVING_CODE"); return; }
-    if (pigeon_initiator_step(&ini, PIGEON_PAIRINGCEREMONY_EVENT_CODE_READY) != 1) { FAIL("initiator: step CODE_READY"); return; }
-    if (ini.state != PIGEON_INITIATOR_AWAITING_USER_CONFIRM) { FAIL("initiator: expected AWAITING_USER_CONFIRM"); return; }
-    if (pigeon_initiator_step(&ini, PIGEON_PAIRINGCEREMONY_EVENT_USER_CONFIRM) != 1) { FAIL("initiator: step USER_CONFIRM"); return; }
-    if (ini.state != PIGEON_INITIATOR_AWAITING_PEER_CONFIRM) { FAIL("initiator: expected AWAITING_PEER_CONFIRM"); return; }
-    if (pigeon_initiator_handle_message(&ini, PIGEON_PAIRINGCEREMONY_MSG_CONFIRM_TO_INITIATOR) != 1) { FAIL("initiator: handle CONFIRM_TO_INITIATOR"); return; }
+    if (ini.state != PIGEON_INITIATOR_AWAITING_MESSAGE2) { FAIL("initiator: expected AWAITING_MESSAGE2"); return; }
+    if (pigeon_initiator_handle_message(&ini, PIGEON_PAIRINGCEREMONY_MSG_MESSAGE2) != 1) { FAIL("initiator: handle MESSAGE2"); return; }
+    if (ini.state != PIGEON_INITIATOR_AWAITING_USER_VERDICT) { FAIL("initiator: expected AWAITING_USER_VERDICT"); return; }
+    if (pigeon_initiator_step(&ini, PIGEON_PAIRINGCEREMONY_EVENT_USER_ACCEPT) != 1) { FAIL("initiator: step USER_ACCEPT"); return; }
+    if (ini.state != PIGEON_INITIATOR_AWAITING_PEER_VERDICT) { FAIL("initiator: expected AWAITING_PEER_VERDICT"); return; }
+    if (pigeon_initiator_handle_message(&ini, PIGEON_PAIRINGCEREMONY_MSG_ACCEPT_TO_INITIATOR) != 1) { FAIL("initiator: handle ACCEPT_TO_INITIATOR"); return; }
     if (ini.state != PIGEON_INITIATOR_PAIRED) { FAIL("initiator: expected PAIRED"); return; }
 
     if (s_decode_token_called   != 1) { FAIL("initiator: decode_token did not fire"); return; }
-    if (s_gen_ephemeral_called  != 2) { FAIL("initiator: gen_ephemeral count"); return; }
-    if (s_dial_relay_called     != 1) { FAIL("initiator: dial_relay did not fire"); return; }
-    if (s_send_reveal_called    != 1) { FAIL("initiator: send_reveal did not fire"); return; }
-    if (s_derive_code_called    != 1) { FAIL("initiator: derive_code did not fire"); return; }
+    if (s_write_message1_called != 1) { FAIL("initiator: write_message1 did not fire"); return; }
+    if (s_read_message2_called  != 1) { FAIL("initiator: read_message2 did not fire"); return; }
     if (s_store_record_called   != 2) { FAIL("initiator: store_record count"); return; }
+
+    // ----- a reject verdict never reaches Paired -----
+    pigeon_initiator_machine rej;
+    pigeon_initiator_machine_init(&rej);
+    (void)pigeon_initiator_step(&rej, PIGEON_PAIRINGCEREMONY_EVENT_TOKEN_ACCEPTED);
+    (void)pigeon_initiator_step(&rej, PIGEON_PAIRINGCEREMONY_EVENT_RELAY_CONNECTED);
+    (void)pigeon_initiator_handle_message(&rej, PIGEON_PAIRINGCEREMONY_MSG_MESSAGE2);
+    if (pigeon_initiator_step(&rej, PIGEON_PAIRINGCEREMONY_EVENT_USER_ACCEPT) != 1) { FAIL("reject: USER_ACCEPT"); return; }
+    if (pigeon_initiator_handle_message(&rej, PIGEON_PAIRINGCEREMONY_MSG_REJECT_TO_INITIATOR) != 1) { FAIL("reject: REJECT_TO_INITIATOR"); return; }
+    if (rej.state != PIGEON_INITIATOR_REJECTED) { FAIL("reject: expected REJECTED"); return; }
 
     PASS();
 }
@@ -2435,7 +2383,6 @@ int main(void)
     test_keypair();
     test_session_key_derivation();
     test_confirmation_code();
-    test_sas_commit();
     test_relay_auth_vector();
     test_channel_roundtrip();
     test_symmetric_channel();

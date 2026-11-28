@@ -147,7 +147,7 @@ func NewFileIdentity(path string) (Identity, error)        // file-backed refere
 // RegisterArgs / ConnectArgs — structured config replacing the old Config+relayURL pair
 type RegisterArgs struct {
     Identity      crypto.Identity
-    Pairing       func(clientID string) (*crypto.PairingRecord, error)
+    Pairing       func(clientID string) (*crypto.PairingRecordV1, error) // v1 activation until 🎯T73.4
     Relay         string
     TLS           *tls.Config
     Token         string
@@ -157,7 +157,7 @@ type RegisterArgs struct {
 }
 type ConnectArgs struct {
     InstanceID    string
-    Record        *crypto.PairingRecord
+    Record        *crypto.PairingRecordV1 // v1 activation until 🎯T73.4
     Identity      crypto.Identity
     Relay         string
     TLS           *tls.Config
@@ -204,6 +204,27 @@ type Datagram struct { /* unexported fields */ }
 func (d *Datagram) Send(payload []byte) error
 func (d *Datagram) Recv(ctx context.Context) ([]byte, error)
 
+// --- Pairing pipes (protocol v2 pairing, 🎯T73.5) ---
+// The bridged primary stream of a pairing connection: framed bytes, no
+// arrival marker, no Session. The pairing package runs the v2 handshake
+// over it in the C core.
+type PairingListenArgs struct { Relay string; TLS *tls.Config; Token string; WebTransport bool }
+type PairingListener struct { /* unexported fields */ }
+func ListenPairing(ctx context.Context, args *PairingListenArgs) (*PairingListener, error) // relay-assigned P
+func (l *PairingListener) InstanceID() string
+func (l *PairingListener) Accept(ctx context.Context) (*PairingPipe, error) // returns at message 1's first byte
+func (l *PairingListener) Close() error
+type PairingDialArgs struct { Relay, InstanceID string; TLS *tls.Config; Token string; WebTransport bool }
+func DialPairing(ctx context.Context, args *PairingDialArgs) (*PairingPipe, error)
+type PairingPipe struct { /* unexported fields */ }
+func (p *PairingPipe) ReadFrame() ([]byte, error) // refuses > MaxMessageSize before allocating
+func (p *PairingPipe) WriteFrame(data []byte) error
+func (p *PairingPipe) CloseWrite() error
+func (p *PairingPipe) SetDeadline(t time.Time) error
+func (p *PairingPipe) Close() error // application error 0x0
+func (p *PairingPipe) Abort() error // application error 0x1 (v2 abort)
+var ErrPairingPipeClosed error
+
 // --- Legacy relay-dialer path (retained; single-stream for pairing ceremony etc.) ---
 
 // Config — relay connection config for DialRelay* and WakeRelay
@@ -231,7 +252,7 @@ func (c *Conn) SendDatagram(data []byte) error
 func (c *Conn) RecvDatagram(ctx context.Context) ([]byte, error)
 func (c *Conn) SetChannel(ch *crypto.Channel)
 func (c *Conn) SetDatagramChannel(ch *crypto.Channel)
-func (c *Conn) SetPairingRecord(rec *crypto.PairingRecord)
+func (c *Conn) SetPairingRecord(rec *crypto.PairingRecordV1)
 func (c *Conn) OpenStream() (io.ReadWriteCloser, error)
 func (c *Conn) LANReady() <-chan struct{}
 func (c *Conn) FallbackToRelay()
@@ -309,18 +330,44 @@ func (*Channel) Encrypt(plaintext []byte) []byte
 func (*Channel) Decrypt(data []byte) ([]byte, error)
 func (*Channel) SetMode(mode ChannelMode)
 
-// PairingRecord — persistent pairing state
+// PairingRecord — protocol v2 stored pairing record (🎯T73.5,
+// docs/protocol-v2.md section 9). No private key; Marshal is the "PGR"
+// version 2 binary layout.
+type Role byte
+const (
+    RoleInitiator Role = 0x01
+    RoleResponder Role = 0x02
+)
 type PairingRecord struct {
+    Role              Role
+    LocalStaticPublic []byte // 32
+    PeerStaticPublic  []byte // 32, authenticated by the handshake
+    PeerInstanceID    string // InstanceIDFromPublicKey(PeerStaticPublic), checked on load
+    PairingSecret     []byte // 32, the session psk
+    RelayURL          string
+}
+func (*PairingRecord) Marshal() ([]byte, error)
+func UnmarshalPairingRecord(data, localStaticPublic []byte) (*PairingRecord, error)
+var ErrInvalidPairingRecord error
+
+// PairingRecordV1 — PROTOCOL v1 ONLY (removed by 🎯T73.4): the record the
+// v1 activation path derives keys from (local private key + peer key).
+type PairingRecordV1 struct {
     PeerInstanceID  string `json:"peer_instance_id"`
     RelayURL        string `json:"relay_url"`
     LocalPrivateKey []byte `json:"local_private_key"`
     LocalPublicKey  []byte `json:"local_public_key"`
     PeerPublicKey   []byte `json:"peer_public_key"`
 }
-func NewPairingRecord(peerInstanceID, relayURL string, localKP *KeyPair, peerPubKey *ecdh.PublicKey) *PairingRecord
-func (*PairingRecord) DeriveChannel(sendInfo, recvInfo []byte) (*Channel, error)
-func (*PairingRecord) Marshal() ([]byte, error)
-func UnmarshalPairingRecord(data []byte) (*PairingRecord, error)
+func NewPairingRecordV1(peerInstanceID, relayURL string, localKP *KeyPair, peerPubKey *ecdh.PublicKey) *PairingRecordV1
+func (*PairingRecordV1) DeriveChannel(sendInfo, recvInfo, sessionSalt []byte) (*Channel, error)
+func (*PairingRecordV1) Marshal() ([]byte, error)
+func UnmarshalPairingRecordV1(data []byte) (*PairingRecordV1, error)
+
+// Identity (identity.go) gains ECDH for the v2 Noise static key (🎯T73.5):
+//   ECDH(peerPub []byte) ([]byte, error) // raw X25519; the key never leaves the identity
+// SASCommit / SASCommitVerify are removed (🎯T73.5: the v1 SAS commitment
+// is gone; DeriveConfirmationCode is v1-only until 🎯T73.8).
 ```
 
 *Stability: Stable — `NewSymmetricChannel` may be renamed for clarity before 1.0.*
@@ -445,16 +492,67 @@ func LanIP() string
 
 *Stability: Stable.*
 
+### `pairing/` Go package
+
+Protocol v2 pairing (🎯T73.5, breaking, unreleased; docs/protocol-v2.md
+section 8). The token is binary base64url-nopad (no JSON); the handshake,
+records and code run in the C core via cwire. Records are
+`*crypto.PairingRecord` (v2).
+
+```go
+const DefaultTokenTTL = 5 * time.Minute
+var ErrRejected, ErrTokenExpired, ErrTokenUsed, ErrHandshake, ErrNoCode, ErrDecided, ErrClosed error
+
+type Args struct { Relay string; Identity crypto.Identity; TLS *tls.Config; TokenTTL time.Duration }
+type InitiateArgs struct { Rendezvous string; Identity crypto.Identity; TLS *tls.Config }
+
+type Pairer struct { /* unexported fields */ }
+func Register(ctx context.Context, args *Args) (*Pairer, error)
+func (p *Pairer) InstanceID() string
+func (p *Pairer) Accept(ctx context.Context) (*Ceremony, error) // relay-assigned P + fresh token
+func (p *Pairer) Close() error
+
+func Initiate(ctx context.Context, args *InitiateArgs) (*Ceremony, error) // expiry checked before any I/O
+
+type Ceremony struct { Token string /* responder only */; /* unexported fields */ }
+func (c *Ceremony) Code(ctx context.Context) (string, error) // exists only after the handshake
+func (c *Ceremony) Confirm(ctx context.Context) (*crypto.PairingRecord, error) // ErrNoCode before the code
+func (c *Ceremony) Reject(ctx context.Context) error // reject verdict; nothing stored on either side
+func (c *Ceremony) Close() error // before a verdict: abort
+```
+
+*Stability: Fluid — rewritten for protocol v2 in 🎯T73.5.*
+
 ### C client library (`dist/pigeon.h` + `dist/pigeon.c`)
 
 Distributed as an amalgamated single-header/single-source pair. Requires
 libsodium for crypto primitives.
 
-**Pairing-ceremony FSM (T32, v0.21.0 restructuring):**
-The generated state machines now use role-neutral actor names from `pairing.yaml`:
-`pigeon_acceptor_machine` / `pigeon_initiator_machine` (replacing the previous
-`server/app/cli` decomposition). State enums: `pigeon_acceptor_state` /
-`pigeon_initiator_state`. Constants: `PIGEON_ACCEPTOR_*`, `PIGEON_INITIATOR_*`.
+**Pairing-ceremony FSM (🎯T73.5, breaking, unreleased):**
+`protocol/pairing.yaml` now describes the v2 pairing (message1, message2,
+confirm, verdicts) with actors `responder` / `initiator`:
+`pigeon_responder_machine` / `pigeon_initiator_machine`, states
+`PIGEON_RESPONDER_*` / `PIGEON_INITIATOR_*` (`pigeon_acceptor_*` is gone).
+`pairing_driver_fsm.h` steps them from the v2 driver
+(`pigeon_pair_driver_responder_*` / `_initiator_*`,
+`pigeon_pair_driver_replay_happy_path`).
+
+**Protocol v2 pairing (🎯T73.5, breaking, unreleased; `pigeon/pairing.h`):**
+tokens (`pigeon_pairing_token`, opaque, holds the psk), the Noise_IKpsk2
+"pair" handshake on the bridged primary stream, the confirm record, the
+confirmation code from the final handshake hash, verdict and close records,
+single use and expiry, and the "PGR" version 2 `pigeon_pairing_record`
+(no private key). The static key is a `pigeon_noise_static_key` (public key +
+DH callback, so an identity store keeps its private key);
+`pigeon_noise_initiator_new_with_static` / `_responder_new_with_static` take
+it. Removed: the v1 JSON wire driver `pigeon_pair_acceptor` /
+`pigeon_pair_initiator`, `pigeon_confirm_fn`, `pigeon_sas_commit` /
+`pigeon_sas_commit_verify`, and the hand-rolled JSON and base64 helpers. The
+v1 record is renamed `pigeon_v1_pairing_record` (with
+`pigeon_v1_pairing_record_serialize` / `_deserialize`,
+`PIGEON_V1_PAIRING_RECORD_SIZE`) and survives only for the v1 activation path
+until 🎯T73.4; `pigeon_derive_confirmation_code` and `pigeon_pairing_pipe` are
+v1-only (Kotlin and Swift v1 pairing) until 🎯T73.7 / 🎯T73.8.
 
 **Protocol v2 session API (🎯T73.3, breaking, unreleased):**
 `pigeon_session` and `pigeon_stream` are now opaque heap objects on the v2
@@ -491,9 +589,9 @@ pair without a relay.
 `pigeon_wire_stream_header_encode` / `_decode` (v1 stream header, still used by
 the Go Session until 🎯T73.6).
 
-**PairingRecord serialisation (T32):**
+**v1 PairingRecord serialisation (T32; v1 only, removed by 🎯T73.4):**
 Fixed-schema binary format (420 bytes, magic `PGR\x01`):
-`pigeon_pairing_record_serialize`, `pigeon_pairing_record_deserialize`.
+`pigeon_v1_pairing_record_serialize`, `pigeon_v1_pairing_record_deserialize`.
 
 ```c
 // Build-time knob
@@ -503,7 +601,7 @@ Fixed-schema binary format (420 bytes, magic `PGR\x01`):
 typedef struct { uint8_t private_key[32]; uint8_t public_key[32]; } pigeon_keypair;
 typedef struct { char peer_instance_id[64]; char relay_url[256];
     uint8_t local_private_key[32]; uint8_t local_public_key[32]; uint8_t peer_public_key[32];
-} pigeon_pairing_record;   // v1 record; replaced by 🎯T73.5
+} pigeon_v1_pairing_record;   // v1 record; v1 activation only, removed by 🎯T73.4
 
 // Transport abstraction
 typedef struct pigeon_stream_handle pigeon_stream_handle;  // opaque
@@ -538,6 +636,11 @@ typedef struct {
 #define PIGEON_ERR_TOO_LARGE (-11)
 #define PIGEON_ERR_HANDSHAKE (-12)
 #define PIGEON_ERR_SESSION_LOST (-13)
+#define PIGEON_ERR_REJECTED (-14)       // pairing verdict reject
+#define PIGEON_ERR_TOKEN_EXPIRED (-15)
+#define PIGEON_ERR_TOKEN_USED (-16)
+#define PIGEON_ERR_MALFORMED (-17)      // bad token or stored record
+#define PIGEON_ERR_STATE (-18)          // call out of order
 
 // v2 session types (🎯T73.3)
 #define PIGEON_MAX_DATAGRAM_CHANNELS 16
@@ -563,13 +666,13 @@ typedef bool (*pigeon_guard_fn)(void *ctx);
 typedef int  (*pigeon_action_fn)(void *ctx);
 typedef void (*pigeon_change_fn)(const char *var_name, void *ctx);
 
-// Generated state machines (pairing ceremony — acceptor/initiator roles)
-typedef struct { pigeon_acceptor_state state; /* vars */ pigeon_action_fn actions[PIGEON_ACTION_COUNT]; pigeon_change_fn on_change; void *userdata; } pigeon_acceptor_machine;
+// Generated state machines (pairing ceremony — responder/initiator roles)
+typedef struct { pigeon_responder_state state; /* vars */ pigeon_action_fn actions[PIGEON_ACTION_COUNT]; pigeon_change_fn on_change; void *userdata; } pigeon_responder_machine;
 typedef struct { pigeon_initiator_state state; /* vars */ pigeon_action_fn actions[PIGEON_ACTION_COUNT]; pigeon_change_fn on_change; void *userdata; } pigeon_initiator_machine;
 
 // Crypto API
 int  pigeon_generate_keypair(pigeon_keypair *kp);
-int  pigeon_derive_confirmation_code(const uint8_t *pub_a, const uint8_t *pub_b, char *out_code);
+int  pigeon_derive_confirmation_code(const uint8_t *pub_a, const uint8_t *pub_b, char *out_code); // v1 only (🎯T73.8)
 int  pigeon_frame_message(const uint8_t *payload, size_t len, uint8_t *buf, size_t buf_len);
 uint32_t pigeon_read_frame_length(const uint8_t *buf);
 
@@ -603,42 +706,92 @@ int  pigeon_datagram_recv(pigeon_datagram *d, uint8_t *buf, size_t buf_len, pige
 // v1 activation onto a v2 session (replaced by the session handshake in 🎯T73.4)
 int  pigeon_connect_on_transport(const pigeon_transport *transport, pigeon_stream_handle *primary_handle,
                                  const char *peer_instance_id, const char *device_id,
-                                 const pigeon_pairing_record *record,
+                                 const pigeon_v1_pairing_record *record,
                                  const pigeon_dgchannel_def *datagrams, size_t datagram_count,
                                  pigeon_session **out_session);
 
-// Pairing pipe (no record layer; carries the pairing ceremony)
+// v1 pairing pipe (Swift/Kotlin v1 JSON ceremony; removed by 🎯T73.7 / 🎯T73.8)
 int  pigeon_pairing_pipe_connect(pigeon_pairing_pipe *out, const pigeon_transport *transport, pigeon_stream_handle *primary);
 int  pigeon_pairing_pipe_send(const pigeon_pairing_pipe *p, const uint8_t *msg, size_t len);
 int  pigeon_pairing_pipe_recv(const pigeon_pairing_pipe *p, uint8_t *buf, size_t buf_len);
 
-// PairingRecord binary serialisation (new in v0.21)
-#define PIGEON_PAIRING_RECORD_SIZE 420
-int pigeon_pairing_record_serialize(const pigeon_pairing_record *rec, uint8_t *buf, size_t buf_len);
-int pigeon_pairing_record_deserialize(pigeon_pairing_record *rec, const uint8_t *buf, size_t buf_len);
+// v1 PairingRecord binary serialisation (v1 activation only; removed by 🎯T73.4)
+#define PIGEON_V1_PAIRING_RECORD_SIZE 420
+int pigeon_v1_pairing_record_serialize(const pigeon_v1_pairing_record *rec, uint8_t *buf, size_t buf_len);
+int pigeon_v1_pairing_record_deserialize(pigeon_v1_pairing_record *rec, const uint8_t *buf, size_t buf_len);
 
-// Pairing ceremony FSM (new in v0.21 — replaces per-actor server/app/cli machines)
-void pigeon_acceptor_machine_init(pigeon_acceptor_machine *m);
-int  pigeon_acceptor_handle_message(pigeon_acceptor_machine *m, pairing_ceremony_msg_type msg);
-int  pigeon_acceptor_step(pigeon_acceptor_machine *m, pairing_ceremony_event_id event);
+// Pairing ceremony FSM (generated from protocol/pairing.yaml)
+void pigeon_responder_machine_init(pigeon_responder_machine *m);
+int  pigeon_responder_handle_message(pigeon_responder_machine *m, pairing_ceremony_msg_type msg);
+int  pigeon_responder_step(pigeon_responder_machine *m, pairing_ceremony_event_id event);
 void pigeon_initiator_machine_init(pigeon_initiator_machine *m);
 int  pigeon_initiator_handle_message(pigeon_initiator_machine *m, pairing_ceremony_msg_type msg);
 int  pigeon_initiator_step(pigeon_initiator_machine *m, pairing_ceremony_event_id event);
 
-// Pairing wire driver (new in v0.22 — runs the hello/welcome/confirm exchange end-to-end)
-typedef int (*pigeon_confirm_fn)(void *userdata, const char *code);
-int pigeon_pair_acceptor(const pigeon_transport *transport, const pigeon_keypair *kp,
-                         pigeon_confirm_fn confirm, void *confirm_ud,
-                         const char *relay_url, pigeon_pairing_record *out);
-int pigeon_pair_initiator(const pigeon_transport *transport, const pigeon_keypair *kp,
-                          pigeon_confirm_fn confirm, void *confirm_ud,
-                          const char *relay_url, pigeon_pairing_record *out);
+// Noise static key held by an identity store (noise.h, 🎯T73.5)
+typedef int (*pigeon_noise_dh_fn)(void *userdata, const uint8_t peer_public[32], uint8_t out[32]);
+typedef struct { uint8_t public_key[32]; pigeon_noise_dh_fn dh; void *userdata; } pigeon_noise_static_key;
+int pigeon_noise_initiator_new_with_static(pigeon_noise_handshake **out, const pigeon_noise_static_key *s,
+                                           const uint8_t responder_static_public[32],
+                                           const uint8_t *prologue, size_t prologue_len);
+int pigeon_noise_responder_new_with_static(pigeon_noise_handshake **out, const pigeon_noise_static_key *s,
+                                           const uint8_t *prologue, size_t prologue_len);
+
+// Protocol v2 pairing (pairing.h, 🎯T73.5; docs/protocol-v2.md section 8)
+#define PIGEON_PAIRING_TOKEN_MAX_LEN 394
+#define PIGEON_PAIRING_TOKEN_TEXT_CAP 527   // base64url-nopad + NUL
+#define PIGEON_PAIRING_CODE_LEN 6
+#define PIGEON_PAIRING_DEADLINE_MS 10000    // enforced by the transport
+#define PIGEON_PAIRING_RECORD_MAX_LEN 379
+typedef struct pigeon_pairing_token pigeon_pairing_token;   // opaque; holds the psk
+typedef struct { const uint8_t *responder_static_public; const char *relay_instance_id;
+                 const char *relay_url; uint64_t expiry; } pigeon_pairing_token_args;
+int  pigeon_pairing_token_new(const pigeon_pairing_token_args *args, pigeon_pairing_token **out);
+int  pigeon_pairing_token_decode(const uint8_t *in, size_t in_len, pigeon_pairing_token **out);
+int  pigeon_pairing_token_decode_text(const char *text, size_t text_len, pigeon_pairing_token **out);
+int  pigeon_pairing_token_encode(const pigeon_pairing_token *t, uint8_t *out, size_t cap, size_t *out_len);
+int  pigeon_pairing_token_encode_text(const pigeon_pairing_token *t, char *out, size_t cap);
+uint64_t pigeon_pairing_token_expiry(const pigeon_pairing_token *t);
+bool pigeon_pairing_token_expired(const pigeon_pairing_token *t, uint64_t now);
+bool pigeon_pairing_token_used(const pigeon_pairing_token *t);
+const char *pigeon_pairing_token_relay_instance_id(const pigeon_pairing_token *t);
+const char *pigeon_pairing_token_relay_url(const pigeon_pairing_token *t);
+int  pigeon_pairing_token_responder_static(const pigeon_pairing_token *t, uint8_t out[32]);
+void pigeon_pairing_token_free(pigeon_pairing_token *t);
+typedef struct { uint8_t role; uint8_t local_static_public[32]; uint8_t peer_static_public[32];
+                 char peer_instance_id[23]; uint8_t pairing_secret[32]; char relay_url[256];
+} pigeon_pairing_record;   // v2, "PGR" version 2
+int  pigeon_pairing_record_encode(const pigeon_pairing_record *r, uint8_t *out, size_t cap, size_t *out_len);
+int  pigeon_pairing_record_decode(const uint8_t *in, size_t in_len, const uint8_t local_static_public[32],
+                                  pigeon_pairing_record *out);
+void pigeon_pairing_record_wipe(pigeon_pairing_record *r);
+void pigeon_noise_static_key_from_keypair(pigeon_noise_static_key *out, const pigeon_keypair *kp);
+typedef struct pigeon_pairing pigeon_pairing;   // opaque
+typedef struct { pigeon_pairing_token *token; const pigeon_noise_static_key *identity;
+                 const pigeon_transport *transport; pigeon_stream_handle *primary; } pigeon_pairing_args;
+int  pigeon_pairing_initiator_new(const pigeon_pairing_args *args, pigeon_pairing **out);
+int  pigeon_pairing_responder_new(const pigeon_pairing_args *args, pigeon_pairing **out);
+int  pigeon_pairing_write_message1(pigeon_pairing *p);   // initiator
+int  pigeon_pairing_read_message1(pigeon_pairing *p);    // responder (writes message 2)
+int  pigeon_pairing_read_message2(pigeon_pairing *p);    // initiator (sends confirm)
+int  pigeon_pairing_read_confirm(pigeon_pairing *p);     // responder (consumes the psk)
+int  pigeon_pairing_handshake(pigeon_pairing *p);        // the side's two steps
+int  pigeon_pairing_code(const pigeon_pairing *p, char out[7]);  // PIGEON_ERR_STATE before the handshake
+int  pigeon_pairing_peer_static(const pigeon_pairing *p, uint8_t out[32]);
+int  pigeon_pairing_send_verdict(pigeon_pairing *p, bool accept);
+int  pigeon_pairing_read_verdict(pigeon_pairing *p);
+int  pigeon_pairing_close(pigeon_pairing *p);
+int  pigeon_pairing_await_close(pigeon_pairing *p);
+int  pigeon_pairing_finish(pigeon_pairing *p, bool accept, pigeon_pairing_record *out);
+int  pigeon_pairing_get_record(const pigeon_pairing *p, pigeon_pairing_record *out);
+bool pigeon_pairing_aborted(const pigeon_pairing *p);
+void pigeon_pairing_free(pigeon_pairing *p);
 ```
 
 *Stability: Fluid — substantially extended in v0.21.0 (multi-channel session API,
-wire helpers, PairingRecord serialisation, FSM restructuring) and again in v0.22.0
-with the C-side pairing wire driver (`pigeon_pair_acceptor`/`pigeon_pair_initiator`)
-that runs the hello/welcome/confirm exchange end-to-end against a `pigeon_transport`.
+wire helpers, PairingRecord serialisation, FSM restructuring). The v1 C pairing
+wire driver of v0.22.0 is replaced by the v2 pairing (🎯T73.5), Fluid until the
+rest of 🎯T73 lands.
 The v2 session API (🎯T73.3) replaced the raw-key `pigeon_channel_*` primitives
 and the plaintext session mode; it is Fluid until the rest of 🎯T73 lands. No project-version macros yet
 (only protocol-version `PIGEON_PR_VERSION`).*
@@ -847,9 +1000,13 @@ public final class PigeonDatagram: @unchecked Sendable {
     public func recv() async throws -> Data?  // nil = datagram not for this channel
 }
 
-// Generated state machines (from pairing.yaml — acceptor/initiator as of v0.21)
-// PairingCeremonyAcceptorMachine, PairingCeremonyInitiatorMachine
-// PairingCeremonyAcceptorState, PairingCeremonyInitiatorState
+// Generated state machines (from pairing.yaml — v2 responder/initiator, 🎯T73.5)
+// PairingCeremonyResponderMachine, PairingCeremonyInitiatorMachine
+// PairingCeremonyResponderState, PairingCeremonyInitiatorState
+// PROTOCOL v1 ONLY (removed by 🎯T73.7): PairingCeremonyV1AcceptorMachine /
+// PairingCeremonyV1InitiatorMachine (frozen copy of the v1 machines) drive the
+// Swift v1 JSON ceremony in PairingCeremony.swift, which now pairs only with
+// itself: Go and C pair with protocol v2.
 
 // Generated state machines (from session.yaml and path_switch.yaml — added v0.17)
 // SessionBackendMachine, SessionClientMachine, SessionRelayMachine
@@ -981,7 +1138,7 @@ class Datagram internal constructor(...) : AutoCloseable {
 }
 
 // Generated machines mirror Swift/Go names with PascalCase PairingCeremony*
-// (acceptor/initiator as of v0.21)
+// (v2 responder/initiator as of 🎯T73.5)
 ```
 
 *Stability: E2EKeyPair, E2EChannel, Hkdf, PairingRecord, PairingArtifact,

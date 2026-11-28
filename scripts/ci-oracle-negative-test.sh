@@ -109,16 +109,8 @@ cat > "$undefined_inv_cfg" <<'EOF'
 SPECIFICATION Spec
 CHECK_DEADLOCK FALSE
 CONSTANTS
-  acceptor_identity_pub = "acceptor_id"
-  acceptor_instance_id = "acceptor_instance"
-  initiator_identity_pub = "initiator_id"
-  initiator_instance_id = "initiator_instance"
-  adversary_keys = {}
-  adv_eph_pub = "adv_eph"
-  adv_commit = "adv_commit"
-  adv_saved_acceptor_eph = "none"
-  adv_saved_initiator_eph = "none"
-  adv_saved_initiator_commit = "none"
+  responder_static_pub = "responder_static"
+  initiator_static_pub = "initiator_static"
 INVARIANTS
   CIOacleNegativeNever
 EOF

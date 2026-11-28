@@ -103,7 +103,7 @@ type ConnectArgs struct {
 	// Record is the PairingRecord the v1 activation keys derive from.
 	// Required: there is no key-less session (pairing runs on a pairing
 	// pipe, not a session).
-	Record *PairingRecord
+	Record *PairingRecordV1
 
 	// Datagrams lists the pre-agreed name→id datagram channels. Both
 	// peers must declare an identical list.
@@ -202,7 +202,7 @@ type AcceptOnTransportArgs struct {
 
 	// ResolveFn looks up a client's PairingRecord by device ID.
 	// Return (record, true) to accept, (nil, false) to reject.
-	ResolveFn func(deviceID string) (*PairingRecord, bool)
+	ResolveFn func(deviceID string) (*PairingRecordV1, bool)
 
 	// Datagrams lists the pre-agreed name→id datagram channels.
 	Datagrams []DatagramChannel
@@ -267,7 +267,7 @@ type BackendActivationResult struct {
 
 	// Record is the resolved PairingRecord for the accepted client.
 	// Nil when Accepted is false.
-	Record *PairingRecord
+	Record *PairingRecordV1
 
 	// Nonce is the per-session nonce decoded from the client's
 	// auth_request (nonceLen bytes). Pass it to DeriveSessionChannel so
@@ -291,7 +291,7 @@ type RunBackendActivationArgs struct {
 
 	// ResolveFn looks up a client's PairingRecord by device ID.
 	// Return (record, true) to accept, (nil, false) to reject.
-	ResolveFn func(deviceID string) (*PairingRecord, bool)
+	ResolveFn func(deviceID string) (*PairingRecordV1, bool)
 
 	// SkipPrimaryHeader, when true, reads and discards one leading
 	// message on the primary stream before running the activation
@@ -483,7 +483,7 @@ func (m *SessionMaterial) DatagramChannel() (*Channel, error) {
 //
 // HKDF info is direction-label || nonce. Callers then open sub-channels
 // via StreamChannel / DatagramChannel (🎯T53).
-func DeriveSessionMaterial(rec *PairingRecord, isBackend bool, nonce []byte) (*SessionMaterial, error) {
+func DeriveSessionMaterial(rec *PairingRecordV1, isBackend bool, nonce []byte) (*SessionMaterial, error) {
 	if rec == nil {
 		return nil, errors.New("cwire: DeriveSessionMaterial: nil record")
 	}
@@ -537,7 +537,7 @@ func DeriveSessionMaterial(rec *PairingRecord, isBackend bool, nonce []byte) (*S
 // DeriveSessionChannel returns a v1 ModeStrict Channel holding the raw
 // ECDH session keys (direction||nonce). Prefer DeriveSessionMaterial +
 // StreamChannel/DatagramChannel; no session can be built from a Channel.
-func DeriveSessionChannel(rec *PairingRecord, isBackend bool, nonce []byte) (*Channel, error) {
+func DeriveSessionChannel(rec *PairingRecordV1, isBackend bool, nonce []byte) (*Channel, error) {
 	m, err := DeriveSessionMaterial(rec, isBackend, nonce)
 	if err != nil {
 		return nil, err

@@ -73,8 +73,8 @@ public func deriveKeyFromSecret(_ secret: Data, info: Data) -> SymmetricKey {
 
 // MARK: - SAS commitment (🎯T52)
 
-/// Domain-separated tag for SAS commitments. Keep in lockstep with
-/// `pigeon_sas_commit` / `crypto.SASCommit`.
+/// Domain-separated tag for the v1 SAS commitments of the Swift v1 pairing
+/// driver (removed with it by 🎯T73.7; Go and C no longer have one).
 private let sasCommitTag = Data("pigeon-sas-commit".utf8)
 
 /// Compute `SHA256("pigeon-sas-commit" || ephPub || blind)`.

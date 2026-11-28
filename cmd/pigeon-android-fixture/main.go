@@ -125,6 +125,12 @@ func run(ctx context.Context, relay string, s *state, token chan<- string) error
 	if err != nil {
 		return fmt.Errorf("pair confirm: %w", err)
 	}
+	// The reconnect half needs the v2 session handshake on this v2
+	// record; until then the v1 activation path takes only v1 records.
+	if err := reconnectV1(record); err != nil {
+		return err
+	}
+	var recordV1 *crypto.PairingRecordV1
 	// A fresh device must reconnect with its just-derived PairingRecord.
 	listener, id, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: identity, Relay: relay, TLS: &tls.Config{InsecureSkipVerify: true},
@@ -132,7 +138,7 @@ func run(ctx context.Context, relay string, s *state, token chan<- string) error
 			if peer != record.PeerInstanceID {
 				return nil, fmt.Errorf("unpaired peer %q", peer)
 			}
-			return record, nil
+			return recordV1, nil
 		},
 	})
 	if err != nil {
@@ -253,4 +259,12 @@ func main() {
 	case <-ctx.Done():
 		log.Fatal(ctx.Err())
 	}
+}
+
+// reconnectV1 reports that a device cannot yet reconnect with a v2
+// pairing record: pigeon.Register still runs the v1 activation, which
+// needs a v1 record. Re-enabled by 🎯T73.4 (and the Kotlin side of the
+// pairing itself by 🎯T73.8).
+func reconnectV1(record *crypto.PairingRecord) error {
+	return fmt.Errorf("pigeon-android-fixture: paired %s, but reconnect after a v2 pairing is re-enabled by T73.4", record.PeerInstanceID)
 }

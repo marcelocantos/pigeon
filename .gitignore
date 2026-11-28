@@ -49,6 +49,9 @@ c/test/test_record
 c/test/test_record_asan
 c/test/test_record_tsan
 c/test/test_record*.dSYM/
+c/test/test_pairing
+c/test/test_pairing_asan
+c/test/test_pairing*.dSYM/
 
 # ProVerif built by scripts/formal-fetch-proverif.sh
 formal/.tools/

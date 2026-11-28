@@ -1,30 +1,35 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-// Package pairing performs the device-pairing ceremony for pigeon.
+// Package pairing performs the pigeon v2 device-pairing ceremony
+// (docs/protocol-v2.md section 8).
 //
-// Pairing is decoupled from connecting: pairing.Register / pairing.Initiate
-// produce a *crypto.PairingRecordV1 that callers persist and supply to
-// pigeon.Connect / pigeon.Register later.
+// The responder (the device that shows the QR code) registers a
+// relay-assigned instance P and mints a token: its static public key,
+// a one-time psk, an expiry, P and the relay URL. The initiator (the
+// device that scans it) dials connect:P and both run the
+// Noise_IKpsk2 "pair" handshake in the C core. The psk and the static
+// keys authenticate the pairing; the 6-digit code, which exists only
+// after the handshake completes, lets the users check that the device in
+// their hand is the one that paired. Each side stores a
+// *crypto.PairingRecord only if its own user and the peer both accepted.
 //
-// Acceptor side (long-lived backend that accepts new clients):
+// Responder side (a backend that accepts new clients):
 //
 //	pairer, err := pairing.Register(ctx, &pairing.Args{
 //	    Relay:    "https://relay.example.com",
 //	    Identity: identity,
 //	})
 //	defer pairer.Close()
-//	for {
-//	    cer, err := pairer.Accept(ctx)
-//	    if err != nil { return }
-//	    go func() {
-//	        defer cer.Close()
-//	        // display cer.Token, await cer.Code(ctx), prompt user,
-//	        // then call cer.Confirm(ctx) — or the deferred Close cancels.
-//	    }()
-//	}
+//	cer, err := pairer.Accept(ctx)
+//	defer cer.Close()
+//	// display cer.Token (QR code), then:
+//	code, err := cer.Code(ctx)
+//	// show code; on the user's yes:
+//	rec, err := cer.Confirm(ctx)
+//	// on the user's no: cer.Reject(ctx)
 //
-// Initiator side (one-shot, given a token from the acceptor):
+// Initiator side (one-shot, given the token text):
 //
 //	cer, err := pairing.Initiate(ctx, &pairing.InitiateArgs{
 //	    Rendezvous: token,
@@ -32,27 +37,60 @@
 //	})
 //	defer cer.Close()
 //	code, err := cer.Code(ctx)
-//	// ...
+//	rec, err := cer.Confirm(ctx)
+//
+// The token is a bearer secret: it is never sent to the relay, logged
+// or stored after the ceremony, and it pairs at most once.
 package pairing
 
 import (
 	"context"
-	"crypto/ecdh"
-	"crypto/rand"
 	"crypto/tls"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"sync"
+	"time"
 
 	"github.com/marcelocantos/pigeon"
 	"github.com/marcelocantos/pigeon/crypto"
 	"github.com/marcelocantos/pigeon/cwire"
 )
 
-// Args configures the acceptor side of pairing.
+// DefaultTokenTTL is how long a token stays valid when Args.TokenTTL is
+// zero.
+const DefaultTokenTTL = 5 * time.Minute
+
+// handshakeDeadline bounds the handshake, including the confirm record
+// (section 14): on the responder from the first byte of message 1, on
+// the initiator from the relay's "ok".
+const handshakeDeadline = 10 * time.Second
+
+// rejectLinger bounds how long Reject keeps the connection open so the
+// peer, once its own user has decided, can read the reject verdict and
+// report ErrRejected instead of a lost connection.
+const rejectLinger = 10 * time.Second
+
+// Errors a ceremony reports.
+var (
+	// ErrRejected: a verdict was reject; neither side stores a record.
+	ErrRejected = cwire.ErrPairingRejected
+	// ErrTokenExpired: the token expired (checked by the initiator before
+	// any network I/O, and by the responder against its own clock).
+	ErrTokenExpired = cwire.ErrTokenExpired
+	// ErrTokenUsed: the token already paired once.
+	ErrTokenUsed = cwire.ErrTokenUsed
+	// ErrHandshake: the handshake failed (wrong token, wrong key,
+	// tampering, timeout).
+	ErrHandshake = cwire.ErrPairingHandshake
+	// ErrNoCode: Confirm or Reject before the confirmation code exists.
+	ErrNoCode = errors.New("pairing: no confirmation code yet")
+	// ErrDecided: Confirm or Reject after a verdict was already sent.
+	ErrDecided = errors.New("pairing: verdict already sent")
+	// ErrClosed: the ceremony was closed.
+	ErrClosed = errors.New("pairing: ceremony closed")
+)
+
+// Args configures the responder side of pairing.
 type Args struct {
 	Relay    string
 	Identity crypto.Identity
@@ -61,20 +99,25 @@ type Args struct {
 	// the ceremony. nil ⇒ insecure-skip-verify (development default;
 	// production should pin or trust a CA), matching pigeon.Register.
 	TLS *tls.Config
+
+	// TokenTTL is how long each token stays valid; zero means
+	// DefaultTokenTTL.
+	TokenTTL time.Duration
 }
 
 // InitiateArgs configures the initiator side of pairing.
 type InitiateArgs struct {
+	// Rendezvous is the token text (base64url-nopad) from the QR code.
 	Rendezvous string
 	Identity   crypto.Identity
 
-	// TLS overrides the default TLS configuration for the rendezvous relay
-	// dial. nil ⇒ insecure-skip-verify, matching pigeon.Connect.
+	// TLS overrides the default TLS configuration for the relay dial.
+	// nil ⇒ insecure-skip-verify, matching pigeon.Connect.
 	TLS *tls.Config
 }
 
-// Pairer is the long-lived acceptor. Each Accept opens a fresh relay
-// session for the next pairing ceremony.
+// Pairer is the long-lived responder. Each Accept starts one ceremony
+// with a fresh relay-assigned instance and token.
 type Pairer struct {
 	args   *Args
 	mu     sync.Mutex
@@ -94,14 +137,17 @@ func Register(ctx context.Context, args *Args) (*Pairer, error) {
 	if args.Identity == nil {
 		return nil, fmt.Errorf("pairing.Register: Identity is required")
 	}
+	if args.TokenTTL < 0 {
+		return nil, fmt.Errorf("pairing.Register: TokenTTL is negative")
+	}
 	pCtx, cancel := context.WithCancel(ctx)
 	return &Pairer{args: args, ctx: pCtx, cancel: cancel}, nil
 }
 
-// InstanceID returns the backend's stable instance ID.
+// InstanceID returns the backend's stable instance ID (its identity's).
 func (p *Pairer) InstanceID() string { return p.args.Identity.InstanceID() }
 
-// Close releases the Pairer.
+// Close releases the Pairer and aborts every ceremony it started.
 func (p *Pairer) Close() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -112,55 +158,56 @@ func (p *Pairer) Close() error {
 	return nil
 }
 
-// Accept blocks until the next initiator arrives. The returned Ceremony's
-// Token must be displayed to the user (typically as a QR code) and conveyed
-// out-of-band to the initiator.
-//
-// Each Accept call registers a fresh listener with the relay so the QR
-// token's SessionID is unique per ceremony. The acceptor then waits on
-// listener.Accept for the matching initiator's Connect to land. This runs
-// in pigeon.Register's pairing-mode (no Pairing callback supplied) per
-// docs/DESIGN.md §3 L2 — the resulting Session is a raw bytes pipe with
-// no AEAD context, since the ceremony establishes its own crypto.
+// Accept starts one ceremony: it registers a relay-assigned instance P,
+// mints the token and returns at once. Display Ceremony.Token (as a QR
+// code or text); the ceremony then waits for an initiator in the
+// background. Until the token expires, failed handshakes (a wrong or
+// missing psk, tampering, a timeout) do not use it up, and the
+// ceremony keeps listening on P.
 func (p *Pairer) Accept(ctx context.Context) (*Ceremony, error) {
-	eph, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, fmt.Errorf("ephemeral keygen: %w", err)
+	ttl := p.args.TokenTTL
+	if ttl == 0 {
+		ttl = DefaultTokenTTL
 	}
-
-	listener, instanceID, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
+	listener, err := pigeon.ListenPairing(ctx, &pigeon.PairingListenArgs{
 		Relay: p.args.Relay,
 		TLS:   p.args.TLS,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("relay register: %w", err)
 	}
-
-	payload := tokenPayload{
-		Relay:            p.args.Relay,
-		SessionID:        instanceID,
-		AcceptorEphPub:   eph.PublicKey().Bytes(),
-		AcceptorIdPub:    p.args.Identity.PublicKey(),
-		AcceptorInstance: p.args.Identity.InstanceID(),
-	}
-	raw, err := json.Marshal(payload)
+	token, err := cwire.NewPairingToken(&cwire.NewPairingTokenArgs{
+		ResponderStaticPublic: p.args.Identity.PublicKey(),
+		RelayInstanceID:       listener.InstanceID(),
+		RelayURL:              p.args.Relay,
+		Expiry:                time.Now().Add(ttl),
+	})
 	if err != nil {
 		_ = listener.Close()
-		return nil, fmt.Errorf("marshal token: %w", err)
+		return nil, fmt.Errorf("mint token: %w", err)
 	}
-	token := base64.RawURLEncoding.EncodeToString(raw)
+	text, err := token.Text()
+	if err != nil {
+		token.Free()
+		_ = listener.Close()
+		return nil, fmt.Errorf("encode token: %w", err)
+	}
 
-	// Root the ceremony ctx at the Pairer ctx so Pairer.Close still
-	// aborts every in-flight ceremony; cer.Close additionally cancels
-	// just this one.
-	cer := newCeremony(p.ctx, token, nil)
+	// Root the ceremony at the Pairer so Pairer.Close aborts it too.
+	cer := newCeremony(p.ctx, p.args.Identity)
+	cer.Token = text
 	cer.listener = listener
-	go runAcceptor(cer.ctx, listener, eph, p.args.Identity, p.args.Relay, cer)
+	cer.token = token
+	// At expiry the responder discards the psk, aborts any handshake in
+	// progress and stops parking listens on P (section 8.3).
+	cer.expiry = time.AfterFunc(ttl, cer.expire)
+	go runAcceptor(cer.ctx, cer)
 	return cer, nil
 }
 
-// Initiate runs the initiator side against the rendezvous token from
-// the acceptor's Pairer.Accept.
+// Initiate decodes the token, rejects it if it has expired (before any
+// network I/O), dials the relay, and runs the handshake in the
+// background.
 func Initiate(ctx context.Context, args *InitiateArgs) (*Ceremony, error) {
 	if args == nil {
 		return nil, fmt.Errorf("pairing.Initiate: args is nil")
@@ -171,98 +218,76 @@ func Initiate(ctx context.Context, args *InitiateArgs) (*Ceremony, error) {
 	if args.Identity == nil {
 		return nil, fmt.Errorf("pairing.Initiate: Identity is required")
 	}
-
-	raw, err := base64.RawURLEncoding.DecodeString(args.Rendezvous)
+	token, err := cwire.DecodePairingToken(args.Rendezvous)
 	if err != nil {
-		return nil, fmt.Errorf("decode token: %w", err)
+		return nil, fmt.Errorf("pairing.Initiate: %w", err)
 	}
-	var payload tokenPayload
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil, fmt.Errorf("parse token: %w", err)
+	if token.Expired(time.Now()) {
+		token.Free()
+		return nil, fmt.Errorf("pairing.Initiate: %w", ErrTokenExpired)
 	}
-
-	eph, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, fmt.Errorf("ephemeral keygen: %w", err)
-	}
-
-	sess, err := pigeon.Connect(ctx, &pigeon.ConnectArgs{
-		InstanceID: payload.SessionID,
-		Relay:      payload.Relay,
+	pipe, err := pigeon.DialPairing(ctx, &pigeon.PairingDialArgs{
+		Relay:      token.RelayURL(),
+		InstanceID: token.RelayInstanceID(),
 		TLS:        args.TLS,
 	})
 	if err != nil {
+		token.Free()
 		return nil, fmt.Errorf("relay connect: %w", err)
 	}
-
-	// Root the ceremony ctx at the caller's ctx and cancel it on Close,
-	// so a pre-confirm Close (or a cancelled caller ctx) aborts the
-	// C-side confirm wait instead of wedging runInitiator forever.
-	cer := newCeremony(ctx, "", sess)
-	go runInitiator(cer.ctx, sess, eph, args.Identity, &payload, cer)
+	// Root the ceremony at the caller's ctx; Close cancels it.
+	cer := newCeremony(ctx, args.Identity)
+	cer.pipe = pipe
+	cer.token = token
+	go runInitiator(cer.ctx, cer)
 	return cer, nil
 }
 
-// tokenPayload is the rendezvous token's contents (base64-encoded).
-type tokenPayload struct {
-	Relay            string `json:"relay"`
-	SessionID        string `json:"session_id"`
-	AcceptorEphPub   []byte `json:"acceptor_eph_pub"`
-	AcceptorIdPub    []byte `json:"acceptor_id_pub"`
-	AcceptorInstance string `json:"acceptor_instance"`
-}
-
-// Ceremony is a single in-flight pairing exchange.
+// Ceremony is one in-flight pairing.
 //
-// Always defer Close. Pre-Confirm Close cancels (peer sees abort);
-// post-Confirm Close is no-op cleanup. Idempotent.
+// Always defer Close. Close before a verdict aborts the ceremony (the
+// peer sees the connection end and stores nothing); after Confirm or
+// Reject it is cleanup. Idempotent.
 type Ceremony struct {
-	// Token is the rendezvous payload to display (acceptor-side only).
-	// Empty on the initiator side.
+	// Token is the token text to display (responder only; empty on the
+	// initiator).
 	Token string
 
-	// ctx scopes the in-flight ceremony (the C driver's confirm wait
-	// selects on ctx.Done()). Close cancels it so a pre-confirm Close
-	// aborts the ceremony instead of leaking its goroutine + cgo handles.
-	ctx    context.Context
-	cancel context.CancelFunc
+	identity crypto.Identity
+	ctx      context.Context
+	cancel   context.CancelFunc
+	runDone  chan struct{} // closed when the handshake goroutine exits
 
-	mu        sync.Mutex
-	closed    bool
-	sess      *pigeon.Session  // initiator side; nil on acceptor pre-Accept
-	listener  *pigeon.Listener // acceptor side; nil on initiator
 	codeReady chan struct{}
 	codeOnce  sync.Once
 	code      string
 	codeErr   error
 
-	confirmCh chan struct{}
-	confirmed bool
-
-	result chan ceremonyResult
+	mu        sync.Mutex
+	closed    bool
+	expired   bool
+	listener  *pigeon.PairingListener // responder: until the handshake completes
+	expiry    *time.Timer             // responder
+	token     *cwire.PairingToken     // until the handshake completes
+	pipe      *pigeon.PairingPipe     // the attempt in progress, then the paired pipe
+	pairing   *cwire.Pairing          // set once the handshake completed
+	finishing bool                    // Confirm or Reject is running
+	decided   bool                    // a verdict was sent
 }
 
-type ceremonyResult struct {
-	rec *crypto.PairingRecordV1
-	err error
-}
-
-func newCeremony(parent context.Context, token string, sess *pigeon.Session) *Ceremony {
+func newCeremony(parent context.Context, identity crypto.Identity) *Ceremony {
 	ctx, cancel := context.WithCancel(parent)
 	return &Ceremony{
-		Token:     token,
-		sess:      sess,
+		identity:  identity,
 		ctx:       ctx,
 		cancel:    cancel,
+		runDone:   make(chan struct{}),
 		codeReady: make(chan struct{}),
-		confirmCh: make(chan struct{}),
-		result:    make(chan ceremonyResult, 1),
 	}
 }
 
-// Code blocks until the 6-digit confirmation code is derivable, then
-// returns it. Call from the application's UI to display the code so the
-// user can compare it against the peer's screen.
+// Code blocks until the 6-digit confirmation code exists (the handshake
+// has completed), then returns it, or returns why the handshake failed.
 func (c *Ceremony) Code(ctx context.Context) (string, error) {
 	select {
 	case <-c.codeReady:
@@ -272,31 +297,95 @@ func (c *Ceremony) Code(ctx context.Context) (string, error) {
 	}
 }
 
-// Confirm signals "the user said the codes match." Blocks until the peer
-// also confirms (or cancels / times out). On success returns the new
-// PairingRecord.
-func (c *Ceremony) Confirm(ctx context.Context) (*crypto.PairingRecordV1, error) {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil, fmt.Errorf("ceremony closed")
-	}
-	if !c.confirmed {
-		c.confirmed = true
-		close(c.confirmCh)
-	}
-	c.mu.Unlock()
-
-	select {
-	case res := <-c.result:
-		return res.rec, res.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+// Confirm records the user's "the codes match": it sends the accept
+// verdict and waits for the peer's. It returns the record to store when
+// the peer accepted too, and ErrRejected when it did not. Confirm before
+// the code exists returns ErrNoCode.
+func (c *Ceremony) Confirm(ctx context.Context) (*crypto.PairingRecord, error) {
+	return c.finish(ctx, true)
 }
 
-// Close releases the Ceremony's resources. Safe to call any time;
-// idempotent.
+// Reject records the user's "the codes differ" (or "cancel"): it sends
+// the reject verdict and ends the ceremony. Nothing is stored on either
+// side. It returns once the peer has read the reject (after its own user
+// decided) or after a short linger. Reject before the code exists
+// returns ErrNoCode; use Close.
+func (c *Ceremony) Reject(ctx context.Context) error {
+	_, err := c.finish(ctx, false)
+	if errors.Is(err, ErrRejected) {
+		return nil
+	}
+	return err
+}
+
+func (c *Ceremony) finish(ctx context.Context, accept bool) (*crypto.PairingRecord, error) {
+	c.mu.Lock()
+	switch {
+	case c.closed:
+		c.mu.Unlock()
+		return nil, ErrClosed
+	case c.pairing == nil:
+		c.mu.Unlock()
+		return nil, ErrNoCode
+	case c.decided || c.finishing:
+		c.mu.Unlock()
+		return nil, ErrDecided
+	}
+	c.finishing = true
+	p, pipe := c.pairing, c.pipe
+	c.mu.Unlock()
+
+	// The verdict wait is the users' time, not the handshake's, so an
+	// accept has no deadline: ctx (or Close) aborts it. A reject lingers
+	// only long enough for the peer to read it.
+	if !accept {
+		if err := pipe.SetDeadline(time.Now().Add(rejectLinger)); err != nil {
+			c.mu.Lock()
+			c.finishing = false
+			c.mu.Unlock()
+			return nil, err
+		}
+	}
+	var rec *crypto.PairingRecord
+	var err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rec, err = p.Finish(accept, c.identity.PublicKey())
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		_ = pipe.Abort()
+		<-done
+		rec, err = nil, ctx.Err()
+	case <-c.ctx.Done():
+		_ = pipe.Abort()
+		<-done
+		rec, err = nil, ErrClosed
+	}
+
+	c.mu.Lock()
+	c.finishing = false
+	c.decided = true
+	c.pairing = nil
+	c.mu.Unlock()
+	p.Free()
+	switch {
+	case err == nil:
+		_ = pipe.Close()
+		return rec, nil
+	case errors.Is(err, ErrRejected):
+		_ = pipe.Close() // a decided ceremony, not an abort
+	default:
+		_ = pipe.Abort()
+	}
+	return nil, err
+}
+
+// Close releases the ceremony. Before a verdict it aborts: the
+// connection closes with the abort code and neither side stores a
+// record. Safe to call any time; idempotent.
 func (c *Ceremony) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -304,20 +393,58 @@ func (c *Ceremony) Close() error {
 		return nil
 	}
 	c.closed = true
-	sess := c.sess
-	listener := c.listener
-	c.mu.Unlock()
-	// Cancel first so the C driver's confirm callback (if parked) returns
-	// and runInitiator/runAcceptor unwind, releasing their cgo handles
-	// and QUIC session before we close the transport underneath them.
-	c.cancel()
-	if sess != nil {
-		_ = sess.Close()
+	listener, pipe := c.listener, c.pipe
+	finishing := c.finishing
+	if c.expiry != nil {
+		c.expiry.Stop()
 	}
+	c.mu.Unlock()
+
+	// Cancel first so a parked listen or a handshake read unwinds.
+	c.cancel()
 	if listener != nil {
 		_ = listener.Close()
 	}
+	if pipe != nil && !finishing {
+		_ = pipe.Abort()
+	}
+	<-c.runDone
+
+	// A running Confirm or Reject frees the pairing itself once its
+	// aborted Finish returns.
+	c.mu.Lock()
+	var p *cwire.Pairing
+	if !c.finishing {
+		p = c.pairing
+		c.pairing = nil
+	}
+	token := c.token
+	c.token = nil
+	c.mu.Unlock()
+	if p != nil {
+		p.Free()
+	}
+	token.Free()
+	c.signalCode("", ErrClosed)
 	return nil
+}
+
+// expire runs at the token's expiry on the responder.
+func (c *Ceremony) expire() {
+	c.mu.Lock()
+	if c.pairing != nil || c.closed {
+		c.mu.Unlock() // the handshake completed in time; the verdicts may take longer
+		return
+	}
+	c.expired = true
+	listener, pipe := c.listener, c.pipe
+	c.mu.Unlock()
+	if listener != nil {
+		_ = listener.Close()
+	}
+	if pipe != nil {
+		_ = pipe.Abort()
+	}
 }
 
 func (c *Ceremony) signalCode(code string, err error) {
@@ -328,186 +455,139 @@ func (c *Ceremony) signalCode(code string, err error) {
 	})
 }
 
-func (c *Ceremony) deliverResult(rec *crypto.PairingRecordV1, err error) {
+// handshakeDone hands the completed handshake to the ceremony and
+// releases what only the handshake needed: the token (its psk is gone)
+// and, on the responder, the relay instance P.
+func (c *Ceremony) handshakeDone(pipe *pigeon.PairingPipe, p *cwire.Pairing) error {
+	code, err := p.Code()
 	if err != nil {
-		c.signalCode("", err)
+		return err
 	}
-	select {
-	case c.result <- ceremonyResult{rec: rec, err: err}:
-	default:
+	if err := pipe.SetDeadline(time.Time{}); err != nil {
+		return err
 	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return ErrClosed
+	}
+	c.pipe = pipe
+	c.pairing = p
+	token, listener := c.token, c.listener
+	c.token, c.listener = nil, nil
+	if c.expiry != nil {
+		c.expiry.Stop()
+	}
+	c.mu.Unlock()
+	token.Free()
+	if listener != nil {
+		_ = listener.Close()
+	}
+	c.signalCode(code, nil)
+	return nil
 }
 
-// ceremonyStreamName is the named pigeon Stream the pairing ceremony
-// rides on. Both peers AcceptStream / OpenStream this name to obtain
-// the bidirectional bytes pipe the JSON wire exchange flows over.
-const ceremonyStreamName = "ceremony"
-
-// runAcceptor drives the acceptor side of the ceremony. State
-// transitions are dispatched through the protogen-generated executor
-// (NewPairingCeremonyProtocolAcceptorMachine), so the Go code path is
-// provably equivalent to the Swift / Kotlin / TS / C / TLA+ outputs
-// generated from the same protocol/pairing.yaml.
-func runAcceptor(ctx context.Context, listener *pigeon.Listener, eph *ecdh.PrivateKey, identity crypto.Identity, relayURL string, cer *Ceremony) {
-	sess, err := listener.Accept(ctx)
-	if err != nil {
-		cer.deliverResult(nil, fmt.Errorf("accept ceremony client: %w", err))
-		return
+// failure maps a handshake failure to what Code reports.
+func (c *Ceremony) failure(err error) error {
+	c.mu.Lock()
+	closed, expired := c.closed, c.expired
+	c.mu.Unlock()
+	switch {
+	case closed:
+		return ErrClosed
+	case expired:
+		return ErrTokenExpired
 	}
-	cer.mu.Lock()
-	cer.sess = sess
-	cer.mu.Unlock()
-	stream, err := sess.AcceptStream(ctx, ceremonyStreamName)
-	if err != nil {
-		cer.deliverResult(nil, fmt.Errorf("accept ceremony stream: %w", err))
-		return
-	}
-	defer stream.Close()
-	runAcceptorOnStream(ctx, stream, eph, identity, relayURL, cer)
+	return err
 }
 
-// runAcceptorOnStream drives the acceptor side of the ceremony through
-// libpigeon's pigeon_pair_acceptor via cwire.RunAcceptor. The wire
-// exchange (hello / welcome / confirm) runs in C; the Go side wraps the
-// already-opened pigeon.Stream as a single-stream GoTransport, supplies
-// the ephemeral / identity material, and translates the cwire callback
-// into the Ceremony's Code() / Confirm() rendezvous.
-func runAcceptorOnStream(ctx context.Context, stream *pigeon.Stream, eph *ecdh.PrivateKey, identity crypto.Identity, relayURL string, cer *Ceremony) {
-	rwc := stream.UnderlyingPairingRWC()
-	if rwc == nil {
-		cer.deliverResult(nil, errors.New("acceptor: stream not in pairing mode"))
-		return
-	}
-	ref := cwire.NewGoTransportRef(&singleStreamTransport{rwc: rwc})
-	defer ref.Close()
+// runAcceptor is the responder's handshake loop: park a listen on P,
+// run one handshake attempt on the initiator that arrives, and repeat
+// after a failed attempt until one completes or the ceremony ends. The
+// handshake itself (message 1, message 2, the confirm record) runs in the
+// C core.
+func runAcceptor(ctx context.Context, cer *Ceremony) {
+	defer close(cer.runDone)
+	for {
+		pipe, err := cer.listener.Accept(ctx)
+		if err != nil {
+			cer.signalCode("", cer.failure(fmt.Errorf("accept initiator: %w", err)))
+			return
+		}
+		cer.mu.Lock()
+		if cer.closed || cer.expired {
+			cer.mu.Unlock()
+			_ = pipe.Abort()
+			cer.signalCode("", cer.failure(ErrClosed))
+			return
+		}
+		cer.pipe = pipe
+		token := cer.token
+		cer.mu.Unlock()
 
-	rec, _, err := cwire.RunAcceptor(&cwire.RunAcceptorArgs{
-		Ref:          ref,
-		LocalEphPriv: eph.Bytes(),
-		LocalEphPub:  eph.PublicKey().Bytes(),
-		IdentityPub:  identity.PublicKey(),
-		InstanceID:   identity.InstanceID(),
-		ConfirmFn: func(code string) bool {
-			cer.signalCode(code, nil)
-			return waitConfirm(ctx, cer)
-		},
-	})
-	if err != nil {
-		cer.deliverResult(nil, fmt.Errorf("acceptor: %w", err))
-		return
-	}
-
-	// 🎯T57: do not deliverResult (and thus unblock Confirm → caller Close)
-	// until the initiator has finished draining our final confirm and closed
-	// its stream end. The relay bridge is asynchronous: acceptor's pair_send
-	// of confirm can still be in-flight toward the initiator when C returns.
-	// If Confirm returns and the caller's defer Close tears down the backend
-	// Session, the bridge aborts and the initiator's pair_recv fails with
-	// cwire: pigeon_pair_initiator failed. Waiting for peer FIN makes Close
-	// safe. Bounded by ctx so a stuck peer still aborts.
-	drainPeerStream(ctx, rwc)
-
-	cer.deliverResult(&crypto.PairingRecordV1{
-		PeerInstanceID:  rec.PeerInstanceID,
-		RelayURL:        relayURL,
-		LocalPrivateKey: rec.LocalPrivKey,
-		LocalPublicKey:  rec.LocalPubKey,
-		PeerPublicKey:   rec.PeerPubKey,
-	}, nil)
-}
-
-// runInitiator drives the initiator side via the generated executor.
-func runInitiator(ctx context.Context, sess *pigeon.Session, eph *ecdh.PrivateKey, identity crypto.Identity, payload *tokenPayload, cer *Ceremony) {
-	stream, err := sess.OpenStream(ctx, ceremonyStreamName)
-	if err != nil {
-		cer.deliverResult(nil, fmt.Errorf("open ceremony stream: %w", err))
-		return
-	}
-	// Close the stream before deliverResult so the acceptor's post-success
-	// drain (🎯T57) observes FIN and unblocks before either side's Confirm
-	// returns — ordering that keeps Ceremony.Close from racing the peer.
-	defer stream.Close()
-	runInitiatorOnStream(ctx, stream, eph, identity, payload, cer)
-}
-
-// runInitiatorOnStream drives the initiator side of the ceremony
-// through libpigeon's pigeon_pair_initiator via cwire.RunInitiator,
-// mirroring runAcceptorOnStream.
-func runInitiatorOnStream(ctx context.Context, stream *pigeon.Stream, eph *ecdh.PrivateKey, identity crypto.Identity, payload *tokenPayload, cer *Ceremony) {
-	rwc := stream.UnderlyingPairingRWC()
-	if rwc == nil {
-		cer.deliverResult(nil, errors.New("initiator: stream not in pairing mode"))
-		return
-	}
-	ref := cwire.NewGoTransportRef(&singleStreamTransport{rwc: rwc})
-	defer ref.Close()
-
-	rec, _, err := cwire.RunInitiator(&cwire.RunInitiatorArgs{
-		Ref:          ref,
-		LocalEphPriv: eph.Bytes(),
-		LocalEphPub:  eph.PublicKey().Bytes(),
-		IdentityPub:  identity.PublicKey(),
-		InstanceID:   identity.InstanceID(),
-		AccEphPub:    payload.AcceptorEphPub,
-		AccInstance:  payload.AcceptorInstance,
-		ConfirmFn: func(code string) bool {
-			cer.signalCode(code, nil)
-			return waitConfirm(ctx, cer)
-		},
-	})
-	// FIN the ceremony stream before delivering the result so the acceptor
-	// drainPeerStream unblocks prior to either Confirm returning (🎯T57).
-	_ = stream.Close()
-	if err != nil {
-		cer.deliverResult(nil, fmt.Errorf("initiator: %w", err))
-		return
-	}
-
-	cer.deliverResult(&crypto.PairingRecordV1{
-		PeerInstanceID:  rec.PeerInstanceID,
-		RelayURL:        payload.Relay,
-		LocalPrivateKey: rec.LocalPrivKey,
-		LocalPublicKey:  rec.LocalPubKey,
-		PeerPublicKey:   rec.PeerPubKey,
-	}, nil)
-}
-
-// waitConfirm blocks until the user confirms (confirmCh closed) or ctx is
-// cancelled. When both are ready, prefer confirm over cancel so a Close that
-// races with Confirm does not spuriously abort a successful ceremony
-// (T54 ctx-threading made this select reachable on Close; the flake was
-// primarily the post-success Session teardown race fixed by drainPeerStream,
-// but preferring confirmCh keeps Close+Confirm ordering deterministic).
-func waitConfirm(ctx context.Context, cer *Ceremony) bool {
-	select {
-	case <-cer.confirmCh:
-		return true
-	default:
-	}
-	select {
-	case <-cer.confirmCh:
-		return true
-	case <-ctx.Done():
-		select {
-		case <-cer.confirmCh:
-			return true
-		default:
-			return false
+		p, err := attemptResponder(pipe, token, cer.identity)
+		if err == nil {
+			if err = cer.handshakeDone(pipe, p); err == nil {
+				return
+			}
+			p.Free()
+		}
+		_ = pipe.Abort()
+		cer.mu.Lock()
+		cer.pipe = nil
+		cer.mu.Unlock()
+		// A used or expired token, or the end of the ceremony, is final;
+		// any other failure leaves the psk unconsumed for the next try.
+		if errors.Is(err, ErrTokenUsed) || errors.Is(err, ErrTokenExpired) || ctx.Err() != nil {
+			cer.signalCode("", cer.failure(err))
+			return
 		}
 	}
 }
 
-// drainPeerStream reads until EOF or ctx cancel. Used after a successful
-// acceptor pairing so Confirm does not return before the initiator has
-// closed its stream end (proof it finished pair_recv of our confirm).
-func drainPeerStream(ctx context.Context, r io.Reader) {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_, _ = io.Copy(io.Discard, r)
-	}()
-	select {
-	case <-done:
-	case <-ctx.Done():
+// attemptResponder runs one responder handshake under the deadline.
+func attemptResponder(pipe *pigeon.PairingPipe, token *cwire.PairingToken, identity crypto.Identity) (*cwire.Pairing, error) {
+	if err := pipe.SetDeadline(time.Now().Add(handshakeDeadline)); err != nil {
+		return nil, err
+	}
+	p, err := cwire.NewPairingResponder(&cwire.PairingArgs{Pipe: pipe, Token: token, Identity: identity})
+	if err != nil {
+		return nil, err
+	}
+	if err := p.Handshake(); err != nil {
+		p.Free()
+		return nil, err
+	}
+	return p, nil
+}
+
+// runInitiator runs the initiator's handshake on the dialled pipe.
+func runInitiator(ctx context.Context, cer *Ceremony) {
+	defer close(cer.runDone)
+	cer.mu.Lock()
+	pipe, token := cer.pipe, cer.token
+	cer.mu.Unlock()
+
+	err := pipe.SetDeadline(time.Now().Add(handshakeDeadline))
+	var p *cwire.Pairing
+	if err == nil {
+		p, err = cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: pipe, Token: token, Identity: cer.identity})
+	}
+	if err == nil {
+		if err = p.Handshake(); err != nil {
+			p.Free()
+		}
+	}
+	if err == nil {
+		if err = cer.handshakeDone(pipe, p); err != nil {
+			p.Free()
+		}
+	}
+	if err != nil {
+		_ = pipe.Abort()
+		if ctx.Err() != nil {
+			err = ErrClosed
+		}
+		cer.signalCode("", cer.failure(err))
 	}
 }

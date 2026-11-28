@@ -36,42 +36,40 @@ var (
 	Liveness  = protocol.Liveness
 )
 
-// PairingCeremonyProtocol acceptor states.
+// PairingCeremonyProtocol responder states.
 const (
-	PairingCeremonyProtocolAcceptorIdle                State = "Idle"
-	PairingCeremonyProtocolAcceptorGeneratingEphemeral State = "GeneratingEphemeral"
-	PairingCeremonyProtocolAcceptorRegisteringRelay    State = "RegisteringRelay"
-	PairingCeremonyProtocolAcceptorWaitingForHello     State = "WaitingForHello"
-	PairingCeremonyProtocolAcceptorWaitingForReveal    State = "WaitingForReveal"
-	PairingCeremonyProtocolAcceptorDerivingCode        State = "DerivingCode"
-	PairingCeremonyProtocolAcceptorAwaitingUserConfirm State = "AwaitingUserConfirm"
-	PairingCeremonyProtocolAcceptorAwaitingPeerConfirm State = "AwaitingPeerConfirm"
-	PairingCeremonyProtocolAcceptorPaired              State = "Paired"
-	PairingCeremonyProtocolAcceptorAborted             State = "Aborted"
+	PairingCeremonyProtocolResponderIdle                State = "Idle"
+	PairingCeremonyProtocolResponderRegisteringRelay    State = "RegisteringRelay"
+	PairingCeremonyProtocolResponderWaitingForMessage1  State = "WaitingForMessage1"
+	PairingCeremonyProtocolResponderAwaitingConfirm     State = "AwaitingConfirm"
+	PairingCeremonyProtocolResponderAwaitingUserVerdict State = "AwaitingUserVerdict"
+	PairingCeremonyProtocolResponderAwaitingPeerVerdict State = "AwaitingPeerVerdict"
+	PairingCeremonyProtocolResponderRejected            State = "Rejected"
+	PairingCeremonyProtocolResponderPaired              State = "Paired"
+	PairingCeremonyProtocolResponderAborted             State = "Aborted"
 )
 
 // PairingCeremonyProtocol initiator states.
 const (
 	PairingCeremonyProtocolInitiatorIdle                State = "Idle"
-	PairingCeremonyProtocolInitiatorDecodingToken       State = "DecodingToken"
-	PairingCeremonyProtocolInitiatorGeneratingEphemeral State = "GeneratingEphemeral"
 	PairingCeremonyProtocolInitiatorConnectingRelay     State = "ConnectingRelay"
-	PairingCeremonyProtocolInitiatorAwaitingWelcome     State = "AwaitingWelcome"
-	PairingCeremonyProtocolInitiatorRevealing           State = "Revealing"
-	PairingCeremonyProtocolInitiatorDerivingCode        State = "DerivingCode"
-	PairingCeremonyProtocolInitiatorAwaitingUserConfirm State = "AwaitingUserConfirm"
-	PairingCeremonyProtocolInitiatorAwaitingPeerConfirm State = "AwaitingPeerConfirm"
-	PairingCeremonyProtocolInitiatorPaired              State = "Paired"
 	PairingCeremonyProtocolInitiatorAborted             State = "Aborted"
+	PairingCeremonyProtocolInitiatorAwaitingMessage2    State = "AwaitingMessage2"
+	PairingCeremonyProtocolInitiatorAwaitingUserVerdict State = "AwaitingUserVerdict"
+	PairingCeremonyProtocolInitiatorAwaitingPeerVerdict State = "AwaitingPeerVerdict"
+	PairingCeremonyProtocolInitiatorRejected            State = "Rejected"
+	PairingCeremonyProtocolInitiatorPaired              State = "Paired"
 )
 
 // PairingCeremonyProtocol message types.
 const (
-	PairingCeremonyProtocolMsgHello              MsgType = "hello"
-	PairingCeremonyProtocolMsgWelcome            MsgType = "welcome"
-	PairingCeremonyProtocolMsgReveal             MsgType = "reveal"
-	PairingCeremonyProtocolMsgConfirmToInitiator MsgType = "confirm_to_initiator"
-	PairingCeremonyProtocolMsgConfirmToAcceptor  MsgType = "confirm_to_acceptor"
+	PairingCeremonyProtocolMsgMessage1          MsgType = "message1"
+	PairingCeremonyProtocolMsgMessage2          MsgType = "message2"
+	PairingCeremonyProtocolMsgConfirm           MsgType = "confirm"
+	PairingCeremonyProtocolMsgAcceptToInitiator MsgType = "accept_to_initiator"
+	PairingCeremonyProtocolMsgRejectToInitiator MsgType = "reject_to_initiator"
+	PairingCeremonyProtocolMsgAcceptToResponder MsgType = "accept_to_responder"
+	PairingCeremonyProtocolMsgRejectToResponder MsgType = "reject_to_responder"
 )
 
 // PairingCeremonyProtocol guards.
@@ -79,346 +77,355 @@ const ()
 
 // PairingCeremonyProtocol actions.
 const (
-	PairingCeremonyProtocolActionDecodeToken           ActionID = "decode_token"
-	PairingCeremonyProtocolActionDeriveCode            ActionID = "derive_code"
-	PairingCeremonyProtocolActionDialRelay             ActionID = "dial_relay"
-	PairingCeremonyProtocolActionEmitToken             ActionID = "emit_token"
-	PairingCeremonyProtocolActionGenEphemeral          ActionID = "gen_ephemeral"
-	PairingCeremonyProtocolActionRegisterRelay         ActionID = "register_relay"
-	PairingCeremonyProtocolActionSendReveal            ActionID = "send_reveal"
-	PairingCeremonyProtocolActionStoreCommit           ActionID = "store_commit"
-	PairingCeremonyProtocolActionStoreRecord           ActionID = "store_record"
-	PairingCeremonyProtocolActionVerifyCommitAndDerive ActionID = "verify_commit_and_derive"
+	PairingCeremonyProtocolActionDecodeToken   ActionID = "decode_token"
+	PairingCeremonyProtocolActionMintToken     ActionID = "mint_token"
+	PairingCeremonyProtocolActionReadMessage2  ActionID = "read_message2"
+	PairingCeremonyProtocolActionRegisterRelay ActionID = "register_relay"
+	PairingCeremonyProtocolActionStoreRecord   ActionID = "store_record"
+	PairingCeremonyProtocolActionVerifyConfirm ActionID = "verify_confirm"
+	PairingCeremonyProtocolActionWriteMessage1 ActionID = "write_message1"
+	PairingCeremonyProtocolActionWriteMessage2 ActionID = "write_message2"
 )
 
 // PairingCeremonyProtocol events.
 const (
-	PairingCeremonyProtocolEventCodeReady              EventID = "code_ready"
-	PairingCeremonyProtocolEventCommitFail             EventID = "commit_fail"
-	PairingCeremonyProtocolEventEphemeralReady         EventID = "ephemeral_ready"
-	PairingCeremonyProtocolEventPairBegin              EventID = "pair_begin"
-	PairingCeremonyProtocolEventRecvConfirmToAcceptor  EventID = "recv_confirm_to_acceptor"
-	PairingCeremonyProtocolEventRecvConfirmToInitiator EventID = "recv_confirm_to_initiator"
-	PairingCeremonyProtocolEventRecvHello              EventID = "recv_hello"
-	PairingCeremonyProtocolEventRecvReveal             EventID = "recv_reveal"
-	PairingCeremonyProtocolEventRecvWelcome            EventID = "recv_welcome"
-	PairingCeremonyProtocolEventRelayConnected         EventID = "relay_connected"
-	PairingCeremonyProtocolEventRelayRegistered        EventID = "relay_registered"
-	PairingCeremonyProtocolEventRevealSent             EventID = "reveal_sent"
-	PairingCeremonyProtocolEventTokenDecoded           EventID = "token_decoded"
-	PairingCeremonyProtocolEventTokenReceived          EventID = "token_received"
-	PairingCeremonyProtocolEventUserCancel             EventID = "user_cancel"
-	PairingCeremonyProtocolEventUserConfirm            EventID = "user_confirm"
+	PairingCeremonyProtocolEventAbort                 EventID = "abort"
+	PairingCeremonyProtocolEventPairBegin             EventID = "pair_begin"
+	PairingCeremonyProtocolEventRecvAcceptToInitiator EventID = "recv_accept_to_initiator"
+	PairingCeremonyProtocolEventRecvAcceptToResponder EventID = "recv_accept_to_responder"
+	PairingCeremonyProtocolEventRecvConfirm           EventID = "recv_confirm"
+	PairingCeremonyProtocolEventRecvMessage1          EventID = "recv_message1"
+	PairingCeremonyProtocolEventRecvMessage2          EventID = "recv_message2"
+	PairingCeremonyProtocolEventRecvRejectToInitiator EventID = "recv_reject_to_initiator"
+	PairingCeremonyProtocolEventRecvRejectToResponder EventID = "recv_reject_to_responder"
+	PairingCeremonyProtocolEventRelayConnected        EventID = "relay_connected"
+	PairingCeremonyProtocolEventRelayRegistered       EventID = "relay_registered"
+	PairingCeremonyProtocolEventTokenAccepted         EventID = "token_accepted"
+	PairingCeremonyProtocolEventUserAccept            EventID = "user_accept"
+	PairingCeremonyProtocolEventUserReject            EventID = "user_reject"
 )
 
 func PairingCeremonyProtocol() *Protocol {
 	return &Protocol{
 		Name: "PairingCeremony",
 		Actors: []Actor{
-			{Name: "acceptor", Initial: "Idle", Transitions: []Transition{
-				{From: "Idle", To: "GeneratingEphemeral", On: Internal("pair_begin"), Do: "gen_ephemeral", Updates: []VarUpdate{{Var: "acceptor_eph_pub", Expr: "\"acceptor_eph\""}}},
-				{From: "GeneratingEphemeral", To: "RegisteringRelay", On: Internal("ephemeral_ready"), Do: "register_relay"},
-				{From: "RegisteringRelay", To: "WaitingForHello", On: Internal("relay_registered"), Do: "emit_token"},
-				{From: "WaitingForHello", To: "WaitingForReveal", On: Recv("hello"), Do: "store_commit", Sends: []Send{{To: "initiator", Msg: "welcome", Fields: map[string]string{"eph_pub": "acceptor_eph_pub", "identity_pub": "acceptor_identity_pub", "instance_id": "acceptor_instance_id"}}}, Updates: []VarUpdate{{Var: "acceptor_received_commit", Expr: "recv_msg.commit"}, {Var: "acceptor_received_identity", Expr: "recv_msg.identity_pub"}, {Var: "acceptor_received_instance", Expr: "recv_msg.instance_id"}}},
-				{From: "WaitingForReveal", To: "DerivingCode", On: Recv("reveal"), Do: "verify_commit_and_derive", Updates: []VarUpdate{{Var: "acceptor_received_eph_pub", Expr: "recv_msg.eph_pub"}, {Var: "acceptor_commit_ok", Expr: "IF CommitMatches(acceptor_received_commit, recv_msg.eph_pub) THEN \"true\" ELSE \"false\""}, {Var: "acceptor_code", Expr: "IF CommitMatches(acceptor_received_commit, recv_msg.eph_pub) THEN DeriveCode(acceptor_eph_pub, recv_msg.eph_pub) ELSE <<\"none\">>"}}},
-				{From: "DerivingCode", To: "AwaitingUserConfirm", On: Internal("code_ready")},
-				{From: "AwaitingUserConfirm", To: "AwaitingPeerConfirm", On: Internal("user_confirm"), Sends: []Send{{To: "initiator", Msg: "confirm_to_initiator"}}, Updates: []VarUpdate{{Var: "acceptor_user_confirmed", Expr: "\"true\""}}},
-				{From: "AwaitingPeerConfirm", To: "Paired", On: Recv("confirm_to_acceptor"), Do: "store_record", Updates: []VarUpdate{{Var: "acceptor_received_confirm", Expr: "\"true\""}}},
-				{From: "AwaitingUserConfirm", To: "Aborted", On: Internal("user_cancel")},
-				{From: "AwaitingPeerConfirm", To: "Aborted", On: Internal("user_cancel")},
-				{From: "WaitingForReveal", To: "Aborted", On: Internal("commit_fail")},
+			{Name: "responder", Initial: "Idle", Transitions: []Transition{
+				{From: "Idle", To: "RegisteringRelay", On: Internal("pair_begin"), Do: "register_relay"},
+				{From: "RegisteringRelay", To: "WaitingForMessage1", On: Internal("relay_registered"), Do: "mint_token", Updates: []VarUpdate{{Var: "responder_token_psk", Expr: "\"psk\""}}},
+				{From: "WaitingForMessage1", To: "AwaitingConfirm", On: Recv("message1"), Do: "write_message2", Sends: []Send{{To: "initiator", Msg: "message2", Fields: map[string]string{"eph": "\"responder_eph\"", "secret": "\"pairing_secret\""}}}, Updates: []VarUpdate{{Var: "responder_peer_static", Expr: "recv_msg.static"}, {Var: "responder_peer_eph", Expr: "recv_msg.eph"}, {Var: "responder_secret", Expr: "\"pairing_secret\""}}},
+				{From: "AwaitingConfirm", To: "AwaitingUserVerdict", On: Recv("confirm"), Do: "verify_confirm", Updates: []VarUpdate{{Var: "responder_psk_consumed", Expr: "\"true\""}, {Var: "responder_code", Expr: "DeriveCode(HandshakeHash(responder_peer_static, responder_peer_eph, responder_static_pub, \"responder_eph\", responder_token_psk))"}}},
+				{From: "AwaitingUserVerdict", To: "AwaitingPeerVerdict", On: Internal("user_accept"), Sends: []Send{{To: "initiator", Msg: "accept_to_initiator"}}, Updates: []VarUpdate{{Var: "responder_verdict", Expr: "\"accept\""}}},
+				{From: "AwaitingUserVerdict", To: "Rejected", On: Internal("user_reject"), Sends: []Send{{To: "initiator", Msg: "reject_to_initiator"}}, Updates: []VarUpdate{{Var: "responder_verdict", Expr: "\"reject\""}}},
+				{From: "AwaitingPeerVerdict", To: "Paired", On: Recv("accept_to_responder"), Do: "store_record", Updates: []VarUpdate{{Var: "responder_peer_verdict", Expr: "\"accept\""}}},
+				{From: "AwaitingPeerVerdict", To: "Rejected", On: Recv("reject_to_responder"), Updates: []VarUpdate{{Var: "responder_peer_verdict", Expr: "\"reject\""}}},
+				{From: "RegisteringRelay", To: "Aborted", On: Internal("abort")},
+				{From: "WaitingForMessage1", To: "Aborted", On: Internal("abort")},
+				{From: "AwaitingConfirm", To: "Aborted", On: Internal("abort")},
+				{From: "AwaitingUserVerdict", To: "Aborted", On: Internal("abort")},
+				{From: "AwaitingPeerVerdict", To: "Aborted", On: Internal("abort")},
 			}},
 			{Name: "initiator", Initial: "Idle", Transitions: []Transition{
-				{From: "Idle", To: "DecodingToken", On: Internal("token_received"), Do: "decode_token", Updates: []VarUpdate{{Var: "received_acceptor_eph_pub", Expr: "\"acceptor_eph\""}, {Var: "received_acceptor_identity", Expr: "\"acceptor_id\""}, {Var: "received_acceptor_instance", Expr: "\"acceptor_instance\""}}},
-				{From: "DecodingToken", To: "GeneratingEphemeral", On: Internal("token_decoded"), Do: "gen_ephemeral", Updates: []VarUpdate{{Var: "initiator_eph_pub", Expr: "\"initiator_eph\""}, {Var: "initiator_commit", Expr: "\"initiator_commit\""}}},
-				{From: "GeneratingEphemeral", To: "ConnectingRelay", On: Internal("ephemeral_ready"), Do: "dial_relay"},
-				{From: "ConnectingRelay", To: "AwaitingWelcome", On: Internal("relay_connected"), Sends: []Send{{To: "acceptor", Msg: "hello", Fields: map[string]string{"commit": "initiator_commit", "identity_pub": "initiator_identity_pub", "instance_id": "initiator_instance_id"}}}},
-				{From: "AwaitingWelcome", To: "Revealing", On: Recv("welcome"), Do: "send_reveal", Sends: []Send{{To: "acceptor", Msg: "reveal", Fields: map[string]string{"blind": "\"initiator_blind\"", "eph_pub": "initiator_eph_pub"}}}, Updates: []VarUpdate{{Var: "initiator_received_eph_pub", Expr: "recv_msg.eph_pub"}, {Var: "initiator_received_identity", Expr: "recv_msg.identity_pub"}, {Var: "initiator_received_instance", Expr: "recv_msg.instance_id"}}},
-				{From: "Revealing", To: "DerivingCode", On: Internal("reveal_sent"), Do: "derive_code", Updates: []VarUpdate{{Var: "initiator_code", Expr: "DeriveCode(initiator_eph_pub, initiator_received_eph_pub)"}}},
-				{From: "DerivingCode", To: "AwaitingUserConfirm", On: Internal("code_ready")},
-				{From: "AwaitingUserConfirm", To: "AwaitingPeerConfirm", On: Internal("user_confirm"), Sends: []Send{{To: "acceptor", Msg: "confirm_to_acceptor"}}, Updates: []VarUpdate{{Var: "initiator_user_confirmed", Expr: "\"true\""}}},
-				{From: "AwaitingPeerConfirm", To: "Paired", On: Recv("confirm_to_initiator"), Do: "store_record", Updates: []VarUpdate{{Var: "initiator_received_confirm", Expr: "\"true\""}}},
-				{From: "AwaitingUserConfirm", To: "Aborted", On: Internal("user_cancel")},
-				{From: "AwaitingPeerConfirm", To: "Aborted", On: Internal("user_cancel")},
+				{From: "Idle", To: "ConnectingRelay", On: Internal("token_accepted"), Do: "decode_token", Updates: []VarUpdate{{Var: "initiator_token_static", Expr: "\"responder_static\""}, {Var: "initiator_token_psk", Expr: "\"psk\""}}},
+				{From: "Idle", To: "Aborted", On: Internal("abort")},
+				{From: "ConnectingRelay", To: "AwaitingMessage2", On: Internal("relay_connected"), Do: "write_message1", Sends: []Send{{To: "responder", Msg: "message1", Fields: map[string]string{"eph": "\"initiator_eph\"", "static": "initiator_static_pub"}}}},
+				{From: "AwaitingMessage2", To: "AwaitingUserVerdict", On: Recv("message2"), Do: "read_message2", Sends: []Send{{To: "responder", Msg: "confirm"}}, Updates: []VarUpdate{{Var: "initiator_peer_eph", Expr: "recv_msg.eph"}, {Var: "initiator_secret", Expr: "recv_msg.secret"}, {Var: "initiator_code", Expr: "DeriveCode(HandshakeHash(initiator_static_pub, \"initiator_eph\", initiator_token_static, recv_msg.eph, initiator_token_psk))"}}},
+				{From: "AwaitingUserVerdict", To: "AwaitingPeerVerdict", On: Internal("user_accept"), Sends: []Send{{To: "responder", Msg: "accept_to_responder"}}, Updates: []VarUpdate{{Var: "initiator_verdict", Expr: "\"accept\""}}},
+				{From: "AwaitingUserVerdict", To: "Rejected", On: Internal("user_reject"), Sends: []Send{{To: "responder", Msg: "reject_to_responder"}}, Updates: []VarUpdate{{Var: "initiator_verdict", Expr: "\"reject\""}}},
+				{From: "AwaitingPeerVerdict", To: "Paired", On: Recv("accept_to_initiator"), Do: "store_record", Updates: []VarUpdate{{Var: "initiator_peer_verdict", Expr: "\"accept\""}}},
+				{From: "AwaitingPeerVerdict", To: "Rejected", On: Recv("reject_to_initiator"), Updates: []VarUpdate{{Var: "initiator_peer_verdict", Expr: "\"reject\""}}},
+				{From: "ConnectingRelay", To: "Aborted", On: Internal("abort")},
+				{From: "AwaitingMessage2", To: "Aborted", On: Internal("abort")},
+				{From: "AwaitingUserVerdict", To: "Aborted", On: Internal("abort")},
+				{From: "AwaitingPeerVerdict", To: "Aborted", On: Internal("abort")},
 			}},
 		},
 		Messages: []Message{
-			{Type: "hello", From: "initiator", To: "acceptor", Desc: "JSON {kind: \"hello\", commit, identity_pub, instance_id} — commit = SHA256(\"pigeon-sas-commit\"||eph||blind); eph not yet revealed"},
-			{Type: "welcome", From: "acceptor", To: "initiator", Desc: "JSON {kind: \"welcome\", eph_pub, identity_pub, instance_id}"},
-			{Type: "reveal", From: "initiator", To: "acceptor", Desc: "JSON {kind: \"reveal\", eph_pub, blind} — opens the hello commit; acceptor verifies CommitOf(eph_pub)==stored commit"},
-			{Type: "confirm_to_initiator", From: "acceptor", To: "initiator", Desc: "JSON {kind: \"confirm\"} — sent after acceptor's local user pressed y"},
-			{Type: "confirm_to_acceptor", From: "initiator", To: "acceptor", Desc: "JSON {kind: \"confirm\"} — sent after initiator's local user pressed y"},
+			{Type: "message1", From: "initiator", To: "responder", Desc: "Noise message 1 \"-> e, es, s, ss\" with an empty payload: initiator ephemeral (cleartext) and encrypted initiator static key; exactly 96 bytes"},
+			{Type: "message2", From: "responder", To: "initiator", Desc: "Noise message 2 \"<- e, ee, se, psk\": responder ephemeral (cleartext) and the encrypted 32-byte pairing secret; exactly 80 bytes"},
+			{Type: "confirm", From: "initiator", To: "responder", Desc: "confirm record: the first primary-stream record from the initiator, data type, empty plaintext; exactly 17 bytes (section 7)"},
+			{Type: "accept_to_initiator", From: "responder", To: "initiator", Desc: "verdict record 0x01 (accept): the responder's first primary-stream record (counter 0)"},
+			{Type: "reject_to_initiator", From: "responder", To: "initiator", Desc: "verdict record 0x00 (reject): the responder's first primary-stream record (counter 0)"},
+			{Type: "accept_to_responder", From: "initiator", To: "responder", Desc: "verdict record 0x01 (accept): the initiator's second primary-stream record (counter 1)"},
+			{Type: "reject_to_responder", From: "initiator", To: "responder", Desc: "verdict record 0x00 (reject): the initiator's second primary-stream record (counter 1)"},
 		},
 		Vars: []VarDef{
-			{Name: "acceptor_eph_pub", Initial: "\"none\"", Desc: "acceptor's ephemeral X25519 public key"},
-			{Name: "acceptor_identity_pub", Initial: "\"acceptor_id\"", Desc: "acceptor's long-term Identity public key"},
-			{Name: "acceptor_instance_id", Initial: "\"acceptor_instance\"", Desc: "acceptor's stable instance ID"},
-			{Name: "acceptor_received_commit", Initial: "\"none\"", Desc: "SAS commit from hello (binds peer eph before reveal)"},
-			{Name: "acceptor_received_eph_pub", Initial: "\"none\"", Desc: "ephemeral pubkey acceptor saw in reveal (may be adversary's)"},
-			{Name: "acceptor_received_identity", Initial: "\"none\"", Desc: "identity pubkey acceptor saw in hello"},
-			{Name: "acceptor_received_instance", Initial: "\"none\"", Desc: "instance ID acceptor saw in hello"},
-			{Name: "acceptor_commit_ok", Initial: "\"false\"", Desc: "did the reveal open the hello commit? \"true\" only after CommitMatches"},
-			{Name: "acceptor_code", Initial: "<<\"none\">>", Desc: "confirmation code acceptor derived from its (ephA, ephB) view"},
-			{Name: "acceptor_user_confirmed", Initial: "\"false\"", Desc: "has the acceptor's local human pressed y?"},
-			{Name: "acceptor_received_confirm", Initial: "\"false\"", Desc: "has the acceptor received initiator's confirm message?"},
-			{Name: "initiator_eph_pub", Initial: "\"none\"", Desc: "initiator's ephemeral X25519 public key"},
-			{Name: "initiator_commit", Initial: "\"none\"", Desc: "SHA256(\"pigeon-sas-commit\"||eph||blind) for initiator_eph_pub"},
-			{Name: "initiator_identity_pub", Initial: "\"initiator_id\"", Desc: "initiator's long-term Identity public key"},
-			{Name: "initiator_instance_id", Initial: "\"initiator_instance\"", Desc: "initiator's stable instance ID"},
-			{Name: "received_acceptor_eph_pub", Initial: "\"none\"", Desc: "acceptor ephemeral pubkey from token (trusted, out-of-band)"},
-			{Name: "received_acceptor_identity", Initial: "\"none\"", Desc: "acceptor identity pubkey from token"},
-			{Name: "received_acceptor_instance", Initial: "\"none\"", Desc: "acceptor instance ID from token"},
-			{Name: "initiator_received_eph_pub", Initial: "\"none\"", Desc: "ephemeral pubkey initiator saw in welcome (may be adversary's)"},
-			{Name: "initiator_received_identity", Initial: "\"none\"", Desc: "identity pubkey initiator saw in welcome"},
-			{Name: "initiator_received_instance", Initial: "\"none\"", Desc: "instance ID initiator saw in welcome"},
-			{Name: "initiator_code", Initial: "<<\"none\">>", Desc: "confirmation code initiator derived from its (ephA, ephB) view"},
-			{Name: "initiator_user_confirmed", Initial: "\"false\"", Desc: "has the initiator's local human pressed y?"},
-			{Name: "initiator_received_confirm", Initial: "\"false\"", Desc: "has the initiator received acceptor's confirm message?"},
-			{Name: "adversary_keys", Initial: "{}", Desc: "ephemeral pubkeys the adversary has injected"},
-			{Name: "adv_eph_pub", Initial: "\"adv_eph\"", Desc: "adversary's ephemeral X25519 public key"},
-			{Name: "adv_commit", Initial: "\"adv_commit\"", Desc: "adversary's SAS commit (CommitOf(adv_eph))"},
-			{Name: "adv_saved_acceptor_eph", Initial: "\"none\"", Desc: "real acceptor eph pubkey saved during MitM substitution"},
-			{Name: "adv_saved_initiator_eph", Initial: "\"none\"", Desc: "real initiator eph pubkey saved during MitM substitution"},
-			{Name: "adv_saved_initiator_commit", Initial: "\"none\"", Desc: "real initiator commit saved during MitM substitution of hello"},
+			{Name: "responder_static_pub", Initial: "\"responder_static\"", Desc: "responder's long-term X25519 static public key"},
+			{Name: "initiator_static_pub", Initial: "\"initiator_static\"", Desc: "initiator's long-term X25519 static public key"},
+			{Name: "responder_token_psk", Initial: "\"none\"", Desc: "one-time psk the responder minted into the token"},
+			{Name: "responder_psk_consumed", Initial: "\"false\"", Desc: "has a confirm record verified (consuming the psk)?"},
+			{Name: "responder_peer_static", Initial: "\"none\"", Desc: "initiator static key the responder authenticated from message 1"},
+			{Name: "responder_peer_eph", Initial: "\"none\"", Desc: "initiator ephemeral key from message 1"},
+			{Name: "responder_secret", Initial: "\"none\"", Desc: "pairing secret the responder sent in message 2"},
+			{Name: "responder_code", Initial: "<<\"none\">>", Desc: "confirmation code from the responder's final handshake hash"},
+			{Name: "responder_verdict", Initial: "\"none\"", Desc: "the responder user's verdict"},
+			{Name: "responder_peer_verdict", Initial: "\"none\"", Desc: "the initiator's verdict as the responder received it"},
+			{Name: "initiator_token_static", Initial: "\"none\"", Desc: "responder static key from the token"},
+			{Name: "initiator_token_psk", Initial: "\"none\"", Desc: "psk from the token"},
+			{Name: "initiator_peer_eph", Initial: "\"none\"", Desc: "responder ephemeral key from message 2"},
+			{Name: "initiator_secret", Initial: "\"none\"", Desc: "pairing secret decrypted from message 2"},
+			{Name: "initiator_code", Initial: "<<\"none\">>", Desc: "confirmation code from the initiator's final handshake hash"},
+			{Name: "initiator_verdict", Initial: "\"none\"", Desc: "the initiator user's verdict"},
+			{Name: "initiator_peer_verdict", Initial: "\"none\"", Desc: "the responder's verdict as the initiator received it"},
 			{Name: "recv_msg", Initial: "[type |-> \"none\"]", Desc: "last received message (staging slot)"},
 		},
 		Guards: []GuardDef{},
 		Operators: []Operator{
-			{Name: "KeyRank", Params: "k", Expr: "CASE k = \"adv_eph\" -> 0 [] k = \"initiator_eph\" -> 1 [] k = \"acceptor_eph\" -> 2 [] OTHER -> 3", Desc: "Stable rank for symbolic pubkeys so DeriveCode is order-independent."},
-			{Name: "DeriveCode", Params: "a, b", Expr: "IF KeyRank(a) <= KeyRank(b) THEN <<\"code\", a, b>> ELSE <<\"code\", b, a>>", Desc: "Confirmation code derived from both ephemeral pubkeys (order-independent)."},
-			{Name: "CommitOf", Params: "eph", Expr: "CASE eph = \"initiator_eph\" -> \"initiator_commit\" [] eph = \"adv_eph\" -> \"adv_commit\" [] eph = \"acceptor_eph\" -> \"acceptor_commit\" [] OTHER -> \"unknown_commit\"", Desc: "Symbolic commitment: commit = H(eph||blind). Models the binding that SHA256 provides in the implementation."},
-			{Name: "CommitMatches", Params: "commit, eph", Expr: "commit = CommitOf(eph)", Desc: "True iff reveal(eph, blind) opens the previously received commit."},
-			{Name: "ValidPairingRecord", Params: "r", Expr: "r.peer_instance_id /= \"none\" /\\ r.peer_eph_pub /= \"none\"", Desc: "Interface contract with SessionMachine: a PairingRecord is well-formed iff it carries a non-default peer instance ID and ephemeral pubkey. Pairing proves it as a postcondition (PairingProducesValidRecord); SessionMachine assumes it over its initial state."},
+			{Name: "HandshakeHash", Params: "is, ie, rs, re, psk", Expr: "<<\"h\", is, ie, rs, re, psk>>", Desc: "Symbolic final handshake hash h: it covers both static keys, both ephemeral keys and the psk (section 8.5), in role order, so both sides of one handshake compute the same value."},
+			{Name: "DeriveCode", Params: "h", Expr: "<<\"code\", h>>", Desc: "Confirmation code = KDF(h, \"pigeon/v2/pair-code\") reduced to 6 digits (section 8.5)."},
+			{Name: "InstanceIDOf", Params: "k", Expr: "<<\"instance_id\", k>>", Desc: "InstanceID(S) = base64url-nopad(HASH(S)[0:16]) (section 3): a function of the static key alone."},
+			{Name: "ValidPairingRecord", Params: "r", Expr: "r.peer_static_pub /= \"none\" /\\ r.pairing_secret /= \"none\" /\\ r.peer_instance_id = InstanceIDOf(r.peer_static_pub)", Desc: "Interface contract with SessionMachine: a v2 PairingRecord carries an authenticated peer static key, a pairing secret, and a peer instance ID computed from that key (sections 3 and 9)."},
 		},
-		AdvActions: []AdvAction{
-			{Name: "MitM_hello", Desc: "intercept hello and substitute adversary commit (so a later reveal of adv_eph can open it)", Code: "      await Len(chan_initiator_acceptor) > 0 /\\ Head(chan_initiator_acceptor).type = MSG_hello;\n      adv_saved_initiator_commit := Head(chan_initiator_acceptor).commit;\n      adversary_keys := adversary_keys \\union {adv_eph_pub};\n      chan_initiator_acceptor := <<[type |-> MSG_hello, commit |-> adv_commit, identity_pub |-> Head(chan_initiator_acceptor).identity_pub, instance_id |-> Head(chan_initiator_acceptor).instance_id]>> \\o Tail(chan_initiator_acceptor);"},
-			{Name: "MitM_welcome", Desc: "intercept welcome and substitute adversary ephemeral pubkey", Code: "      await Len(chan_acceptor_initiator) > 0 /\\ Head(chan_acceptor_initiator).type = MSG_welcome;\n      adv_saved_acceptor_eph := Head(chan_acceptor_initiator).eph_pub;\n      adversary_keys := adversary_keys \\union {adv_eph_pub};\n      chan_acceptor_initiator := <<[type |-> MSG_welcome, eph_pub |-> adv_eph_pub, identity_pub |-> Head(chan_acceptor_initiator).identity_pub, instance_id |-> Head(chan_acceptor_initiator).instance_id]>> \\o Tail(chan_acceptor_initiator);"},
-			{Name: "MitM_reveal", Desc: "intercept reveal and substitute adversary eph (fails CommitMatches unless hello was also MitM'd with adv_commit)", Code: "      await Len(chan_initiator_acceptor) > 0 /\\ Head(chan_initiator_acceptor).type = MSG_reveal;\n      adv_saved_initiator_eph := Head(chan_initiator_acceptor).eph_pub;\n      adversary_keys := adversary_keys \\union {adv_eph_pub};\n      chan_initiator_acceptor := <<[type |-> MSG_reveal, eph_pub |-> adv_eph_pub, blind |-> \"adv_blind\"]>> \\o Tail(chan_initiator_acceptor);"},
-		},
+		AdvActions: []AdvAction{},
 		Properties: []Property{
-			{Name: "MitMDetectedByCodeMismatch", Kind: Invariant, Expr: "(adv_eph_pub \\in adversary_keys /\\ acceptor_code /= <<\"none\">> /\\ initiator_code /= <<\"none\">>) => acceptor_code /= initiator_code", Desc: "If the adversary has injected its ephemeral pubkey AND both sides have computed codes, the codes differ — so the human comparison would catch the MitM."},
-			{Name: "MitMPreventsPairing", Kind: Invariant, Expr: "(adv_eph_pub \\in adversary_keys /\\ acceptor_code /= initiator_code) => (acceptor_state /= acceptor_Paired \\/ initiator_state /= initiator_Paired)", Desc: "When codes differ (MitM detected), at least one side never reaches Paired (because the human cancels)."},
-			{Name: "HonestPairingMatchesCodes", Kind: Invariant, Expr: "(adversary_keys = {} /\\ acceptor_code /= <<\"none\">> /\\ initiator_code /= <<\"none\">>) => acceptor_code = initiator_code", Desc: "Without adversary interference, both sides derive the same 6-digit code."},
-			{Name: "HonestPairingCompletes", Kind: Liveness, Expr: "acceptor_state = acceptor_Paired /\\ initiator_state = initiator_Paired", Desc: "Without adversary interference and with both users pressing y, both sides eventually reach Paired."},
-			{Name: "PairingProducesValidRecord", Kind: Invariant, Expr: "(acceptor_state = acceptor_Paired => ValidPairingRecord([peer_instance_id |-> acceptor_received_instance, peer_eph_pub |-> acceptor_received_eph_pub])) /\\ (initiator_state = initiator_Paired => ValidPairingRecord([peer_instance_id |-> initiator_received_instance, peer_eph_pub |-> initiator_received_eph_pub]))", Desc: "Postcondition: whenever either side reaches Paired, the implicit PairingRecord built from received-peer fields satisfies the ValidPairingRecord interface contract that SessionMachine assumes."},
-			{Name: "CodeRequiresCommit", Kind: Invariant, Expr: "acceptor_code /= <<\"none\">> => acceptor_commit_ok = \"true\"", Desc: "Acceptor never derives a SAS code unless the reveal opened the hello commit — commitment binding (anti-grind)."},
-			{Name: "RevealBoundByCommit", Kind: Invariant, Expr: "(acceptor_received_eph_pub /= \"none\" /\\ acceptor_commit_ok = \"true\") => CommitMatches(acceptor_received_commit, acceptor_received_eph_pub)", Desc: "When commit verification succeeded, the revealed eph is exactly the one bound by the earlier hello commit; the acceptor cannot have been shown a ground key after the fact."},
+			{Name: "HonestPairingMatchesCodes", Kind: Invariant, Expr: "(responder_code /= <<\"none\">> /\\ initiator_code /= <<\"none\">>) => responder_code = initiator_code", Desc: "In an honest run both sides derive the same confirmation code."},
+			{Name: "HonestPairingCompletes", Kind: Liveness, Expr: "responder_state = responder_Paired /\\ initiator_state = initiator_Paired", Desc: "With both users accepting and nothing aborting, both sides eventually reach Paired."},
+			{Name: "PairingProducesValidRecord", Kind: Invariant, Expr: "(responder_state = responder_Paired => ValidPairingRecord([peer_static_pub |-> responder_peer_static, peer_instance_id |-> InstanceIDOf(responder_peer_static), pairing_secret |-> responder_secret])) /\\ (initiator_state = initiator_Paired => ValidPairingRecord([peer_static_pub |-> initiator_token_static, peer_instance_id |-> InstanceIDOf(initiator_token_static), pairing_secret |-> initiator_secret]))", Desc: "Postcondition: whenever a side reaches Paired, the record it stores satisfies the ValidPairingRecord contract; the peer instance ID is computed from the authenticated static key, never read from the wire."},
+			{Name: "PairedRecordsAgree", Kind: Invariant, Expr: "(responder_state = responder_Paired /\\ initiator_state = initiator_Paired) => (responder_secret = initiator_secret /\\ responder_peer_static = initiator_static_pub /\\ initiator_token_static = responder_static_pub)", Desc: "When both sides pair, they hold the same pairing secret and each holds the other's static key."},
+			{Name: "PairedRequiresBothAccepts", Kind: Invariant, Expr: "(responder_state = responder_Paired => (responder_verdict = \"accept\" /\\ initiator_verdict = \"accept\")) /\\ (initiator_state = initiator_Paired => (initiator_verdict = \"accept\" /\\ responder_verdict = \"accept\"))", Desc: "A side stores a record only if its own user and the peer's user both accepted."},
+			{Name: "RejectStoresNothing", Kind: Invariant, Expr: "(responder_verdict = \"reject\" \\/ initiator_verdict = \"reject\") => (responder_state /= responder_Paired /\\ initiator_state /= initiator_Paired)", Desc: "A reject verdict on either side means neither side stores a record."},
+			{Name: "CodeRequiresConfirm", Kind: Invariant, Expr: "responder_code /= <<\"none\">> => responder_psk_consumed = \"true\"", Desc: "The responder derives (and shows) a code only after the confirm record verified, which consumes the psk."},
 		},
 		ChannelBound: 3,
 		OneShot:      true,
 	}
 }
 
-// PairingCeremonyProtocolAcceptorMachine is the generated state machine for the acceptor actor.
-type PairingCeremonyProtocolAcceptorMachine struct {
-	State                    State
-	AcceptorEphPub           string // acceptor's ephemeral X25519 public key
-	AcceptorReceivedCommit   string // SAS commit from hello (binds peer eph before reveal)
-	AcceptorReceivedEphPub   string // ephemeral pubkey acceptor saw in reveal (may be adversary's)
-	AcceptorReceivedIdentity string // identity pubkey acceptor saw in hello
-	AcceptorReceivedInstance string // instance ID acceptor saw in hello
-	AcceptorCommitOk         string // did the reveal open the hello commit? "true" only after CommitMatches
-	AcceptorCode             string // confirmation code acceptor derived from its (ephA, ephB) view
-	AcceptorUserConfirmed    string // has the acceptor's local human pressed y?
-	AcceptorReceivedConfirm  string // has the acceptor received initiator's confirm message?
+// PairingCeremonyProtocolResponderMachine is the generated state machine for the responder actor.
+type PairingCeremonyProtocolResponderMachine struct {
+	State                State
+	ResponderTokenPsk    string // one-time psk the responder minted into the token
+	ResponderPskConsumed string // has a confirm record verified (consuming the psk)?
+	ResponderPeerStatic  string // initiator static key the responder authenticated from message 1
+	ResponderPeerEph     string // initiator ephemeral key from message 1
+	ResponderSecret      string // pairing secret the responder sent in message 2
+	ResponderCode        string // confirmation code from the responder's final handshake hash
+	ResponderVerdict     string // the responder user's verdict
+	ResponderPeerVerdict string // the initiator's verdict as the responder received it
 
 	Guards   map[GuardID]func() bool
 	Actions  map[ActionID]func() error
 	OnChange func(varName string)
 }
 
-func NewPairingCeremonyProtocolAcceptorMachine() *PairingCeremonyProtocolAcceptorMachine {
-	return &PairingCeremonyProtocolAcceptorMachine{
-		State:                    PairingCeremonyProtocolAcceptorIdle,
-		AcceptorEphPub:           "none",
-		AcceptorReceivedCommit:   "none",
-		AcceptorReceivedEphPub:   "none",
-		AcceptorReceivedIdentity: "none",
-		AcceptorReceivedInstance: "none",
-		AcceptorCommitOk:         "false",
-		AcceptorCode:             "",
-		AcceptorUserConfirmed:    "false",
-		AcceptorReceivedConfirm:  "false",
-		Guards:                   make(map[GuardID]func() bool),
-		Actions:                  make(map[ActionID]func() error),
+func NewPairingCeremonyProtocolResponderMachine() *PairingCeremonyProtocolResponderMachine {
+	return &PairingCeremonyProtocolResponderMachine{
+		State:                PairingCeremonyProtocolResponderIdle,
+		ResponderTokenPsk:    "none",
+		ResponderPskConsumed: "false",
+		ResponderPeerStatic:  "none",
+		ResponderPeerEph:     "none",
+		ResponderSecret:      "none",
+		ResponderCode:        "",
+		ResponderVerdict:     "none",
+		ResponderPeerVerdict: "none",
+		Guards:               make(map[GuardID]func() bool),
+		Actions:              make(map[ActionID]func() error),
 	}
 }
 
-func (m *PairingCeremonyProtocolAcceptorMachine) HandleMessage(msg MsgType) (bool, error) {
+func (m *PairingCeremonyProtocolResponderMachine) HandleMessage(msg MsgType) (bool, error) {
 	switch {
-	case m.State == PairingCeremonyProtocolAcceptorWaitingForHello && msg == PairingCeremonyProtocolMsgHello:
-		if fn := m.Actions[PairingCeremonyProtocolActionStoreCommit]; fn != nil {
+	case m.State == PairingCeremonyProtocolResponderWaitingForMessage1 && msg == PairingCeremonyProtocolMsgMessage1:
+		if fn := m.Actions[PairingCeremonyProtocolActionWriteMessage2]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
 			}
 		}
-		// acceptor_received_commit: recv_msg.commit (set by action)
-		// acceptor_received_identity: recv_msg.identity_pub (set by action)
-		// acceptor_received_instance: recv_msg.instance_id (set by action)
-		m.State = PairingCeremonyProtocolAcceptorWaitingForReveal
+		// responder_peer_static: recv_msg.static (set by action)
+		// responder_peer_eph: recv_msg.eph (set by action)
+		m.ResponderSecret = "pairing_secret"
+		if m.OnChange != nil {
+			m.OnChange("responder_secret")
+		}
+		m.State = PairingCeremonyProtocolResponderAwaitingConfirm
 		return true, nil
-	case m.State == PairingCeremonyProtocolAcceptorWaitingForReveal && msg == PairingCeremonyProtocolMsgReveal:
-		if fn := m.Actions[PairingCeremonyProtocolActionVerifyCommitAndDerive]; fn != nil {
+	case m.State == PairingCeremonyProtocolResponderAwaitingConfirm && msg == PairingCeremonyProtocolMsgConfirm:
+		if fn := m.Actions[PairingCeremonyProtocolActionVerifyConfirm]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
 			}
 		}
-		// acceptor_received_eph_pub: recv_msg.eph_pub (set by action)
-		// acceptor_commit_ok: IF CommitMatches(acceptor_received_commit, recv_msg.eph_pub) THEN "true" ELSE "false" (set by action)
-		// acceptor_code: IF CommitMatches(acceptor_received_commit, recv_msg.eph_pub) THEN DeriveCode(acceptor_eph_pub, recv_msg.eph_pub) ELSE <<"none">> (set by action)
-		m.State = PairingCeremonyProtocolAcceptorDerivingCode
+		m.ResponderPskConsumed = "true"
+		if m.OnChange != nil {
+			m.OnChange("responder_psk_consumed")
+		}
+		// responder_code: DeriveCode(HandshakeHash(responder_peer_static, responder_peer_eph, responder_static_pub, "responder_eph", responder_token_psk)) (set by action)
+		m.State = PairingCeremonyProtocolResponderAwaitingUserVerdict
 		return true, nil
-	case m.State == PairingCeremonyProtocolAcceptorAwaitingPeerConfirm && msg == PairingCeremonyProtocolMsgConfirmToAcceptor:
+	case m.State == PairingCeremonyProtocolResponderAwaitingPeerVerdict && msg == PairingCeremonyProtocolMsgAcceptToResponder:
 		if fn := m.Actions[PairingCeremonyProtocolActionStoreRecord]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
 			}
 		}
-		m.AcceptorReceivedConfirm = "true"
+		m.ResponderPeerVerdict = "accept"
 		if m.OnChange != nil {
-			m.OnChange("acceptor_received_confirm")
+			m.OnChange("responder_peer_verdict")
 		}
-		m.State = PairingCeremonyProtocolAcceptorPaired
+		m.State = PairingCeremonyProtocolResponderPaired
+		return true, nil
+	case m.State == PairingCeremonyProtocolResponderAwaitingPeerVerdict && msg == PairingCeremonyProtocolMsgRejectToResponder:
+		m.ResponderPeerVerdict = "reject"
+		if m.OnChange != nil {
+			m.OnChange("responder_peer_verdict")
+		}
+		m.State = PairingCeremonyProtocolResponderRejected
 		return true, nil
 	}
 	return false, nil
 }
 
-func (m *PairingCeremonyProtocolAcceptorMachine) Step(event EventID) (bool, error) {
+func (m *PairingCeremonyProtocolResponderMachine) Step(event EventID) (bool, error) {
 	switch {
-	case m.State == PairingCeremonyProtocolAcceptorIdle && event == PairingCeremonyProtocolEventPairBegin:
-		if fn := m.Actions[PairingCeremonyProtocolActionGenEphemeral]; fn != nil {
-			if err := fn(); err != nil {
-				return false, err
-			}
-		}
-		m.AcceptorEphPub = "acceptor_eph"
-		if m.OnChange != nil {
-			m.OnChange("acceptor_eph_pub")
-		}
-		m.State = PairingCeremonyProtocolAcceptorGeneratingEphemeral
-		return true, nil
-	case m.State == PairingCeremonyProtocolAcceptorGeneratingEphemeral && event == PairingCeremonyProtocolEventEphemeralReady:
+	case m.State == PairingCeremonyProtocolResponderIdle && event == PairingCeremonyProtocolEventPairBegin:
 		if fn := m.Actions[PairingCeremonyProtocolActionRegisterRelay]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
 			}
 		}
-		m.State = PairingCeremonyProtocolAcceptorRegisteringRelay
+		m.State = PairingCeremonyProtocolResponderRegisteringRelay
 		return true, nil
-	case m.State == PairingCeremonyProtocolAcceptorRegisteringRelay && event == PairingCeremonyProtocolEventRelayRegistered:
-		if fn := m.Actions[PairingCeremonyProtocolActionEmitToken]; fn != nil {
+	case m.State == PairingCeremonyProtocolResponderRegisteringRelay && event == PairingCeremonyProtocolEventRelayRegistered:
+		if fn := m.Actions[PairingCeremonyProtocolActionMintToken]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
 			}
 		}
-		m.State = PairingCeremonyProtocolAcceptorWaitingForHello
-		return true, nil
-	case m.State == PairingCeremonyProtocolAcceptorDerivingCode && event == PairingCeremonyProtocolEventCodeReady:
-		m.State = PairingCeremonyProtocolAcceptorAwaitingUserConfirm
-		return true, nil
-	case m.State == PairingCeremonyProtocolAcceptorAwaitingUserConfirm && event == PairingCeremonyProtocolEventUserConfirm:
-		m.AcceptorUserConfirmed = "true"
+		m.ResponderTokenPsk = "psk"
 		if m.OnChange != nil {
-			m.OnChange("acceptor_user_confirmed")
+			m.OnChange("responder_token_psk")
 		}
-		m.State = PairingCeremonyProtocolAcceptorAwaitingPeerConfirm
+		m.State = PairingCeremonyProtocolResponderWaitingForMessage1
 		return true, nil
-	case m.State == PairingCeremonyProtocolAcceptorAwaitingUserConfirm && event == PairingCeremonyProtocolEventUserCancel:
-		m.State = PairingCeremonyProtocolAcceptorAborted
+	case m.State == PairingCeremonyProtocolResponderAwaitingUserVerdict && event == PairingCeremonyProtocolEventUserAccept:
+		m.ResponderVerdict = "accept"
+		if m.OnChange != nil {
+			m.OnChange("responder_verdict")
+		}
+		m.State = PairingCeremonyProtocolResponderAwaitingPeerVerdict
 		return true, nil
-	case m.State == PairingCeremonyProtocolAcceptorAwaitingPeerConfirm && event == PairingCeremonyProtocolEventUserCancel:
-		m.State = PairingCeremonyProtocolAcceptorAborted
+	case m.State == PairingCeremonyProtocolResponderAwaitingUserVerdict && event == PairingCeremonyProtocolEventUserReject:
+		m.ResponderVerdict = "reject"
+		if m.OnChange != nil {
+			m.OnChange("responder_verdict")
+		}
+		m.State = PairingCeremonyProtocolResponderRejected
 		return true, nil
-	case m.State == PairingCeremonyProtocolAcceptorWaitingForReveal && event == PairingCeremonyProtocolEventCommitFail:
-		m.State = PairingCeremonyProtocolAcceptorAborted
+	case m.State == PairingCeremonyProtocolResponderRegisteringRelay && event == PairingCeremonyProtocolEventAbort:
+		m.State = PairingCeremonyProtocolResponderAborted
+		return true, nil
+	case m.State == PairingCeremonyProtocolResponderWaitingForMessage1 && event == PairingCeremonyProtocolEventAbort:
+		m.State = PairingCeremonyProtocolResponderAborted
+		return true, nil
+	case m.State == PairingCeremonyProtocolResponderAwaitingConfirm && event == PairingCeremonyProtocolEventAbort:
+		m.State = PairingCeremonyProtocolResponderAborted
+		return true, nil
+	case m.State == PairingCeremonyProtocolResponderAwaitingUserVerdict && event == PairingCeremonyProtocolEventAbort:
+		m.State = PairingCeremonyProtocolResponderAborted
+		return true, nil
+	case m.State == PairingCeremonyProtocolResponderAwaitingPeerVerdict && event == PairingCeremonyProtocolEventAbort:
+		m.State = PairingCeremonyProtocolResponderAborted
 		return true, nil
 	}
 	return false, nil
 }
 
-func (m *PairingCeremonyProtocolAcceptorMachine) HandleEvent(ev EventID) ([]CmdID, error) {
+func (m *PairingCeremonyProtocolResponderMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 	switch {
-	case m.State == PairingCeremonyProtocolAcceptorIdle && ev == PairingCeremonyProtocolEventPairBegin:
-		if fn := m.Actions[PairingCeremonyProtocolActionGenEphemeral]; fn != nil {
-			if err := fn(); err != nil {
-				return nil, err
-			}
-		}
-		m.AcceptorEphPub = "acceptor_eph"
-		if m.OnChange != nil {
-			m.OnChange("acceptor_eph_pub")
-		}
-		m.State = PairingCeremonyProtocolAcceptorGeneratingEphemeral
-		return nil, nil
-	case m.State == PairingCeremonyProtocolAcceptorGeneratingEphemeral && ev == PairingCeremonyProtocolEventEphemeralReady:
+	case m.State == PairingCeremonyProtocolResponderIdle && ev == PairingCeremonyProtocolEventPairBegin:
 		if fn := m.Actions[PairingCeremonyProtocolActionRegisterRelay]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
 			}
 		}
-		m.State = PairingCeremonyProtocolAcceptorRegisteringRelay
+		m.State = PairingCeremonyProtocolResponderRegisteringRelay
 		return nil, nil
-	case m.State == PairingCeremonyProtocolAcceptorRegisteringRelay && ev == PairingCeremonyProtocolEventRelayRegistered:
-		if fn := m.Actions[PairingCeremonyProtocolActionEmitToken]; fn != nil {
+	case m.State == PairingCeremonyProtocolResponderRegisteringRelay && ev == PairingCeremonyProtocolEventRelayRegistered:
+		if fn := m.Actions[PairingCeremonyProtocolActionMintToken]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
 			}
 		}
-		m.State = PairingCeremonyProtocolAcceptorWaitingForHello
-		return nil, nil
-	case m.State == PairingCeremonyProtocolAcceptorWaitingForHello && ev == PairingCeremonyProtocolEventRecvHello:
-		if fn := m.Actions[PairingCeremonyProtocolActionStoreCommit]; fn != nil {
-			if err := fn(); err != nil {
-				return nil, err
-			}
-		}
-		// acceptor_received_commit: recv_msg.commit (set by action)
-		// acceptor_received_identity: recv_msg.identity_pub (set by action)
-		// acceptor_received_instance: recv_msg.instance_id (set by action)
-		m.State = PairingCeremonyProtocolAcceptorWaitingForReveal
-		return nil, nil
-	case m.State == PairingCeremonyProtocolAcceptorWaitingForReveal && ev == PairingCeremonyProtocolEventRecvReveal:
-		if fn := m.Actions[PairingCeremonyProtocolActionVerifyCommitAndDerive]; fn != nil {
-			if err := fn(); err != nil {
-				return nil, err
-			}
-		}
-		// acceptor_received_eph_pub: recv_msg.eph_pub (set by action)
-		// acceptor_commit_ok: IF CommitMatches(acceptor_received_commit, recv_msg.eph_pub) THEN "true" ELSE "false" (set by action)
-		// acceptor_code: IF CommitMatches(acceptor_received_commit, recv_msg.eph_pub) THEN DeriveCode(acceptor_eph_pub, recv_msg.eph_pub) ELSE <<"none">> (set by action)
-		m.State = PairingCeremonyProtocolAcceptorDerivingCode
-		return nil, nil
-	case m.State == PairingCeremonyProtocolAcceptorDerivingCode && ev == PairingCeremonyProtocolEventCodeReady:
-		m.State = PairingCeremonyProtocolAcceptorAwaitingUserConfirm
-		return nil, nil
-	case m.State == PairingCeremonyProtocolAcceptorAwaitingUserConfirm && ev == PairingCeremonyProtocolEventUserConfirm:
-		m.AcceptorUserConfirmed = "true"
+		m.ResponderTokenPsk = "psk"
 		if m.OnChange != nil {
-			m.OnChange("acceptor_user_confirmed")
+			m.OnChange("responder_token_psk")
 		}
-		m.State = PairingCeremonyProtocolAcceptorAwaitingPeerConfirm
+		m.State = PairingCeremonyProtocolResponderWaitingForMessage1
 		return nil, nil
-	case m.State == PairingCeremonyProtocolAcceptorAwaitingPeerConfirm && ev == PairingCeremonyProtocolEventRecvConfirmToAcceptor:
+	case m.State == PairingCeremonyProtocolResponderWaitingForMessage1 && ev == PairingCeremonyProtocolEventRecvMessage1:
+		if fn := m.Actions[PairingCeremonyProtocolActionWriteMessage2]; fn != nil {
+			if err := fn(); err != nil {
+				return nil, err
+			}
+		}
+		// responder_peer_static: recv_msg.static (set by action)
+		// responder_peer_eph: recv_msg.eph (set by action)
+		m.ResponderSecret = "pairing_secret"
+		if m.OnChange != nil {
+			m.OnChange("responder_secret")
+		}
+		m.State = PairingCeremonyProtocolResponderAwaitingConfirm
+		return nil, nil
+	case m.State == PairingCeremonyProtocolResponderAwaitingConfirm && ev == PairingCeremonyProtocolEventRecvConfirm:
+		if fn := m.Actions[PairingCeremonyProtocolActionVerifyConfirm]; fn != nil {
+			if err := fn(); err != nil {
+				return nil, err
+			}
+		}
+		m.ResponderPskConsumed = "true"
+		if m.OnChange != nil {
+			m.OnChange("responder_psk_consumed")
+		}
+		// responder_code: DeriveCode(HandshakeHash(responder_peer_static, responder_peer_eph, responder_static_pub, "responder_eph", responder_token_psk)) (set by action)
+		m.State = PairingCeremonyProtocolResponderAwaitingUserVerdict
+		return nil, nil
+	case m.State == PairingCeremonyProtocolResponderAwaitingUserVerdict && ev == PairingCeremonyProtocolEventUserAccept:
+		m.ResponderVerdict = "accept"
+		if m.OnChange != nil {
+			m.OnChange("responder_verdict")
+		}
+		m.State = PairingCeremonyProtocolResponderAwaitingPeerVerdict
+		return nil, nil
+	case m.State == PairingCeremonyProtocolResponderAwaitingUserVerdict && ev == PairingCeremonyProtocolEventUserReject:
+		m.ResponderVerdict = "reject"
+		if m.OnChange != nil {
+			m.OnChange("responder_verdict")
+		}
+		m.State = PairingCeremonyProtocolResponderRejected
+		return nil, nil
+	case m.State == PairingCeremonyProtocolResponderAwaitingPeerVerdict && ev == PairingCeremonyProtocolEventRecvAcceptToResponder:
 		if fn := m.Actions[PairingCeremonyProtocolActionStoreRecord]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
 			}
 		}
-		m.AcceptorReceivedConfirm = "true"
+		m.ResponderPeerVerdict = "accept"
 		if m.OnChange != nil {
-			m.OnChange("acceptor_received_confirm")
+			m.OnChange("responder_peer_verdict")
 		}
-		m.State = PairingCeremonyProtocolAcceptorPaired
+		m.State = PairingCeremonyProtocolResponderPaired
 		return nil, nil
-	case m.State == PairingCeremonyProtocolAcceptorAwaitingUserConfirm && ev == PairingCeremonyProtocolEventUserCancel:
-		m.State = PairingCeremonyProtocolAcceptorAborted
+	case m.State == PairingCeremonyProtocolResponderAwaitingPeerVerdict && ev == PairingCeremonyProtocolEventRecvRejectToResponder:
+		m.ResponderPeerVerdict = "reject"
+		if m.OnChange != nil {
+			m.OnChange("responder_peer_verdict")
+		}
+		m.State = PairingCeremonyProtocolResponderRejected
 		return nil, nil
-	case m.State == PairingCeremonyProtocolAcceptorAwaitingPeerConfirm && ev == PairingCeremonyProtocolEventUserCancel:
-		m.State = PairingCeremonyProtocolAcceptorAborted
+	case m.State == PairingCeremonyProtocolResponderRegisteringRelay && ev == PairingCeremonyProtocolEventAbort:
+		m.State = PairingCeremonyProtocolResponderAborted
 		return nil, nil
-	case m.State == PairingCeremonyProtocolAcceptorWaitingForReveal && ev == PairingCeremonyProtocolEventCommitFail:
-		m.State = PairingCeremonyProtocolAcceptorAborted
+	case m.State == PairingCeremonyProtocolResponderWaitingForMessage1 && ev == PairingCeremonyProtocolEventAbort:
+		m.State = PairingCeremonyProtocolResponderAborted
+		return nil, nil
+	case m.State == PairingCeremonyProtocolResponderAwaitingConfirm && ev == PairingCeremonyProtocolEventAbort:
+		m.State = PairingCeremonyProtocolResponderAborted
+		return nil, nil
+	case m.State == PairingCeremonyProtocolResponderAwaitingUserVerdict && ev == PairingCeremonyProtocolEventAbort:
+		m.State = PairingCeremonyProtocolResponderAborted
+		return nil, nil
+	case m.State == PairingCeremonyProtocolResponderAwaitingPeerVerdict && ev == PairingCeremonyProtocolEventAbort:
+		m.State = PairingCeremonyProtocolResponderAborted
 		return nil, nil
 	}
 	return nil, nil
@@ -426,18 +433,14 @@ func (m *PairingCeremonyProtocolAcceptorMachine) HandleEvent(ev EventID) ([]CmdI
 
 // PairingCeremonyProtocolInitiatorMachine is the generated state machine for the initiator actor.
 type PairingCeremonyProtocolInitiatorMachine struct {
-	State                     State
-	InitiatorEphPub           string // initiator's ephemeral X25519 public key
-	InitiatorCommit           string // SHA256("pigeon-sas-commit"||eph||blind) for initiator_eph_pub
-	ReceivedAcceptorEphPub    string // acceptor ephemeral pubkey from token (trusted, out-of-band)
-	ReceivedAcceptorIdentity  string // acceptor identity pubkey from token
-	ReceivedAcceptorInstance  string // acceptor instance ID from token
-	InitiatorReceivedEphPub   string // ephemeral pubkey initiator saw in welcome (may be adversary's)
-	InitiatorReceivedIdentity string // identity pubkey initiator saw in welcome
-	InitiatorReceivedInstance string // instance ID initiator saw in welcome
-	InitiatorCode             string // confirmation code initiator derived from its (ephA, ephB) view
-	InitiatorUserConfirmed    string // has the initiator's local human pressed y?
-	InitiatorReceivedConfirm  string // has the initiator received acceptor's confirm message?
+	State                State
+	InitiatorTokenStatic string // responder static key from the token
+	InitiatorTokenPsk    string // psk from the token
+	InitiatorPeerEph     string // responder ephemeral key from message 2
+	InitiatorSecret      string // pairing secret decrypted from message 2
+	InitiatorCode        string // confirmation code from the initiator's final handshake hash
+	InitiatorVerdict     string // the initiator user's verdict
+	InitiatorPeerVerdict string // the responder's verdict as the initiator received it
 
 	Guards   map[GuardID]func() bool
 	Actions  map[ActionID]func() error
@@ -446,47 +449,50 @@ type PairingCeremonyProtocolInitiatorMachine struct {
 
 func NewPairingCeremonyProtocolInitiatorMachine() *PairingCeremonyProtocolInitiatorMachine {
 	return &PairingCeremonyProtocolInitiatorMachine{
-		State:                     PairingCeremonyProtocolInitiatorIdle,
-		InitiatorEphPub:           "none",
-		InitiatorCommit:           "none",
-		ReceivedAcceptorEphPub:    "none",
-		ReceivedAcceptorIdentity:  "none",
-		ReceivedAcceptorInstance:  "none",
-		InitiatorReceivedEphPub:   "none",
-		InitiatorReceivedIdentity: "none",
-		InitiatorReceivedInstance: "none",
-		InitiatorCode:             "",
-		InitiatorUserConfirmed:    "false",
-		InitiatorReceivedConfirm:  "false",
-		Guards:                    make(map[GuardID]func() bool),
-		Actions:                   make(map[ActionID]func() error),
+		State:                PairingCeremonyProtocolInitiatorIdle,
+		InitiatorTokenStatic: "none",
+		InitiatorTokenPsk:    "none",
+		InitiatorPeerEph:     "none",
+		InitiatorSecret:      "none",
+		InitiatorCode:        "",
+		InitiatorVerdict:     "none",
+		InitiatorPeerVerdict: "none",
+		Guards:               make(map[GuardID]func() bool),
+		Actions:              make(map[ActionID]func() error),
 	}
 }
 
 func (m *PairingCeremonyProtocolInitiatorMachine) HandleMessage(msg MsgType) (bool, error) {
 	switch {
-	case m.State == PairingCeremonyProtocolInitiatorAwaitingWelcome && msg == PairingCeremonyProtocolMsgWelcome:
-		if fn := m.Actions[PairingCeremonyProtocolActionSendReveal]; fn != nil {
+	case m.State == PairingCeremonyProtocolInitiatorAwaitingMessage2 && msg == PairingCeremonyProtocolMsgMessage2:
+		if fn := m.Actions[PairingCeremonyProtocolActionReadMessage2]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
 			}
 		}
-		// initiator_received_eph_pub: recv_msg.eph_pub (set by action)
-		// initiator_received_identity: recv_msg.identity_pub (set by action)
-		// initiator_received_instance: recv_msg.instance_id (set by action)
-		m.State = PairingCeremonyProtocolInitiatorRevealing
+		// initiator_peer_eph: recv_msg.eph (set by action)
+		// initiator_secret: recv_msg.secret (set by action)
+		// initiator_code: DeriveCode(HandshakeHash(initiator_static_pub, "initiator_eph", initiator_token_static, recv_msg.eph, initiator_token_psk)) (set by action)
+		m.State = PairingCeremonyProtocolInitiatorAwaitingUserVerdict
 		return true, nil
-	case m.State == PairingCeremonyProtocolInitiatorAwaitingPeerConfirm && msg == PairingCeremonyProtocolMsgConfirmToInitiator:
+	case m.State == PairingCeremonyProtocolInitiatorAwaitingPeerVerdict && msg == PairingCeremonyProtocolMsgAcceptToInitiator:
 		if fn := m.Actions[PairingCeremonyProtocolActionStoreRecord]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
 			}
 		}
-		m.InitiatorReceivedConfirm = "true"
+		m.InitiatorPeerVerdict = "accept"
 		if m.OnChange != nil {
-			m.OnChange("initiator_received_confirm")
+			m.OnChange("initiator_peer_verdict")
 		}
 		m.State = PairingCeremonyProtocolInitiatorPaired
+		return true, nil
+	case m.State == PairingCeremonyProtocolInitiatorAwaitingPeerVerdict && msg == PairingCeremonyProtocolMsgRejectToInitiator:
+		m.InitiatorPeerVerdict = "reject"
+		if m.OnChange != nil {
+			m.OnChange("initiator_peer_verdict")
+		}
+		m.State = PairingCeremonyProtocolInitiatorRejected
 		return true, nil
 	}
 	return false, nil
@@ -494,76 +500,57 @@ func (m *PairingCeremonyProtocolInitiatorMachine) HandleMessage(msg MsgType) (bo
 
 func (m *PairingCeremonyProtocolInitiatorMachine) Step(event EventID) (bool, error) {
 	switch {
-	case m.State == PairingCeremonyProtocolInitiatorIdle && event == PairingCeremonyProtocolEventTokenReceived:
+	case m.State == PairingCeremonyProtocolInitiatorIdle && event == PairingCeremonyProtocolEventTokenAccepted:
 		if fn := m.Actions[PairingCeremonyProtocolActionDecodeToken]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
 			}
 		}
-		m.ReceivedAcceptorEphPub = "acceptor_eph"
+		m.InitiatorTokenStatic = "responder_static"
 		if m.OnChange != nil {
-			m.OnChange("received_acceptor_eph_pub")
+			m.OnChange("initiator_token_static")
 		}
-		m.ReceivedAcceptorIdentity = "acceptor_id"
+		m.InitiatorTokenPsk = "psk"
 		if m.OnChange != nil {
-			m.OnChange("received_acceptor_identity")
-		}
-		m.ReceivedAcceptorInstance = "acceptor_instance"
-		if m.OnChange != nil {
-			m.OnChange("received_acceptor_instance")
-		}
-		m.State = PairingCeremonyProtocolInitiatorDecodingToken
-		return true, nil
-	case m.State == PairingCeremonyProtocolInitiatorDecodingToken && event == PairingCeremonyProtocolEventTokenDecoded:
-		if fn := m.Actions[PairingCeremonyProtocolActionGenEphemeral]; fn != nil {
-			if err := fn(); err != nil {
-				return false, err
-			}
-		}
-		m.InitiatorEphPub = "initiator_eph"
-		if m.OnChange != nil {
-			m.OnChange("initiator_eph_pub")
-		}
-		m.InitiatorCommit = "initiator_commit"
-		if m.OnChange != nil {
-			m.OnChange("initiator_commit")
-		}
-		m.State = PairingCeremonyProtocolInitiatorGeneratingEphemeral
-		return true, nil
-	case m.State == PairingCeremonyProtocolInitiatorGeneratingEphemeral && event == PairingCeremonyProtocolEventEphemeralReady:
-		if fn := m.Actions[PairingCeremonyProtocolActionDialRelay]; fn != nil {
-			if err := fn(); err != nil {
-				return false, err
-			}
+			m.OnChange("initiator_token_psk")
 		}
 		m.State = PairingCeremonyProtocolInitiatorConnectingRelay
 		return true, nil
-	case m.State == PairingCeremonyProtocolInitiatorConnectingRelay && event == PairingCeremonyProtocolEventRelayConnected:
-		m.State = PairingCeremonyProtocolInitiatorAwaitingWelcome
+	case m.State == PairingCeremonyProtocolInitiatorIdle && event == PairingCeremonyProtocolEventAbort:
+		m.State = PairingCeremonyProtocolInitiatorAborted
 		return true, nil
-	case m.State == PairingCeremonyProtocolInitiatorRevealing && event == PairingCeremonyProtocolEventRevealSent:
-		if fn := m.Actions[PairingCeremonyProtocolActionDeriveCode]; fn != nil {
+	case m.State == PairingCeremonyProtocolInitiatorConnectingRelay && event == PairingCeremonyProtocolEventRelayConnected:
+		if fn := m.Actions[PairingCeremonyProtocolActionWriteMessage1]; fn != nil {
 			if err := fn(); err != nil {
 				return false, err
 			}
 		}
-		// initiator_code: DeriveCode(initiator_eph_pub, initiator_received_eph_pub) (set by action)
-		m.State = PairingCeremonyProtocolInitiatorDerivingCode
+		m.State = PairingCeremonyProtocolInitiatorAwaitingMessage2
 		return true, nil
-	case m.State == PairingCeremonyProtocolInitiatorDerivingCode && event == PairingCeremonyProtocolEventCodeReady:
-		m.State = PairingCeremonyProtocolInitiatorAwaitingUserConfirm
-		return true, nil
-	case m.State == PairingCeremonyProtocolInitiatorAwaitingUserConfirm && event == PairingCeremonyProtocolEventUserConfirm:
-		m.InitiatorUserConfirmed = "true"
+	case m.State == PairingCeremonyProtocolInitiatorAwaitingUserVerdict && event == PairingCeremonyProtocolEventUserAccept:
+		m.InitiatorVerdict = "accept"
 		if m.OnChange != nil {
-			m.OnChange("initiator_user_confirmed")
+			m.OnChange("initiator_verdict")
 		}
-		m.State = PairingCeremonyProtocolInitiatorAwaitingPeerConfirm
+		m.State = PairingCeremonyProtocolInitiatorAwaitingPeerVerdict
 		return true, nil
-	case m.State == PairingCeremonyProtocolInitiatorAwaitingUserConfirm && event == PairingCeremonyProtocolEventUserCancel:
+	case m.State == PairingCeremonyProtocolInitiatorAwaitingUserVerdict && event == PairingCeremonyProtocolEventUserReject:
+		m.InitiatorVerdict = "reject"
+		if m.OnChange != nil {
+			m.OnChange("initiator_verdict")
+		}
+		m.State = PairingCeremonyProtocolInitiatorRejected
+		return true, nil
+	case m.State == PairingCeremonyProtocolInitiatorConnectingRelay && event == PairingCeremonyProtocolEventAbort:
 		m.State = PairingCeremonyProtocolInitiatorAborted
 		return true, nil
-	case m.State == PairingCeremonyProtocolInitiatorAwaitingPeerConfirm && event == PairingCeremonyProtocolEventUserCancel:
+	case m.State == PairingCeremonyProtocolInitiatorAwaitingMessage2 && event == PairingCeremonyProtocolEventAbort:
+		m.State = PairingCeremonyProtocolInitiatorAborted
+		return true, nil
+	case m.State == PairingCeremonyProtocolInitiatorAwaitingUserVerdict && event == PairingCeremonyProtocolEventAbort:
+		m.State = PairingCeremonyProtocolInitiatorAborted
+		return true, nil
+	case m.State == PairingCeremonyProtocolInitiatorAwaitingPeerVerdict && event == PairingCeremonyProtocolEventAbort:
 		m.State = PairingCeremonyProtocolInitiatorAborted
 		return true, nil
 	}
@@ -572,99 +559,87 @@ func (m *PairingCeremonyProtocolInitiatorMachine) Step(event EventID) (bool, err
 
 func (m *PairingCeremonyProtocolInitiatorMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 	switch {
-	case m.State == PairingCeremonyProtocolInitiatorIdle && ev == PairingCeremonyProtocolEventTokenReceived:
+	case m.State == PairingCeremonyProtocolInitiatorIdle && ev == PairingCeremonyProtocolEventTokenAccepted:
 		if fn := m.Actions[PairingCeremonyProtocolActionDecodeToken]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
 			}
 		}
-		m.ReceivedAcceptorEphPub = "acceptor_eph"
+		m.InitiatorTokenStatic = "responder_static"
 		if m.OnChange != nil {
-			m.OnChange("received_acceptor_eph_pub")
+			m.OnChange("initiator_token_static")
 		}
-		m.ReceivedAcceptorIdentity = "acceptor_id"
+		m.InitiatorTokenPsk = "psk"
 		if m.OnChange != nil {
-			m.OnChange("received_acceptor_identity")
-		}
-		m.ReceivedAcceptorInstance = "acceptor_instance"
-		if m.OnChange != nil {
-			m.OnChange("received_acceptor_instance")
-		}
-		m.State = PairingCeremonyProtocolInitiatorDecodingToken
-		return nil, nil
-	case m.State == PairingCeremonyProtocolInitiatorDecodingToken && ev == PairingCeremonyProtocolEventTokenDecoded:
-		if fn := m.Actions[PairingCeremonyProtocolActionGenEphemeral]; fn != nil {
-			if err := fn(); err != nil {
-				return nil, err
-			}
-		}
-		m.InitiatorEphPub = "initiator_eph"
-		if m.OnChange != nil {
-			m.OnChange("initiator_eph_pub")
-		}
-		m.InitiatorCommit = "initiator_commit"
-		if m.OnChange != nil {
-			m.OnChange("initiator_commit")
-		}
-		m.State = PairingCeremonyProtocolInitiatorGeneratingEphemeral
-		return nil, nil
-	case m.State == PairingCeremonyProtocolInitiatorGeneratingEphemeral && ev == PairingCeremonyProtocolEventEphemeralReady:
-		if fn := m.Actions[PairingCeremonyProtocolActionDialRelay]; fn != nil {
-			if err := fn(); err != nil {
-				return nil, err
-			}
+			m.OnChange("initiator_token_psk")
 		}
 		m.State = PairingCeremonyProtocolInitiatorConnectingRelay
 		return nil, nil
+	case m.State == PairingCeremonyProtocolInitiatorIdle && ev == PairingCeremonyProtocolEventAbort:
+		m.State = PairingCeremonyProtocolInitiatorAborted
+		return nil, nil
 	case m.State == PairingCeremonyProtocolInitiatorConnectingRelay && ev == PairingCeremonyProtocolEventRelayConnected:
-		m.State = PairingCeremonyProtocolInitiatorAwaitingWelcome
-		return nil, nil
-	case m.State == PairingCeremonyProtocolInitiatorAwaitingWelcome && ev == PairingCeremonyProtocolEventRecvWelcome:
-		if fn := m.Actions[PairingCeremonyProtocolActionSendReveal]; fn != nil {
+		if fn := m.Actions[PairingCeremonyProtocolActionWriteMessage1]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
 			}
 		}
-		// initiator_received_eph_pub: recv_msg.eph_pub (set by action)
-		// initiator_received_identity: recv_msg.identity_pub (set by action)
-		// initiator_received_instance: recv_msg.instance_id (set by action)
-		m.State = PairingCeremonyProtocolInitiatorRevealing
+		m.State = PairingCeremonyProtocolInitiatorAwaitingMessage2
 		return nil, nil
-	case m.State == PairingCeremonyProtocolInitiatorRevealing && ev == PairingCeremonyProtocolEventRevealSent:
-		if fn := m.Actions[PairingCeremonyProtocolActionDeriveCode]; fn != nil {
+	case m.State == PairingCeremonyProtocolInitiatorAwaitingMessage2 && ev == PairingCeremonyProtocolEventRecvMessage2:
+		if fn := m.Actions[PairingCeremonyProtocolActionReadMessage2]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
 			}
 		}
-		// initiator_code: DeriveCode(initiator_eph_pub, initiator_received_eph_pub) (set by action)
-		m.State = PairingCeremonyProtocolInitiatorDerivingCode
+		// initiator_peer_eph: recv_msg.eph (set by action)
+		// initiator_secret: recv_msg.secret (set by action)
+		// initiator_code: DeriveCode(HandshakeHash(initiator_static_pub, "initiator_eph", initiator_token_static, recv_msg.eph, initiator_token_psk)) (set by action)
+		m.State = PairingCeremonyProtocolInitiatorAwaitingUserVerdict
 		return nil, nil
-	case m.State == PairingCeremonyProtocolInitiatorDerivingCode && ev == PairingCeremonyProtocolEventCodeReady:
-		m.State = PairingCeremonyProtocolInitiatorAwaitingUserConfirm
-		return nil, nil
-	case m.State == PairingCeremonyProtocolInitiatorAwaitingUserConfirm && ev == PairingCeremonyProtocolEventUserConfirm:
-		m.InitiatorUserConfirmed = "true"
+	case m.State == PairingCeremonyProtocolInitiatorAwaitingUserVerdict && ev == PairingCeremonyProtocolEventUserAccept:
+		m.InitiatorVerdict = "accept"
 		if m.OnChange != nil {
-			m.OnChange("initiator_user_confirmed")
+			m.OnChange("initiator_verdict")
 		}
-		m.State = PairingCeremonyProtocolInitiatorAwaitingPeerConfirm
+		m.State = PairingCeremonyProtocolInitiatorAwaitingPeerVerdict
 		return nil, nil
-	case m.State == PairingCeremonyProtocolInitiatorAwaitingPeerConfirm && ev == PairingCeremonyProtocolEventRecvConfirmToInitiator:
+	case m.State == PairingCeremonyProtocolInitiatorAwaitingUserVerdict && ev == PairingCeremonyProtocolEventUserReject:
+		m.InitiatorVerdict = "reject"
+		if m.OnChange != nil {
+			m.OnChange("initiator_verdict")
+		}
+		m.State = PairingCeremonyProtocolInitiatorRejected
+		return nil, nil
+	case m.State == PairingCeremonyProtocolInitiatorAwaitingPeerVerdict && ev == PairingCeremonyProtocolEventRecvAcceptToInitiator:
 		if fn := m.Actions[PairingCeremonyProtocolActionStoreRecord]; fn != nil {
 			if err := fn(); err != nil {
 				return nil, err
 			}
 		}
-		m.InitiatorReceivedConfirm = "true"
+		m.InitiatorPeerVerdict = "accept"
 		if m.OnChange != nil {
-			m.OnChange("initiator_received_confirm")
+			m.OnChange("initiator_peer_verdict")
 		}
 		m.State = PairingCeremonyProtocolInitiatorPaired
 		return nil, nil
-	case m.State == PairingCeremonyProtocolInitiatorAwaitingUserConfirm && ev == PairingCeremonyProtocolEventUserCancel:
+	case m.State == PairingCeremonyProtocolInitiatorAwaitingPeerVerdict && ev == PairingCeremonyProtocolEventRecvRejectToInitiator:
+		m.InitiatorPeerVerdict = "reject"
+		if m.OnChange != nil {
+			m.OnChange("initiator_peer_verdict")
+		}
+		m.State = PairingCeremonyProtocolInitiatorRejected
+		return nil, nil
+	case m.State == PairingCeremonyProtocolInitiatorConnectingRelay && ev == PairingCeremonyProtocolEventAbort:
 		m.State = PairingCeremonyProtocolInitiatorAborted
 		return nil, nil
-	case m.State == PairingCeremonyProtocolInitiatorAwaitingPeerConfirm && ev == PairingCeremonyProtocolEventUserCancel:
+	case m.State == PairingCeremonyProtocolInitiatorAwaitingMessage2 && ev == PairingCeremonyProtocolEventAbort:
+		m.State = PairingCeremonyProtocolInitiatorAborted
+		return nil, nil
+	case m.State == PairingCeremonyProtocolInitiatorAwaitingUserVerdict && ev == PairingCeremonyProtocolEventAbort:
+		m.State = PairingCeremonyProtocolInitiatorAborted
+		return nil, nil
+	case m.State == PairingCeremonyProtocolInitiatorAwaitingPeerVerdict && ev == PairingCeremonyProtocolEventAbort:
 		m.State = PairingCeremonyProtocolInitiatorAborted
 		return nil, nil
 	}

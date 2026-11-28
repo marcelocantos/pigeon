@@ -4,12 +4,16 @@
 package pairing_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -21,137 +25,221 @@ import (
 	"github.com/marcelocantos/pigeon/pairing"
 )
 
-// TestCeremonyEndToEnd drives the full pairing ceremony through the
-// generated state machine on both sides, in-process, with auto-confirm.
-// Asserts:
-//   - both Codes match (no MitM in this honest run);
-//   - both PairingRecords reference the right peer InstanceIDs;
-//   - both records' DeriveChannel produces a working AEAD pair (i.e.
-//     the records carry compatible key material).
-//
-// This is the in-Go equivalent of the cross-language test that used
-// to live in Tests/PigeonRelayE2ETests; it's the regression check that
-// the YAML-generated PairingCeremonyProtocol*Machine sequences the
-// ceremony correctly and that runAcceptor / runInitiator drive those
-// machines through their full state graph without spec-rejected events.
-//
-// 🎯T57: was flaky with "cwire: pigeon_pair_initiator failed" when the
-// acceptor Confirm returned and Close tore down the backend Session
-// while the initiator was still draining the final confirm through the
-// async relay bridge. Fixed in production by acceptor post-success
-// drain + initiator stream FIN before deliverResult. T54's ctx-threading
-// of ConfirmFn did not create this race (it predates T54 on master) but
-// Close-cancel can shrink the drain window; the drain/FIN ordering is
-// what makes success deterministic.
+// pairResult is one side's outcome.
+type pairResult struct {
+	rec  *crypto.PairingRecord
+	code string
+	err  error
+}
+
+func newTestIdentity(t *testing.T, name string) crypto.Identity {
+	t.Helper()
+	id, err := crypto.NewFileIdentity(t.TempDir() + "/" + name + ".json")
+	if err != nil {
+		t.Fatalf("%s identity: %v", name, err)
+	}
+	return id
+}
+
+// acceptOne starts one responder ceremony and returns it with its token.
+func acceptOne(t *testing.T, ctx context.Context, relayURL string, id crypto.Identity, ttl time.Duration) (*pairing.Pairer, *pairing.Ceremony) {
+	t.Helper()
+	pairer, err := pairing.Register(ctx, &pairing.Args{Relay: relayURL, Identity: id, TokenTTL: ttl})
+	if err != nil {
+		t.Fatalf("pairing.Register: %v", err)
+	}
+	t.Cleanup(func() { _ = pairer.Close() })
+	cer, err := pairer.Accept(ctx)
+	if err != nil {
+		t.Fatalf("pairer.Accept: %v", err)
+	}
+	t.Cleanup(func() { _ = cer.Close() })
+	if cer.Token == "" {
+		t.Fatal("empty token")
+	}
+	return pairer, cer
+}
+
+// decide waits for the code, then confirms (accept) or rejects.
+func decide(ctx context.Context, cer *pairing.Ceremony, accept bool) pairResult {
+	code, err := cer.Code(ctx)
+	if err != nil {
+		return pairResult{err: err}
+	}
+	if !accept {
+		return pairResult{code: code, err: cer.Reject(ctx)}
+	}
+	rec, err := cer.Confirm(ctx)
+	return pairResult{rec: rec, code: code, err: err}
+}
+
+// TestCeremonyEndToEnd runs the v2 pairing through an in-process relay
+// (docs/protocol-v2.md section 8). Asserts:
+//   - Confirm before the code exists is an error;
+//   - both codes match;
+//   - each record names the peer by the instance ID computed from its
+//     authenticated static key, with the right roles and one shared
+//     pairing secret;
+//   - each record survives Marshal / UnmarshalPairingRecord for its
+//     own identity;
+//   - the token is single use: a second initiator with it fails.
 func TestCeremonyEndToEnd(t *testing.T) {
 	t.Parallel()
 
 	relayURL := startTestRelay(t)
-	tmp := t.TempDir()
+	bid := newTestIdentity(t, "responder")
+	cid := newTestIdentity(t, "initiator")
 
-	bid, err := crypto.NewFileIdentity(tmp + "/acceptor-id.json")
-	if err != nil {
-		t.Fatalf("acceptor identity: %v", err)
-	}
-	cid, err := crypto.NewFileIdentity(tmp + "/initiator-id.json")
-	if err != nil {
-		t.Fatalf("initiator identity: %v", err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	pairer, err := pairing.Register(ctx, &pairing.Args{Relay: relayURL, Identity: bid})
-	if err != nil {
-		t.Fatalf("pairing.Register: %v", err)
+	_, cer := acceptOne(t, ctx, relayURL, bid, 0)
+	if _, err := cer.Confirm(ctx); !errors.Is(err, pairing.ErrNoCode) {
+		t.Fatalf("Confirm before the code: got %v, want ErrNoCode", err)
 	}
-	defer pairer.Close()
+	accCh := make(chan pairResult, 1)
+	go func() { accCh <- decide(ctx, cer, true) }()
 
-	type accResult struct {
-		rec  *crypto.PairingRecordV1
-		code string
-		err  error
-	}
-	accCh := make(chan accResult, 1)
-	tokenCh := make(chan string, 1)
-
-	go func() {
-		cer, err := pairer.Accept(ctx)
-		if err != nil {
-			accCh <- accResult{err: fmt.Errorf("pairer.Accept: %w", err)}
-			return
-		}
-		defer cer.Close()
-		tokenCh <- cer.Token
-
-		code, err := cer.Code(ctx)
-		if err != nil {
-			accCh <- accResult{err: fmt.Errorf("acceptor code: %w", err)}
-			return
-		}
-		rec, err := cer.Confirm(ctx)
-		accCh <- accResult{rec: rec, code: code, err: err}
-	}()
-
-	var token string
-	select {
-	case token = <-tokenCh:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for acceptor token")
-	}
-
-	icer, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: token, Identity: cid})
+	icer, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: cer.Token, Identity: cid})
 	if err != nil {
 		t.Fatalf("pairing.Initiate: %v", err)
 	}
 	defer icer.Close()
-
-	icode, err := icer.Code(ctx)
-	if err != nil {
-		t.Fatalf("initiator code: %v", err)
+	ini := decide(ctx, icer, true)
+	if ini.err != nil {
+		t.Fatalf("initiator: %v", ini.err)
 	}
-	clientRec, err := icer.Confirm(ctx)
-	if err != nil {
-		t.Fatalf("initiator confirm: %v", err)
-	}
-
 	res := <-accCh
 	if res.err != nil {
-		t.Fatalf("acceptor: %v", res.err)
+		t.Fatalf("responder: %v", res.err)
 	}
 
-	if res.code != icode {
-		t.Fatalf("confirmation code mismatch: acceptor=%q initiator=%q", res.code, icode)
+	if res.code != ini.code || len(res.code) != 6 {
+		t.Fatalf("confirmation codes: responder=%q initiator=%q", res.code, ini.code)
 	}
-	if res.code == "" || len(res.code) != 6 {
-		t.Fatalf("unexpected code shape %q (want 6 digits)", res.code)
+	if res.rec.PeerInstanceID != cid.InstanceID() || !bytes.Equal(res.rec.PeerStaticPublic, cid.PublicKey()) {
+		t.Errorf("responder's record names %q, want %q", res.rec.PeerInstanceID, cid.InstanceID())
+	}
+	if ini.rec.PeerInstanceID != bid.InstanceID() || !bytes.Equal(ini.rec.PeerStaticPublic, bid.PublicKey()) {
+		t.Errorf("initiator's record names %q, want %q", ini.rec.PeerInstanceID, bid.InstanceID())
+	}
+	if res.rec.Role != crypto.RoleResponder || ini.rec.Role != crypto.RoleInitiator {
+		t.Errorf("roles: responder=%d initiator=%d", res.rec.Role, ini.rec.Role)
+	}
+	if !bytes.Equal(res.rec.PairingSecret, ini.rec.PairingSecret) {
+		t.Error("the two records hold different pairing secrets")
+	}
+	if ini.rec.RelayURL != relayURL {
+		t.Errorf("initiator's relay URL %q, want %q", ini.rec.RelayURL, relayURL)
+	}
+	for name, pair := range map[string]struct {
+		rec *crypto.PairingRecord
+		id  crypto.Identity
+	}{"responder": {res.rec, bid}, "initiator": {ini.rec, cid}} {
+		raw, err := pair.rec.Marshal()
+		if err != nil {
+			t.Fatalf("%s Marshal: %v", name, err)
+		}
+		if _, err := crypto.UnmarshalPairingRecord(raw, pair.id.PublicKey()); err != nil {
+			t.Fatalf("%s UnmarshalPairingRecord: %v", name, err)
+		}
 	}
 
-	if res.rec.PeerInstanceID != cid.InstanceID() {
-		t.Errorf("acceptor's record peer = %q, want %q", res.rec.PeerInstanceID, cid.InstanceID())
+	// A second handshake with the used token fails.
+	again, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: cer.Token, Identity: newTestIdentity(t, "second")})
+	if err == nil {
+		defer again.Close()
+		shortCtx, shortCancel := context.WithTimeout(ctx, 12*time.Second)
+		defer shortCancel()
+		if code, err := again.Code(shortCtx); err == nil {
+			t.Fatalf("second initiator with a used token got a code %q", code)
+		}
 	}
-	if clientRec.PeerInstanceID != bid.InstanceID() {
-		t.Errorf("initiator's record peer = %q, want %q", clientRec.PeerInstanceID, bid.InstanceID())
+}
+
+// TestRejectVerdictStoresNothing: a reject on either side means neither
+// side stores a record (section 8.6).
+func TestRejectVerdictStoresNothing(t *testing.T) {
+	t.Parallel()
+	relayURL := startTestRelay(t)
+	for _, rejecter := range []string{"initiator", "responder"} {
+		t.Run(rejecter, func(t *testing.T) {
+			bid := newTestIdentity(t, "responder")
+			cid := newTestIdentity(t, "initiator")
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			_, cer := acceptOne(t, ctx, relayURL, bid, 0)
+			accCh := make(chan pairResult, 1)
+			go func() { accCh <- decide(ctx, cer, rejecter != "responder") }()
+			icer, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: cer.Token, Identity: cid})
+			if err != nil {
+				t.Fatalf("pairing.Initiate: %v", err)
+			}
+			defer icer.Close()
+			ini := decide(ctx, icer, rejecter != "initiator")
+			res := <-accCh
+			for name, r := range map[string]pairResult{"initiator": ini, "responder": res} {
+				if r.rec != nil {
+					t.Errorf("%s stored a record after a reject", name)
+				}
+				if name != rejecter && !errors.Is(r.err, pairing.ErrRejected) {
+					t.Errorf("%s: got %v, want ErrRejected", name, r.err)
+				}
+				if name == rejecter && r.err != nil {
+					t.Errorf("%s Reject: %v", name, r.err)
+				}
+			}
+		})
+	}
+}
+
+// expireTokenText rewrites the expiry field of a token text, as an
+// initiator with a wrong clock (or an attacker) might hold it.
+func expireTokenText(t *testing.T, text string, expiry time.Time) string {
+	t.Helper()
+	raw, err := base64.RawURLEncoding.DecodeString(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const expiryOffset = 65 // section 8.2
+	binary.LittleEndian.PutUint64(raw[expiryOffset:], uint64(expiry.Unix()))
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+// TestExpiredTokenFailsOnBothSides: the initiator refuses an expired
+// token before any network I/O; the responder enforces its own expiry
+// whatever the initiator's copy of the token says (section 8.3).
+func TestExpiredTokenFailsOnBothSides(t *testing.T) {
+	t.Parallel()
+	relayURL := startTestRelay(t)
+	bid := newTestIdentity(t, "responder")
+	cid := newTestIdentity(t, "initiator")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// The initiator: an expired token never reaches the relay. The relay
+	// URL is unroutable, so any dial would fail differently.
+	_, cer := acceptOne(t, ctx, relayURL, bid, time.Minute)
+	past := expireTokenText(t, cer.Token, time.Now().Add(-time.Minute))
+	if _, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: past, Identity: cid}); !errors.Is(err, pairing.ErrTokenExpired) {
+		t.Fatalf("initiator with an expired token: got %v, want ErrTokenExpired", err)
 	}
 
-	// Verify the records produce compatible AEAD channels — proving the
-	// ceremony exchanged matching ECDH key material under the spec.
-	bch, err := res.rec.DeriveChannel([]byte("a->b"), []byte("b->a"), nil)
-	if err != nil {
-		t.Fatalf("acceptor DeriveChannel: %v", err)
+	// The responder: its token expires after one second; the initiator's
+	// copy claims an hour.
+	const shortTTL = time.Second
+	_, short := acceptOne(t, ctx, relayURL, bid, shortTTL)
+	later := expireTokenText(t, short.Token, time.Now().Add(time.Hour))
+	time.Sleep(2 * shortTTL)
+	if _, err := short.Code(ctx); !errors.Is(err, pairing.ErrTokenExpired) {
+		t.Fatalf("responder after expiry: got %v, want ErrTokenExpired", err)
 	}
-	cch, err := clientRec.DeriveChannel([]byte("b->a"), []byte("a->b"), nil)
-	if err != nil {
-		t.Fatalf("initiator DeriveChannel: %v", err)
-	}
-	pt := []byte("hello over a derived channel")
-	ct := bch.Encrypt(pt)
-	got, err := cch.Decrypt(ct)
-	if err != nil {
-		t.Fatalf("cross-side decrypt: %v", err)
-	}
-	if string(got) != string(pt) {
-		t.Fatalf("cross-side payload mismatch: got %q want %q", got, pt)
+	icer, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: later, Identity: cid})
+	if err == nil {
+		defer icer.Close()
+		if code, err := icer.Code(ctx); err == nil {
+			t.Fatalf("initiator paired against an expired responder (code %q)", code)
+		}
 	}
 }
 

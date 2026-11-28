@@ -30,4 +30,157 @@
 #include "ngtcp2_transport.c"
 #include "listener_ngtcp2.c"
 
+// --- v2 pairing over the native C stack (🎯T73.5) ---
+//
+// The C side of the C <-> Go cross-implementation pairing tests: the
+// pairing core (dist/pigeon.c, compiled by cwire) driven over ngtcp2
+// transports, exactly as a C application would pair. The Go side runs
+// the pairing package over quic-go.
+
+#include "pigeon/pairing.h"
+
+#include <time.h>
+
+typedef struct {
+    pigeon_ngtcp2_transport ctrl; // register control: holds the relay-assigned P
+    bool                    ctrl_up;
+    pigeon_keypair          id;
+    pigeon_pairing_token   *token;
+    char                    token_text[PIGEON_PAIRING_TOKEN_TEXT_CAP];
+} csdke2e_pair_responder;
+
+// Registers a relay-assigned instance and mints the token.
+int csdke2e_pair_responder_new(const char *host, const char *port, const char *relay_url,
+                               const pigeon_keypair *id, uint64_t expiry,
+                               csdke2e_pair_responder **out)
+{
+    *out = NULL;
+    csdke2e_pair_responder *r = calloc(1, sizeof(*r));
+    if (!r) return PIGEON_ERR;
+    r->id = *id;
+    pigeon_ngtcp2_config cfg = {
+        .host = host, .port = port, .instance_id = NULL,
+        .role = PIGEON_ROLE_REGISTER,
+    };
+    if (pigeon_ngtcp2_transport_init(&r->ctrl, &cfg) != 0 || !r->ctrl.has_listen_capability) {
+        free(r);
+        return PIGEON_ERR;
+    }
+    r->ctrl_up = true;
+    pigeon_pairing_token_args ta = {
+        .responder_static_public = r->id.public_key,
+        .relay_instance_id = r->ctrl.instance_id,
+        .relay_url = relay_url,
+        .expiry = expiry,
+    };
+    int rv = pigeon_pairing_token_new(&ta, &r->token);
+    if (rv == PIGEON_OK) rv = pigeon_pairing_token_encode_text(r->token, r->token_text, sizeof(r->token_text));
+    if (rv != PIGEON_OK) {
+        pigeon_pairing_token_free(r->token);
+        pigeon_ngtcp2_transport_close(&r->ctrl);
+        free(r);
+        return rv;
+    }
+    *out = r;
+    return PIGEON_OK;
+}
+
+const char *csdke2e_pair_responder_token(const csdke2e_pair_responder *r)
+{
+    return r->token_text;
+}
+
+// Runs one ceremony on a parked listen. The pointer and code buffer are
+// the caller's.
+static int pair_run(pigeon_pairing *p, int accept, pigeon_pairing_record *out, char *code)
+{
+    int rv = pigeon_pairing_handshake(p);
+    if (rv == PIGEON_OK) rv = pigeon_pairing_code(p, code);
+    if (rv == PIGEON_OK) rv = pigeon_pairing_finish(p, accept != 0, out);
+    return rv;
+}
+
+int csdke2e_pair_responder_run(csdke2e_pair_responder *r, int accept,
+                               pigeon_pairing_record *out, char *code)
+{
+    pigeon_ngtcp2_transport *listen = calloc(1, sizeof(*listen));
+    if (!listen) return PIGEON_ERR;
+    pigeon_ngtcp2_config cfg = {
+        .host = r->ctrl.host, .port = r->ctrl.port,
+        .instance_id = r->ctrl.instance_id,
+        .role = PIGEON_ROLE_LISTEN,
+        .listen_capability = r->ctrl.listen_capability,
+    };
+    if (pigeon_ngtcp2_transport_init(listen, &cfg) != 0) {
+        free(listen);
+        return PIGEON_ERR;
+    }
+    pigeon_stream_handle *primary = pigeon_ngtcp2_transport_primary_handle(listen);
+    pigeon_noise_static_key key;
+    pigeon_noise_static_key_from_keypair(&key, &r->id);
+    pigeon_pairing_args a = {
+        .token = r->token, .identity = &key,
+        .transport = pigeon_ngtcp2_as_transport(listen), .primary = primary,
+    };
+    pigeon_pairing *p = NULL;
+    int rv = primary ? pigeon_pairing_responder_new(&a, &p) : PIGEON_ERR;
+    if (rv == PIGEON_OK) rv = pair_run(p, accept, out, code);
+    pigeon_pairing_free(p);
+    pigeon_ngtcp2_transport_close(listen);
+    free(listen);
+    return rv;
+}
+
+void csdke2e_pair_responder_free(csdke2e_pair_responder *r)
+{
+    if (!r) return;
+    pigeon_pairing_token_free(r->token);
+    if (r->ctrl_up) pigeon_ngtcp2_transport_close(&r->ctrl);
+    pigeon_secure_zero(r, sizeof(*r));
+    free(r);
+}
+
+int csdke2e_pair_initiate(const char *host, const char *port, const char *token_text,
+                          const pigeon_keypair *id, int accept,
+                          pigeon_pairing_record *out, char *code)
+{
+    pigeon_pairing_token *token = NULL;
+    int rv = pigeon_pairing_token_decode_text(token_text, strlen(token_text), &token);
+    if (rv != PIGEON_OK) return rv;
+    if (pigeon_pairing_token_expired(token, (uint64_t)time(NULL))) {
+        pigeon_pairing_token_free(token);
+        return PIGEON_ERR_TOKEN_EXPIRED; // before any network I/O
+    }
+    pigeon_ngtcp2_transport *conn = calloc(1, sizeof(*conn));
+    if (!conn) {
+        pigeon_pairing_token_free(token);
+        return PIGEON_ERR;
+    }
+    pigeon_ngtcp2_config cfg = {
+        .host = host, .port = port,
+        .instance_id = pigeon_pairing_token_relay_instance_id(token),
+        .role = PIGEON_ROLE_CONNECT,
+    };
+    if (pigeon_ngtcp2_transport_init(conn, &cfg) != 0) {
+        free(conn);
+        pigeon_pairing_token_free(token);
+        return PIGEON_ERR;
+    }
+    pigeon_stream_handle *primary = pigeon_ngtcp2_transport_primary_handle(conn);
+    pigeon_noise_static_key key;
+    pigeon_noise_static_key_from_keypair(&key, id);
+    pigeon_pairing_args a = {
+        .token = token, .identity = &key,
+        .transport = pigeon_ngtcp2_as_transport(conn), .primary = primary,
+    };
+    pigeon_pairing *p = NULL;
+    rv = primary ? pigeon_pairing_initiator_new(&a, &p) : PIGEON_ERR;
+    if (rv == PIGEON_OK) rv = pair_run(p, accept, out, code);
+    pigeon_pairing_free(p);
+    pigeon_pairing_token_free(token); // a bearer secret: never kept after the ceremony
+    pigeon_ngtcp2_transport_close(conn);
+    free(conn);
+    return rv;
+}
+
 #endif

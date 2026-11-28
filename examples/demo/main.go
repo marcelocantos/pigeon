@@ -437,9 +437,15 @@ func startRelay(ctx context.Context, b *bus) (string, error) {
 	return fmt.Sprintf("https://127.0.0.1:%d", port), nil
 }
 
-// autoPair runs the pairing ceremony for one (backend, client) pair
-// and returns (backendRecord, clientRecord). Auto-confirms on both
-// sides as soon as the codes match.
+// autoPair runs the v2 pairing ceremony for one (backend, client) pair
+// and returns (backendRecord, clientRecord) for the sessions.
+// Auto-confirms on both sides as soon as the codes match.
+//
+// Sessions still run the v1 auth_request / auth_ok activation until
+// 🎯T73.4, which needs v1 records. Once the v2 pairing has succeeded,
+// the demo therefore mints an interim v1 record pair from fresh key
+// pairs; 🎯T73.4 replaces it with the session handshake on the v2
+// records autoPair already checks.
 func autoPair(ctx context.Context, relayURL string, bid, cid crypto.Identity, _ *bus) (*crypto.PairingRecordV1, *crypto.PairingRecordV1, error) {
 	pairer, err := pairing.Register(ctx, &pairing.Args{Relay: relayURL, Identity: bid})
 	if err != nil {
@@ -448,7 +454,7 @@ func autoPair(ctx context.Context, relayURL string, bid, cid crypto.Identity, _ 
 	defer pairer.Close()
 
 	type accResult struct {
-		rec *crypto.PairingRecordV1
+		rec *crypto.PairingRecord
 		err error
 	}
 	accCh := make(chan accResult, 1)
@@ -498,7 +504,21 @@ func autoPair(ctx context.Context, relayURL string, bid, cid crypto.Identity, _ 
 	if res.err != nil {
 		return nil, nil, fmt.Errorf("backend confirm: %w", res.err)
 	}
-	return res.rec, clientRec, nil
+	if res.rec.PeerInstanceID != cid.InstanceID() || clientRec.PeerInstanceID != bid.InstanceID() {
+		return nil, nil, fmt.Errorf("paired records name the wrong peers")
+	}
+
+	bkp, err := crypto.GenerateKeyPair()
+	if err != nil {
+		return nil, nil, err
+	}
+	ckp, err := crypto.GenerateKeyPair()
+	if err != nil {
+		return nil, nil, err
+	}
+	backendV1 := crypto.NewPairingRecordV1(cid.InstanceID(), relayURL, bkp, ckp.Public)
+	clientV1 := crypto.NewPairingRecordV1(bid.InstanceID(), relayURL, ckp, bkp.Public)
+	return backendV1, clientV1, nil
 }
 
 func runBackend(
