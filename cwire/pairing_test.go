@@ -46,7 +46,9 @@ func TestAcceptorFSMMatchesGo(t *testing.T) {
 			return nil
 		}},
 		{"recv Hello", func() error {
-			if err := cm.DriverOnHello(); err != nil { return err }
+			if err := cm.DriverOnHello(); err != nil {
+				return err
+			}
 			_, err := gm.HandleMessage(pairing.PairingCeremonyProtocolMsgHello)
 			if err != nil {
 				return err
@@ -54,7 +56,9 @@ func TestAcceptorFSMMatchesGo(t *testing.T) {
 			return nil
 		}},
 		{"recv Reveal", func() error {
-			if err := cm.DriverOnRevealOK(); err != nil { return err }
+			if err := cm.DriverOnRevealOK(); err != nil {
+				return err
+			}
 			_, err := gm.HandleMessage(pairing.PairingCeremonyProtocolMsgReveal)
 			if err != nil {
 				return err
@@ -62,7 +66,9 @@ func TestAcceptorFSMMatchesGo(t *testing.T) {
 			return nil
 		}},
 		{"CodeReady", func() error {
-			if err := cm.DriverAfterCodeDerived(); err != nil { return err }
+			if err := cm.DriverAfterCodeDerived(); err != nil {
+				return err
+			}
 			_, err := gm.Step(pairing.PairingCeremonyProtocolEventCodeReady)
 			if err != nil {
 				return err
@@ -70,7 +76,9 @@ func TestAcceptorFSMMatchesGo(t *testing.T) {
 			return nil
 		}},
 		{"UserConfirm", func() error {
-			if err := cm.DriverAfterUserConfirm(); err != nil { return err }
+			if err := cm.DriverAfterUserConfirm(); err != nil {
+				return err
+			}
 			_, err := gm.Step(pairing.PairingCeremonyProtocolEventUserConfirm)
 			if err != nil {
 				return err
@@ -78,7 +86,9 @@ func TestAcceptorFSMMatchesGo(t *testing.T) {
 			return nil
 		}},
 		{"recv ConfirmToAcceptor", func() error {
-			if err := cm.DriverOnPeerConfirm(); err != nil { return err }
+			if err := cm.DriverOnPeerConfirm(); err != nil {
+				return err
+			}
 			_, err := gm.HandleMessage(pairing.PairingCeremonyProtocolMsgConfirmToAcceptor)
 			if err != nil {
 				return err
@@ -195,7 +205,6 @@ func TestInitiatorFSMMatchesGo(t *testing.T) {
 		t.Fatalf("expected InitiatorPaired, got %v", cm.State())
 	}
 }
-
 
 func TestPairingDriverReplayHappyPath(t *testing.T) {
 	if err := cwire.PairingDriverReplayHappyPath(); err != nil {
