@@ -149,7 +149,10 @@ func TestCSDKManyStreamsOneConnection(t *testing.T) {
 			backendDone <- err
 			return
 		}
-		defer sess.Close()
+		// Keep the session up until the client has read the last close
+		// record: closing it tears the bridge down. (Deferred after the
+		// listener's close, so it runs first.)
+		defer func() { <-shutdown; sess.Close() }()
 		for i := 0; i < streams; i++ {
 			st, err := sess.acceptStream("s")
 			if err != nil {
