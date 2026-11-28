@@ -67,7 +67,8 @@ e2e-swift:
 e2e-kotlin:
 	JAVA_HOME=$(JDK21) android/gradlew \
 		-p $(CURDIR)/android :pigeon:test --no-daemon --console=plain \
-		--tests "com.marcelocantos.pigeon.relay.PigeonConnE2ETest"
+		--tests "com.marcelocantos.pigeon.peer.GoBackendPairingTest" \
+		--tests "com.marcelocantos.pigeon.jni.NativeConnectionLifecycleTest"
 
 # --- Deploy to Fly.io ---
 

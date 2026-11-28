@@ -1199,128 +1199,142 @@ YAML actor names.*
 
 Kotlin/JVM package consumed via JitPack as
 `com.github.marcelocantos:pigeon:<tag>`. Requires JDK 17+ /
-Android API 33+ (for X25519).
+Android API 33+.
 
-Refactored in v0.21.0 (T30) from a native JVM implementation to a JNI wrapper
-over `libpigeon-jni` (the C peer library). The legacy `PigeonConn` / `QuicTransport`
-interface is retained but deprecated. The new session API lives in
-`com.marcelocantos.pigeon.peer` (`Session`, `Stream`, `Datagram`, `Channel`,
-`DatagramChannelDef`). Low-level JNI bindings are in `PigeonNative` (internal).
+Protocol v2 (🎯T73.8): Kotlin does no handshake or AEAD work of its own.
+Pairing (Noise_IKpsk2 "pair", the code, verdicts, the "PGR" record), the
+session handshake (Noise_IKpsk2 "session") and the record layer all run in
+the C core through `libpigeon-jni` (`c/jni/pigeon_jni.c`), the same entry
+points Go's `cwire` binds. Removed with v1: `E2EKeyPair`, `E2EChannel`,
+`Hkdf`, `deriveConfirmationCode`, the v1 `PairingRecord` (it held the
+private key), the session-salt handshake (`connectWithArtifact`,
+`initiateSessionSalt` / `acceptSessionSalt`), `Channel`, `PigeonConn` /
+`QuicTransport` / `register` / `listen` / `connect` / `RelayAuth`, the
+`RelayClientSession` / `pairInitiator` v1 client, the recursive JSON
+parser, and the JNI `connectionActivate`, v1 channel, pairing-pipe and
+confirmation-code entry points. The only JCA crypto left in `src/main` is
+`AndroidKeystoreCredentialStore`'s Keystore wrapping key.
 
 ```kotlin
-// --- com.marcelocantos.pigeon.crypto (unchanged since v0.19) ---
+// --- com.marcelocantos.pigeon ---
+class PigeonException(message: String, val code: Int) : RuntimeException  // code = PIGEON_ERR_*
+// constants: EOF, TRUNCATED, RESET, REJECTED, TOKEN_EXPIRED, TOKEN_USED,
+// MALFORMED, HANDSHAKE, UNKNOWN_PEER, ... (pigeon.h values)
 
-class E2EKeyPair { ... }
-class E2EChannel { ... }
-object Hkdf { ... }
-
-// PairingRecord (JSON keys are snake_case — unchanged)
-data class PairingRecord(
-    val peerInstanceID: String, val relayURL: String,
-    val localPrivateKey: ByteArray, val localPublicKey: ByteArray, val peerPublicKey: ByteArray,
-)
-
-// PairingArtifact — unchanged since v0.19
+// --- com.marcelocantos.pigeon.crypto ---
+class Identity {                       // the long-term X25519 static key (C-generated)
+    val publicKey: ByteArray
+    val instanceID: String             // InstanceID(publicKey)
+    fun exportPrivateKey(): ByteArray  // for a CredentialStore
+    companion object { fun generate(): Identity; fun fromPrivateKey(b: ByteArray): Identity }
+}
+class PairingRecord {                  // opaque "PGR" v2 bytes, decoded and checked by the C core
+    enum class Role { INITIATOR, RESPONDER }
+    val role: Role; val peerInstanceID: String; val relayURL: String
+    val localStaticPublic: ByteArray; val peerStaticPublic: ByteArray
+    fun toBytes(): ByteArray
+    companion object { fun fromBytes(bytes: ByteArray): PairingRecord }
+}
 val DEFAULT_PAIRING_TTL: java.time.Duration  // 30 days
 class PairingExpiredException(val expiresAt: Instant) : Exception
-data class PairingArtifact(
-    val record: PairingRecord,
-    val token: String = "",
-    val issuedAt: Instant = Instant.now(),
-    val expiresAt: Instant? = null,
-) {
+data class PairingArtifact(val record: PairingRecord, val issuedAt: Instant, val expiresAt: Instant?) {
     fun isExpired(now: Instant = Instant.now()): Boolean
-    fun toJson(): String
-    fun toText(): String                                    // base64url(json), no padding
-    companion object {
-        fun mint(...): PairingArtifact
-        fun fromJson(json: String): PairingArtifact
-        fun fromText(text: String): PairingArtifact
-    }
+    fun checkNotExpired(now: Instant = Instant.now())
+    fun toJson(): String               // {"record":"<base64 PGR>","issued_at":..,"expires_at":..} (Swift's shape)
+    fun toText(): String               // base64url-nopad(json); no private key, no token
+    companion object { fun mint(...); fun fromJson(json: String); fun fromText(text: String) }
 }
-
-// CredentialStore — unchanged since v0.19
 class NoCredentialException : Exception
 interface CredentialStore {
-    fun save(artifact: PairingArtifact)
-    fun load(): PairingArtifact
-    fun delete()
-    fun isExpired(): Boolean
+    fun save(artifact: PairingArtifact); fun load(): PairingArtifact; fun delete(); fun isExpired(): Boolean
+    fun saveIdentity(identity: Identity); fun loadIdentity(): Identity; fun deleteIdentity()
 }
-class FileCredentialStore(val path: File) : CredentialStore
+class AndroidKeystoreCredentialStore(context: Context, name: String = "pigeon") : CredentialStore  // default on Android
+class FileCredentialStore(path: File, identityPath: File = File(path.path + ".identity")) : CredentialStore  // desktop JVM
 
-// --- com.marcelocantos.pigeon.relay (deprecated, retained for compat) ---
-
-@Deprecated("Use com.marcelocantos.pigeon.peer.Session (T30).")
-interface QuicTransport { val inputStream: InputStream; val outputStream: OutputStream; ... }
-
-@Deprecated("Use com.marcelocantos.pigeon.peer.Session (T30).")
-class PigeonConn internal constructor(...) { ... }
-fun register(transport: QuicTransport, token: String?, host: String?): PigeonConn  // deprecated
-fun connect(transport: QuicTransport, instanceID: String, host: String?): PigeonConn  // deprecated
-
-// --- com.marcelocantos.pigeon.peer (new in v0.21, T30) ---
-// JNI wrapper over libpigeon-jni; today only the loopback transport is
-// available for tests; production ngtcp2 transport pending.
+// --- com.marcelocantos.pigeon.peer ---
+data class RelayTLS(val verifyPeer: Boolean = true, val caCertFile: String? = null, val timeoutMs: Int = 0)
+suspend fun pair(token: String, identity: Identity, confirm: suspend (code: String) -> Boolean,
+                 tls: RelayTLS = RelayTLS()): PairingRecord          // v2 initiator
+suspend fun connectPaired(record: PairingRecord, identity: Identity, route: String = "",
+                          tls: RelayTLS = RelayTLS(),
+                          datagramChannels: List<DatagramChannelDef> = emptyList()): Session
+const val MAX_ROUTE_BYTES = 128
 
 data class DatagramChannelDef(val name: String, val id: Long)
-
-class Channel internal constructor(handle: Long) : AutoCloseable {
-    companion object {
-        fun directional(sendKey: ByteArray, recvKey: ByteArray, mode: Int = MODE_STRICT): Channel
-        fun shared(key: ByteArray, mode: Int = MODE_STRICT): Channel
-        const val MODE_STRICT = 0; const val MODE_DATAGRAMS = 1
-    }
-    fun encrypt(plaintext: ByteArray): ByteArray
-    fun decrypt(ciphertext: ByteArray): ByteArray
-    override fun close()
-}
-
-class Session internal constructor(...) : AutoCloseable {
-    val isBackend: Boolean; val clientTag: Int
-    suspend fun openStream(name: String): Stream
-    fun openStreamBlocking(name: String): Stream
-    suspend fun acceptStream(): Stream?
-    fun acceptStreamBlocking(): Stream?
+class Session : AutoCloseable {
+    val peerInstanceID: String
+    suspend fun openStream(name: String): Stream;  fun openStreamBlocking(name: String): Stream
+    suspend fun acceptStream(): Stream?;           fun acceptStreamBlocking(): Stream?
     fun getDatagram(name: String): Datagram
-    override fun close()
-    companion object {
-        fun loopbackPair(channelA: Channel, channelB: Channel,
-                         aIsBackend: Boolean, aTag: Int,
-                         bIsBackend: Boolean, bTag: Int,
-                         datagramChannels: List<DatagramChannelDef> = emptyList()): Pair<Session, Session>
+    override fun close()               // children first, then close record, then the connection
+    companion object {                 // TEST ONLY: in-memory Noise handshake
+        fun loopbackPair(datagramChannels: List<DatagramChannelDef> = emptyList()): Pair<Session, Session>
+        fun handshakePair(initiator: JniQuicTransport, responder: JniQuicTransport,
+                          datagramChannels: List<DatagramChannelDef> = emptyList()): Pair<Session, Session>
     }
 }
-
-class Stream internal constructor(...) : AutoCloseable {
+class Stream : AutoCloseable {
     val name: String
-    suspend fun send(msg: ByteArray)
-    fun sendBlocking(msg: ByteArray)
-    suspend fun recv(): ByteArray
-    fun recvBlocking(): ByteArray
-    val incoming: Flow<ByteArray>
+    suspend fun send(msg: ByteArray); fun sendBlocking(msg: ByteArray)
+    suspend fun recv(): ByteArray;    fun recvBlocking(): ByteArray   // PigeonException(EOF) after a close record
+    val incoming: Flow<ByteArray>     // completes on EOF
+    fun closeWrite()
+    override fun close()              // graceful when idle; resets when a call is in flight
+}
+class Datagram : AutoCloseable {
+    val name: String
+    suspend fun send(payload: ByteArray); fun sendBlocking(payload: ByteArray)
+    suspend fun recv(): ByteArray;        fun recvBlocking(): ByteArray
     override fun close()
 }
-
-class Datagram internal constructor(...) : AutoCloseable {
-    val name: String
-    suspend fun send(payload: ByteArray)
-    fun sendBlocking(payload: ByteArray)
-    suspend fun recv(): ByteArray
-    fun recvBlocking(): ByteArray
-    override fun close()
+interface JniQuicTransport : AutoCloseable {  // JVM-callback transport vtable
+    fun openStream(): Long; fun acceptStream(): Long
+    fun sendOnStream(handle: Long, data: ByteArray); fun recvOnStream(handle: Long): ByteArray
+    fun closeStream(handle: Long)
+    fun resetStream(handle: Long)     // must wake a blocked recvOnStream (new in 🎯T73.8)
+    fun sendDatagram(data: ByteArray); fun recvDatagram(): ByteArray
 }
 
 // Generated machines mirror Swift/Go names with PascalCase PairingCeremony*
 // (v2 responder/initiator as of 🎯T73.5)
 ```
 
-*Stability: E2EKeyPair, E2EChannel, Hkdf, PairingRecord, PairingArtifact,
-CredentialStore, FileCredentialStore, and PairingExpiredException are Needs
-Review — wire format settled since v0.19 but the JNI implementation path is
-new. The peer-library session API (Session / Stream / Datagram / Channel /
-DatagramChannelDef) is Fluid — new in v0.21.0; ngtcp2 production transport
-not yet wired in. Generated state machines are Needs Review.*
+**Native lifetime (audit M8).** Every native handle (connection, session,
+stream, datagram) is refcounted by `peer.NativeRef`: the owner's reference,
+one per call in flight, one per live child. `close()` refuses new calls at
+once and drops the owner's reference; the native free runs on whichever
+thread drops the last one, so nothing is freed under a running call or
+before its children. To unblock a call parked in the transport, `Stream.close()`
+resets the stream (the C core's `pigeon_stream_reset` takes no receive lock),
+and `Session.close()` closes its children first and then, if anything is
+still in flight, shuts its connection down (`connectionShutdown`:
+`pigeon_ngtcp2_transport_close` without freeing). Over a test
+`JniQuicTransport` nothing can wake a parked `recvDatagram` / `acceptStream`
+but the application closing its transport; the memory goes when that call
+returns. Test: `CloseWhileRecvTest` (1000 iterations, `-Xcheck:jni`,
+`MallocScribble`); with the guard disabled it crashes in
+`pigeon_stream_recv`.
+
+**Deadlines.** The C core has no clock: `pair` and `connectPaired` bound
+each handshake with a 10-second timer that shuts the connection down. A
+reject waits up to 10 seconds for the peer to read it. The verdict wait on
+accept has no deadline (it is the users' time).
+
+**Credential storage.** `AndroidKeystoreCredentialStore` seals the artifact
+JSON and the identity with an AES-256-GCM key generated inside the Android
+Keystore, in `noBackupFilesDir/pigeon/`, with the store name and secret kind
+as AAD; it is **untested off-device** (the JVM tests only compile it).
+`FileCredentialStore` creates a temporary file owner-only (0600) before
+writing, syncs it, and atomically renames it over the target.
+
+*Stability: the whole Kotlin surface is Fluid — rewritten for protocol v2
+in 🎯T73.8. The live JVM tests (`GoBackendPairingTest`,
+`NativeConnectionLifecycleTest`) pair with and reconnect to the Go v2
+backend (`cmd/pigeon-android-fixture`) through a private local relay over
+the desktop JNI ngtcp2 build; the Android ABIs and the Keystore store still
+need the device instrumentation oracle (`pigeon-host` `DeviceEchoTest`).
+Generated state machines are Needs Review.*
 
 ### `web/` TypeScript package (`@marcelocantos/pigeon`)
 
