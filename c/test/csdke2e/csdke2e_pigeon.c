@@ -183,4 +183,52 @@ int csdke2e_pair_initiate(const char *host, const char *port, const char *token_
     return rv;
 }
 
+// --- A client that goes silent after message 1 (🎯T73.12) ---
+//
+// Dials connect:<record's peer> over ngtcp2 and sends session-handshake
+// message 1, then nothing: the backend's handshake deadline must end
+// its accept. Returns the open transport (csdke2e_silent_close tears it
+// down) or NULL.
+pigeon_ngtcp2_transport *csdke2e_connect_silent(const char *host, const char *port,
+                                                const pigeon_keypair *id,
+                                                const pigeon_pairing_record *rec)
+{
+    pigeon_ngtcp2_transport *t = calloc(1, sizeof(*t));
+    if (!t) return NULL;
+    pigeon_ngtcp2_config cfg = {
+        .host = host, .port = port,
+        .instance_id = rec->peer_instance_id,
+        .role = PIGEON_ROLE_CONNECT,
+    };
+    if (pigeon_ngtcp2_transport_init(t, &cfg) != 0) {
+        free(t);
+        return NULL;
+    }
+    pigeon_noise_static_key key;
+    pigeon_noise_static_key_from_keypair(&key, id);
+    pigeon_session_handshake_args a = {
+        .identity = &key,
+        .record = rec,
+        .transport = pigeon_ngtcp2_as_transport(t),
+        .primary = pigeon_ngtcp2_transport_primary_handle(t),
+    };
+    pigeon_session_handshake *hs = NULL;
+    int rv = a.primary ? pigeon_session_handshake_initiator_new(&a, &hs) : PIGEON_ERR;
+    if (rv == PIGEON_OK) rv = pigeon_session_handshake_write_message1(hs);
+    pigeon_session_handshake_free(hs); // does not touch the transport
+    if (rv != PIGEON_OK) {
+        pigeon_ngtcp2_transport_close(t);
+        free(t);
+        return NULL;
+    }
+    return t;
+}
+
+void csdke2e_silent_close(pigeon_ngtcp2_transport *t)
+{
+    if (!t) return;
+    pigeon_ngtcp2_transport_close(t);
+    free(t);
+}
+
 #endif

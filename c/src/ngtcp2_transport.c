@@ -5,22 +5,32 @@
 //
 // Linking:
 //   Requires libngtcp2, libngtcp2_crypto_quictls, libssl, libcrypto from
-//   the vendored build (vendor/build/).  See vendor/build.sh and the
-//   Makefile target build-vendor-deps.
+//   the vendored build (vendor/build/), and libsodium (the core's).  See
+//   vendor/build.sh and the Makefile target build-vendor-deps.
 //
-// Allocation boundary:
-//   pigeon code makes NO malloc/calloc calls.  All transport state lives
-//   in the pigeon_ngtcp2_transport struct (caller-allocated).  ngtcp2 and
-//   OpenSSL perform internal heap allocations; those are outside pigeon's
-//   scope.  The datagram receive queue keeps malloc'd pointers from ngtcp2
-//   callbacks until they are consumed and freed.
+// Locking: every vtable call runs under io_mu (io_enter / io_leave). A
+// call that must wait for the network releases io_mu while it polls the
+// socket (pump), so other calls (a reset, an abort, another stream's
+// read) proceed meanwhile; each re-checks its state when it relocks.
+//
+// Receive path: recv_stream_data_cb appends to the stream's ring and
+// returns no credit; the credit is returned (credit()) as the
+// application reads, so a stream never holds more than
+// PIGEON_NGTCP2_STREAM_WINDOW unread bytes and nothing is dropped.
+//
+// Send path: ngtcp2 does not copy stream data, so every frame is a heap
+// chunk kept on the stream until acked_stream_data_offset_cb (or the
+// stream's close) releases it.
+//
+// Test seam: c/test/test_ngtcp2_fin.c and c/fuzz/fuzz_ngtcp2_recv.c
+// #include this file and drive the callbacks and the framed reads with
+// t->conn == NULL; every ngtcp2 call below is guarded for that.
 
 #include "pigeon/ngtcp2_transport.h"
 
-#include <assert.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <netdb.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,9 +38,7 @@
 #include <unistd.h>
 
 #include <arpa/inet.h>
-#include <sys/select.h>
 #include <sys/socket.h>
-#include <sys/time.h>
 
 // ngtcp2 headers (built from vendor/build/).
 #include <ngtcp2/ngtcp2.h>
@@ -43,11 +51,61 @@
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 
-// ---- Internal helpers ----
+// libsodium's CSPRNG for ngtcp2's rand callback, which cannot fail.
+#include <sodium.h>
+
+// ---- Constants ----
 
 // ALPN token for the pigeon raw-QUIC protocol.
 // Format: 1-byte length + ASCII bytes (no null terminator).
 static const uint8_t PIGEON_ALPN[] = "\x06pigeon";
+
+#define NS_PER_MS 1000000ull
+
+// Length of the 4-byte big-endian frame header (matches Go writeMessage).
+#define FRAME_HEADER_LEN 4
+
+// UDP payload per QUIC packet we write.
+#define PKT_BUF_LEN 1452
+
+// A blocked call re-checks shared state (resets, aborts, other threads'
+// reads) at least this often while it waits on the socket.
+#define IO_POLL_MS 10
+
+// accept_stream with no deadline returns -1 ("no stream yet") after this
+// long, as it always has; callers retry.
+#define ACCEPT_IDLE_MS 5000
+
+// Default QUIC handshake timeout, and how long a stream open waits for
+// the peer's stream credit.
+#define HANDSHAKE_DEFAULT_MS 10000
+#define STREAM_OPEN_WAIT_MS 5000
+
+// The ring's first allocation; it doubles up to the stream window.
+#define RING_INITIAL_CAP 4096
+
+// Application error code for resetting a stream.
+#define STREAM_RESET_CODE 0
+
+// Handles: (generation << 8) | (slot + 1), never NULL.
+#define HANDLE_SLOT_BITS 8
+#define HANDLE_GEN_MASK 0xFFFFFFu
+
+_Static_assert(PIGEON_NGTCP2_MAX_SLOTS < (1 << HANDLE_SLOT_BITS) - 1, "slot index fits a handle");
+_Static_assert(PIGEON_NGTCP2_STREAM_WINDOW >= FRAME_HEADER_LEN, "a window holds a frame header");
+
+// The primary stream's slot.
+#define PRIMARY_SLOT 0
+
+struct pigeon_ngtcp2_chunk {
+    pigeon_ngtcp2_chunk *next;
+    uint8_t             *data;      // owned
+    size_t               len;
+    size_t               submitted; // bytes handed to ngtcp2
+    uint64_t             offset;    // stream offset of data[0]
+};
+
+// ---- Internal helpers ----
 
 static uint64_t now_ns(void)
 {
@@ -61,73 +119,262 @@ static void set_error(pigeon_ngtcp2_transport *t, const char *msg)
     snprintf(t->last_error, sizeof(t->last_error), "%s", msg);
 }
 
+// Marks the connection unusable (a fatal ngtcp2 or socket error, or an
+// abort): every later and blocked call fails. Returns -1 for tail calls.
+static int set_broken(pigeon_ngtcp2_transport *t, const char *msg)
+{
+    if (msg) set_error(t, msg);
+    t->broken = true;
+    return -1;
+}
+
+static int set_broken_ngtcp2(pigeon_ngtcp2_transport *t, const char *what, int rv)
+{
+    char msg[128];
+    snprintf(msg, sizeof(msg), "%s: %s", what, ngtcp2_strerror(rv));
+    return set_broken(t, msg);
+}
+
+static ngtcp2_conn *conn_of(pigeon_ngtcp2_transport *t)
+{
+    return (ngtcp2_conn *)t->conn;
+}
+
+// A stream the peer (the server side of the QUIC connection) opened:
+// server-initiated bidirectional IDs end in 0b01 (RFC 9000 section 2.1).
+static bool peer_bidi_stream(int64_t stream_id)
+{
+    return (stream_id & 0x3) == 0x1;
+}
+
 // ---- Ring buffer ----
 
-static size_t ringbuf_space(const pigeon_stream_ringbuf *rb)
+static void ring_free(pigeon_stream_ringbuf *rb)
 {
-    return sizeof(rb->buf) - rb->used;
+    free(rb->buf);
+    memset(rb, 0, sizeof(*rb));
 }
 
-static void ringbuf_push(pigeon_stream_ringbuf *rb,
-                          const uint8_t *data, size_t len)
+// Makes room for len more bytes, growing up to the stream window.
+// Returns -1 if that would exceed the window or allocation fails: the
+// caller fails loudly rather than drop bytes.
+static int ring_reserve(pigeon_stream_ringbuf *rb, size_t len)
 {
-    size_t space = ringbuf_space(rb);
-    if (len > space) {
-        len = space;  // drop excess — caller should size buf adequately
-    }
-    for (size_t i = 0; i < len; i++) {
-        rb->buf[rb->tail] = data[i];
-        rb->tail = (rb->tail + 1) % sizeof(rb->buf);
-    }
+    if (len > PIGEON_NGTCP2_STREAM_WINDOW - rb->used) return -1;
+    size_t need = rb->used + len;
+    if (need <= rb->cap) return 0;
+    size_t cap = rb->cap ? rb->cap : RING_INITIAL_CAP;
+    while (cap < need) cap *= 2;
+    if (cap > PIGEON_NGTCP2_STREAM_WINDOW) cap = PIGEON_NGTCP2_STREAM_WINDOW;
+    uint8_t *nb = (uint8_t *)malloc(cap);
+    if (!nb) return -1;
+    // Linearise the old contents at the start of the new buffer.
+    size_t first = rb->cap - rb->head < rb->used ? rb->cap - rb->head : rb->used;
+    if (first > 0) memcpy(nb, rb->buf + rb->head, first);
+    if (rb->used > first) memcpy(nb + first, rb->buf, rb->used - first);
+    free(rb->buf);
+    rb->buf = nb;
+    rb->cap = cap;
+    rb->head = 0;
+    return 0;
+}
+
+static int ring_push(pigeon_stream_ringbuf *rb, const uint8_t *data, size_t len)
+{
+    if (len == 0) return 0;
+    if (ring_reserve(rb, len) != 0) return -1;
+    size_t tail = (rb->head + rb->used) % rb->cap;
+    size_t first = rb->cap - tail < len ? rb->cap - tail : len;
+    memcpy(rb->buf + tail, data, first);
+    if (len > first) memcpy(rb->buf, data + first, len - first);
     rb->used += len;
+    return 0;
 }
 
-static size_t ringbuf_pop(pigeon_stream_ringbuf *rb,
-                           uint8_t *out, size_t want)
+static size_t ring_pop(pigeon_stream_ringbuf *rb, uint8_t *out, size_t want)
 {
     size_t got = want < rb->used ? want : rb->used;
-    for (size_t i = 0; i < got; i++) {
-        out[i] = rb->buf[rb->head];
-        rb->head = (rb->head + 1) % sizeof(rb->buf);
-    }
+    if (got == 0) return 0;
+    size_t first = rb->cap - rb->head < got ? rb->cap - rb->head : got;
+    memcpy(out, rb->buf + rb->head, first);
+    if (got > first) memcpy(out + first, rb->buf, got - first);
+    rb->head = (rb->head + got) % rb->cap;
     rb->used -= got;
+    if (rb->used == 0) rb->head = 0;
     return got;
+}
+
+// ---- Flow-control credit ----
+
+// The application consumed n bytes of the stream: return the stream- and
+// connection-level credit for them (sent with the next packet).
+static void credit(pigeon_ngtcp2_transport *t, int64_t stream_id, size_t n)
+{
+    if (n == 0 || !t->conn) return;
+    (void)ngtcp2_conn_extend_max_stream_offset(conn_of(t), stream_id, n);
+    ngtcp2_conn_extend_max_offset(conn_of(t), n);
+}
+
+// Bytes that will never be read (a reset stream, a stream with no slot)
+// still count against the connection window: return that credit.
+static void credit_connection(pigeon_ngtcp2_transport *t, size_t n)
+{
+    if (n == 0 || !t->conn) return;
+    ngtcp2_conn_extend_max_offset(conn_of(t), n);
+}
+
+static void drop_received(pigeon_ngtcp2_transport *t, pigeon_ngtcp2_stream_slot *s)
+{
+    credit_connection(t, s->recv_buf.used);
+    s->recv_buf.used = 0;
+    s->recv_buf.head = 0;
 }
 
 // ---- Datagram queue ----
 
-static int dgram_enqueue(pigeon_ngtcp2_transport *t,
-                          const uint8_t *data, size_t len)
+static void dgram_enqueue(pigeon_ngtcp2_transport *t, const uint8_t *data, size_t len)
 {
-    if (t->dgram_count >= 16) {
-        // Queue full — drop oldest.
+    uint8_t *copy = (uint8_t *)malloc(len > 0 ? len : 1);
+    if (!copy) return; // unreliable by definition: an allocation failure drops it
+    if (len > 0) memcpy(copy, data, len);
+    if (t->dgram_count >= PIGEON_NGTCP2_DGRAM_QUEUE) {
+        // Queue full: drop the oldest.
         free(t->dgram_data[t->dgram_head]);
         t->dgram_data[t->dgram_head] = NULL;
-        t->dgram_head = (t->dgram_head + 1) % 16;
+        t->dgram_head = (t->dgram_head + 1) % PIGEON_NGTCP2_DGRAM_QUEUE;
         t->dgram_count--;
     }
-    uint8_t *copy = malloc(len);
-    if (!copy) return -1;
-    memcpy(copy, data, len);
-    t->dgram_data[t->dgram_tail] = copy;
-    t->dgram_len[t->dgram_tail]  = len;
-    t->dgram_tail  = (t->dgram_tail + 1) % 16;
+    int tail = (t->dgram_head + t->dgram_count) % PIGEON_NGTCP2_DGRAM_QUEUE;
+    t->dgram_data[tail] = copy;
+    t->dgram_len[tail] = len;
     t->dgram_count++;
-    return 0;
 }
 
-static size_t dgram_dequeue(pigeon_ngtcp2_transport *t,
-                             uint8_t *out, size_t out_len)
+// Delivers the oldest datagram. Returns 0, or -1 (the datagram is
+// consumed) when it does not fit the caller's buffer: never truncated.
+static int dgram_dequeue(pigeon_ngtcp2_transport *t, uint8_t *out, size_t out_len, size_t *got)
 {
-    if (t->dgram_count == 0) return 0;
     size_t len = t->dgram_len[t->dgram_head];
-    if (len > out_len) len = out_len;
-    memcpy(out, t->dgram_data[t->dgram_head], len);
+    int rv = 0;
+    if (len > out_len) {
+        rv = -1;
+    } else {
+        if (len > 0) memcpy(out, t->dgram_data[t->dgram_head], len);
+        *got = len;
+    }
     free(t->dgram_data[t->dgram_head]);
     t->dgram_data[t->dgram_head] = NULL;
-    t->dgram_head = (t->dgram_head + 1) % 16;
+    t->dgram_head = (t->dgram_head + 1) % PIGEON_NGTCP2_DGRAM_QUEUE;
     t->dgram_count--;
-    return len;
+    return rv;
+}
+
+// ---- Slots and handles ----
+
+static void slot_free_chunks(pigeon_ngtcp2_stream_slot *s)
+{
+    pigeon_ngtcp2_chunk *c = s->send_head;
+    while (c) {
+        pigeon_ngtcp2_chunk *next = c->next;
+        free(c->data);
+        free(c);
+        c = next;
+    }
+    s->send_head = s->send_tail = NULL;
+}
+
+static pigeon_stream_handle *slot_handle(pigeon_ngtcp2_transport *t, int idx)
+{
+    uintptr_t v = ((uintptr_t)(t->slots[idx].gen & HANDLE_GEN_MASK) << HANDLE_SLOT_BITS) |
+                  (uintptr_t)(idx + 1);
+    return (pigeon_stream_handle *)v;
+}
+
+// The live slot a handle names, or NULL for a stale or foreign handle.
+static pigeon_ngtcp2_stream_slot *slot_of(pigeon_ngtcp2_transport *t, pigeon_stream_handle *h)
+{
+    uintptr_t v = (uintptr_t)h;
+    uintptr_t low = v & ((1u << HANDLE_SLOT_BITS) - 1);
+    if (low == 0 || low > PIGEON_NGTCP2_MAX_SLOTS) return NULL;
+    int idx = (int)low - 1;
+    pigeon_ngtcp2_stream_slot *s = &t->slots[idx];
+    if (!s->in_use || (s->gen & HANDLE_GEN_MASK) != (uint32_t)(v >> HANDLE_SLOT_BITS)) return NULL;
+    return s;
+}
+
+static int find_slot(pigeon_ngtcp2_transport *t, int64_t stream_id)
+{
+    for (int i = 0; i < PIGEON_NGTCP2_MAX_SLOTS; i++) {
+        if (t->slots[i].in_use && t->slots[i].stream_id == stream_id) return i;
+    }
+    return -1;
+}
+
+static void slot_take(pigeon_ngtcp2_transport *t, int idx, int64_t stream_id, bool peer_opened)
+{
+    pigeon_ngtcp2_stream_slot *s = &t->slots[idx];
+    memset(s, 0, sizeof(*s));
+    s->stream_id = stream_id;
+    s->in_use = true;
+    s->peer_opened = peer_opened;
+    t->next_gen = (t->next_gen + 1) & HANDLE_GEN_MASK;
+    if (t->next_gen == 0) t->next_gen = 1;
+    s->gen = t->next_gen;
+}
+
+// Takes a free slot (not the primary's) within the opener's budget.
+// Returns its index, or -1.
+static int slot_alloc(pigeon_ngtcp2_transport *t, int64_t stream_id, bool peer_opened)
+{
+    if (peer_opened ? t->peer_streams >= PIGEON_NGTCP2_MAX_PEER_STREAMS
+                    : t->local_streams >= PIGEON_NGTCP2_MAX_LOCAL_STREAMS) {
+        return -1;
+    }
+    for (int i = PRIMARY_SLOT + 1; i < PIGEON_NGTCP2_MAX_SLOTS; i++) {
+        if (!t->slots[i].in_use) {
+            slot_take(t, i, stream_id, peer_opened);
+            if (peer_opened) t->peer_streams++;
+            else t->local_streams++;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void bind_primary(pigeon_ngtcp2_transport *t)
+{
+    if (t->stream_id >= 0 && !t->slots[PRIMARY_SLOT].in_use) {
+        slot_take(t, PRIMARY_SLOT, t->stream_id, false);
+    }
+}
+
+// Releases a slot once nothing can use it again: ngtcp2 has closed the
+// stream (so it no longer touches its send data), no call is inside it,
+// it is not waiting in the accept queue, and the core gave it up
+// (release_stream, a local reset) or saw the end of its read half. A
+// freed peer slot returns one stream of credit to the peer. The primary
+// is freed only by close. A handle still held after that is refused by
+// the generation check, never aliased to a reused slot.
+static void slot_try_release(pigeon_ngtcp2_transport *t, pigeon_ngtcp2_stream_slot *s)
+{
+    int idx = (int)(s - t->slots);
+    if (idx == PRIMARY_SLOT || !s->in_use || !s->quic_closed) return;
+    if (s->readers || s->senders || s->queued) return;
+    if (!s->released && !s->closing && !s->read_done) return;
+    drop_received(t, s);
+    ring_free(&s->recv_buf);
+    slot_free_chunks(s);
+    bool peer = s->peer_opened;
+    uint32_t gen = s->gen;
+    memset(s, 0, sizeof(*s));
+    s->stream_id = -1;
+    s->gen = gen; // stale handles keep failing the generation check
+    if (peer) {
+        t->peer_streams--;
+        if (t->conn) ngtcp2_conn_extend_max_streams_bidi(conn_of(t), 1);
+    } else {
+        t->local_streams--;
+    }
 }
 
 // ---- ngtcp2 callback: get_conn (for crypto conn_ref) ----
@@ -138,102 +385,99 @@ static ngtcp2_conn *get_conn_cb(ngtcp2_crypto_conn_ref *ref)
     return (ngtcp2_conn *)t->conn;
 }
 
-// Find an extra-stream slot by ngtcp2 stream ID. Returns -1 if not present.
-static int find_extra_slot(pigeon_ngtcp2_transport *t, int64_t stream_id)
+// ---- ngtcp2 callbacks: streams ----
+
+// A peer-opened stream we will not serve (no budget left, which honest
+// flow control rules out): reset it rather than ignore it.
+static void refuse_stream(pigeon_ngtcp2_transport *t, int64_t stream_id)
 {
-    for (int i = 0; i < PIGEON_NGTCP2_MAX_EXTRA_STREAMS; i++) {
-        if (t->extra_streams[i].in_use && t->extra_streams[i].stream_id == stream_id) {
-            return i;
-        }
-    }
-    return -1;
+    if (t->conn) (void)ngtcp2_conn_shutdown_stream(conn_of(t), 0, stream_id, STREAM_RESET_CODE);
 }
 
-// Allocate an unused extra-stream slot. Returns -1 if all slots are in use.
-static int alloc_extra_slot(pigeon_ngtcp2_transport *t, int64_t stream_id, bool peer_opened)
+static int queue_peer_stream(pigeon_ngtcp2_transport *t, int64_t stream_id)
 {
-    for (int i = 0; i < PIGEON_NGTCP2_MAX_EXTRA_STREAMS; i++) {
-        if (!t->extra_streams[i].in_use) {
-            memset(&t->extra_streams[i], 0, sizeof(t->extra_streams[i]));
-            t->extra_streams[i].stream_id   = stream_id;
-            t->extra_streams[i].in_use      = true;
-            t->extra_streams[i].peer_opened = peer_opened;
-            return i;
-        }
-    }
-    return -1;
+    int idx = slot_alloc(t, stream_id, true);
+    if (idx < 0) return -1;
+    int tail = (t->accept_head + t->accept_count) % PIGEON_NGTCP2_MAX_PEER_STREAMS;
+    t->accept_queue[tail] = (uintptr_t)slot_handle(t, idx);
+    t->accept_count++;
+    t->slots[idx].queued = true;
+    return idx;
 }
-
-// ---- ngtcp2 callback: stream receive ----
-
-static int recv_stream_data_cb(ngtcp2_conn *conn, uint32_t flags,
-                                int64_t stream_id, uint64_t offset,
-                                const uint8_t *data, size_t datalen,
-                                void *user_data, void *stream_user_data)
-{
-    (void)conn;
-    (void)stream_user_data;
-    (void)offset;
-
-    pigeon_ngtcp2_transport *t = user_data;
-    bool fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0;
-
-    if (stream_id == t->stream_id) {
-        if (t->primary_slot_idx >= 0) {
-            // Primary has been bound as an extra slot for the post-T22
-            // pigeon_session API — route there.
-            pigeon_ngtcp2_stream_slot *s =
-                &t->extra_streams[t->primary_slot_idx];
-            ringbuf_push(&s->recv_buf, data, datalen);
-            if (fin) s->fin_received = true;
-        } else {
-            // Legacy single-channel buffer.
-            ringbuf_push(&t->recv_buf, data, datalen);
-        }
-    } else {
-        int slot = find_extra_slot(t, stream_id);
-        if (slot < 0) {
-            // First time we see this peer-opened stream; allocate a slot
-            // and queue it for accept_stream.
-            slot = alloc_extra_slot(t, stream_id, true);
-            if (slot >= 0 && t->accept_count < PIGEON_NGTCP2_MAX_EXTRA_STREAMS) {
-                t->accept_queue[t->accept_tail] = slot;
-                t->accept_tail = (t->accept_tail + 1) % PIGEON_NGTCP2_MAX_EXTRA_STREAMS;
-                t->accept_count++;
-            }
-        }
-        if (slot >= 0) {
-            ringbuf_push(&t->extra_streams[slot].recv_buf, data, datalen);
-            if (fin) t->extra_streams[slot].fin_received = true;
-        }
-    }
-
-    // Notify ngtcp2 we consumed the data.
-    ngtcp2_conn_extend_max_stream_offset((ngtcp2_conn *)t->conn,
-                                          stream_id, datalen);
-    ngtcp2_conn_extend_max_offset((ngtcp2_conn *)t->conn, datalen);
-    return 0;
-}
-
-// ---- ngtcp2 callback: stream open (peer initiated) ----
 
 static int stream_open_cb(ngtcp2_conn *conn, int64_t stream_id, void *user_data)
 {
     (void)conn;
     pigeon_ngtcp2_transport *t = user_data;
-    if (stream_id == t->stream_id) return 0; // primary, already tracked
-    if (find_extra_slot(t, stream_id) >= 0) return 0; // already known
-    int slot = alloc_extra_slot(t, stream_id, true);
-    if (slot < 0) return 0; // no room — silently ignore
-    if (t->accept_count < PIGEON_NGTCP2_MAX_EXTRA_STREAMS) {
-        t->accept_queue[t->accept_tail] = slot;
-        t->accept_tail = (t->accept_tail + 1) % PIGEON_NGTCP2_MAX_EXTRA_STREAMS;
-        t->accept_count++;
+    if (stream_id == t->stream_id || find_slot(t, stream_id) >= 0) return 0;
+    if (!peer_bidi_stream(stream_id)) return 0; // uni streams carry nothing here
+    if (queue_peer_stream(t, stream_id) < 0) refuse_stream(t, stream_id);
+    return 0;
+}
+
+static int recv_stream_data_cb(ngtcp2_conn *conn, uint32_t flags,
+                               int64_t stream_id, uint64_t offset,
+                               const uint8_t *data, size_t datalen,
+                               void *user_data, void *stream_user_data)
+{
+    (void)stream_user_data;
+    (void)offset;
+    pigeon_ngtcp2_transport *t = user_data;
+    bool fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0;
+
+    int idx = find_slot(t, stream_id);
+    if (idx < 0 && peer_bidi_stream(stream_id)) {
+        (void)stream_open_cb(conn, stream_id, t);
+        idx = find_slot(t, stream_id);
+    }
+    if (idx < 0) {
+        // Nobody will read these bytes: keep the connection window open.
+        credit_connection(t, datalen);
+        return 0;
+    }
+    pigeon_ngtcp2_stream_slot *s = &t->slots[idx];
+    if (s->closing || s->peer_reset) {
+        credit_connection(t, datalen);
+        return 0;
+    }
+    if (ring_push(&s->recv_buf, data, datalen) != 0) {
+        // Flow control bounds the ring, so this is an allocation failure
+        // or a peer exceeding its credit: fail the connection, never drop.
+        set_broken(t, "stream receive buffer exhausted");
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    if (fin) s->fin_received = true;
+    // A FROM_FIRST_BYTE deadline starts with the first byte that arrives.
+    if (datalen > 0 && t->deadline_pending_ns != 0) {
+        t->read_deadline_ns = now_ns() + t->deadline_pending_ns;
+        t->deadline_pending_ns = 0;
     }
     return 0;
 }
 
-// ---- ngtcp2 callback: stream close ----
+static int stream_reset_cb(ngtcp2_conn *conn, int64_t stream_id, uint64_t final_size,
+                           uint64_t app_error_code, void *user_data, void *stream_user_data)
+{
+    (void)conn; (void)final_size; (void)app_error_code; (void)stream_user_data;
+    pigeon_ngtcp2_transport *t = user_data;
+    int idx = find_slot(t, stream_id);
+    if (idx < 0) return 0;
+    pigeon_ngtcp2_stream_slot *s = &t->slots[idx];
+    // RESET_STREAM aborts the read half, buffered bytes included.
+    s->peer_reset = true;
+    drop_received(t, s);
+    return 0;
+}
+
+static int stream_stop_sending_cb(ngtcp2_conn *conn, int64_t stream_id, uint64_t app_error_code,
+                                  void *user_data, void *stream_user_data)
+{
+    (void)conn; (void)app_error_code; (void)stream_user_data;
+    pigeon_ngtcp2_transport *t = user_data;
+    int idx = find_slot(t, stream_id);
+    if (idx >= 0) t->slots[idx].write_broken = true; // the peer reads no more
+    return 0;
+}
 
 static int stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
                            uint64_t app_error_code, void *user_data,
@@ -241,19 +485,48 @@ static int stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
 {
     (void)conn; (void)app_error_code; (void)stream_user_data;
     pigeon_ngtcp2_transport *t = user_data;
-    int slot = find_extra_slot(t, stream_id);
-    if (slot >= 0) {
-        pigeon_ngtcp2_stream_slot *s = &t->extra_streams[slot];
-        // RESET_STREAM (app error) aborts even previously queued bytes.
-        // A clean STREAM FIN — including a local write-half close that
-        // fires stream_close before the peer FINs — must keep recv_buf
-        // so an RPC-shaped CloseWrite can still Recv the reply.
-        if (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) {
-            s->closing = true;
-            s->recv_buf.used = 0;
-        } else {
-            s->write_closed = true;
-        }
+    int idx = find_slot(t, stream_id);
+    if (idx < 0) {
+        // A peer stream we never held a slot for still used one stream of
+        // the peer's credit: return it.
+        if (peer_bidi_stream(stream_id) && t->conn) ngtcp2_conn_extend_max_streams_bidi(conn_of(t), 1);
+        return 0;
+    }
+    pigeon_ngtcp2_stream_slot *s = &t->slots[idx];
+    s->quic_closed = true;
+    // ngtcp2 no longer touches the stream's data (ngtcp2.h,
+    // acked_stream_data_offset): the retained chunks can go, unless a
+    // sender is inside the stream (it frees them on its way out).
+    if (s->senders == 0) slot_free_chunks(s);
+    // A close with an application error code (a reset either way) aborts
+    // even previously queued bytes. A clean close (both FINs) keeps them
+    // so an RPC-shaped CloseWrite can still read the reply.
+    if (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) {
+        s->peer_reset = true;
+        drop_received(t, s);
+    }
+    slot_try_release(t, s);
+    return 0;
+}
+
+static int acked_stream_data_offset_cb(ngtcp2_conn *conn, int64_t stream_id, uint64_t offset,
+                                       uint64_t datalen, void *user_data, void *stream_user_data)
+{
+    (void)conn; (void)stream_user_data;
+    pigeon_ngtcp2_transport *t = user_data;
+    int idx = find_slot(t, stream_id);
+    if (idx < 0) return 0;
+    pigeon_ngtcp2_stream_slot *s = &t->slots[idx];
+    uint64_t acked_to = offset + datalen;
+    // Acks arrive in increasing offset order; free each chunk once all of
+    // it is covered.
+    while (s->send_head && s->send_head->submitted == s->send_head->len &&
+           s->send_head->offset + s->send_head->len <= acked_to) {
+        pigeon_ngtcp2_chunk *c = s->send_head;
+        s->send_head = c->next;
+        if (!s->send_head) s->send_tail = NULL;
+        free(c->data);
+        free(c);
     }
     return 0;
 }
@@ -261,21 +534,20 @@ static int stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
 // ---- ngtcp2 callback: datagram receive ----
 
 static int recv_datagram_cb(ngtcp2_conn *conn, uint32_t flags,
-                             const uint8_t *data, size_t datalen,
-                             void *user_data)
+                            const uint8_t *data, size_t datalen,
+                            void *user_data)
 {
     (void)conn;
     (void)flags;
-    pigeon_ngtcp2_transport *t = user_data;
-    dgram_enqueue(t, data, datalen);
+    dgram_enqueue((pigeon_ngtcp2_transport *)user_data, data, datalen);
     return 0;
 }
 
 // ---- ngtcp2 callback: new bidi stream available ----
 
 static int extend_max_local_streams_bidi_cb(ngtcp2_conn *conn,
-                                             uint64_t max_streams,
-                                             void *user_data)
+                                            uint64_t max_streams,
+                                            void *user_data)
 {
     (void)max_streams;
     pigeon_ngtcp2_transport *t = user_data;
@@ -285,6 +557,7 @@ static int extend_max_local_streams_bidi_cb(ngtcp2_conn *conn,
     if (rv != 0 && rv != NGTCP2_ERR_STREAM_ID_BLOCKED) {
         return NGTCP2_ERR_CALLBACK_FAILURE;
     }
+    bind_primary(t);
     return 0;
 }
 
@@ -294,649 +567,482 @@ static void rand_cb(uint8_t *dest, size_t destlen,
                     const ngtcp2_rand_ctx *rand_ctx)
 {
     (void)rand_ctx;
-    RAND_bytes(dest, (int)destlen);
+    randombytes_buf(dest, destlen); // libsodium's CSPRNG never fails
 }
 
 // ---- ngtcp2 callback: get_new_connection_id ----
 
 static int get_new_connection_id_cb(ngtcp2_conn *conn, ngtcp2_cid *cid,
-                                     ngtcp2_stateless_reset_token *token,
-                                     size_t cidlen, void *user_data)
+                                    ngtcp2_stateless_reset_token *token,
+                                    size_t cidlen, void *user_data)
 {
     (void)conn;
     (void)user_data;
-    RAND_bytes(cid->data, (int)cidlen);
+    if (RAND_bytes(cid->data, (int)cidlen) != 1 ||
+        RAND_bytes(token->data, (int)sizeof(token->data)) != 1) {
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
     cid->datalen = cidlen;
-    RAND_bytes(token->data, sizeof(token->data));
     return 0;
 }
 
 // ---- Packet I/O ----
 
-static int send_packet(pigeon_ngtcp2_transport *t,
-                       const uint8_t *data, size_t len)
+// Sends one packet. A transient failure (buffers full, interrupted) drops
+// it, which QUIC's loss recovery repairs; a dead socket is fatal.
+static int send_packet(pigeon_ngtcp2_transport *t, const uint8_t *data, size_t len)
 {
     ssize_t n;
     do {
         n = send(t->fd, data, len, 0);
     } while (n == -1 && errno == EINTR);
-    return (n == (ssize_t)len) ? 0 : -1;
+    if (n == (ssize_t)len) return 0;
+    if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS)) return 0;
+    return set_broken(t, "send failed");
 }
 
-// Flush outgoing QUIC packets (stream data + misc).
+// Flush outgoing QUIC packets (stream data, acks, credit, timers).
 static int write_quic(pigeon_ngtcp2_transport *t)
 {
-    uint8_t buf[1452];
+    if (!t->conn) return -1;
+    uint8_t buf[PKT_BUF_LEN];
     ngtcp2_path_storage ps;
     ngtcp2_pkt_info pi;
-    ngtcp2_ssize nwrite;
-
     ngtcp2_path_storage_zero(&ps);
-
     for (;;) {
-        nwrite = ngtcp2_conn_write_pkt((ngtcp2_conn *)t->conn,
-                                        &ps.path, &pi,
-                                        buf, sizeof(buf), now_ns());
-        if (nwrite < 0) {
-            char msg[128];
-            snprintf(msg, sizeof(msg),
-                     "ngtcp2_conn_write_pkt: %s", ngtcp2_strerror((int)nwrite));
-            set_error(t, msg);
-            return -1;
-        }
-        if (nwrite == 0) break;
-        if (send_packet(t, buf, (size_t)nwrite) != 0) {
-            set_error(t, "send_packet failed");
-            return -1;
-        }
+        ngtcp2_ssize nwrite = ngtcp2_conn_write_pkt(conn_of(t), &ps.path, &pi,
+                                                   buf, sizeof(buf), now_ns());
+        if (nwrite < 0) return set_broken_ngtcp2(t, "ngtcp2_conn_write_pkt", (int)nwrite);
+        if (nwrite == 0) return 0;
+        if (send_packet(t, buf, (size_t)nwrite) != 0) return -1;
     }
-    return 0;
 }
 
-// Send stream data through ngtcp2. Writes all `datalen` bytes,
-// flushing complete packets as ngtcp2 produces them. Without the
-// MORE flag each writev_stream call finalises whatever packet is
-// in flight, so the bytes don't sit in ngtcp2's queue waiting for
-// a later flush — a common gotcha that caused 🎯T32.4's connect
-// path to silently drop the auth_request because the previous
-// write_quic only flushed coalesced control frames, not the
-// queued stream data.
-static int write_stream(pigeon_ngtcp2_transport *t,
-                         int64_t stream_id,
-                         const uint8_t *data, size_t datalen,
-                         int fin)
-{
-    uint8_t buf[1452];
-    ngtcp2_path_storage ps;
-    ngtcp2_pkt_info pi;
-    ngtcp2_ssize nwrite;
-    ngtcp2_ssize wdatalen;
-    ngtcp2_vec datav = { .base = (uint8_t *)data, .len = datalen };
-    size_t nwritten = 0;
-
-    ngtcp2_path_storage_zero(&ps);
-
-    if (datalen == 0) {
-        if (!fin) return 0;
-        nwrite = ngtcp2_conn_writev_stream((ngtcp2_conn *)t->conn,
-                                            &ps.path, &pi,
-                                            buf, sizeof(buf),
-                                            &wdatalen,
-                                            NGTCP2_WRITE_STREAM_FLAG_FIN,
-                                            stream_id,
-                                            NULL, 0,
-                                            now_ns());
-        if (nwrite < 0) {
-            char msg[128];
-            snprintf(msg, sizeof(msg),
-                     "ngtcp2_conn_writev_stream: %s", ngtcp2_strerror((int)nwrite));
-            set_error(t, msg);
-            return -1;
-        }
-        if (nwrite > 0 && send_packet(t, buf, (size_t)nwrite) != 0) {
-            set_error(t, "send_packet (stream) failed");
-            return -1;
-        }
-        return 0;
-    }
-
-    while (nwritten < datalen) {
-        datav.base = (uint8_t *)data + nwritten;
-        datav.len  = datalen - nwritten;
-
-        uint32_t flags = 0;
-        if (fin && nwritten + datav.len >= datalen) {
-            flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
-        }
-
-        nwrite = ngtcp2_conn_writev_stream((ngtcp2_conn *)t->conn,
-                                            &ps.path, &pi,
-                                            buf, sizeof(buf),
-                                            &wdatalen,
-                                            flags,
-                                            stream_id,
-                                            &datav, 1,
-                                            now_ns());
-        if (nwrite < 0) {
-            char msg[128];
-            snprintf(msg, sizeof(msg),
-                     "ngtcp2_conn_writev_stream: %s", ngtcp2_strerror((int)nwrite));
-            set_error(t, msg);
-            return -1;
-        }
-        if (wdatalen > 0) nwritten += (size_t)wdatalen;
-        if (nwrite > 0) {
-            if (send_packet(t, buf, (size_t)nwrite) != 0) {
-                set_error(t, "send_packet (stream) failed");
-                return -1;
-            }
-        }
-        if (wdatalen <= 0 && nwrite == 0) {
-            // ngtcp2 is congestion- or flow-control-blocked. Bail
-            // rather than spinning; subsequent write_quic / recv
-            // cycles will retry once credit returns.
-            set_error(t, "writev_stream: blocked (no progress)");
-            return -1;
-        }
-    }
-    return 0;
-}
-
-// Read and process incoming QUIC packets.  Non-blocking (drains what's
-// available, then returns).
+// Read and process every queued UDP packet (non-blocking).
 static int read_quic(pigeon_ngtcp2_transport *t)
 {
     uint8_t buf[PIGEON_NGTCP2_MAX_PKT];
     struct sockaddr_storage addr;
-    socklen_t addrlen;
-    ssize_t nread;
     ngtcp2_path path;
     ngtcp2_pkt_info pi = {0};
-    int rv;
-
     for (;;) {
-        addrlen = sizeof(addr);
-        nread = recvfrom(t->fd, buf, sizeof(buf), MSG_DONTWAIT,
-                         (struct sockaddr *)&addr, &addrlen);
+        socklen_t addrlen = sizeof(addr);
+        ssize_t nread = recvfrom(t->fd, buf, sizeof(buf), MSG_DONTWAIT,
+                                 (struct sockaddr *)&addr, &addrlen);
         if (nread < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
             if (errno == EINTR) continue;
-            set_error(t, "recvfrom failed");
-            return -1;
+            return set_broken(t, "recvfrom failed");
         }
-
-        path.local.addr    = (struct sockaddr *)&t->local_addr;
-        path.local.addrlen = t->local_addrlen;
-        path.remote.addr   = (struct sockaddr *)&addr;
+        path.local.addr     = (struct sockaddr *)&t->local_addr;
+        path.local.addrlen  = t->local_addrlen;
+        path.remote.addr    = (struct sockaddr *)&addr;
         path.remote.addrlen = addrlen;
-
-        rv = ngtcp2_conn_read_pkt((ngtcp2_conn *)t->conn,
-                                   &path, &pi, buf, (size_t)nread, now_ns());
-        if (rv != 0) {
-            char msg[128];
-            snprintf(msg, sizeof(msg),
-                     "ngtcp2_conn_read_pkt: %s", ngtcp2_strerror(rv));
-            set_error(t, msg);
-            return -1;
-        }
+        int rv = ngtcp2_conn_read_pkt(conn_of(t), &path, &pi, buf, (size_t)nread, now_ns());
+        if (rv != 0) return set_broken_ngtcp2(t, "ngtcp2_conn_read_pkt", rv);
+        if (t->broken) return -1; // a callback failed the connection
     }
-    return 0;
 }
 
-// Block until data arrives on the UDP socket or timeout_ms elapses.
-// Returns 1 if socket is readable, 0 on timeout, -1 on error.
-static int wait_readable(int fd, int timeout_ms);
-
-// Release the ngtcp2 lock while blocking. A second waiter may consume the
-// packet; poll the shared rings within 10 ms even if our select did not wake.
-static int wait_io(pigeon_ngtcp2_transport *t, int timeout_ms)
-{
-    if (timeout_ms > 10) timeout_ms = 10;
-    pthread_mutex_unlock(&t->io_mu);
-    int r = wait_readable(t->fd, timeout_ms);
-    pthread_mutex_lock(&t->io_mu);
-    return t->closed ? -1 : r;
-}
-
+// Waits up to timeout_ms for the socket to become readable (poll, so any
+// fd value works). Returns 1 readable, 0 timeout, -1 error.
 static int wait_readable(int fd, int timeout_ms)
 {
-    fd_set rfds;
-    struct timeval tv;
-
-    FD_ZERO(&rfds);
-    FD_SET(fd, &rfds);
-
-    if (timeout_ms <= 0) timeout_ms = 10000;
-    tv.tv_sec  = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
     int r;
     do {
-        r = select(fd + 1, &rfds, NULL, NULL, &tv);
+        r = poll(&pfd, 1, timeout_ms);
     } while (r < 0 && errno == EINTR);
+    if (r > 0 && (pfd.revents & POLLNVAL)) return -1;
     return r;
 }
 
-// Run the QUIC event loop until the QUIC handshake completes.
-static int run_handshake(pigeon_ngtcp2_transport *t, int timeout_ms)
+static int run_expiry(pigeon_ngtcp2_transport *t)
 {
-    uint64_t deadline = now_ns() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 10000)
-                        * 1000000ULL;
-
-    while (!ngtcp2_conn_get_handshake_completed((ngtcp2_conn *)t->conn)) {
-        if (write_quic(t) != 0) return -1;
-
-        uint64_t expiry = ngtcp2_conn_get_expiry2((ngtcp2_conn *)t->conn);
-        uint64_t ts     = now_ns();
-        if (ts >= deadline) {
-            set_error(t, "QUIC handshake timeout");
-            return -1;
-        }
-
-        int wait_ms;
-        if (expiry <= ts) {
-            wait_ms = 1;
-        } else {
-            uint64_t diff = (expiry - ts) / 1000000ULL;
-            uint64_t left = (deadline - ts) / 1000000ULL;
-            wait_ms = (int)(diff < left ? diff : left);
-            if (wait_ms <= 0) wait_ms = 1;
-        }
-
-        int r = wait_readable(t->fd, wait_ms);
-        if (r < 0) {
-            set_error(t, "select() failed during handshake");
-            return -1;
-        }
-        if (r > 0 && read_quic(t) != 0) return -1;
-
-        // Handle timer expiry.
-        if (ngtcp2_conn_get_expiry2((ngtcp2_conn *)t->conn) <= now_ns()) {
-            ngtcp2_conn_handle_expiry((ngtcp2_conn *)t->conn, now_ns());
-        }
-    }
+    uint64_t ts = now_ns();
+    if (ngtcp2_conn_get_expiry2(conn_of(t)) > ts) return 0;
+    int rv = ngtcp2_conn_handle_expiry(conn_of(t), ts);
+    if (rv != 0) return set_broken_ngtcp2(t, "ngtcp2_conn_handle_expiry", rv);
     return 0;
 }
 
-// Wait until t->stream_id has been assigned (callback fires when server
-// grants stream credit) or timeout.
-static int wait_stream_open(pigeon_ngtcp2_transport *t, int timeout_ms)
+// One I/O step, called with io_mu held: flush, wait on the socket with
+// io_mu released (until the next timer, limit_ns if nonzero, and at most
+// IO_POLL_MS), then read what arrived and run expired timers. Returns 0,
+// or -1 when the connection is unusable or being torn down.
+static int pump(pigeon_ngtcp2_transport *t, uint64_t limit_ns)
 {
-    uint64_t deadline = now_ns() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 5000)
-                        * 1000000ULL;
-
-    while (t->stream_id == -1) {
-        if (write_quic(t) != 0) return -1;
-
-        uint64_t ts = now_ns();
-        if (ts >= deadline) {
-            set_error(t, "timeout waiting for bidi stream");
-            return -1;
-        }
-
-        uint64_t expiry  = ngtcp2_conn_get_expiry2((ngtcp2_conn *)t->conn);
-        int wait_ms;
-        if (expiry <= ts) {
-            wait_ms = 1;
-        } else {
-            uint64_t diff = (expiry - ts) / 1000000ULL;
-            uint64_t left = (deadline - ts) / 1000000ULL;
-            wait_ms = (int)(diff < left ? diff : left);
-            if (wait_ms <= 0) wait_ms = 1;
-        }
-
-        int r = wait_readable(t->fd, wait_ms);
-        if (r < 0) { set_error(t, "select() failed"); return -1; }
-        if (r > 0 && read_quic(t) != 0) return -1;
-
-        if (ngtcp2_conn_get_expiry2((ngtcp2_conn *)t->conn) <= now_ns()) {
-            ngtcp2_conn_handle_expiry((ngtcp2_conn *)t->conn, now_ns());
-        }
-
-        // Retry opening the stream.
-        if (t->stream_id == -1) {
-            int rv = ngtcp2_conn_open_bidi_stream((ngtcp2_conn *)t->conn,
-                                                   &t->stream_id, NULL);
-            if (rv != 0 && rv != NGTCP2_ERR_STREAM_ID_BLOCKED) {
-                char msg[128];
-                snprintf(msg, sizeof(msg),
-                         "ngtcp2_conn_open_bidi_stream: %s", ngtcp2_strerror(rv));
-                set_error(t, msg);
-                return -1;
-            }
-        }
-    }
-    return 0;
+    if (!t->conn || t->closed || t->broken) return -1;
+    if (write_quic(t) != 0) return -1;
+    uint64_t ts = now_ns();
+    uint64_t until = ts + IO_POLL_MS * NS_PER_MS;
+    uint64_t expiry = ngtcp2_conn_get_expiry2(conn_of(t));
+    if (expiry < until) until = expiry;
+    if (limit_ns != 0 && limit_ns < until) until = limit_ns;
+    int wait_ms = until <= ts ? 0 : (int)((until - ts + NS_PER_MS - 1) / NS_PER_MS);
+    int fd = t->fd;
+    pthread_mutex_unlock(&t->io_mu);
+    int r = wait_readable(fd, wait_ms);
+    pthread_mutex_lock(&t->io_mu);
+    if (!t->conn || t->closed || t->broken) return -1;
+    if (r < 0) return set_broken(t, "poll failed");
+    if (r > 0 && read_quic(t) != 0) return -1;
+    return run_expiry(t);
 }
 
-// ---- pigeon_transport vtable functions ----
-
-// Read exactly `buf_len` bytes from the stream, blocking as needed.
-static int raw_recv_stream(void *userdata,
-                                  uint8_t *buf, size_t buf_len,
-                                  size_t *out_len)
+static bool deadline_passed(const pigeon_ngtcp2_transport *t)
 {
-    pigeon_ngtcp2_transport *t = userdata;
-    if (t->closed || t->stream_id == -1) return -1;
-
-    size_t total = 0;
-    while (total < buf_len) {
-        if (t->closed) return -1;
-        size_t got = ringbuf_pop(&t->recv_buf, buf + total, buf_len - total);
-        total += got;
-        if (total >= buf_len) break;
-
-        // Flush any pending writes then wait for more data.
-        if (write_quic(t) != 0) return -1;
-
-        uint64_t expiry = ngtcp2_conn_get_expiry2((ngtcp2_conn *)t->conn);
-        uint64_t ts     = now_ns();
-        int wait_ms = 5000;
-        if (expiry > ts) {
-            uint64_t diff = (expiry - ts) / 1000000ULL;
-            wait_ms = (int)(diff < 5000 ? diff : 5000);
-        }
-
-        int r = t->io_active ? wait_io(t, wait_ms) : wait_readable(t->fd, wait_ms);
-        if (r < 0) { set_error(t, "select() in recv"); return -1; }
-        if (r > 0 && read_quic(t) != 0) return -1;
-
-        if (ngtcp2_conn_get_expiry2((ngtcp2_conn *)t->conn) <= now_ns()) {
-            ngtcp2_conn_handle_expiry((ngtcp2_conn *)t->conn, now_ns());
-        }
-    }
-    *out_len = total;
-    return 0;
+    return t->read_deadline_ns != 0 && now_ns() >= t->read_deadline_ns;
 }
 
-static int raw_send_datagram(void *userdata,
-                                    const uint8_t *data, size_t len)
+// ---- Sending ----
+
+// Removes chunk c (the stream's last) when none of it reached ngtcp2.
+static void unlink_unsent_tail(pigeon_ngtcp2_stream_slot *s, pigeon_ngtcp2_chunk *c)
 {
-    pigeon_ngtcp2_transport *t = userdata;
-    if (t->closed) return -1;
+    pigeon_ngtcp2_chunk **pp = &s->send_head;
+    while (*pp && *pp != c) pp = &(*pp)->next;
+    if (!*pp) return;
+    *pp = NULL;
+    s->send_tail = NULL;
+    for (pigeon_ngtcp2_chunk *q = s->send_head; q; q = q->next) s->send_tail = q;
+    s->send_next -= c->len;
+    free(c->data);
+    free(c);
+}
 
-    // Ask ngtcp2 to wrap the datagram in a QUIC packet and send it.
-    uint8_t buf[1452];
-    ngtcp2_path_storage ps;
-    ngtcp2_pkt_info pi;
-    ngtcp2_ssize nwrite;
-
-    ngtcp2_path_storage_zero(&ps);
-
-    // Copy to ensure alignment.
-    ngtcp2_vec datav = { .base = (uint8_t *)data, .len = len };
-
-    nwrite = ngtcp2_conn_writev_datagram((ngtcp2_conn *)t->conn,
-                                          &ps.path, &pi,
-                                          buf, sizeof(buf),
-                                          NULL,
-                                          NGTCP2_WRITE_DATAGRAM_FLAG_NONE,
-                                          0,
-                                          &datav, 1,
-                                          now_ns());
-    if (nwrite < 0) {
-        char msg[128];
-        snprintf(msg, sizeof(msg),
-                 "ngtcp2_conn_writev_datagram: %s", ngtcp2_strerror((int)nwrite));
-        set_error(t, msg);
+// Queues len bytes (owned: freed by this function or kept until acked)
+// on the stream and hands them to ngtcp2, waiting for credit as needed;
+// fin ends the stream after them. Returns 0 or -1. A failure after part
+// of the bytes went out breaks the stream's write side and resets it, so
+// no later frame can follow a partial one; a failure before any went out
+// leaves the stream's framing intact.
+static int slot_send(pigeon_ngtcp2_transport *t, pigeon_ngtcp2_stream_slot *s,
+                     uint8_t *owned, size_t len, bool fin)
+{
+    if (!t->conn || t->broken || s->write_closed || s->write_broken || s->closing) {
+        free(owned);
         return -1;
     }
-    if (nwrite > 0) {
-        return send_packet(t, buf, (size_t)nwrite);
-    }
-    return 0;
-}
-
-static int raw_recv_datagram(void *userdata,
-                                    uint8_t *buf, size_t buf_len,
-                                    size_t *out_len)
-{
-    pigeon_ngtcp2_transport *t = userdata;
-    if (t->closed) return -1;
-
-    // Drain a buffered datagram immediately if one's queued.
-    if (t->dgram_count > 0) {
-        *out_len = dgram_dequeue(t, buf, buf_len);
-        return 0;
-    }
-
-    // Otherwise pump QUIC I/O until a datagram lands in the queue
-    // or the overall deadline expires. Mirrors slot_read_n's
-    // blocking-pump shape for streams — the higher-level
-    // pigeon_datagram_recv treats a zero-byte read as failure, so a
-    // single wait cycle that wakes spuriously (timer expiry only,
-    // no datagram) must not leak through.
-    uint64_t deadline = now_ns() + 5000ULL * 1000000ULL;
-    while (t->dgram_count == 0) {
-        if (t->closed) return -1;
-        if (write_quic(t) != 0) return -1;
-        uint64_t ts = now_ns();
-        if (ts >= deadline) {
-            *out_len = 0;
-            return 0; // no datagram within budget — caller retries
+    pigeon_ngtcp2_chunk *c = NULL;
+    if (len > 0) {
+        c = (pigeon_ngtcp2_chunk *)calloc(1, sizeof(*c));
+        if (!c) {
+            free(owned);
+            return -1;
         }
-        uint64_t expiry = ngtcp2_conn_get_expiry2((ngtcp2_conn *)t->conn);
-        int wait_ms;
-        if (expiry <= ts) wait_ms = 1;
-        else {
-            uint64_t diff = (expiry - ts) / 1000000ULL;
-            uint64_t left = (deadline - ts) / 1000000ULL;
-            wait_ms = (int)(diff < left ? diff : left);
-            if (wait_ms <= 0) wait_ms = 1;
-        }
-        int r = wait_io(t, wait_ms);
-        if (r < 0) { set_error(t, "select() in recv_datagram"); return -1; }
-        if (r > 0 && read_quic(t) != 0) return -1;
-        if (ngtcp2_conn_get_expiry2((ngtcp2_conn *)t->conn) <= now_ns()) {
-            ngtcp2_conn_handle_expiry((ngtcp2_conn *)t->conn, now_ns());
-        }
+        c->data = owned;
+        c->len = len;
+        c->offset = s->send_next;
+        s->send_next += len;
+        if (s->send_tail) s->send_tail->next = c;
+        else s->send_head = c;
+        s->send_tail = c;
+    } else {
+        free(owned);
     }
 
-    *out_len = dgram_dequeue(t, buf, buf_len);
-    return 0;
-}
-
-// ---- Multi-stream vtable callbacks (post-T22) ----
-//
-// These implement the optional open_stream / accept_stream /
-// send_on_stream / recv_on_stream / close_stream callbacks that the
-// pigeon_session API uses for the multi-channel wire. Slot indices
-// are stable for a given pigeon_ngtcp2_stream_slot pointer; the
-// pigeon_stream_handle the API hands out is &t->extra_streams[i].
-
-static int run_io_until(pigeon_ngtcp2_transport *t,
-                        bool (*ready)(pigeon_ngtcp2_transport *),
-                        int timeout_ms)
-{
-    uint64_t deadline = now_ns() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 5000) * 1000000ULL;
-    while (!ready(t)) {
-        if (t->closed) return -1;
-        if (write_quic(t) != 0) return -1;
-        uint64_t ts = now_ns();
-        if (ts >= deadline) { set_error(t, "timeout"); return -1; }
-        uint64_t expiry = ngtcp2_conn_get_expiry2((ngtcp2_conn *)t->conn);
-        int wait_ms;
-        if (expiry <= ts) wait_ms = 1;
-        else {
-            uint64_t diff = (expiry - ts) / 1000000ULL;
-            uint64_t left = (deadline - ts) / 1000000ULL;
-            wait_ms = (int)(diff < left ? diff : left);
-            if (wait_ms <= 0) wait_ms = 1;
+    // While this call is inside the stream (senders > 0) stream_close_cb
+    // keeps the chunks. An ack may free c once all of it is submitted, so
+    // c is touched only while submitted < len.
+    s->senders++;
+    int rv = -1;
+    bool fin_done = !fin;
+    size_t submitted = 0;
+    uint8_t buf[PKT_BUF_LEN];
+    ngtcp2_path_storage ps;
+    ngtcp2_pkt_info pi;
+    ngtcp2_path_storage_zero(&ps);
+    for (;;) {
+        if (t->closed || t->broken || s->closing || s->write_broken || s->quic_closed) break;
+        if (submitted == len && fin_done) {
+            rv = 0;
+            break;
         }
-        int r = wait_io(t, wait_ms);
-        if (r < 0) { set_error(t, "select"); return -1; }
-        if (r > 0 && read_quic(t) != 0) return -1;
-        if (ngtcp2_conn_get_expiry2((ngtcp2_conn *)t->conn) <= now_ns()) {
-            ngtcp2_conn_handle_expiry((ngtcp2_conn *)t->conn, now_ns());
+        ngtcp2_vec v = {.base = submitted < len ? c->data + submitted : NULL, .len = len - submitted};
+        uint32_t flags = fin ? NGTCP2_WRITE_STREAM_FLAG_FIN : NGTCP2_WRITE_STREAM_FLAG_NONE;
+        ngtcp2_ssize wdatalen = -1;
+        ngtcp2_ssize nwrite = ngtcp2_conn_writev_stream(conn_of(t), &ps.path, &pi, buf, sizeof(buf),
+                                                       &wdatalen, flags, s->stream_id,
+                                                       v.len > 0 ? &v : NULL, v.len > 0 ? 1 : 0,
+                                                       now_ns());
+        bool blocked = false;
+        if (nwrite == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
+            blocked = true;
+        } else if (nwrite == NGTCP2_ERR_STREAM_SHUT_WR || nwrite == NGTCP2_ERR_STREAM_NOT_FOUND) {
+            set_error(t, "stream closed for writing");
+            s->write_broken = true;
+            break;
+        } else if (nwrite < 0) {
+            set_broken_ngtcp2(t, "ngtcp2_conn_writev_stream", (int)nwrite);
+            break;
+        } else {
+            if (wdatalen > 0) {
+                submitted += (size_t)wdatalen;
+                c->submitted = submitted; // c is alive: this call just covered it
+            }
+            // FIN goes with the frame that carries the last byte, or as an
+            // empty STREAM frame (wdatalen == 0) once all bytes are out.
+            if (fin && wdatalen >= 0 && submitted == len) fin_done = true;
+            if (nwrite > 0 && send_packet(t, buf, (size_t)nwrite) != 0) break;
+            if (nwrite == 0 && wdatalen <= 0) blocked = true; // congestion or flow control
         }
+        // Wait for acks or credit with io_mu released, so a reset or an
+        // abort can interrupt this send.
+        if (blocked && pump(t, 0) != 0) break;
     }
-    return 0;
-}
-
-static bool any_accept_pending(pigeon_ngtcp2_transport *t) { return t->accept_count > 0; }
-
-static int raw_open_stream(void *userdata, pigeon_stream_handle **out_handle)
-{
-    pigeon_ngtcp2_transport *t = userdata;
-    if (t->closed) return -1;
-    int64_t sid = -1;
-    int rv = ngtcp2_conn_open_bidi_stream((ngtcp2_conn *)t->conn, &sid, NULL);
-    if (rv != 0) {
-        // Wait for stream credit if blocked.
-        if (rv == NGTCP2_ERR_STREAM_ID_BLOCKED) {
-            uint64_t deadline = now_ns() + 5000ULL * 1000000ULL;
-            while (rv == NGTCP2_ERR_STREAM_ID_BLOCKED && now_ns() < deadline) {
-                if (write_quic(t) != 0) return -1;
-                if (wait_io(t, 50) < 0 || t->closed || read_quic(t) != 0) return -1;
-                rv = ngtcp2_conn_open_bidi_stream((ngtcp2_conn *)t->conn, &sid, NULL);
+    s->senders--;
+    if (rv != 0 && len > 0) {
+        if (submitted == 0) {
+            unlink_unsent_tail(s, c); // nothing went out: framing intact
+        } else if (submitted < len && !s->write_broken) {
+            s->write_broken = true;
+            if (t->conn && !t->broken && !s->quic_closed) {
+                (void)ngtcp2_conn_shutdown_stream_write(conn_of(t), 0, s->stream_id, STREAM_RESET_CODE);
             }
         }
-        if (rv != 0) { set_error(t, "open_bidi_stream failed"); return -1; }
     }
-    int slot = alloc_extra_slot(t, sid, false);
-    if (slot < 0) { set_error(t, "no free stream slot"); return -1; }
-    *out_handle = (pigeon_stream_handle *)&t->extra_streams[slot];
-    return 0;
-}
-
-static int raw_accept_stream(void *userdata, pigeon_stream_handle **out_handle)
-{
-    pigeon_ngtcp2_transport *t = userdata;
-    if (t->closed) return -1;
-    if (run_io_until(t, any_accept_pending, 0) != 0) return -1;
-    int slot = t->accept_queue[t->accept_head];
-    t->accept_head = (t->accept_head + 1) % PIGEON_NGTCP2_MAX_EXTRA_STREAMS;
-    t->accept_count--;
-    if (slot < 0 || slot >= PIGEON_NGTCP2_MAX_EXTRA_STREAMS) return -1;
-    *out_handle = (pigeon_stream_handle *)&t->extra_streams[slot];
-    return 0;
-}
-
-// Drain exactly want bytes from the given slot's recv ringbuf, pumping
-// QUIC I/O until enough bytes arrive or the stream is closed. Used by
-// the framed send/recv on-stream callbacks.
-static int slot_read_n(pigeon_ngtcp2_transport *t,
-                       pigeon_ngtcp2_stream_slot *s,
-                       uint8_t *buf, size_t want)
-{
-    size_t total = 0;
-    while (total < want) {
-        if (t->closed || s->closing) return -1;
-        size_t got = ringbuf_pop(&s->recv_buf, buf + total, want - total);
-        total += got;
-        if (total >= want) break;
-        // Never wait for more QUIC data once the receive half ended. A
-        // FIN before any byte of the read is a clean end of stream; a FIN
-        // inside it is a truncated length prefix or payload.
-        if (s->fin_received) return total == 0 ? PIGEON_TRANSPORT_STREAM_END : -1;
-        if (write_quic(t) != 0) return -1;
-        uint64_t expiry = ngtcp2_conn_get_expiry2((ngtcp2_conn *)t->conn);
-        uint64_t ts = now_ns();
-        int wait_ms = 5000;
-        if (expiry > ts) {
-            uint64_t diff = (expiry - ts) / 1000000ULL;
-            wait_ms = (int)(diff < 5000 ? diff : 5000);
-        }
-        int r = wait_io(t, wait_ms);
-        if (r < 0) { set_error(t, "select on stream"); return -1; }
-        if (r > 0 && read_quic(t) != 0) return -1;
-        if (ngtcp2_conn_get_expiry2((ngtcp2_conn *)t->conn) <= now_ns()) {
-            ngtcp2_conn_handle_expiry((ngtcp2_conn *)t->conn, now_ns());
-        }
-        if (s->fin_received && s->recv_buf.used == 0 && total < want) {
-            // Stream closed before our read could fill the buffer.
-            return total == 0 ? PIGEON_TRANSPORT_STREAM_END : -1;
-        }
-    }
-    return 0;
-}
-
-// transport_send_on_stream wraps the payload in a 4-byte big-endian
-// length prefix before writing. The matching transport_recv_on_stream
-// peels the same prefix. Mirrors the message-oriented semantics of the
-// loopback transport's send_on_stream/recv_on_stream and the Go
-// relay's writeMessage/readMessage. The pigeon_session API expects one
-// whole message per call; layering framing here keeps the higher
-// layers identical between loopback and ngtcp2.
-static int raw_send_on_stream(void *userdata, pigeon_stream_handle *h,
-                                     const uint8_t *data, size_t len)
-{
-    pigeon_ngtcp2_transport *t = userdata;
-    pigeon_ngtcp2_stream_slot *s = (pigeon_ngtcp2_stream_slot *)h;
-    if (!s || !s->in_use || s->write_closed || s->closing || t->closed) return -1;
-    if (len > PIGEON_MAX_MSG) return -1;
-
-    // 4-byte BE length header + payload as one contiguous write —
-    // matches the loopback's message-oriented send_on_stream and
-    // the Go relay's writeMessage.
-    size_t total = 4 + len;
-    uint8_t *buf = (uint8_t *)malloc(total);
-    if (!buf) return -1;
-    buf[0] = (uint8_t)(len >> 24);
-    buf[1] = (uint8_t)(len >> 16);
-    buf[2] = (uint8_t)(len >> 8);
-    buf[3] = (uint8_t)(len);
-    if (len > 0) memcpy(buf + 4, data, len);
-    int rv = write_stream(t, s->stream_id, buf, total, 0);
-    free(buf);
+    // stream_close_cb left the chunks to us while we were inside.
+    if (s->quic_closed && s->senders == 0) slot_free_chunks(s);
+    if (rv == 0 && fin) s->write_closed = true;
     return rv;
 }
 
-static int raw_recv_on_stream(void *userdata, pigeon_stream_handle *h,
-                                     uint8_t *buf, size_t buf_len, size_t *out_len)
+// Writes one frame (4-byte big-endian length, then the payload).
+static int send_frame_on(pigeon_ngtcp2_transport *t, pigeon_ngtcp2_stream_slot *s,
+                         const uint8_t *payload, size_t len)
 {
-    pigeon_ngtcp2_transport *t = userdata;
-    pigeon_ngtcp2_stream_slot *s = (pigeon_ngtcp2_stream_slot *)h;
-    if (!s || !s->in_use || t->closed) return -1;
-
-    // Peel the 4-byte BE length prefix written by transport_send_on_stream
-    // (and by the Go relay's writeMessage), then read exactly that many
-    // payload bytes. Returns one whole message per call.
-    // A clean FIN at a message boundary is PIGEON_TRANSPORT_STREAM_END.
-    uint8_t hdr[4];
-    int hr = slot_read_n(t, s, hdr, 4);
-    if (hr != 0) return hr == PIGEON_TRANSPORT_STREAM_END ? hr : -1;
-    uint32_t payload_len = ((uint32_t)hdr[0] << 24)
-                         | ((uint32_t)hdr[1] << 16)
-                         | ((uint32_t)hdr[2] <<  8)
-                         |  (uint32_t)hdr[3];
-    if (payload_len > PIGEON_MAX_MSG) return -1;
-    if ((size_t)payload_len > buf_len) return -1;
-    if (payload_len > 0) {
-        if (slot_read_n(t, s, buf, payload_len) != 0) return -1;
-    }
-    *out_len = payload_len;
-    return 0;
-}
-
-static int raw_close_stream(void *userdata, pigeon_stream_handle *h)
-{
-    pigeon_ngtcp2_transport *t = userdata;
-    pigeon_ngtcp2_stream_slot *s = (pigeon_ngtcp2_stream_slot *)h;
-    if (!s || !s->in_use) return -1;
-    // Write-side FIN (🎯T63.3). Reset is transport_reset_stream.
-    if (s->write_closed || t->closed || s->closing) return -1;
-    if (write_stream(t, s->stream_id, NULL, 0, 1) != 0) return -1;
-    s->write_closed = true;
+    if (len > PIGEON_MAX_MSG || (len > 0 && !payload)) return -1;
+    uint8_t *frame = (uint8_t *)malloc(FRAME_HEADER_LEN + len);
+    if (!frame) return -1;
+    frame[0] = (uint8_t)(len >> 24);
+    frame[1] = (uint8_t)(len >> 16);
+    frame[2] = (uint8_t)(len >> 8);
+    frame[3] = (uint8_t)(len);
+    if (len > 0) memcpy(frame + FRAME_HEADER_LEN, payload, len);
+    if (slot_send(t, s, frame, FRAME_HEADER_LEN + len, false) != 0) return -1;
     return write_quic(t);
 }
 
-static int raw_reset_stream(void *userdata, pigeon_stream_handle *h)
+// ---- Receiving ----
+
+// Reads exactly want bytes from s, waiting as needed; *got says how many
+// were consumed. Returns 0, PIGEON_TRANSPORT_STREAM_END (the FIN came
+// before the first byte), PIGEON_TRANSPORT_TIMEOUT (the read deadline
+// passed) or -1.
+static int slot_read_n(pigeon_ngtcp2_transport *t, pigeon_ngtcp2_stream_slot *s,
+                       uint8_t *buf, size_t want, size_t *got)
 {
-    pigeon_ngtcp2_transport *t = userdata;
-    pigeon_ngtcp2_stream_slot *s = (pigeon_ngtcp2_stream_slot *)h;
-    if (!s || !s->in_use || t->closed) return -1;
-    ngtcp2_conn_shutdown_stream((ngtcp2_conn *)t->conn, 0, s->stream_id, 0);
-    write_quic(t);
-    s->closing = true;
-    if (!s->readers) s->in_use = false;
+    size_t total = 0;
+    int rv = 0;
+    while (total < want) {
+        if (t->closed || t->broken || s->closing || s->peer_reset) { rv = -1; break; }
+        size_t n = ring_pop(&s->recv_buf, buf + total, want - total);
+        if (n > 0) {
+            credit(t, s->stream_id, n);
+            total += n;
+            continue;
+        }
+        // Never wait for more once the read half ended. A FIN before any
+        // byte of the read is a clean end of stream; one inside it is a
+        // truncated length prefix or payload.
+        if (s->fin_received) { rv = total == 0 ? PIGEON_TRANSPORT_STREAM_END : -1; break; }
+        if (deadline_passed(t)) { rv = PIGEON_TRANSPORT_TIMEOUT; break; }
+        if (pump(t, t->read_deadline_ns) != 0) { rv = -1; break; }
+    }
+    *got = total;
+    return rv;
+}
+
+// Reads one frame into buf. A failure after any byte of the frame was
+// consumed (truncation, an oversized frame, the deadline mid-frame)
+// leaves the stream unreadable: it cannot resynchronise.
+static int read_frame_on(pigeon_ngtcp2_transport *t, pigeon_ngtcp2_stream_slot *s,
+                         uint8_t *buf, size_t buf_len, size_t *out_len)
+{
+    uint8_t hdr[FRAME_HEADER_LEN];
+    size_t got = 0;
+    int rv = slot_read_n(t, s, hdr, FRAME_HEADER_LEN, &got);
+    if (rv == 0) {
+        uint32_t payload_len = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) |
+                               ((uint32_t)hdr[2] << 8)  |  (uint32_t)hdr[3];
+        if (payload_len > PIGEON_MAX_MSG || (size_t)payload_len > buf_len) {
+            // Section 4: refuse it without reading or allocating it.
+            rv = -1;
+        } else {
+            rv = payload_len > 0 ? slot_read_n(t, s, buf, payload_len, &got) : 0;
+            if (rv == PIGEON_TRANSPORT_STREAM_END) rv = -1; // FIN inside the frame
+            if (rv == 0) *out_len = payload_len;
+        }
+        got = FRAME_HEADER_LEN; // the header is gone either way
+    }
+    if (rv != 0 && got > 0 && !s->peer_reset) {
+        s->peer_reset = true;
+        drop_received(t, s);
+    }
+    return rv;
+}
+
+// ---- Multi-stream vtable functions (io_mu held) ----
+
+static int raw_open_stream(pigeon_ngtcp2_transport *t, pigeon_stream_handle **out_handle)
+{
+    if (!t->conn || t->broken) return -1;
+    if (t->local_streams >= PIGEON_NGTCP2_MAX_LOCAL_STREAMS) {
+        set_error(t, "no free stream slot");
+        return -1;
+    }
+    int64_t sid = -1;
+    uint64_t deadline = now_ns() + STREAM_OPEN_WAIT_MS * NS_PER_MS;
+    int rv;
+    while ((rv = ngtcp2_conn_open_bidi_stream(conn_of(t), &sid, NULL)) == NGTCP2_ERR_STREAM_ID_BLOCKED) {
+        // Wait for the peer's MAX_STREAMS.
+        if (now_ns() >= deadline || pump(t, deadline) != 0) {
+            set_error(t, "no stream credit from the peer");
+            return -1;
+        }
+    }
+    if (rv != 0) return set_broken_ngtcp2(t, "ngtcp2_conn_open_bidi_stream", rv);
+    int idx = slot_alloc(t, sid, false);
+    if (idx < 0) {
+        (void)ngtcp2_conn_shutdown_stream(conn_of(t), 0, sid, STREAM_RESET_CODE);
+        set_error(t, "no free stream slot");
+        return -1;
+    }
+    *out_handle = slot_handle(t, idx);
     return 0;
+}
+
+static int raw_accept_stream(pigeon_ngtcp2_transport *t, pigeon_stream_handle **out_handle)
+{
+    uint64_t idle_until = now_ns() + ACCEPT_IDLE_MS * NS_PER_MS;
+    for (;;) {
+        if (t->closed || t->broken) return -1;
+        while (t->accept_count > 0) {
+            pigeon_stream_handle *h = (pigeon_stream_handle *)t->accept_queue[t->accept_head];
+            t->accept_head = (t->accept_head + 1) % PIGEON_NGTCP2_MAX_PEER_STREAMS;
+            t->accept_count--;
+            pigeon_ngtcp2_stream_slot *s = slot_of(t, h);
+            if (!s) continue; // defensive: a queued slot is never released
+            s->queued = false;
+            *out_handle = h;
+            return 0;
+        }
+        if (deadline_passed(t)) return PIGEON_TRANSPORT_TIMEOUT;
+        if (t->read_deadline_ns == 0 && now_ns() >= idle_until) {
+            set_error(t, "no stream to accept");
+            return -1;
+        }
+        if (pump(t, t->read_deadline_ns != 0 ? t->read_deadline_ns : idle_until) != 0) return -1;
+    }
+}
+
+// Waits until no other send is inside the stream: frames are never
+// interleaved (the session serialises its senders anyway).
+static pigeon_ngtcp2_stream_slot *await_sender(pigeon_ngtcp2_transport *t, pigeon_stream_handle *h)
+{
+    pigeon_ngtcp2_stream_slot *s = slot_of(t, h);
+    while (s && s->senders > 0) {
+        if (pump(t, 0) != 0) return NULL;
+        s = slot_of(t, h);
+    }
+    return s;
+}
+
+static int raw_send_on_stream(pigeon_ngtcp2_transport *t, pigeon_stream_handle *h,
+                              const uint8_t *data, size_t len)
+{
+    if (t->broken) return -1;
+    pigeon_ngtcp2_stream_slot *s = await_sender(t, h);
+    if (!s) return -1;
+    int rv = send_frame_on(t, s, data, len);
+    slot_try_release(t, s);
+    return rv;
+}
+
+static int raw_recv_on_stream(pigeon_ngtcp2_transport *t, pigeon_stream_handle *h,
+                              uint8_t *buf, size_t buf_len, size_t *out_len)
+{
+    pigeon_ngtcp2_stream_slot *s = slot_of(t, h);
+    if (!s || s->readers) return -1;
+    s->readers++;
+    size_t unread = s->recv_buf.used;
+    int rv = read_frame_on(t, s, buf, buf_len, out_len);
+    s->readers--;
+    if (rv != 0 && rv != PIGEON_TRANSPORT_TIMEOUT) s->read_done = true;
+    // Send the credit the read returned now, not at the next call.
+    if (unread != s->recv_buf.used && t->conn && !t->broken) (void)write_quic(t);
+    slot_try_release(t, s);
+    return rv;
+}
+
+static int raw_close_stream(pigeon_ngtcp2_transport *t, pigeon_stream_handle *h)
+{
+    if (t->broken) return -1;
+    pigeon_ngtcp2_stream_slot *s = await_sender(t, h);
+    // Write-side FIN (🎯T63.3); reset is raw_reset_stream.
+    if (!s || s->write_closed || s->closing) return -1;
+    if (slot_send(t, s, NULL, 0, true) != 0) return -1;
+    int rv = write_quic(t);
+    slot_try_release(t, s);
+    return rv;
+}
+
+static int raw_reset_stream(pigeon_ngtcp2_transport *t, pigeon_stream_handle *h)
+{
+    pigeon_ngtcp2_stream_slot *s = slot_of(t, h);
+    if (!s) return -1;
+    // A sender blocked in slot_send waits with io_mu released; it sees
+    // closing when it wakes and fails, so the reset never waits for it.
+    s->closing = true;
+    drop_received(t, s);
+    if (t->conn && !t->broken) {
+        (void)ngtcp2_conn_shutdown_stream(conn_of(t), 0, s->stream_id, STREAM_RESET_CODE);
+        (void)write_quic(t);
+    }
+    slot_try_release(t, s);
+    return 0;
+}
+
+static int raw_send_datagram(pigeon_ngtcp2_transport *t, const uint8_t *data, size_t len)
+{
+    if (!t->conn || t->broken) return -1;
+    uint8_t buf[PKT_BUF_LEN];
+    ngtcp2_path_storage ps;
+    ngtcp2_pkt_info pi;
+    ngtcp2_path_storage_zero(&ps);
+    ngtcp2_vec datav = {.base = (uint8_t *)data, .len = len};
+    int accepted = 0;
+    ngtcp2_ssize nwrite = ngtcp2_conn_writev_datagram(conn_of(t), &ps.path, &pi,
+                                                      buf, sizeof(buf), &accepted,
+                                                      NGTCP2_WRITE_DATAGRAM_FLAG_NONE,
+                                                      0, &datav, 1, now_ns());
+    if (nwrite < 0) {
+        if (ngtcp2_err_is_fatal((int)nwrite)) {
+            return set_broken_ngtcp2(t, "ngtcp2_conn_writev_datagram", (int)nwrite);
+        }
+        set_error(t, "datagram refused");
+        return -1;
+    }
+    if (nwrite > 0 && send_packet(t, buf, (size_t)nwrite) != 0) return -1;
+    // A datagram is copied into the packet: nothing is retained.
+    return accepted ? 0 : -1;
+}
+
+static int raw_recv_datagram(pigeon_ngtcp2_transport *t, uint8_t *buf, size_t buf_len, size_t *out_len)
+{
+    for (;;) {
+        if (t->closed || t->broken) return -1;
+        if (t->dgram_count > 0) return dgram_dequeue(t, buf, buf_len, out_len);
+        if (deadline_passed(t)) return PIGEON_TRANSPORT_TIMEOUT;
+        if (pump(t, t->read_deadline_ns) != 0) return -1;
+    }
 }
 
 // ---- Init ----
 
 static int make_udp_socket(pigeon_ngtcp2_transport *t,
-                            const char *host, const char *port)
+                           const char *host, const char *port)
 {
     struct addrinfo hints = {0};
     struct addrinfo *res = NULL, *rp;
@@ -1064,44 +1170,51 @@ static int init_quic(pigeon_ngtcp2_transport *t)
         .version_negotiation         = ngtcp2_crypto_version_negotiation_cb,
         .get_path_challenge_data2    = ngtcp2_crypto_get_path_challenge_data2_cb,
         .recv_stream_data            = recv_stream_data_cb,
+        .acked_stream_data_offset    = acked_stream_data_offset_cb,
         .recv_datagram               = recv_datagram_cb,
         .extend_max_local_streams_bidi = extend_max_local_streams_bidi_cb,
         .stream_open                 = stream_open_cb,
         .stream_close                = stream_close_cb,
+        .stream_reset                = stream_reset_cb,
+        .stream_stop_sending         = stream_stop_sending_cb,
     };
 
     ngtcp2_cid dcid, scid;
     dcid.datalen = NGTCP2_MIN_INITIAL_DCIDLEN;
-    RAND_bytes(dcid.data, (int)dcid.datalen);
     scid.datalen = 8;
-    RAND_bytes(scid.data, (int)scid.datalen);
+    if (RAND_bytes(dcid.data, (int)dcid.datalen) != 1 ||
+        RAND_bytes(scid.data, (int)scid.datalen) != 1) {
+        set_error(t, "RAND_bytes failed");
+        return -1;
+    }
 
     ngtcp2_settings settings;
     ngtcp2_settings_default(&settings);
     settings.initial_ts     = now_ns();
-    settings.max_tx_udp_payload_size = 1452;
-    // Uncomment to enable verbose protocol logging:
-    // settings.log_printf = ...;
+    settings.max_tx_udp_payload_size = PKT_BUF_LEN;
+    // No receive-window auto-tuning: the stream and connection windows
+    // below are the bounds the receive buffers are sized to.
+    settings.max_window = 0;
+    settings.max_stream_window = 0;
 
     ngtcp2_transport_params params;
     ngtcp2_transport_params_default(&params);
-    // initial_max_streams_bidi tells the PEER how many bidi streams
-    // it may open toward us. The relay needs to open one backend-
-    // side bidi stream per connecting client (the per-client primary
-    // it bridges) plus one per named sub-stream the client opens.
-    // 64 covers a comfortable headroom over PIGEON_NGTCP2_MAX_EXTRA_STREAMS=16.
-    params.initial_max_streams_bidi      = 64;
-    params.initial_max_streams_uni       = 3;
-    params.initial_max_stream_data_bidi_local  = 256 * 1024;
-    params.initial_max_stream_data_bidi_remote = 256 * 1024;
-    params.initial_max_data              = 1024 * 1024;
+    // initial_max_streams_bidi tells the PEER how many bidi streams it
+    // may open toward us: exactly the slots reserved for it. Each slot
+    // freed returns one (slot_try_release), so the peer can never open a
+    // stream we have no slot for.
+    params.initial_max_streams_bidi      = PIGEON_NGTCP2_MAX_PEER_STREAMS;
+    params.initial_max_streams_uni       = 0;
+    params.initial_max_stream_data_bidi_local  = PIGEON_NGTCP2_STREAM_WINDOW;
+    params.initial_max_stream_data_bidi_remote = PIGEON_NGTCP2_STREAM_WINDOW;
+    params.initial_max_data              = PIGEON_NGTCP2_CONN_WINDOW;
     params.max_datagram_frame_size       = 1200;   // enable datagrams
 
     ngtcp2_conn *conn = NULL;
     int rv = ngtcp2_conn_client_new(&conn, &dcid, &scid, &path,
-                                     NGTCP2_PROTO_VER_V1,
-                                     &callbacks, &settings, &params,
-                                     NULL, t);
+                                    NGTCP2_PROTO_VER_V1,
+                                    &callbacks, &settings, &params,
+                                    NULL, t);
     if (rv != 0) {
         char msg[128];
         snprintf(msg, sizeof(msg),
@@ -1112,6 +1225,36 @@ static int init_quic(pigeon_ngtcp2_transport *t)
 
     ngtcp2_conn_set_tls_native_handle(conn, t->ssl);
     t->conn = conn;
+    return 0;
+}
+
+// Runs the QUIC handshake (io_mu held), then makes sure the primary
+// stream is open (the extend_max_local_streams callback usually opens it
+// as soon as the server grants streams).
+static int run_handshake(pigeon_ngtcp2_transport *t, int timeout_ms)
+{
+    uint64_t deadline = now_ns() + (uint64_t)timeout_ms * NS_PER_MS;
+    while (!ngtcp2_conn_get_handshake_completed(conn_of(t))) {
+        if (now_ns() >= deadline) {
+            set_error(t, "QUIC handshake timeout");
+            return -1;
+        }
+        if (pump(t, deadline) != 0) return -1;
+    }
+    uint64_t open_deadline = now_ns() + STREAM_OPEN_WAIT_MS * NS_PER_MS;
+    while (t->stream_id == -1) {
+        int rv = ngtcp2_conn_open_bidi_stream(conn_of(t), &t->stream_id, NULL);
+        if (rv == 0) break;
+        if (rv != NGTCP2_ERR_STREAM_ID_BLOCKED) {
+            return set_broken_ngtcp2(t, "ngtcp2_conn_open_bidi_stream", rv);
+        }
+        if (now_ns() >= open_deadline) {
+            set_error(t, "timeout waiting for bidi stream");
+            return -1;
+        }
+        if (pump(t, open_deadline) != 0) return -1;
+    }
+    bind_primary(t);
     return 0;
 }
 
@@ -1154,60 +1297,29 @@ static int build_handshake(const pigeon_ngtcp2_transport *t,
     return n;
 }
 
-// Length of the 4-byte big-endian frame header (matches Go writeMessage).
-#define FRAME_HEADER_LEN 4
-
 // Write one length-prefixed message on the primary stream and flush it.
 static int send_frame(pigeon_ngtcp2_transport *t,
                       const uint8_t *payload, size_t payload_len)
 {
-    uint8_t frame[FRAME_HEADER_LEN + 256];
-    if (payload_len > sizeof(frame) - FRAME_HEADER_LEN) {
-        set_error(t, "frame too long");
+    if (send_frame_on(t, &t->slots[PRIMARY_SLOT], payload, payload_len) != 0) {
+        if (t->last_error[0] == '\0') set_error(t, "send on the primary stream failed");
         return -1;
     }
-    frame[0] = (uint8_t)(payload_len >> 24);
-    frame[1] = (uint8_t)(payload_len >> 16);
-    frame[2] = (uint8_t)(payload_len >>  8);
-    frame[3] = (uint8_t)(payload_len);
-    memcpy(frame + FRAME_HEADER_LEN, payload, payload_len);
-    if (write_stream(t, t->stream_id, frame, FRAME_HEADER_LEN + payload_len, 0) != 0) {
-        return -1;
-    }
-    return write_quic(t);
+    return 0;
 }
 
-// Read one length-prefixed message from the primary stream (still the
-// legacy t->recv_buf — must run before the primary is promoted to a
-// multi-channel slot). Fails if the payload exceeds cap.
+// Read one length-prefixed message from the primary stream. Fails if the
+// payload exceeds cap.
 static int read_frame(pigeon_ngtcp2_transport *t,
                       uint8_t *buf, size_t cap, size_t *out_len,
                       const char *what)
 {
     char msg[96];
-    uint8_t hdr[FRAME_HEADER_LEN];
-    size_t got = 0;
-    if (raw_recv_stream(t, hdr, FRAME_HEADER_LEN, &got) != 0 ||
-        got != FRAME_HEADER_LEN) {
-        snprintf(msg, sizeof(msg), "read %s length", what);
+    if (read_frame_on(t, &t->slots[PRIMARY_SLOT], buf, cap, out_len) != 0) {
+        snprintf(msg, sizeof(msg), "read %s", what);
         set_error(t, msg);
         return -1;
     }
-    uint32_t plen = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16)
-                  | ((uint32_t)hdr[2] << 8)  |  (uint32_t)hdr[3];
-    if (plen > cap) {
-        snprintf(msg, sizeof(msg), "%s too long", what);
-        set_error(t, msg);
-        return -1;
-    }
-    got = 0;
-    if (plen > 0 &&
-        (raw_recv_stream(t, buf, plen, &got) != 0 || got != plen)) {
-        snprintf(msg, sizeof(msg), "read %s payload", what);
-        set_error(t, msg);
-        return -1;
-    }
-    *out_len = plen;
     return 0;
 }
 
@@ -1301,8 +1413,11 @@ static int read_greeting_ack(pigeon_ngtcp2_transport *t)
     return 0;
 }
 
-// Vtable serialization. io_users counts calls even while their lock is released
-// in wait_io; close waits for every active caller before deleting ngtcp2.
+// ---- Vtable entry points ----
+//
+// io_users counts calls even while their lock is released in pump;
+// close waits for every active caller before deleting ngtcp2.
+
 static int io_enter(pigeon_ngtcp2_transport *t)
 {
     pthread_mutex_lock(&t->io_mu);
@@ -1310,6 +1425,7 @@ static int io_enter(pigeon_ngtcp2_transport *t)
     t->io_users++;
     return 0;
 }
+
 static void io_leave(pigeon_ngtcp2_transport *t)
 {
     if (--t->io_users == 0) pthread_cond_broadcast(&t->io_idle);
@@ -1320,7 +1436,7 @@ static int transport_send_datagram(void *userdata, const uint8_t *data, size_t l
 {
     pigeon_ngtcp2_transport *t = userdata;
     if (io_enter(t) != 0) return -1;
-    int rv = raw_send_datagram(userdata, data, len);
+    int rv = raw_send_datagram(t, data, len);
     io_leave(t);
     return rv;
 }
@@ -1329,7 +1445,7 @@ static int transport_recv_datagram(void *userdata, uint8_t *buf, size_t len, siz
 {
     pigeon_ngtcp2_transport *t = userdata;
     if (io_enter(t) != 0) return -1;
-    int rv = raw_recv_datagram(userdata, buf, len, out);
+    int rv = raw_recv_datagram(t, buf, len, out);
     io_leave(t);
     return rv;
 }
@@ -1338,7 +1454,7 @@ static int transport_open_stream(void *userdata, pigeon_stream_handle **out)
 {
     pigeon_ngtcp2_transport *t = userdata;
     if (io_enter(t) != 0) return -1;
-    int rv = raw_open_stream(userdata, out);
+    int rv = raw_open_stream(t, out);
     io_leave(t);
     return rv;
 }
@@ -1347,7 +1463,7 @@ static int transport_accept_stream(void *userdata, pigeon_stream_handle **out)
 {
     pigeon_ngtcp2_transport *t = userdata;
     if (io_enter(t) != 0) return -1;
-    int rv = raw_accept_stream(userdata, out);
+    int rv = raw_accept_stream(t, out);
     io_leave(t);
     return rv;
 }
@@ -1356,7 +1472,7 @@ static int transport_send_on_stream(void *userdata, pigeon_stream_handle *h, con
 {
     pigeon_ngtcp2_transport *t = userdata;
     if (io_enter(t) != 0) return -1;
-    int rv = raw_send_on_stream(userdata, h, data, len);
+    int rv = raw_send_on_stream(t, h, data, len);
     io_leave(t);
     return rv;
 }
@@ -1365,17 +1481,7 @@ static int transport_recv_on_stream(void *userdata, pigeon_stream_handle *h, uin
 {
     pigeon_ngtcp2_transport *t = userdata;
     if (io_enter(t) != 0) return -1;
-    pigeon_ngtcp2_stream_slot *slot = (pigeon_ngtcp2_stream_slot *)h;
-    if (!slot || slot->readers) { io_leave(t); return -1; }
-    slot->readers++;
-    int rv = raw_recv_on_stream(userdata, h, buf, len, out);
-    slot->readers--;
-    // Keep the application handle through all buffered frames. Recycle only
-    // after the caller observes EOF (or an incomplete final frame), once
-    // both QUIC halves are finished. A reset cancels immediately.
-    if (!slot->readers && (slot->closing ||
-        (rv != 0 && slot->fin_received && slot->write_closed &&
-         slot->recv_buf.used == 0))) slot->in_use = false;
+    int rv = raw_recv_on_stream(t, h, buf, len, out);
     io_leave(t);
     return rv;
 }
@@ -1384,7 +1490,7 @@ static int transport_close_stream(void *userdata, pigeon_stream_handle *h)
 {
     pigeon_ngtcp2_transport *t = userdata;
     if (io_enter(t) != 0) return -1;
-    int rv = raw_close_stream(userdata, h);
+    int rv = raw_close_stream(t, h);
     io_leave(t);
     return rv;
 }
@@ -1393,15 +1499,95 @@ static int transport_reset_stream(void *userdata, pigeon_stream_handle *h)
 {
     pigeon_ngtcp2_transport *t = userdata;
     if (io_enter(t) != 0) return -1;
-    int rv = raw_reset_stream(userdata, h);
+    int rv = raw_reset_stream(t, h);
     io_leave(t);
     return rv;
+}
+
+// The core is done with the handle. A stream QUIC has not finished yet is
+// stopped (STOP_SENDING for an unfinished read half, RESET_STREAM for an
+// unclosed write half), so ngtcp2 closes it and the slot recycles.
+static void transport_release_stream(void *userdata, pigeon_stream_handle *h)
+{
+    pigeon_ngtcp2_transport *t = userdata;
+    if (io_enter(t) != 0) return;
+    pigeon_ngtcp2_stream_slot *s = slot_of(t, h);
+    if (s && s != &t->slots[PRIMARY_SLOT]) {
+        s->released = true;
+        if (!s->quic_closed && t->conn && !t->broken) {
+            if (!s->fin_received && !s->peer_reset) {
+                (void)ngtcp2_conn_shutdown_stream_read(conn_of(t), 0, s->stream_id, STREAM_RESET_CODE);
+            }
+            if (!s->write_closed) {
+                (void)ngtcp2_conn_shutdown_stream_write(conn_of(t), 0, s->stream_id, STREAM_RESET_CODE);
+            }
+            (void)write_quic(t);
+        }
+        drop_received(t, s);
+        slot_try_release(t, s);
+    }
+    io_leave(t);
+}
+
+static bool any_unread(const pigeon_ngtcp2_transport *t)
+{
+    for (int i = 0; i < PIGEON_NGTCP2_MAX_SLOTS; i++) {
+        if (t->slots[i].in_use && t->slots[i].recv_buf.used > 0) return true;
+    }
+    return false;
+}
+
+static int transport_set_read_deadline(void *userdata, uint32_t timeout_ms, unsigned flags)
+{
+    pigeon_ngtcp2_transport *t = userdata;
+    if (io_enter(t) != 0) return -1;
+    t->read_deadline_ns = 0;
+    t->deadline_pending_ns = 0;
+    if (timeout_ms > 0) {
+        uint64_t d = (uint64_t)timeout_ms * NS_PER_MS;
+        if ((flags & PIGEON_TRANSPORT_DEADLINE_FROM_FIRST_BYTE) && !any_unread(t)) {
+            t->deadline_pending_ns = d;
+        } else {
+            t->read_deadline_ns = now_ns() + d;
+        }
+    }
+    io_leave(t);
+    return 0;
+}
+
+// Writes CONNECTION_CLOSE with an application error code, once.
+static void send_connection_close(pigeon_ngtcp2_transport *t, uint64_t app_error_code)
+{
+    if (!t->conn || t->close_sent) return;
+    t->close_sent = true;
+    uint8_t buf[PKT_BUF_LEN];
+    ngtcp2_path_storage ps;
+    ngtcp2_pkt_info pi;
+    ngtcp2_ccerr ccerr;
+    ngtcp2_ccerr_default(&ccerr);
+    ngtcp2_ccerr_set_application_error(&ccerr, app_error_code, NULL, 0);
+    ngtcp2_path_storage_zero(&ps);
+    ngtcp2_ssize n = ngtcp2_conn_write_connection_close(conn_of(t), &ps.path, &pi,
+                                                        buf, sizeof(buf), &ccerr, now_ns());
+    if (n > 0 && t->fd >= 0) (void)send(t->fd, buf, (size_t)n, 0);
+}
+
+// Abort (docs/protocol-v2.md section 14): close the connection with the
+// application error code and fail every call, blocked ones included
+// (they see broken within IO_POLL_MS). The memory is freed by close.
+static void transport_abort(void *userdata, uint64_t app_error_code)
+{
+    pigeon_ngtcp2_transport *t = userdata;
+    if (io_enter(t) != 0) return;
+    send_connection_close(t, app_error_code);
+    set_broken(t, "aborted");
+    io_leave(t);
 }
 
 // ---- Public API ----
 
 int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
-                                  const pigeon_ngtcp2_config *cfg)
+                                 const pigeon_ngtcp2_config *cfg)
 {
     if (!t || !cfg || !cfg->host || !cfg->port) {
         if (t) set_error(t, "invalid arguments");
@@ -1411,14 +1597,19 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
     // reach); REGISTER accepts NULL/"" (the relay assigns one).
     if ((cfg->role == PIGEON_ROLE_CONNECT || cfg->role == PIGEON_ROLE_LISTEN) &&
         (!cfg->instance_id || cfg->instance_id[0] == '\0')) {
-        if (t) set_error(t, "instance_id required for CONNECT/LISTEN role");
+        set_error(t, "instance_id required for CONNECT/LISTEN role");
+        return -1;
+    }
+    if (sodium_init() < 0) {
+        set_error(t, "sodium_init failed");
         return -1;
     }
 
     memset(t, 0, sizeof(*t));
-    t->fd               = -1;
-    t->stream_id        = -1;
-    t->primary_slot_idx = -1;
+    t->fd        = -1;
+    t->stream_id = -1;
+    // Every slot starts free, before any callback can allocate one.
+    for (int i = 0; i < PIGEON_NGTCP2_MAX_SLOTS; i++) t->slots[i].stream_id = -1;
     pthread_mutex_init(&t->io_mu, NULL);
     pthread_cond_init(&t->io_idle, NULL);
     t->io_ready = true;
@@ -1435,93 +1626,46 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
     t->verify_peer = cfg->verify_peer;
     t->role        = cfg->role;
 
-    // 1. UDP socket.
-    if (make_udp_socket(t, cfg->host, cfg->port) != 0) return -1;
-
-    // 2. TLS (SSL_CTX + SSL).
-    if (init_ssl(t, cfg) != 0) {
-        close(t->fd); t->fd = -1;
-        return -1;
-    }
-
-    // 3. QUIC connection object.
-    if (init_quic(t) != 0) {
-        SSL_free((SSL *)t->ssl);
-        SSL_CTX_free((SSL_CTX *)t->ssl_ctx);
-        close(t->fd); t->fd = -1;
-        return -1;
-    }
-
-    // 4. Run QUIC handshake.
-    int timeout_ms = cfg->timeout_ms > 0 ? cfg->timeout_ms : 10000;
-    if (run_handshake(t, timeout_ms) != 0) {
+    // 1. UDP socket, 2. TLS, 3. the QUIC connection object.
+    if (make_udp_socket(t, cfg->host, cfg->port) != 0 ||
+        init_ssl(t, cfg) != 0 || init_quic(t) != 0) {
         pigeon_ngtcp2_transport_close(t);
         return -1;
     }
 
-    // 5. Open bidirectional stream (may already be open via callback).
-    if (t->stream_id == -1) {
-        int rv = ngtcp2_conn_open_bidi_stream((ngtcp2_conn *)t->conn,
-                                               &t->stream_id, NULL);
-        if (rv != 0 && rv != NGTCP2_ERR_STREAM_ID_BLOCKED) {
-            char msg[128];
-            snprintf(msg, sizeof(msg),
-                     "ngtcp2_conn_open_bidi_stream: %s", ngtcp2_strerror(rv));
-            set_error(t, msg);
-            pigeon_ngtcp2_transport_close(t);
-            return -1;
-        }
-        if (rv == NGTCP2_ERR_STREAM_ID_BLOCKED) {
-            if (wait_stream_open(t, 5000) != 0) {
-                pigeon_ngtcp2_transport_close(t);
-                return -1;
-            }
-        }
-    }
-
-    // 6. Send pigeon protocol greeting.
-    if (send_pigeon_handshake(t) != 0) {
-        pigeon_ngtcp2_transport_close(t);
-        return -1;
-    }
-    t->handshake_done = 1;
-
-    // 6a. Ownership proof (🎯T73.10): REGISTER with a requested ID and
-    //     every LISTEN answer the relay's challenge before the ack.
+    // The bring-up runs under io_mu, like every later call, so pump can
+    // release it while it waits.
+    pthread_mutex_lock(&t->io_mu);
+    int timeout_ms = cfg->timeout_ms > 0 ? cfg->timeout_ms : HANDSHAKE_DEFAULT_MS;
+    // 4. The QUIC handshake and the primary stream; 5. the greeting.
+    bool ok = run_handshake(t, timeout_ms) == 0 && send_pigeon_handshake(t) == 0;
+    // 6. Ownership proof (🎯T73.10): REGISTER with a requested ID and
+    //    every LISTEN answer the relay's challenge before the ack.
     bool needs_proof = t->role == PIGEON_ROLE_LISTEN ||
         (t->role == PIGEON_ROLE_REGISTER && t->instance_id[0] != '\0');
-    if (needs_proof && answer_relay_challenge(t, cfg) != 0) {
+    if (ok && needs_proof) ok = answer_relay_challenge(t, cfg) == 0;
+    // 7. The relay's framed ack: REGISTER → assigned instance ID,
+    //    LISTEN / CONNECT → ack.
+    if (ok) ok = read_greeting_ack(t) == 0;
+    pthread_mutex_unlock(&t->io_mu);
+    if (!ok) {
         pigeon_ngtcp2_transport_close(t);
         return -1;
     }
 
-    // 6b. Read the relay's framed greeting ack on the primary (T45):
-    //     REGISTER → assigned instance ID, LISTEN/CONNECT → ack. Must
-    //     happen before the primary is promoted to a multi-channel slot
-    //     (it reads the legacy t->recv_buf).
-    if (read_greeting_ack(t) != 0) {
-        pigeon_ngtcp2_transport_close(t);
-        return -1;
-    }
-
-    // 7. Wire up the vtable.
-    t->transport.userdata       = t;
-    t->transport.send_datagram  = transport_send_datagram;
-    t->transport.recv_datagram  = transport_recv_datagram;
-    t->transport.open_stream    = transport_open_stream;
-    t->transport.accept_stream  = transport_accept_stream;
-    t->transport.send_on_stream = transport_send_on_stream;
-    t->transport.recv_on_stream = transport_recv_on_stream;
-    t->transport.close_stream   = transport_close_stream;
-    t->transport.reset_stream   = transport_reset_stream;
-
-    // Mark all extra-stream slots as free.
-    for (int i = 0; i < PIGEON_NGTCP2_MAX_EXTRA_STREAMS; i++) {
-        t->extra_streams[i].stream_id = -1;
-        t->extra_streams[i].in_use    = false;
-    }
-
-    t->io_active = true;
+    // 8. Wire up the vtable.
+    t->transport.userdata          = t;
+    t->transport.send_datagram     = transport_send_datagram;
+    t->transport.recv_datagram     = transport_recv_datagram;
+    t->transport.open_stream       = transport_open_stream;
+    t->transport.accept_stream     = transport_accept_stream;
+    t->transport.send_on_stream    = transport_send_on_stream;
+    t->transport.recv_on_stream    = transport_recv_on_stream;
+    t->transport.close_stream      = transport_close_stream;
+    t->transport.reset_stream      = transport_reset_stream;
+    t->transport.set_read_deadline = transport_set_read_deadline;
+    t->transport.abort             = transport_abort;
+    t->transport.release_stream    = transport_release_stream;
     return 0;
 }
 
@@ -1539,19 +1683,9 @@ void pigeon_ngtcp2_transport_close(pigeon_ngtcp2_transport *t)
     }
 
     if (t->conn) {
-        // Send a CONNECTION_CLOSE packet.
-        uint8_t buf[1280];
-        ngtcp2_path_storage ps;
-        ngtcp2_pkt_info pi;
-        ngtcp2_ccerr ccerr;
-        ngtcp2_ccerr_default(&ccerr);
-        ngtcp2_path_storage_zero(&ps);
-        ngtcp2_ssize n = ngtcp2_conn_write_connection_close(
-            (ngtcp2_conn *)t->conn, &ps.path, &pi,
-            buf, sizeof(buf), &ccerr, now_ns());
-        if (n > 0 && t->fd >= 0) {
-            send(t->fd, buf, (size_t)n, 0);
-        }
+        // A graceful close is application error 0x0 (section 13); an
+        // abort already sent its own CONNECTION_CLOSE.
+        send_connection_close(t, 0);
         ngtcp2_conn_del((ngtcp2_conn *)t->conn);
         t->conn = NULL;
     }
@@ -1569,13 +1703,20 @@ void pigeon_ngtcp2_transport_close(pigeon_ngtcp2_transport *t)
         t->fd = -1;
     }
 
-    // Free any buffered datagrams.
-    for (int i = 0; i < t->dgram_count; i++) {
-        int idx = (t->dgram_head + i) % 16;
-        free(t->dgram_data[idx]);
-        t->dgram_data[idx] = NULL;
+    // ngtcp2 is gone, so nothing references the retained send data.
+    for (int i = 0; i < PIGEON_NGTCP2_MAX_SLOTS; i++) {
+        pigeon_ngtcp2_stream_slot *s = &t->slots[i];
+        ring_free(&s->recv_buf);
+        slot_free_chunks(s);
+        s->in_use = false;
     }
-    t->dgram_count = 0;
+    t->accept_count = 0;
+    while (t->dgram_count > 0) {
+        free(t->dgram_data[t->dgram_head]);
+        t->dgram_data[t->dgram_head] = NULL;
+        t->dgram_head = (t->dgram_head + 1) % PIGEON_NGTCP2_DGRAM_QUEUE;
+        t->dgram_count--;
+    }
     OPENSSL_cleanse(t->listen_capability, sizeof(t->listen_capability));
     t->has_listen_capability = false;
     if (t->io_ready) pthread_mutex_unlock(&t->io_mu);
@@ -1586,30 +1727,8 @@ pigeon_ngtcp2_transport_primary_handle(pigeon_ngtcp2_transport *t)
 {
     if (!t || !t->io_ready) return NULL;
     pthread_mutex_lock(&t->io_mu);
-    if (t->closed || t->stream_id < 0) { pthread_mutex_unlock(&t->io_mu); return NULL; }
-    // Idempotent — return the previously-allocated slot.
-    if (t->primary_slot_idx >= 0) {
-        pthread_mutex_unlock(&t->io_mu);
-        return (pigeon_stream_handle *)
-               &t->extra_streams[t->primary_slot_idx];
-    }
-    // Bind the primary into an extra-streams slot so the post-T22
-    // session API can treat it uniformly with peer-opened sub-streams.
-    // peer_opened=false because we (the QUIC client) opened it.
-    int slot = alloc_extra_slot(t, t->stream_id, false);
-    if (slot < 0) { pthread_mutex_unlock(&t->io_mu); return NULL; }
-    t->primary_slot_idx = slot;
-    // Migrate any bytes already buffered on the legacy primary
-    // recv_buf into the new slot — those bytes arrived before the
-    // primary was promoted to a multi-channel slot and would
-    // otherwise be lost on the first recv_on_stream call.
-    while (t->recv_buf.used > 0) {
-        uint8_t scratch[256];
-        size_t want = sizeof(scratch);
-        if (want > t->recv_buf.used) want = t->recv_buf.used;
-        size_t got = ringbuf_pop(&t->recv_buf, scratch, want);
-        ringbuf_push(&t->extra_streams[slot].recv_buf, scratch, got);
-    }
+    pigeon_stream_handle *h = NULL;
+    if (!t->closed && t->slots[PRIMARY_SLOT].in_use) h = slot_handle(t, PRIMARY_SLOT);
     pthread_mutex_unlock(&t->io_mu);
-    return (pigeon_stream_handle *)&t->extra_streams[slot];
+    return h;
 }

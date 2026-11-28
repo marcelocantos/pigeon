@@ -46,6 +46,12 @@ package csdke2e
 //
 // extern int csdke2eLookupTrampoline(void *userdata, uint8_t *peer_static, pigeon_pairing_record *out);
 //
+// // csdke2e_pigeon.c: a client that sends message 1 and goes silent.
+// extern pigeon_ngtcp2_transport *csdke2e_connect_silent(const char *host, const char *port,
+//                                                        const pigeon_keypair *id,
+//                                                        const pigeon_pairing_record *rec);
+// extern void csdke2e_silent_close(pigeon_ngtcp2_transport *t);
+//
 // // Args built on the C stack: a Go-allocated struct would hold Go
 // // pointers, which cgo forbids.
 // static int csdke2e_register(const char *host, const char *port, const char *instance_id,
@@ -254,6 +260,56 @@ func (l *listenerHandle) Accept() (*sessionHandle, error) {
 	return &sessionHandle{c: s, ownedByCaller: true}, nil
 }
 
+// AcceptRC is Accept returning the C status, so a test can tell a
+// handshake timeout (PIGEON_ERR_TIMEOUT) from other failures.
+func (l *listenerHandle) AcceptRC() (*sessionHandle, int) {
+	var s *C.pigeon_session
+	if rv := C.pigeon_listener_accept(l.c, &s); rv != 0 {
+		return nil, int(rv)
+	}
+	return &sessionHandle{c: s, ownedByCaller: true}, 0
+}
+
+// errTimeout is PIGEON_ERR_TIMEOUT.
+const errTimeout = int(C.PIGEON_ERR_TIMEOUT)
+
+// silentClient is a client transport that sent session-handshake
+// message 1 and then nothing (🎯T73.12).
+type silentClient struct {
+	t *C.pigeon_ngtcp2_transport
+}
+
+func connectSilent(host, port, clientInstanceID string, rec *PairingRecord) (*silentClient, error) {
+	v, ok := identityKeys.Load(clientInstanceID)
+	if !ok {
+		return nil, fmt.Errorf("no keypair recorded for %s", clientInstanceID)
+	}
+	kp := v.(C.pigeon_keypair)
+	defer C.pigeon_secure_zero(unsafe.Pointer(&kp), C.sizeof_pigeon_keypair)
+	cHost := C.CString(host)
+	defer C.free(unsafe.Pointer(cHost))
+	cPort := C.CString(port)
+	defer C.free(unsafe.Pointer(cPort))
+	cRec := (*C.pigeon_pairing_record)(C.calloc(1, C.sizeof_pigeon_pairing_record))
+	defer func() {
+		C.pigeon_pairing_record_wipe(cRec)
+		C.free(unsafe.Pointer(cRec))
+	}()
+	recordToC(rec, cRec)
+	t := C.csdke2e_connect_silent(cHost, cPort, &kp, cRec)
+	if t == nil {
+		return nil, errors.New("csdke2e_connect_silent failed")
+	}
+	return &silentClient{t: t}, nil
+}
+
+func (c *silentClient) Close() {
+	if c != nil && c.t != nil {
+		C.csdke2e_silent_close(c.t)
+		c.t = nil
+	}
+}
+
 // --- pigeon_connect ---
 
 // connectClient dials connect:<rec.PeerInstanceID> with the C SDK and
@@ -405,6 +461,31 @@ func (s *streamHandle) Reset() error {
 		return errors.New("pigeon_stream_reset failed")
 	}
 	return nil
+}
+
+// RecvRC receives one message, returning the C status (a length, or a
+// PIGEON_ERR_* code such as PIGEON_ERR_EOF).
+func (s *streamHandle) RecvRC() ([]byte, int) {
+	buf := make([]byte, 1<<20)
+	n := C.pigeon_stream_recv(s.c, (*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)))
+	if n < 0 {
+		return nil, int(n)
+	}
+	return buf[:int(n)], int(n)
+}
+
+// errEOF is PIGEON_ERR_EOF: the peer's verified close record.
+const errEOF = int(C.PIGEON_ERR_EOF)
+
+// maxRecordPlaintext is the largest message one stream record carries.
+const maxRecordPlaintext = int(C.PIGEON_MAX_RECORD_PLAINTEXT)
+
+// Free wipes and frees the stream (close or reset it first).
+func (s *streamHandle) Free() {
+	if s != nil && s.c != nil {
+		C.pigeon_stream_free(s.c)
+		s.c = nil
+	}
 }
 
 func (s *streamHandle) Recv() ([]byte, error) {

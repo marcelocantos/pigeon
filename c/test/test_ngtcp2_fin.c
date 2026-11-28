@@ -1,76 +1,238 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
-// Deterministic callback-to-framed-reader regression: no network or timer.
-// Include the transport to exercise its actual private ngtcp2 callback and
-// framed read path, rather than a duplicate model of their state transitions.
+//
+// Deterministic regressions for the ngtcp2 transport's receive side and
+// slot lifetime (🎯T73.12): no network or timer. It #includes the
+// transport to drive its real ngtcp2 callbacks and framed reads with
+// t->conn == NULL (the transport's test seam), rather than a model of
+// them.
+
 #include "../src/ngtcp2_transport.c"
 
-static void check_frame(const uint8_t *frame, size_t size, bool fin,
-                        uint32_t close_flags, bool expect_reply)
+#include <assert.h>
+
+static int checks = 0;
+#define CHECK(cond) do { checks++; if (!(cond)) { \
+    fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); exit(1); } } while (0)
+
+static pigeon_ngtcp2_transport *seam_new(void)
 {
     pigeon_ngtcp2_transport *t = calloc(1, sizeof(*t));
-    assert(t);
+    CHECK(t != NULL);
+    t->fd = -1;
     t->stream_id = -1;
+    for (int i = 0; i < PIGEON_NGTCP2_MAX_SLOTS; i++) t->slots[i].stream_id = -1;
     pthread_mutex_init(&t->io_mu, NULL);
     pthread_cond_init(&t->io_idle, NULL);
-    int idx = alloc_extra_slot(t, 4, false);
-    assert(idx >= 0);
-    pigeon_ngtcp2_stream_slot *s = &t->extra_streams[idx];
-    ringbuf_push(&s->recv_buf, frame, size); // queued by recv_stream_data_cb
-    s->fin_received = fin;                   // same pump as stream_close_cb
-    assert(stream_close_cb(NULL, close_flags, 4, 0, t, NULL) == 0);
-    assert(s->in_use); // a callback never disposes an application handle
-    uint8_t reply[16] = {0};
-    size_t n = 99;
-    int rc = transport_recv_on_stream(t, (pigeon_stream_handle *)s,
-                                reply, sizeof(reply), &n);
-    if (expect_reply) {
-        assert(rc == 0 && n == 3 && memcmp(reply, "yes", 3) == 0);
-        assert(transport_recv_on_stream(t, (pigeon_stream_handle *)s,
-                                  reply, sizeof(reply), &n) == -1); // EOF
-    } else {
-        assert(rc == -1); // partial header/payload or reset, never success
-    }
-    assert(!s->in_use);
+    t->io_ready = true;
+    return t;
+}
+
+static void seam_free(pigeon_ngtcp2_transport *t)
+{
+    pigeon_ngtcp2_transport_close(t);
     pthread_cond_destroy(&t->io_idle);
     pthread_mutex_destroy(&t->io_mu);
     free(t);
 }
 
+// A peer-opened stream, delivered through the callbacks, accepted.
+static pigeon_stream_handle *peer_stream(pigeon_ngtcp2_transport *t, int64_t id)
+{
+    CHECK(stream_open_cb(NULL, id, t) == 0);
+    pigeon_stream_handle *h = NULL;
+    CHECK(transport_accept_stream(t, &h) == 0 && h != NULL);
+    return h;
+}
+
+static void deliver(pigeon_ngtcp2_transport *t, int64_t id, const uint8_t *p, size_t n, bool fin)
+{
+    CHECK(recv_stream_data_cb(NULL, fin ? NGTCP2_STREAM_DATA_FLAG_FIN : 0, id, 0, p, n, t, NULL) == 0);
+}
+
+static const uint8_t k_frame[] = {0, 0, 0, 3, 'y', 'e', 's'};
+
+static void check_frame(size_t size, uint32_t close_flags, bool expect_reply)
+{
+    pigeon_ngtcp2_transport *t = seam_new();
+    pigeon_stream_handle *h = peer_stream(t, 1);
+    deliver(t, 1, k_frame, size, true);
+    CHECK(stream_close_cb(NULL, close_flags, 1, 0, t, NULL) == 0);
+    CHECK(slot_of(t, h) != NULL); // a callback never disposes of an application handle
+    uint8_t reply[16] = {0};
+    size_t n = 99;
+    int rc = transport_recv_on_stream(t, h, reply, sizeof(reply), &n);
+    if (expect_reply) {
+        CHECK(rc == 0 && n == 3 && memcmp(reply, "yes", 3) == 0);
+        CHECK(transport_recv_on_stream(t, h, reply, sizeof(reply), &n) == PIGEON_TRANSPORT_STREAM_END);
+    } else {
+        CHECK(rc == -1); // partial header/payload or reset, never success
+    }
+    // The read half ended and ngtcp2 closed the stream: the slot is freed
+    // and its handle refused from now on.
+    CHECK(slot_of(t, h) == NULL);
+    CHECK(transport_recv_on_stream(t, h, reply, sizeof(reply), &n) == -1);
+    seam_free(t);
+}
+
+// Bytes beyond the stream window are a hard failure, never a silent
+// truncation; within it nothing is lost however the bytes arrive.
+static void check_window(void)
+{
+    pigeon_ngtcp2_transport *t = seam_new();
+    pigeon_stream_handle *h = peer_stream(t, 1);
+    static uint8_t big[PIGEON_NGTCP2_STREAM_WINDOW];
+    // One frame filling the window exactly: header + window - 4 bytes.
+    size_t payload = PIGEON_NGTCP2_STREAM_WINDOW - FRAME_HEADER_LEN;
+    big[0] = (uint8_t)(payload >> 24);
+    big[1] = (uint8_t)(payload >> 16);
+    big[2] = (uint8_t)(payload >> 8);
+    big[3] = (uint8_t)payload;
+    for (size_t i = FRAME_HEADER_LEN; i < sizeof(big); i++) big[i] = (uint8_t)(i * 7);
+    // Delivered in odd-sized pieces so the ring grows and wraps.
+    size_t off = 0, step = 1;
+    while (off < sizeof(big)) {
+        size_t n = sizeof(big) - off < step ? sizeof(big) - off : step;
+        deliver(t, 1, big + off, n, false);
+        off += n;
+        step = step * 3 + 1;
+    }
+    CHECK(!t->broken);
+    uint8_t one = 0;
+    CHECK(recv_stream_data_cb(NULL, 0, 1, 0, &one, 1, t, NULL) == NGTCP2_ERR_CALLBACK_FAILURE);
+    CHECK(t->broken); // loud: the connection fails rather than drop a byte
+    t->broken = false;
+    static uint8_t out[PIGEON_NGTCP2_STREAM_WINDOW];
+    size_t n = 0;
+    CHECK(transport_recv_on_stream(t, h, out, sizeof(out), &n) == 0 && n == payload);
+    CHECK(memcmp(out, big + FRAME_HEADER_LEN, payload) == 0);
+    // Reading freed the window: the next bytes fit again.
+    deliver(t, 1, k_frame, sizeof(k_frame), false);
+    CHECK(transport_recv_on_stream(t, h, out, sizeof(out), &n) == 0 && n == 3);
+    seam_free(t);
+}
+
+// Slot budgets, generations and the accept queue.
+static void check_slots(void)
+{
+    pigeon_ngtcp2_transport *t = seam_new();
+    // The peer gets exactly its budget; a stream beyond it is refused,
+    // not queued over another's slot.
+    pigeon_stream_handle *hs[PIGEON_NGTCP2_MAX_PEER_STREAMS];
+    for (int i = 0; i < PIGEON_NGTCP2_MAX_PEER_STREAMS; i++) {
+        CHECK(stream_open_cb(NULL, 1 + 4 * i, t) == 0);
+    }
+    CHECK(t->peer_streams == PIGEON_NGTCP2_MAX_PEER_STREAMS);
+    int64_t extra = 1 + 4 * PIGEON_NGTCP2_MAX_PEER_STREAMS;
+    CHECK(stream_open_cb(NULL, extra, t) == 0);
+    CHECK(find_slot(t, extra) < 0 && t->accept_count == PIGEON_NGTCP2_MAX_PEER_STREAMS);
+    for (int i = 0; i < PIGEON_NGTCP2_MAX_PEER_STREAMS; i++) {
+        CHECK(transport_accept_stream(t, &hs[i]) == 0);
+        CHECK(slot_of(t, hs[i]) != NULL && slot_of(t, hs[i])->stream_id == 1 + 4 * i);
+    }
+    // A reset stream is released once ngtcp2 closes it; its slot is
+    // reused under a new generation, and the old handle stays dead.
+    CHECK(transport_reset_stream(t, hs[0]) == 0);
+    CHECK(slot_of(t, hs[0]) != NULL); // not before ngtcp2's stream_close
+    CHECK(stream_close_cb(NULL, NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET, 1, 0, t, NULL) == 0);
+    CHECK(slot_of(t, hs[0]) == NULL && t->peer_streams == PIGEON_NGTCP2_MAX_PEER_STREAMS - 1);
+    pigeon_stream_handle *again = peer_stream(t, extra + 4);
+    CHECK(again != hs[0] && slot_of(t, again) != NULL && slot_of(t, hs[0]) == NULL);
+    uint8_t buf[8];
+    size_t n = 0;
+    CHECK(transport_recv_on_stream(t, hs[0], buf, sizeof(buf), &n) == -1);
+    CHECK(transport_send_on_stream(t, hs[0], buf, 1) == -1);
+    CHECK(transport_close_stream(t, hs[0]) == -1 && transport_reset_stream(t, hs[0]) == -1);
+    // release_stream gives a handle up: the slot recycles once ngtcp2
+    // has closed the stream, without the application reading to the end.
+    pigeon_stream_handle *rel = hs[1];
+    transport_release_stream(t, rel);
+    CHECK(slot_of(t, rel) != NULL && slot_of(t, rel)->released);
+    CHECK(stream_close_cb(NULL, 0, slot_of(t, rel)->stream_id, 0, t, NULL) == 0);
+    CHECK(slot_of(t, rel) == NULL);
+    // Garbage handles are refused.
+    CHECK(slot_of(t, NULL) == NULL);
+    CHECK(slot_of(t, (pigeon_stream_handle *)(uintptr_t)0xFF) == NULL);
+    // Data for an unknown local stream is ignored (credit returned), and
+    // a uni stream never takes a slot.
+    deliver(t, 0x10, k_frame, sizeof(k_frame), false);
+    CHECK(stream_open_cb(NULL, 0x3, t) == 0 && find_slot(t, 0x3) < 0);
+    seam_free(t);
+}
+
+// The primary stream's data and FIN go to slot 0.
+static void check_primary(void)
+{
+    pigeon_ngtcp2_transport *t = seam_new();
+    t->stream_id = 0;
+    bind_primary(t);
+    pigeon_stream_handle *h = pigeon_ngtcp2_transport_primary_handle(t);
+    CHECK(h != NULL && slot_of(t, h) == &t->slots[PRIMARY_SLOT]);
+    deliver(t, 0, k_frame, sizeof(k_frame), false);
+    deliver(t, 0, k_frame, sizeof(k_frame), true);
+    uint8_t buf[8];
+    size_t n = 0;
+    for (int i = 0; i < 2; i++) {
+        CHECK(transport_recv_on_stream(t, h, buf, sizeof(buf), &n) == 0 && n == 3);
+    }
+    CHECK(transport_recv_on_stream(t, h, buf, sizeof(buf), &n) == PIGEON_TRANSPORT_STREAM_END);
+    // Even closed, the primary keeps its slot until the transport closes.
+    CHECK(stream_close_cb(NULL, 0, 0, 0, t, NULL) == 0 && slot_of(t, h) != NULL);
+    seam_free(t);
+}
+
+// A FROM_FIRST_BYTE deadline starts with the first byte received, and a
+// read past the deadline reports a timeout (the frame is not consumed).
+static void check_deadline(void)
+{
+    pigeon_ngtcp2_transport *t = seam_new();
+    pigeon_stream_handle *h = peer_stream(t, 1);
+    CHECK(transport_set_read_deadline(t, 1, PIGEON_TRANSPORT_DEADLINE_FROM_FIRST_BYTE) == 0);
+    CHECK(t->read_deadline_ns == 0 && t->deadline_pending_ns != 0);
+    deliver(t, 1, k_frame, 2, false); // half a header
+    CHECK(t->read_deadline_ns != 0 && t->deadline_pending_ns == 0);
+    struct timespec ts = {0, 5 * 1000 * 1000};
+    nanosleep(&ts, NULL);
+    uint8_t buf[8];
+    size_t n = 0;
+    CHECK(transport_recv_on_stream(t, h, buf, sizeof(buf), &n) == PIGEON_TRANSPORT_TIMEOUT);
+    // Two bytes of the header were consumed: the stream cannot resume.
+    CHECK(slot_of(t, h)->peer_reset);
+    CHECK(transport_set_read_deadline(t, 0, 0) == 0 && t->read_deadline_ns == 0);
+    seam_free(t);
+}
+
+// Datagrams are queued as they arrive; one too big for the caller's
+// buffer is refused and consumed, never truncated.
+static void check_datagrams(void)
+{
+    pigeon_ngtcp2_transport *t = seam_new();
+    uint8_t d[64];
+    memset(d, 0x5a, sizeof(d));
+    for (int i = 0; i < PIGEON_NGTCP2_DGRAM_QUEUE + 3; i++) {
+        d[0] = (uint8_t)i;
+        CHECK(recv_datagram_cb(NULL, 0, d, sizeof(d), t) == 0);
+    }
+    CHECK(t->dgram_count == PIGEON_NGTCP2_DGRAM_QUEUE); // oldest dropped
+    uint8_t small[8], out[64];
+    size_t n = 0;
+    CHECK(transport_recv_datagram(t, small, sizeof(small), &n) == -1);
+    CHECK(transport_recv_datagram(t, out, sizeof(out), &n) == 0 && n == sizeof(d) && out[0] == 4);
+    seam_free(t);
+}
+
 int main(void)
 {
-    const uint8_t full[] = {0, 0, 0, 3, 'y', 'e', 's'};
-    check_frame(full, sizeof(full), true, 0, true);
-    // Two complete frames queued before close must remain individually
-    // readable; neither the close callback nor the first read frees slot.
-    pigeon_ngtcp2_transport *t = calloc(1, sizeof(*t));
-    assert(t);
-    t->stream_id = -1;
-    pthread_mutex_init(&t->io_mu, NULL);
-    pthread_cond_init(&t->io_idle, NULL);
-    int idx = alloc_extra_slot(t, 4, false);
-    pigeon_ngtcp2_stream_slot *s = &t->extra_streams[idx];
-    ringbuf_push(&s->recv_buf, full, sizeof(full));
-    ringbuf_push(&s->recv_buf, full, sizeof(full));
-    s->fin_received = true;
-    assert(stream_close_cb(NULL, 0, 4, 0, t, NULL) == 0);
-    uint8_t reply[16];
-    size_t n;
-    for (int i = 0; i < 2; i++) {
-        assert(transport_recv_on_stream(t, (pigeon_stream_handle *)s,
-                                        reply, sizeof(reply), &n) == 0);
-        assert(n == 3 && memcmp(reply, "yes", 3) == 0 && s->in_use);
-    }
-    assert(transport_recv_on_stream(t, (pigeon_stream_handle *)s,
-                                    reply, sizeof(reply), &n) == -1);
-    assert(!s->in_use);
-    pthread_cond_destroy(&t->io_idle);
-    pthread_mutex_destroy(&t->io_mu);
-    free(t);
-    check_frame(full, 2, true, 0, false); // truncated prefix
-    check_frame(full, 6, true, 0, false); // truncated payload
-    check_frame(full, sizeof(full), true,
-                NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET, false); // reset
-    puts("ngtcp2 buffered FIN/close and reset regressions: OK");
+    if (sodium_init() < 0) return 1;
+    check_frame(sizeof(k_frame), 0, true);
+    check_frame(2, 0, false);              // truncated prefix
+    check_frame(6, 0, false);              // truncated payload
+    check_frame(sizeof(k_frame), NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET, false); // reset
+    check_window();
+    check_slots();
+    check_primary();
+    check_deadline();
+    check_datagrams();
+    printf("ngtcp2 receive path, slots, deadline and datagram regressions: OK (%d checks)\n", checks);
     return 0;
 }

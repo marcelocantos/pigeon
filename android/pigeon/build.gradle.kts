@@ -217,6 +217,7 @@ val compileNativeLibrary = tasks.register<Exec>("compileNativeLibrary") {
     inputs.file(hostQuicLib)
     inputs.file("$repoRoot/c/src/ngtcp2_transport.c")
     inputs.file("$repoRoot/c/src/listener_ngtcp2.c")
+    inputs.file("$repoRoot/c/include/pigeon/ngtcp2_transport.h")
     outputs.file(nativeLibFile)
 
     doFirst {

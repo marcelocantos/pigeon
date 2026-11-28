@@ -337,6 +337,15 @@ test-c-ngtcp2: build-vendor-deps amalgamate
 		$(NGTCP2_LDFLAGS) $(SODIUM_LDFLAGS) \
 		-o c/test/test_ngtcp2
 	./c/test/test_ngtcp2
+	@# 🎯T73.12: the receive path, slot lifetime, deadline and datagram
+	@# queue through the transport's test seam (no network), under
+	@# ASan + UBSan.
+	clang -O1 -g -fno-omit-frame-pointer \
+		-fsanitize=address,undefined -fno-sanitize=function -fno-sanitize-recover=all \
+		$(NGTCP2_CFLAGS) $(SODIUM_CFLAGS) -DPIGEON_CRYPTO_LIBSODIUM \
+		c/test/test_ngtcp2_fin.c dist/pigeon.c \
+		$(NGTCP2_LDFLAGS) $(SODIUM_LDFLAGS) -o c/test/test_ngtcp2_fin
+	ASAN_OPTIONS=detect_leaks=$(NOISE_ASAN_LEAKS):abort_on_error=1 ./c/test/test_ngtcp2_fin
 	@# 🎯T32.4: cgo-driven live round-trips through the C SDK
 	@# (pigeon_register / pigeon_connect / pigeon_listener_accept)
 	@# against an in-process Go relay (pigeon.NewQUICServer). Build

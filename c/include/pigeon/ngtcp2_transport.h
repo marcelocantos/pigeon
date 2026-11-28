@@ -31,12 +31,19 @@
 //
 // Memory model
 // ------------
-// pigeon_ngtcp2_transport contains all state.  Callers may allocate it
-// on the stack, as a static, or embedded in a larger struct — no heap
-// allocation is required by pigeon's transport layer itself.
+// pigeon_ngtcp2_transport is caller-allocated (zero it first). Stream
+// receive buffers, retained send data and queued datagrams are heap
+// allocations that pigeon_ngtcp2_transport_close frees. ngtcp2 and
+// OpenSSL allocate internally as well.
 //
-// ngtcp2 and OpenSSL will internally allocate memory as needed; that is
-// outside pigeon's scope and is documented here as the accepted boundary.
+// Flow control
+// ------------
+// Receive credit is returned as the application reads (never when bytes
+// merely arrive), so a stream holds at most PIGEON_NGTCP2_STREAM_WINDOW
+// unread bytes and nothing is ever dropped. Sends block (with the lock
+// released) until the peer grants credit; a reset, abort or close
+// interrupts them. A send that fails part-way breaks the stream's write
+// side for good, so no frame can follow a partial one.
 //
 // Thread safety
 // -------------
@@ -44,7 +51,8 @@
 // receives on the same stream are unsupported. Stop initiating new calls
 // before close: it joins already-entered transport operations, but callers
 // must keep the enclosing session alive until high-level calls have joined.
-// No call may start after teardown begins.
+// No call may start after teardown begins. The abort hook may run while
+// other calls block; it fails them.
 //
 // TLS certificate validation
 // --------------------------
@@ -73,11 +81,28 @@ typedef void pigeon_ngtcp2_conn_handle;
 // Maximum receive buffer per packet.
 #define PIGEON_NGTCP2_MAX_PKT 65536
 
-// Maximum pending send data in the stream send buffer.
-#define PIGEON_NGTCP2_STREAM_BUF 65536
+// Flow control (🎯T73.12). Each stream may have at most this many
+// received bytes the application has not read yet; credit returns as the
+// application reads, never before, so nothing that arrives is dropped.
+// The receive buffer grows on demand up to this bound.
+#define PIGEON_NGTCP2_STREAM_WINDOW (256u * 1024u)
 
-// Maximum pending received stream data.
-#define PIGEON_NGTCP2_RECV_BUF 65536
+// Concurrent streams the peer may open (advertised as
+// initial_max_streams_bidi and topped up as their slots are released),
+// and streams this side may have open at once besides the primary.
+#define PIGEON_NGTCP2_MAX_PEER_STREAMS  16
+#define PIGEON_NGTCP2_MAX_LOCAL_STREAMS 16
+
+// The slot table: the primary stream (slot 0) plus both budgets.
+#define PIGEON_NGTCP2_MAX_SLOTS (1 + PIGEON_NGTCP2_MAX_PEER_STREAMS + PIGEON_NGTCP2_MAX_LOCAL_STREAMS)
+
+// The connection's receive window covers every slot's stream window, so
+// one unread stream cannot starve the others.
+#define PIGEON_NGTCP2_CONN_WINDOW ((uint64_t)PIGEON_NGTCP2_MAX_SLOTS * PIGEON_NGTCP2_STREAM_WINDOW)
+
+// Buffered inbound datagrams; beyond this the oldest is dropped
+// (datagrams are unreliable).
+#define PIGEON_NGTCP2_DGRAM_QUEUE 16
 
 // Role of this transport endpoint relative to the relay handshake
 // (T45 remote-Listen L1; see protocol/wireformats.yaml).
@@ -127,31 +152,43 @@ typedef struct {
     const uint8_t        *listen_capability;
 } pigeon_ngtcp2_config;
 
-// Internal ring-buffer for stream receive data.
+// A stream's received, unread bytes: a ring that grows on demand (heap)
+// up to PIGEON_NGTCP2_STREAM_WINDOW.
 typedef struct {
-    uint8_t  buf[PIGEON_NGTCP2_RECV_BUF];
+    uint8_t *buf;
+    size_t   cap;
     size_t   head;   // read position
-    size_t   tail;   // write position
     size_t   used;   // bytes available
 } pigeon_stream_ringbuf;
 
-// Maximum concurrent extra (non-primary) streams per ngtcp2 transport.
-// The post-T22 wire opens each named channel as its own QUIC stream;
-// this is the cap for those multi-stream slots.
-#define PIGEON_NGTCP2_MAX_EXTRA_STREAMS 16
+// Sent stream data ngtcp2 may still retransmit. ngtcp2 does not copy
+// stream data: every byte handed to ngtcp2_conn_writev_stream must stay
+// valid until acked_stream_data_offset covers it or the stream closes.
+typedef struct pigeon_ngtcp2_chunk pigeon_ngtcp2_chunk;
 
-// Per-stream state for an extra (post-T22) multi-stream slot. The
-// primary stream is still tracked by the original t->stream_id /
-// t->recv_buf fields below for legacy single-stream compatibility.
+// One stream: the primary (slot 0), one this side opened, or one the
+// peer opened. A handle names a slot and its generation, so a stale
+// handle is refused rather than reaching a reused slot.
 typedef struct {
     int64_t               stream_id;    // ngtcp2 stream ID (-1 if free)
     bool                  in_use;
-    bool                  peer_opened;  // remote opened it (we accepted)
-    bool                  fin_received;
-    bool                  closing;      // local reset or peer reset cancels reads
-    bool                  write_closed; // local FIN; read half remains usable
+    uint32_t              gen;          // bumped on every allocation
+    bool                  peer_opened;  // remote opened it (we accept it)
+    bool                  queued;       // in the accept queue
+    bool                  fin_received; // the peer's FIN arrived
+    bool                  peer_reset;   // RESET_STREAM from the peer
+    bool                  closing;      // reset locally: reads and writes fail
+    bool                  write_closed; // local FIN sent; the read half stays usable
+    bool                  write_broken; // a send failed part-way: no frame may follow
+    bool                  read_done;    // the application saw the end of the read half
+    bool                  released;     // the core gave the handle up (release_stream)
+    bool                  quic_closed;  // ngtcp2 closed the stream (stream_close)
     unsigned              readers;
+    unsigned              senders;
     pigeon_stream_ringbuf recv_buf;
+    pigeon_ngtcp2_chunk  *send_head;    // unacknowledged chunks, by offset
+    pigeon_ngtcp2_chunk  *send_tail;
+    uint64_t              send_next;    // stream offset of the next byte to queue
 } pigeon_ngtcp2_stream_slot;
 
 // All transport state.  Zero-initialize before calling pigeon_ngtcp2_transport_init.
@@ -176,51 +213,38 @@ typedef struct pigeon_ngtcp2_transport {
     // Declared as char[] to avoid pulling in ngtcp2 headers here.
     char                      conn_ref[64];   // ngtcp2_crypto_conn_ref
 
-    // ---- primary stream state (legacy single-stream API) ----
+    // ---- streams ----
+    // Slot 0 is the primary stream (opened during init); the rest hold
+    // streams opened by either side. Handles encode (slot, generation).
     int64_t                   stream_id;      // primary bidi stream ID (-1 = not yet open)
-    int                       stream_opened;  // 1 after handshake stream created
-    int                       handshake_done; // 1 after pigeon protocol handshake sent
-    pigeon_stream_ringbuf     recv_buf;       // primary stream receive buffer
-
-    // ---- extra streams (post-T22 multi-channel) ----
-    pigeon_ngtcp2_stream_slot extra_streams[PIGEON_NGTCP2_MAX_EXTRA_STREAMS];
-    int  accept_queue[PIGEON_NGTCP2_MAX_EXTRA_STREAMS];
-    int  accept_head, accept_tail, accept_count;
-
-    // ---- primary-stream-as-slot (multi-channel API on stream 0) ----
-    //
-    // The post-T22 pigeon_session API takes pigeon_stream_handle*
-    // values for both the primary (bound by pigeon_connect / the listen dialer)
-    // and every named sub-stream. Legacy callers reach the primary via
-    // t->stream_id / t->recv_buf; multi-channel callers reach it via
-    // pigeon_ngtcp2_transport_primary_handle(t), which lazily binds the
-    // primary into an extra-streams slot (no separate code path in the
-    // on-stream callbacks). -1 means the primary has not been exposed
-    // as a slot; recv_stream_data_cb then routes primary bytes to the
-    // legacy t->recv_buf as before.
-    int  primary_slot_idx;
-
-    // ---- packet I/O buffers (stack-allocated in functions, not here) ----
-    // ngtcp2 write functions are called with temporary stack buffers.
+    pigeon_ngtcp2_stream_slot slots[PIGEON_NGTCP2_MAX_SLOTS];
+    uint32_t                  next_gen;
+    unsigned                  peer_streams;   // peer-opened slots in use
+    unsigned                  local_streams;  // locally opened slots in use (not the primary)
+    uintptr_t                 accept_queue[PIGEON_NGTCP2_MAX_PEER_STREAMS]; // handles
+    int                       accept_head, accept_count;
 
     // ---- datagram receive queue ----
-    // Simple fixed-depth ring of pointers to malloc'd datagrams.
-    // ngtcp2/OpenSSL alloc these; pigeon frees them after delivery.
-    uint8_t  *dgram_data[16];
-    size_t    dgram_len[16];
+    // malloc'd copies, freed on delivery or close.
+    uint8_t  *dgram_data[PIGEON_NGTCP2_DGRAM_QUEUE];
+    size_t    dgram_len[PIGEON_NGTCP2_DGRAM_QUEUE];
     int       dgram_head;
-    int       dgram_tail;
     int       dgram_count;
+
+    // ---- read deadline (set_read_deadline, 🎯T73.12) ----
+    uint64_t  read_deadline_ns;   // CLOCK_MONOTONIC; 0 = none
+    uint64_t  deadline_pending_ns; // armed from the next byte received; 0 = none
 
     // ---- synchronized steady-state I/O ----
     pthread_mutex_t io_mu;
     pthread_cond_t io_idle;
     unsigned io_users;
     bool io_ready;
-    bool io_active;
 
     // ---- error/close state ----
-    int       closed;
+    int       closed;           // teardown began (pigeon_ngtcp2_transport_close)
+    bool      broken;           // aborted, or ngtcp2 reported a fatal error: every call fails
+    bool      close_sent;       // a CONNECTION_CLOSE was written (abort or close)
     char      last_error[128];  // human-readable error string
 
     // ---- configuration (retained for reconnect / diagnostics) ----
@@ -261,17 +285,9 @@ pigeon_ngtcp2_as_transport(pigeon_ngtcp2_transport *t)
     return &t->transport;
 }
 
-// Bind the primary QUIC stream (stream 0, opened during init) into the
-// extra-streams slot table and return its pigeon_stream_handle. From
-// this point on, incoming primary-stream bytes are queued on the slot
-// rather than on the legacy t->recv_buf; the legacy transport_send_stream /
-// transport_recv_stream entries continue to work against t->recv_buf
-// only if pigeon_ngtcp2_transport_primary_handle has NOT been called.
-//
-// Required for handing the primary stream off to the session API
-// (pigeon_session_connect / pigeon_session_accept) or a pairing.
-// Returns NULL if the slot table is full or the primary has not been
-// opened yet. Idempotent: subsequent calls return the same handle.
+// The primary QUIC stream's handle (the stream opened during init, which
+// carried the relay greeting). Hand it to the session handshake or a
+// pairing. Returns NULL before a successful init or after close.
 pigeon_stream_handle *
 pigeon_ngtcp2_transport_primary_handle(pigeon_ngtcp2_transport *t);
 
