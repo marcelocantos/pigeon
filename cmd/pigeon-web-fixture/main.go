@@ -16,6 +16,11 @@
 // The bridge only moves bytes; it never sees a key. Everything the
 // TypeScript side sends crosses the relay exactly as a browser's would.
 //
+// With -bridge-to <WebTransport relay URL> it runs only the bridge,
+// toward that relay, and prints BRIDGE=<addr>: the journey
+// (cmd/pigeon-journey) uses it to put its node client on the real relay
+// binary.
+//
 // Protocol on stdout (one line each): BRIDGE=<addr>, BACKEND=<instance
 // id>, TOKEN=<token text>, CODE=<code>, READY, SESSION <n> OK, then PASS
 // or FAIL <reason>. On stdin the test sends CODE=<its code> (the
@@ -67,9 +72,23 @@ const (
 
 func main() {
 	timeout := flag.Duration("timeout", 90*time.Second, "hard deadline for the whole run")
+	bridgeTo := flag.String("bridge-to", "", "run only the bridge, toward this WebTransport relay URL")
 	flag.Parse()
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
+	if *bridgeTo != "" {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("BRIDGE=%s\n", ln.Addr())
+		go func() {
+			<-ctx.Done()
+			_ = ln.Close()
+		}()
+		serveBridge(ctx, ln, *bridgeTo)
+		return
+	}
 	if err := run(ctx); err != nil {
 		fmt.Printf("FAIL %v\n", err)
 		os.Exit(1)
@@ -460,6 +479,15 @@ func (b *bridge) tcpLoop() error {
 		case muxDatagram:
 			_ = b.sess.SendDatagram(payload)
 		case muxClose:
+			// A graceful close (code 0) follows the client's close record:
+			// let the relay end the session first, or a moment pass, so
+			// the record is not discarded with the session (section 13).
+			if id == 0 {
+				select {
+				case <-b.sess.Context().Done():
+				case <-time.After(time.Second):
+				}
+			}
 			return b.sess.CloseWithError(webtransport.SessionErrorCode(id), "")
 		default:
 			return fmt.Errorf("unknown mux type %d", kind)

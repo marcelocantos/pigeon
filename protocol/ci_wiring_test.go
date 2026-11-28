@@ -32,9 +32,20 @@ func repoRoot(t *testing.T) string {
 	}
 }
 
+type workflowStep struct {
+	Name             string `yaml:"name"`
+	Run              string `yaml:"run"`
+	If               string `yaml:"if"`
+	ContinueOnError  any    `yaml:"continue-on-error"`
+	WorkingDirectory string `yaml:"working-directory"`
+}
+
 type workflowFile struct {
 	Jobs map[string]struct {
-		Needs []string `yaml:"needs"`
+		Needs           []string       `yaml:"needs"`
+		If              string         `yaml:"if"`
+		ContinueOnError any            `yaml:"continue-on-error"`
+		Steps           []workflowStep `yaml:"steps"`
 	} `yaml:"jobs"`
 }
 
@@ -67,7 +78,7 @@ func TestCIDeployNeedsCorrectnessJobs(t *testing.T) {
 	if !ok {
 		t.Fatal("ci.yml missing deploy job")
 	}
-	want := []string{"test", "web-e2e", "amalgamate", "swift-test", "fuzz", "tlc", "kotlin", "sdlc"}
+	want := []string{"test", "web-e2e", "amalgamate", "swift-test", "fuzz", "tlc", "kotlin", "journey", "sdlc"}
 	if len(deploy.Needs) != len(want) {
 		t.Fatalf("deploy.needs = %v, want %v", deploy.Needs, want)
 	}
@@ -147,4 +158,113 @@ func TestPathSwitchTLADeclaresSendRecvVar(t *testing.T) {
 	if !strings.Contains(s, "Min(a, b)") {
 		t.Fatal("PathSwitch.tla missing Min operator")
 	}
+}
+
+// findStep returns the job's step whose run command contains needle.
+func findStep(t *testing.T, wf workflowFile, job, needle string) workflowStep {
+	t.Helper()
+	j, ok := wf.Jobs[job]
+	if !ok {
+		t.Fatalf("ci.yml missing job %q", job)
+	}
+	if j.If != "" || j.ContinueOnError != nil {
+		t.Fatalf("job %q is conditional or may fail silently (if=%q continue-on-error=%v)", job, j.If, j.ContinueOnError)
+	}
+	for _, st := range j.Steps {
+		if strings.Contains(st.Run, needle) {
+			if st.If != "" || st.ContinueOnError != nil {
+				t.Fatalf("job %q step %q is conditional or may fail silently", job, st.Name)
+			}
+			return st
+		}
+	}
+	t.Fatalf("job %q has no step running %q", job, needle)
+	return workflowStep{}
+}
+
+// 🎯T73.13: the journey is a CI job that deploy waits on, it runs the
+// journey without a way to pass while skipping it, and its script runs
+// `make journey`.
+func TestCIRunsTheJourney(t *testing.T) {
+	wf := parseCIWorkflow(t)
+	findStep(t, wf, "journey", "scripts/ci-journey.sh")
+	body, err := os.ReadFile(filepath.Join(repoRoot(t), "scripts", "ci-journey.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(body)
+	if !strings.Contains(script, "make journey") || !strings.Contains(script, "set -euo pipefail") {
+		t.Fatal("scripts/ci-journey.sh must run `make journey` under set -euo pipefail")
+	}
+	for _, hollow := range []string{"|| true", "|| :", "-only"} {
+		if strings.Contains(script, hollow) {
+			t.Fatalf("scripts/ci-journey.sh contains %q", hollow)
+		}
+	}
+}
+
+// The web job runs the node suite as well as the browser E2E.
+func TestCIWebJobRunsNodeTests(t *testing.T) {
+	st := findStep(t, parseCIWorkflow(t), "web-e2e", "npm test")
+	if st.WorkingDirectory != "web" {
+		t.Fatalf("npm test runs in %q, want web", st.WorkingDirectory)
+	}
+}
+
+// makeTarget returns the recipe of a Makefile target: the lines after
+// "<name>:" up to the next blank line.
+func makeTarget(t *testing.T, makefile, name string) string {
+	t.Helper()
+	_, rest, ok := strings.Cut(makefile, "\n"+name+":")
+	if !ok {
+		t.Fatalf("Makefile has no %q target", name)
+	}
+	recipe, _, _ := strings.Cut(rest, "\n\n")
+	return recipe
+}
+
+// 🎯T73.13: `make bullseye` runs the journey as its own step, with no
+// skip path, and journey-only passes every SDK's client to the journey.
+func TestBullseyeRunsTheJourney(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join(repoRoot(t), "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	makefile := string(b)
+	bullseye := makeTarget(t, makefile, "bullseye")
+	if !strings.Contains(bullseye, "journey-only > /tmp/bullseye/journey.log") {
+		t.Fatal("bullseye does not run journey-only into its journey step")
+	}
+	var steps string
+	for _, line := range strings.Split(bullseye, "\n") {
+		if _, after, ok := strings.Cut(line, "for step in "); ok {
+			steps, _, _ = strings.Cut(after, ";")
+		}
+	}
+	if !slicesContains(strings.Fields(steps), "journey") {
+		t.Fatalf("bullseye's summary does not check the journey step (steps: %q)", steps)
+	}
+	start := strings.Index(bullseye, "journey-only > /tmp/bullseye/journey.log")
+	end := strings.Index(bullseye[start:], "journey.status )")
+	if end < 0 || strings.Contains(bullseye[start:start+end], "skipped") {
+		t.Fatal("bullseye's journey step has a skip path")
+	}
+	journey := makeTarget(t, makefile, "journey-only")
+	for _, flag := range []string{"pigeon-journey", "-relay-bin", "-c-client", "-swift-client", "-web-fixture", "-jdk"} {
+		if !strings.Contains(journey, flag) {
+			t.Fatalf("journey-only does not pass %s", flag)
+		}
+	}
+	if strings.Contains(journey, "-only") {
+		t.Fatal("journey-only restricts the SDKs")
+	}
+}
+
+func slicesContains(xs []string, x string) bool {
+	for _, v := range xs {
+		if v == x {
+			return true
+		}
+	}
+	return false
 }

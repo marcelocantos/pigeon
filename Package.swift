@@ -103,5 +103,10 @@ let package = Package(
             dependencies: ["Pigeon"],
             path: "e2e/pairing-peer-swift"
         ),
+        .executableTarget(
+            name: "journey-client-swift",
+            dependencies: ["Pigeon"],
+            path: "e2e/journey-swift"
+        ),
     ]
 )

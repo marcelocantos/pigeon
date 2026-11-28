@@ -319,6 +319,12 @@ afterEvaluate {
         // Forward env vars for live E2E tests.
         environment("PIGEON_TOKEN", System.getenv("PIGEON_TOKEN") ?: "")
         environment("PIGEON_RELAY_HOST", System.getenv("PIGEON_RELAY_HOST") ?: "")
+        // 🎯T73.13: the journey (cmd/pigeon-journey) runs JourneyClientTest
+        // with a fresh run directory each time. As a task input it makes
+        // Gradle rerun the tests instead of reporting them up to date.
+        val journeyDir = System.getenv("PIGEON_JOURNEY_DIR") ?: ""
+        inputs.property("pigeonJourneyDir", journeyDir)
+        environment("PIGEON_JOURNEY_DIR", journeyDir)
     }
 }
 

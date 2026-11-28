@@ -399,6 +399,42 @@ test-c-ngtcp2: build-vendor-deps amalgamate
 	@# can link it.
 	go test -tags csdke2e -count=1 -timeout=120s ./c/test/csdke2e/
 
+# --- The journey (🎯T73.13) ---
+#
+# The owner-visible v2 journey: the relay binary on throwaway loopback
+# ports, a Go backend and pairing responder, and one client per SDK (Go,
+# C, Swift, Kotlin on the JVM, TypeScript on node + WASM) that pairs,
+# disconnects, reconnects from what it stored, exchanges a stream
+# message and a datagram each way and closes cleanly; then, at the relay
+# position, a recorded-session replay and one-byte tampers of handshake
+# messages 1 and 2 against the same relay. Any SDK missing, skipped or
+# failing fails the run. cmd/pigeon-journey/main.go has the contract.
+#
+# journey-only skips the amalgamate prereq, for bullseye (which ran it).
+JOURNEY_BUILD = .build/journey
+JOURNEY_C_SRCS = c/test/journey/journey_client.c c/src/ngtcp2_transport.c \
+	c/src/listener_ngtcp2.c dist/pigeon.c
+
+.PHONY: journey journey-only
+journey: amalgamate
+	$(MAKE) --no-print-directory journey-only
+
+journey-only: build-vendor-deps
+	@mkdir -p $(JOURNEY_BUILD)
+	@test -d web/node_modules || (cd web && npm ci)
+	go build -o $(JOURNEY_BUILD)/pigeon ./cmd/pigeon
+	go build -o $(JOURNEY_BUILD)/pigeon-journey ./cmd/pigeon-journey
+	go build -o $(JOURNEY_BUILD)/pigeon-web-fixture ./cmd/pigeon-web-fixture
+	clang -O1 -DPIGEON_CRYPTO_LIBSODIUM $(NGTCP2_CFLAGS) -Ic/src $(SODIUM_CFLAGS) \
+		$(JOURNEY_C_SRCS) $(NGTCP2_LDFLAGS) $(SODIUM_LDFLAGS) \
+		-o $(JOURNEY_BUILD)/journey_client
+	swift build --product journey-client-swift
+	$(JOURNEY_BUILD)/pigeon-journey -repo $(CURDIR) \
+		-relay-bin $(JOURNEY_BUILD)/pigeon \
+		-c-client $(JOURNEY_BUILD)/journey_client \
+		-swift-client "$$(swift build --show-bin-path)/journey-client-swift" \
+		-web-fixture $(JOURNEY_BUILD)/pigeon-web-fixture -jdk "$(JDK21)"
+
 # --- Standing invariants (for bullseye_convergence) ---
 
 # Bullseye runs the SDK suites, TLC and ProVerif concurrently. Each step writes
@@ -479,8 +515,13 @@ bullseye: bullseye-prereq
 	     echo ok-skipped > /tmp/bullseye/interop.status; \
 	   fi ) & \
 	 wait
+	@# 🎯T73.13: the journey runs after the fan-out, alone: it drives
+	@# gradle and SwiftPM on this tree too, and has no skip path.
+	@( $(MAKE) --no-print-directory journey-only > /tmp/bullseye/journey.log 2>&1 \
+	   && echo ok > /tmp/bullseye/journey.status \
+	   || echo fail > /tmp/bullseye/journey.status )
 	@fail=0; \
-	 for step in gofmt govet gobuild gotest swift-test kotlin web test-c tlc proverif interop; do \
+	 for step in gofmt govet gobuild gotest swift-test kotlin web test-c tlc proverif interop journey; do \
 	   status=$$(cat /tmp/bullseye/$$step.status 2>/dev/null); \
 	   case "$$status" in \
 	     ok)         printf "✓ %s\n" "$$step" ;; \

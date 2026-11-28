@@ -928,6 +928,12 @@ void pigeon_ngtcp2_transport_close(pigeon_ngtcp2_transport *t);
 pigeon_transport *pigeon_ngtcp2_as_transport(pigeon_ngtcp2_transport *t); // inline helper
 ```
 
+A graceful close lingers (🎯T73.13): when this side has ended its primary
+stream (`pigeon_session_close`) and the peer has not ended its own,
+`pigeon_ngtcp2_transport_close` (and so `pigeon_connect_close`, Swift session
+release and Kotlin `Session.close`) first waits up to 1 s for the peer's end,
+so the relay reads the close record before the CONNECTION_CLOSE.
+
 Also added in v0.21.0: the loopback transport (`c/include/pigeon/loopback.h`) for
 in-process unit tests without a QUIC stack, shared with Go (cwire/), Swift (CPigeon),
 and Kotlin (JNI):
@@ -1431,7 +1437,8 @@ export class Session {
     acceptStream(name: string): Promise<Stream>
     datagram(name: string): Datagram
     setMaxDatagramPayload(max: number): void
-    async close(): Promise<void>           // primary close record, then close code 0
+    async close(): Promise<void>           // primary close record; waits ≤ 1 s for the peer's
+                                           // close record or the primary's end; then close code 0
 }
 export class Stream {
     readonly name: string
@@ -1483,13 +1490,33 @@ and interop with the Go SDK (`interop.test.ts`: pair with a Go pairing
 responder, reconnect to a Go backend through a relay, streams both ways,
 datagrams, a stalled peer stream, a stripped close record reported as
 truncation) via `cmd/pigeon-web-fixture`, whose TCP bridge stands in for
-WebTransport in node. The generated machines (`*Machine.ts`) are not used
+WebTransport in node. `web/journey/client.ts` is the SDK's client in the
+journey (`make journey`), through the same bridge (`pigeon-web-fixture
+-bridge-to <relay>`) to the real relay binary. The generated machines (`*Machine.ts`) are not used
 by the SDK; `wireGen.ts` supplies the relay greeting.
 
 *Stability: Fluid — the v2 API is new (breaking from the v1 E2EChannel /
 salt-handshake client, removed) and npm publication is still being shaped.
 The browser Playwright suite (`web/e2e`) checks only relay-level
 WebTransport behaviour, not the SDK.*
+
+### The journey (`make journey`, `cmd/pigeon-journey`; testing only)
+
+The owner-visible v2 journey (🎯T73.13), a `make bullseye` step and a CI job
+(`journey`, which deploy needs). It starts the relay binary on loopback, a Go
+backend (`pigeon.Register`) and pairing responder (`pairing.Register`), then
+runs one client per SDK as its own process: Go (`pigeon-journey client-go`),
+C (`c/test/journey/journey_client.c`), Swift (`journey-client-swift`, SPM),
+Kotlin (`JourneyClientTest` on the JVM through gradle) and TypeScript
+(`web/journey/client.ts` on node, over `pigeon-web-fixture -bridge-to`). Client
+contract: `PIGEON_JOURNEY_DIR` holds `token`; the client writes `code`, waits
+for `ready`, writes `result` (`JOURNEY-RESULT sdk= code= peer= stream=ok
+datagram=ok close=ok`) and exits 0. Then, at the relay position (a front relay
+that terminates the client's QUIC and forwards to the real relay), a recorded
+genuine session is replayed as a fresh connection and one byte of handshake
+message 1, then message 2, is flipped. Every SDK must pass; there is no skip.
+
+*Stability: Fluid — test harness.*
 
 ### `faultproxy/` Go package (testing only)
 

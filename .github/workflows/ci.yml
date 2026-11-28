@@ -71,6 +71,12 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
         working-directory: web
+      # The node suite (needs Node >= 20.11 for import.meta.dirname): the
+      # WASM core's drift check and vectors, the pairing machine, and
+      # interop with the Go SDK through cmd/pigeon-web-fixture.
+      - name: Run node tests (npm test)
+        run: npm test
+        working-directory: web
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
         working-directory: web
@@ -213,6 +219,60 @@ jobs:
       - name: Kotlin unit tests (:pigeon:test)
         run: bash scripts/ci-kotlin-test.sh
 
+  # 🎯T73.13: the owner-visible v2 journey. The relay binary, a Go
+  # backend, and one client per SDK (Go, C, Swift, Kotlin/JVM,
+  # TypeScript/node+WASM) that pairs, reconnects, exchanges a stream
+  # message and a datagram each way and closes cleanly; then a
+  # recorded-session replay and one-byte handshake tampers at the relay
+  # position. macOS for the Swift client. No skip path: a missing SDK
+  # fails the run (protocol/ci_wiring_test.go keeps this job wired).
+  journey:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "20"
+      - name: Resolve vendor pinned SHAs
+        id: vendor-shas
+        run: |
+          {
+            echo "libsodium=$(git ls-tree HEAD c/vendor/github.com/jedisct1/libsodium | awk '{print $3}')"
+            echo "openssl=$(git ls-tree HEAD c/vendor/github.com/quictls/openssl | awk '{print $3}')"
+            echo "ngtcp2=$(git ls-tree HEAD c/vendor/github.com/ngtcp2/ngtcp2 | awk '{print $3}')"
+          } >> $GITHUB_OUTPUT
+      - name: Cache vendored C deps
+        id: cache-vendor
+        uses: actions/cache@v5
+        with:
+          path: c/vendor/build
+          key: vendor-${{ runner.os }}-sodium-${{ steps.vendor-shas.outputs.libsodium }}-ossl-${{ steps.vendor-shas.outputs.openssl }}-ngtcp2-${{ steps.vendor-shas.outputs.ngtcp2 }}-${{ hashFiles('c/vendor/build.sh') }}
+      - name: Init vendored submodules
+        if: steps.cache-vendor.outputs.cache-hit != 'true'
+        run: |
+          git submodule update --init --depth 1 c/vendor/github.com/jedisct1/libsodium
+          git submodule update --init --depth 1 c/vendor/github.com/quictls/openssl
+          git submodule update --init --depth 1 c/vendor/github.com/ngtcp2/ngtcp2
+      - name: Build vendored C deps
+        if: steps.cache-vendor.outputs.cache-hit != 'true'
+        run: |
+          bash c/vendor/build.sh libsodium
+          bash c/vendor/build.sh openssl
+          bash c/vendor/build.sh ngtcp2
+      - name: Install npm dependencies
+        run: npm ci
+        working-directory: web
+      - name: Journey (every SDK through the relay binary; replay and tamper at the relay position)
+        run: bash scripts/ci-journey.sh
+
   sdlc:
     runs-on: ubuntu-latest
     steps:
@@ -228,7 +288,7 @@ jobs:
 
   deploy:
     name: Deploy to Fly.io
-    needs: [test, web-e2e, amalgamate, swift-test, fuzz, tlc, kotlin, sdlc]
+    needs: [test, web-e2e, amalgamate, swift-test, fuzz, tlc, kotlin, journey, sdlc]
     if: github.ref == 'refs/heads/master' && github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
