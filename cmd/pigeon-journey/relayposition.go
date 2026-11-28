@@ -24,6 +24,7 @@ import (
 
 	"github.com/marcelocantos/pigeon"
 	"github.com/marcelocantos/pigeon/crypto"
+	"github.com/marcelocantos/pigeon/internal/quicdial"
 	"github.com/marcelocantos/pigeon/pairing"
 )
 
@@ -145,7 +146,7 @@ func (f *front) rewrite(toBackend bool, n int, frame []byte) []byte {
 }
 
 func dialUpstream(ctx context.Context, addr string) (*quic.Conn, *quic.Stream, error) {
-	conn, err := quic.DialAddr(ctx, addr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{pigeonALPN}}, upstreamQUIC)
+	conn, err := quicdial.DialAddr(ctx, addr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{pigeonALPN}}, upstreamQUIC, false)
 	if err != nil {
 		return nil, nil, err
 	}

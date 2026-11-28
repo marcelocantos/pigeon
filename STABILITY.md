@@ -281,7 +281,9 @@ type Config struct {
     LANTLS       *tls.Config
 }
 
-func WakeRelay(ctx context.Context, relayURL string, c Config) error
+func WakeRelay(ctx context.Context, relayURL string, c Config) error // no-op for a loopback relay (🎯T73.13)
+// Relay and LAN dials to a loopback address bind their UDP socket to that
+// address, not the wildcard (internal/quicdial, 🎯T73.13).
 // The legacy DialRelayAcceptor / DialRelayInitiator / Conn path (with
 // Conn.SetChannel / SetDatagramChannel / SetPairingRecord on the v1
 // crypto.Channel and PairingRecordV1) no longer exists.

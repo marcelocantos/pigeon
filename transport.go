@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/marcelocantos/pigeon/crypto"
+	"github.com/marcelocantos/pigeon/internal/quicdial"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/webtransport-go"
 )
@@ -241,7 +242,7 @@ func dialRelayQUIC(ctx context.Context, relayURL string, c Config) (*quic.Conn, 
 	if err != nil {
 		return nil, nil, err
 	}
-	conn, err := quic.DialAddr(ctx, addr, quicTLSConfig(c), relayQUICConfig)
+	conn, err := quicdial.DialAddr(ctx, addr, quicTLSConfig(c), relayQUICConfig, false)
 	if err != nil {
 		return nil, nil, fmt.Errorf("quic dial: %w", err)
 	}
@@ -308,6 +309,12 @@ func dialInitiatorWebTransport(ctx context.Context, relayURL, instanceID string,
 	return wtTransport(session, stream, instanceID), nil
 }
 
+// dialAddrEarly is the WebTransport dialer's QUIC dial: the 0-RTT dial
+// it would use by default, with the loopback bind of package quicdial.
+func dialAddrEarly(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config) (*quic.Conn, error) {
+	return quicdial.DialAddr(ctx, addr, tlsConf, conf, true)
+}
+
 // dialRelayWebTransport opens a WebTransport session to the relay's
 // single /pigeon endpoint and opens the primary stream that carries the
 // greeting. The token rides both the greeting (consumed by
@@ -318,7 +325,7 @@ func dialRelayWebTransport(ctx context.Context, relayURL string, c Config) (*web
 	if tlsConfig == nil {
 		tlsConfig = &tls.Config{}
 	}
-	d := webtransport.Dialer{TLSClientConfig: tlsConfig}
+	d := webtransport.Dialer{TLSClientConfig: tlsConfig, DialAddr: dialAddrEarly}
 	hdr := http.Header{}
 	if c.Token != "" {
 		hdr.Set("Authorization", "Bearer "+c.Token)

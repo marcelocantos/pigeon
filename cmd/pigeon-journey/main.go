@@ -64,10 +64,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/quic-go/quic-go"
-
 	"github.com/marcelocantos/pigeon"
 	"github.com/marcelocantos/pigeon/crypto"
+	"github.com/marcelocantos/pigeon/internal/quicdial"
 	"github.com/marcelocantos/pigeon/pairing"
 )
 
@@ -283,7 +282,7 @@ func startRelay(ctx context.Context, bin, runDir string) (*relayProc, error) {
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		dctx, cancel := context.WithTimeout(ctx, time.Second)
-		conn, err := quic.DialAddr(dctx, r.quicAdr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"pigeon"}}, nil)
+		conn, err := quicdial.DialAddr(dctx, r.quicAdr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"pigeon"}}, nil, false)
 		cancel()
 		if err == nil {
 			_ = conn.CloseWithError(0, "")

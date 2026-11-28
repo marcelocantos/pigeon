@@ -55,10 +55,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/webtransport-go"
 
 	"github.com/marcelocantos/pigeon"
 	"github.com/marcelocantos/pigeon/crypto"
+	"github.com/marcelocantos/pigeon/internal/quicdial"
 	"github.com/marcelocantos/pigeon/pairing"
 )
 
@@ -390,7 +392,12 @@ type bridge struct {
 
 func bridgeConn(ctx context.Context, tcp net.Conn, wtURL string) error {
 	defer tcp.Close()
-	d := webtransport.Dialer{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	d := webtransport.Dialer{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		DialAddr: func(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config) (*quic.Conn, error) {
+			return quicdial.DialAddr(ctx, addr, tlsConf, conf, true) // loopback bind: see package quicdial
+		},
+	}
 	_, sess, err := d.Dial(ctx, wtURL+"/pigeon", http.Header{})
 	if err != nil {
 		return fmt.Errorf("dial relay: %w", err)

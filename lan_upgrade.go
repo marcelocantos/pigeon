@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+
+	"github.com/marcelocantos/pigeon/internal/quicdial"
 )
 
 // lanUpgradeTimeout bounds how long each side waits for the direct-path
@@ -172,12 +174,12 @@ func dialLAN(ctx context.Context, offer lanOffer, clientID string, lanTLS *tls.C
 	if err != nil {
 		return nil, nil, err
 	}
-	conn, err := quic.DialAddr(ctx, offer.Addr, tlsConfig, &quic.Config{
+	conn, err := quicdial.DialAddr(ctx, offer.Addr, tlsConfig, &quic.Config{
 		EnableDatagrams:      true,
 		MaxIdleTimeout:       60 * time.Second,
 		KeepAlivePeriod:      10 * time.Second,
 		HandshakeIdleTimeout: 10 * time.Second,
-	})
+	}, false)
 	if err != nil {
 		return nil, nil, fmt.Errorf("dial: %w", err)
 	}

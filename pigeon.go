@@ -26,8 +26,10 @@ import (
 	_ "embed"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -74,7 +76,16 @@ type Config struct {
 // which triggers Fly.io's proxy to start a stopped machine. Call this
 // before Register or Connect if the relay may be auto-stopped.
 // The relay URL should be the same one passed to Register/Connect.
+//
+// A relay on a loopback address has no machine to wake, and WakeRelay
+// returns nil at once: the request would go to whatever happens to hold
+// that TCP port number (a QUIC relay listens on UDP), and an unrelated
+// listener that never answers would stall every dial for the 10 s
+// timeout.
 func WakeRelay(ctx context.Context, relayURL string, c Config) error {
+	if u, err := url.Parse(relayURL); err == nil && isLoopbackHost(u.Hostname()) {
+		return nil
+	}
 	tlsConfig := c.TLS
 	if tlsConfig == nil {
 		tlsConfig = &tls.Config{}
@@ -96,6 +107,15 @@ func WakeRelay(ctx context.Context, relayURL string, c Config) error {
 	}
 	resp.Body.Close()
 	return nil
+}
+
+// isLoopbackHost reports whether host is "localhost" or a loopback IP.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // --- Raw QUIC client ---
