@@ -456,17 +456,40 @@ The generated state machines now use role-neutral actor names from `pairing.yaml
 `server/app/cli` decomposition). State enums: `pigeon_acceptor_state` /
 `pigeon_initiator_state`. Constants: `PIGEON_ACCEPTOR_*`, `PIGEON_INITIATOR_*`.
 
-**Multi-channel session API (T32):**
-`pigeon_session`, `pigeon_stream`, and `pigeon_datagram` provide the post-T22
-multi-channel wire: each named stream is a distinct QUIC stream; datagram
-channels are pre-declared at session init. `pigeon_ctx` is retained for the
-legacy single-stream path; the `pigeon_ios_machine pairing` field has been
-removed (callers drive the FSM via the generated machine structs directly).
+**Protocol v2 session API (🎯T73.3, breaking, unreleased):**
+`pigeon_session` and `pigeon_stream` are now opaque heap objects on the v2
+record layer (`docs/protocol-v2.md` sections 7 and 11–14). A session is built
+only from a finished Noise handshake (`pigeon_session_new` with a
+`pigeon_noise_result`) and runs key confirmation before it exists; streams get
+per-stream keys from opener-assigned numbers, carry their name inside the first
+sealed record, authenticate record types and close, and report a distinct
+truncation error; datagrams carry an explicit sequence checked against a
+64-entry replay window, with the channel ID and fragment header inside the
+ciphertext. Status codes are `PIGEON_OK` / `PIGEON_ERR_*`, and
+`recv_on_stream` may return `PIGEON_TRANSPORT_STREAM_END` for a clean FIN.
+
+Removed from the public headers (`c/include`, `dist/pigeon.h`,
+`Sources/CPigeon/include`), because they take raw keys or allow a plaintext
+session (🎯T73 decision 7): `pigeon_channel`, `pigeon_channel_mode`,
+`pigeon_channel_init`, `pigeon_channel_init_symmetric`,
+`pigeon_channel_encrypt`, `pigeon_channel_decrypt`,
+`pigeon_derive_session_key`, `pigeon_diversify_key`, `pigeon_ctx`,
+`pigeon_init`, `pigeon_send`, `pigeon_recv`, `pigeon_send_datagram`,
+`pigeon_recv_datagram`, `pigeon_encode_datagram`, `pigeon_decode_datagram`,
+`pigeon_session_init`, `pigeon_session_primary`, `pigeon_stream_bind_aead`,
+`pigeon_session_close(void)` (now `pigeon_session_free`; `pigeon_session_close`
+is the graceful primary close), and `pigeon_loopback_accept_with_header`. The
+v1 AEAD survives only in the internal `c/src/v1_internal.h` for the
+not-yet-migrated v1 code (🎯T73.4–🎯T73.8). `pigeon_connect_on_transport` and
+`pigeon_connect` now require a pairing record (no pairing mode) and return a
+v2 session; pairing uses the new `pigeon_pairing_pipe`. The in-memory
+`pigeon_test_session_pair` (loopback.h) is the test-only way to get a session
+pair without a relay.
 
 **Multi-channel wire helpers (T32):**
-`pigeon_uvarint_encode`, `pigeon_uvarint_decode`, `pigeon_encode_stream_header`,
-`pigeon_decode_backend_stream_header`, `pigeon_decode_client_stream_header`,
-`pigeon_encode_datagram`, `pigeon_decode_datagram`.
+`pigeon_uvarint_encode`, `pigeon_uvarint_decode`, and the generated
+`pigeon_wire_stream_header_encode` / `_decode` (v1 stream header, still used by
+the Go Session until 🎯T73.6).
 
 **PairingRecord serialisation (T32):**
 Fixed-schema binary format (420 bytes, magic `PGR\x01`):
@@ -476,59 +499,64 @@ Fixed-schema binary format (420 bytes, magic `PGR\x01`):
 // Build-time knob
 #define PIGEON_MAX_MSG 1048576
 
-// Crypto types (unchanged since v0.16)
+// Crypto types
 typedef struct { uint8_t private_key[32]; uint8_t public_key[32]; } pigeon_keypair;
-typedef enum { PIGEON_MODE_STRICT, PIGEON_MODE_DATAGRAMS } pigeon_channel_mode;
-typedef struct {
-    uint8_t send_key[32]; uint8_t recv_key[32];
-    uint64_t send_seq, recv_seq;
-    pigeon_channel_mode mode;
-    bool established;
-} pigeon_channel;
 typedef struct { char peer_instance_id[64]; char relay_url[256];
     uint8_t local_private_key[32]; uint8_t local_public_key[32]; uint8_t peer_public_key[32];
-} pigeon_pairing_record;
+} pigeon_pairing_record;   // v1 record; replaced by 🎯T73.5
 
-// Transport abstraction (extended in v0.21 with multi-stream callbacks)
+// Transport abstraction
 typedef struct pigeon_stream_handle pigeon_stream_handle;  // opaque
 typedef struct {
     void *userdata;
-    // Legacy single-stream callbacks (still present; NULL in multi-stream-only transports)
-    int (*send_stream)(void *userdata, const uint8_t *data, size_t len);
+    int (*send_stream)(void *userdata, const uint8_t *data, size_t len);      // legacy
     int (*recv_stream)(void *userdata, uint8_t *buf, size_t buf_len, size_t *out_len);
     int (*send_datagram)(void *userdata, const uint8_t *data, size_t len);
     int (*recv_datagram)(void *userdata, uint8_t *buf, size_t buf_len, size_t *out_len);
-    // Multi-stream callbacks (post-T22; NULL if not supported)
     int (*open_stream)(void *userdata, pigeon_stream_handle **out_handle);
     int (*accept_stream)(void *userdata, pigeon_stream_handle **out_handle);
     int (*send_on_stream)(void *userdata, pigeon_stream_handle *handle, const uint8_t *data, size_t len);
+    // 0, PIGEON_TRANSPORT_STREAM_END (clean FIN at a message boundary), or -1
     int (*recv_on_stream)(void *userdata, pigeon_stream_handle *handle, uint8_t *buf, size_t buf_len, size_t *out_len);
     int (*close_stream)(void *userdata, pigeon_stream_handle *handle);
+    int (*reset_stream)(void *userdata, pigeon_stream_handle *handle);
 } pigeon_transport;
+#define PIGEON_TRANSPORT_STREAM_END 1
 
-// Legacy single-stream client context (pigeon_ios_machine field removed)
-typedef struct {
-    pigeon_keypair keypair;
-    uint8_t peer_pubkey[32];
-    pigeon_channel stream_channel, datagram_channel;
-    uint8_t hkdf_scratch[96];
-    pigeon_pairing_record record;
-    pigeon_transport transport;
-    uint8_t read_buf[PIGEON_MAX_MSG];
-    uint8_t write_buf[PIGEON_MAX_MSG];
-} pigeon_ctx;
+// Status codes
+#define PIGEON_OK 0
+#define PIGEON_ERR (-1)
+#define PIGEON_ERR_WRONG_CHANNEL (-2)
+#define PIGEON_ERR_EOF (-3)        // verified close record
+#define PIGEON_ERR_TRUNCATED (-4)  // FIN without close record
+#define PIGEON_ERR_RESET (-5)
+#define PIGEON_ERR_AUTH (-6)       // aborts the session
+#define PIGEON_ERR_PROTOCOL (-7)   // aborts the session
+#define PIGEON_ERR_EXHAUSTED (-8)
+#define PIGEON_ERR_ABORTED (-9)
+#define PIGEON_ERR_NAME (-10)
+#define PIGEON_ERR_TOO_LARGE (-11)
+#define PIGEON_ERR_HANDSHAKE (-12)
+#define PIGEON_ERR_SESSION_LOST (-13)
 
-// Multi-channel session types (post-T22, new in v0.21)
+// v2 session types (🎯T73.3)
 #define PIGEON_MAX_DATAGRAM_CHANNELS 16
-#define PIGEON_MAX_NAME_LEN 64
+#define PIGEON_MAX_NAME_LEN 64           // datagram channel names, including the NUL
+#define PIGEON_MAX_STREAM_NAME_LEN 64    // stream names, bytes of UTF-8
+#define PIGEON_MAX_RECORD_PLAINTEXT (PIGEON_MAX_MSG - 17)
 typedef struct { char name[PIGEON_MAX_NAME_LEN]; uint64_t channel_id; } pigeon_dgchannel_def;
-typedef struct { pigeon_channel channel; bool is_backend; uint32_t client_tag;
-    pigeon_transport transport;
-    pigeon_dgchannel_def datagrams[PIGEON_MAX_DATAGRAM_CHANNELS]; size_t datagram_count;
-    uint8_t *scratch_a, *scratch_b; size_t scratch_size;  // heap-allocated, freed by pigeon_session_close
-} pigeon_session;
-typedef struct { pigeon_session *session; pigeon_stream_handle *handle; char name[PIGEON_MAX_NAME_LEN]; } pigeon_stream;
+typedef struct pigeon_session pigeon_session;   // opaque
+typedef struct pigeon_stream pigeon_stream;     // opaque
 typedef struct { pigeon_session *session; uint64_t channel_id; char name[PIGEON_MAX_NAME_LEN]; } pigeon_datagram;
+typedef struct { uint32_t msg_id; uint16_t index; uint16_t total; } pigeon_datagram_part;
+typedef struct {
+    struct pigeon_noise_result *handshake;
+    const pigeon_transport *transport;
+    pigeon_stream_handle *primary;
+    const pigeon_dgchannel_def *datagrams;
+    size_t datagram_count;
+} pigeon_session_args;
+typedef struct { pigeon_transport transport; pigeon_stream_handle *primary; } pigeon_pairing_pipe;
 
 // Callback types (unchanged)
 typedef bool (*pigeon_guard_fn)(void *ctx);
@@ -539,43 +567,50 @@ typedef void (*pigeon_change_fn)(const char *var_name, void *ctx);
 typedef struct { pigeon_acceptor_state state; /* vars */ pigeon_action_fn actions[PIGEON_ACTION_COUNT]; pigeon_change_fn on_change; void *userdata; } pigeon_acceptor_machine;
 typedef struct { pigeon_initiator_state state; /* vars */ pigeon_action_fn actions[PIGEON_ACTION_COUNT]; pigeon_change_fn on_change; void *userdata; } pigeon_initiator_machine;
 
-// Crypto API (unchanged since v0.16)
-void pigeon_init(pigeon_ctx *ctx, const pigeon_transport *transport);
+// Crypto API
 int  pigeon_generate_keypair(pigeon_keypair *kp);
-int  pigeon_derive_session_key(const uint8_t *priv, const uint8_t *peer_pub, const uint8_t *info, size_t info_len, uint8_t *out);
 int  pigeon_derive_confirmation_code(const uint8_t *pub_a, const uint8_t *pub_b, char *out_code);
-void pigeon_channel_init(pigeon_channel *ch, const uint8_t *send_key, const uint8_t *recv_key, pigeon_channel_mode mode);
-int  pigeon_channel_init_symmetric(pigeon_channel *ch, const uint8_t *master_key, bool is_server);
-int  pigeon_channel_encrypt(pigeon_channel *ch, const uint8_t *pt, size_t pt_len, uint8_t *out, size_t out_len);
-int  pigeon_channel_decrypt(pigeon_channel *ch, const uint8_t *data, size_t data_len, uint8_t *out, size_t out_len);
-int  pigeon_send(pigeon_ctx *ctx, const uint8_t *data, size_t len);
-int  pigeon_recv(pigeon_ctx *ctx, uint8_t *out, size_t out_len);
-int  pigeon_send_datagram(pigeon_ctx *ctx, const uint8_t *data, size_t len);
-int  pigeon_recv_datagram(pigeon_ctx *ctx, uint8_t *out, size_t out_len);
 int  pigeon_frame_message(const uint8_t *payload, size_t len, uint8_t *buf, size_t buf_len);
 uint32_t pigeon_read_frame_length(const uint8_t *buf);
 
-// Multi-channel wire helpers (new in v0.21)
+// Wire helpers
 #define PIGEON_MAX_VARINT_LEN 10
-#define PIGEON_MAX_STREAM_HEADER (4 + PIGEON_MAX_VARINT_LEN + 256)
 int pigeon_uvarint_encode(uint64_t v, uint8_t *buf, size_t buf_len);
 int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out);
-int pigeon_encode_stream_header(bool is_backend, uint32_t client_tag, const char *name, size_t name_len, uint8_t *out, size_t out_len);
-int pigeon_decode_backend_stream_header(const uint8_t *buf, size_t buf_len, uint32_t *client_tag, char *name_buf, size_t name_buf_len, size_t *name_len_out);
-int pigeon_decode_client_stream_header(const uint8_t *buf, size_t buf_len, char *name_buf, size_t name_buf_len, size_t *name_len_out);
-int pigeon_encode_datagram(pigeon_channel *ch, bool is_backend, uint32_t client_tag, uint64_t channel_id, const uint8_t *payload, size_t payload_len, uint8_t *out, size_t out_len);
-int pigeon_decode_datagram(pigeon_channel *ch, bool is_backend, const uint8_t *wire, size_t wire_len, uint32_t *client_tag, uint64_t *channel_id, uint8_t *payload_buf, size_t payload_buf_len);
 
-// Multi-channel session API (new in v0.21)
-int  pigeon_session_init(pigeon_session *s, const pigeon_transport *transport, const pigeon_channel *channel, bool is_backend, uint32_t client_tag, const pigeon_dgchannel_def *datagrams, size_t datagram_count);
-int  pigeon_session_open_stream(pigeon_session *s, const char *name, pigeon_stream *out_stream);
+// v2 session API (🎯T73.3)
+int  pigeon_session_new(const pigeon_session_args *args, pigeon_session **out);
+int  pigeon_session_close(pigeon_session *s);          // primary close record + FIN
+int  pigeon_session_await_close(pigeon_session *s);
+void pigeon_session_free(pigeon_session *s);
+bool pigeon_session_aborted(const pigeon_session *s);
+uint64_t pigeon_session_datagrams_dropped(const pigeon_session *s);
+int  pigeon_session_set_max_datagram_payload(pigeon_session *s, size_t max);
+int  pigeon_session_open_stream(pigeon_session *s, const char *name, pigeon_stream **out_stream);
+int  pigeon_session_accept_incoming_stream(pigeon_session *s, const char *name, pigeon_stream **out_stream);
+int  pigeon_session_accept_next_stream(pigeon_session *s, pigeon_stream **out_stream);
+const char *pigeon_stream_name(const pigeon_stream *st);
+int  pigeon_stream_send(pigeon_stream *st, const uint8_t *msg, size_t msg_len);
+int  pigeon_stream_recv(pigeon_stream *st, uint8_t *buf, size_t buf_len);
+int  pigeon_stream_close_write(pigeon_stream *st);
+int  pigeon_stream_close(pigeon_stream *st);
+int  pigeon_stream_reset(pigeon_stream *st);
+void pigeon_stream_free(pigeon_stream *st);
 int  pigeon_session_get_datagram(pigeon_session *s, const char *name, pigeon_datagram *out);
-int  pigeon_stream_send(pigeon_stream *s, const uint8_t *msg, size_t msg_len);
-int  pigeon_stream_recv(pigeon_stream *s, uint8_t *buf, size_t buf_len);
-int  pigeon_stream_close(pigeon_stream *s);
-void pigeon_session_close(pigeon_session *s);
 int  pigeon_datagram_send(pigeon_datagram *d, const uint8_t *payload, size_t payload_len);
-int  pigeon_datagram_recv(pigeon_datagram *d, uint8_t *buf, size_t buf_len);
+int  pigeon_datagram_recv(pigeon_datagram *d, uint8_t *buf, size_t buf_len, pigeon_datagram_part *part);
+
+// v1 activation onto a v2 session (replaced by the session handshake in 🎯T73.4)
+int  pigeon_connect_on_transport(const pigeon_transport *transport, pigeon_stream_handle *primary_handle,
+                                 const char *peer_instance_id, const char *device_id,
+                                 const pigeon_pairing_record *record,
+                                 const pigeon_dgchannel_def *datagrams, size_t datagram_count,
+                                 pigeon_session **out_session);
+
+// Pairing pipe (no record layer; carries the pairing ceremony)
+int  pigeon_pairing_pipe_connect(pigeon_pairing_pipe *out, const pigeon_transport *transport, pigeon_stream_handle *primary);
+int  pigeon_pairing_pipe_send(const pigeon_pairing_pipe *p, const uint8_t *msg, size_t len);
+int  pigeon_pairing_pipe_recv(const pigeon_pairing_pipe *p, uint8_t *buf, size_t buf_len);
 
 // PairingRecord binary serialisation (new in v0.21)
 #define PIGEON_PAIRING_RECORD_SIZE 420
@@ -604,16 +639,15 @@ int pigeon_pair_initiator(const pigeon_transport *transport, const pigeon_keypai
 wire helpers, PairingRecord serialisation, FSM restructuring) and again in v0.22.0
 with the C-side pairing wire driver (`pigeon_pair_acceptor`/`pigeon_pair_initiator`)
 that runs the hello/welcome/confirm exchange end-to-end against a `pigeon_transport`.
-The crypto primitives (`pigeon_channel_*`, `pigeon_keypair`, key derivation) are
-stable in content but not yet frozen by commitment. No project-version macros yet
+The v2 session API (🎯T73.3) replaced the raw-key `pigeon_channel_*` primitives
+and the plaintext session mode; it is Fluid until the rest of 🎯T73 lands. No project-version macros yet
 (only protocol-version `PIGEON_PR_VERSION`).*
 
 ### C QUIC transport (`c/`, ngtcp2 backend)
 
 Native QUIC transport for C clients (added v0.17, T11.4). Built via CMake
 under `c/`, vendoring ngtcp2 and OpenSSL as submodules under `c/vendor/`.
-Provides the `pigeon_transport` callbacks expected by the amalgamated
-`pigeon_ctx`, so C apps can connect over raw QUIC without implementing the
+Provides the `pigeon_transport` callbacks the session API runs on, so C apps can connect over raw QUIC without implementing the
 QUIC stack themselves.
 
 Extended in v0.21.0 (T32 step 3) with multi-stream support:
@@ -635,8 +669,13 @@ and Kotlin (JNI):
 pigeon_loopback_endpoint *pigeon_loopback_new(void);
 void pigeon_loopback_pair(pigeon_loopback_endpoint *a, pigeon_loopback_endpoint *b);
 void pigeon_loopback_fill_transport(pigeon_transport *t, pigeon_loopback_endpoint *e);
-int  pigeon_loopback_accept_with_header(pigeon_loopback_endpoint *e, pigeon_stream_handle **out_handle, uint8_t *hdr, size_t hdr_len, size_t *hdr_out_len);
 void pigeon_loopback_free(pigeon_loopback_endpoint *e);
+// TEST ONLY (🎯T73.3): a full in-memory Noise session handshake between two
+// connected transports, yielding both v2 sessions. No caller supplies keys.
+typedef struct { const pigeon_transport *initiator, *responder;
+    const pigeon_dgchannel_def *datagrams; size_t datagram_count; } pigeon_test_session_pair_args;
+int  pigeon_test_session_pair(const pigeon_test_session_pair_args *args,
+                              pigeon_session **out_initiator, pigeon_session **out_responder);
 ```
 
 *Stability: Fluid — API and callback contracts still settling before 1.0.*
@@ -773,21 +812,34 @@ public enum PigeonSessionError: LocalizedError {
     case nameTooLong(String); case channelInit; case bufferTooSmall(Int)
 }
 
+// 🎯T73.3: a PigeonSession exists only after a handshake. The symmetric-key
+// initialiser, pairingConnect, primaryStream and adoptAcceptedStream are removed.
 public final class PigeonSession: @unchecked Sendable {
-    public let isBackend: Bool
-    public let clientTag: UInt32
-    public init(masterKey: Data, isBackend: Bool, clientTag: UInt32,
-                datagramChannels: [DatagramChannelDef], transport: PigeonTransport) throws
+    // TEST ONLY: full in-memory Noise handshake over two connected transports.
+    public static func handshakePair(initiator: PigeonTransport, responder: PigeonTransport,
+                                     datagramChannels: [DatagramChannelDef] = []) throws
+        -> (initiator: PigeonSession, responder: PigeonSession)
+    public var isAborted: Bool { get }
     public func openStream(name: String) async throws -> PigeonStream
-    public func adoptAcceptedStream(name: String, handle: OpaquePointer) -> PigeonStream
+    public func acceptStream(name: String) async throws -> PigeonStream
     public func datagram(named name: String) throws -> PigeonDatagram
 }
 
 public final class PigeonStream: @unchecked Sendable {
+    public var name: String { get }
+    public func send(_ data: Data) async throws
+    public func recv() async throws -> Data   // throws .endOfStream / .truncated
+    public var messages: AsyncThrowingStream<Data, Error> { get }
+    public func close() throws                // close record + FIN
+    public func reset() throws
+}
+
+// The pairing ceremony's pipe: not a session, no record layer.
+public final class PigeonPairingPipe: @unchecked Sendable {
+    public init(transport: PigeonTransport, primaryHandle: OpaquePointer) throws
     public func send(_ data: Data) async throws
     public func recv() async throws -> Data
-    public var messages: AsyncThrowingStream<Data, Error> { get }
-    public func close() throws
+    public func close()
 }
 
 public final class PigeonDatagram: @unchecked Sendable {
