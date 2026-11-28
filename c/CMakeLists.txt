@@ -15,7 +15,6 @@ add_library(pigeon STATIC
     src/noise.c
     src/record.c
     src/session.c
-    src/v1.c
     src/loopback.c
     src/pairingceremony_gen.c
     src/session_gen.c

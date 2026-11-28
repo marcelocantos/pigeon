@@ -39,18 +39,10 @@ typedef struct pigeon_stream_handle pigeon_stream_handle;
 typedef struct {
     void *userdata;
 
-    // --- Single-stream + datagram (legacy / pair-mode) ---
+    // --- Datagrams ---
     //
-    // These callbacks operate on the transport's primary bidirectional
-    // stream and the connection-level datagram channel. send_stream /
-    // recv_stream are the v0.16-era single-channel API, kept for the
-    // internal v1 code that 🎯T73.8 removes; sessions use the per-stream
-    // callbacks below and the datagram pair.
+    // The connection-level datagram channel (QUIC DATAGRAM frames).
 
-    // Send length-prefixed message on the bidirectional stream.
-    int (*send_stream)(void *userdata, const uint8_t *data, size_t len);
-    // Receive a length-prefixed message. Returns message length in *out_len.
-    int (*recv_stream)(void *userdata, uint8_t *buf, size_t buf_len, size_t *out_len);
     // Send a raw datagram.
     int (*send_datagram)(void *userdata, const uint8_t *data, size_t len);
     // Receive a raw datagram. Returns datagram length in *out_len.
@@ -112,14 +104,6 @@ void pigeon_secure_zero(void *buf, size_t n);
 
 // Fill buf with n cryptographically-secure random bytes.
 void pigeon_random_bytes(uint8_t *buf, size_t n);
-
-// PROTOCOL v1 ONLY (removed by 🎯T73.8): the v1 6-digit code from two
-// sorted public keys, still used by the Kotlin SDK's v1 pairing. The v2
-// code comes from the final handshake hash (pigeon_pairing_code).
-// Order-independent. Writes a null-terminated 7-byte string to out_code.
-int pigeon_derive_confirmation_code(const uint8_t *pub_a,
-                                    const uint8_t *pub_b,
-                                    char *out_code);
 
 // --- Relay ownership proof (🎯T73.10) ---
 //
@@ -423,32 +407,6 @@ int pigeon_datagram_send(pigeon_datagram *d,
 int pigeon_datagram_recv(pigeon_datagram *d,
                          uint8_t *buf, size_t buf_len,
                          pigeon_datagram_part *part);
-
-// --- Pairing pipe ---
-//
-// PROTOCOL v1 ONLY (removed by 🎯T73.7 / 🎯T73.8): the primary stream
-// of a v1 pairing connection, used by the Swift and Kotlin SDKs' v1 JSON
-// ceremony. It sends the v1 arrival marker, which v2 removed. v2 pairing
-// runs on the bridged primary stream directly (pigeon/pairing.h).
-
-typedef struct {
-    pigeon_transport      transport;
-    pigeon_stream_handle *primary;
-} pigeon_pairing_pipe;
-
-// Bind a pipe to a bridged primary stream and send the v1 arrival
-// marker (an empty message) that tells the acceptor a client is here.
-int pigeon_pairing_pipe_connect(pigeon_pairing_pipe *out,
-                                const pigeon_transport *transport,
-                                pigeon_stream_handle *primary);
-
-// Send one ceremony message on the pipe.
-int pigeon_pairing_pipe_send(const pigeon_pairing_pipe *p,
-                             const uint8_t *msg, size_t len);
-
-// Receive one ceremony message. Returns its length or -1.
-int pigeon_pairing_pipe_recv(const pigeon_pairing_pipe *p,
-                             uint8_t *buf, size_t buf_len);
 
 // --- Pairing ceremony (protocol v2) ---
 //

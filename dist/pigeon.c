@@ -1026,151 +1026,40 @@ int pigeon_relay_step(pigeon_relay_machine *m, session_event_id event)
 }
 
 
-// --- Protocol v1 internals (from v1_internal.h) ---
-
-
-// Protocol v1 crypto that the not-yet-migrated v1 code still needs:
-// the AES-256-GCM channel, the X25519+HKDF session-key derivation, and
-// the legacy single-stream pigeon_ctx API.
-//
-// INTERNAL. These entry points take raw 32-byte keys, so they are not
-// in c/include, dist/pigeon.h or Sources/CPigeon/include (🎯T73
-// decision 7). The amalgamation inlines this header into dist/pigeon.c.
-// Their remaining callers, and the targets that delete them:
-//
-//   * the Kotlin Channel and session-key derivation (c/jni) -> 🎯T73.8
-//   * c/test/test_pigeon.c v1 unit tests and vectors
-//
-// It names transport and keypair types defined in pigeon.h, so include
-// it after pigeon.h (or dist/pigeon.h).
-
-#ifndef PIGEON_V1_INTERNAL_H
-#define PIGEON_V1_INTERNAL_H
-
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-typedef enum {
-    PIGEON_MODE_STRICT = 0,   // streams: reject gaps
-    PIGEON_MODE_DATAGRAMS = 1 // datagrams: allow gaps, reject replays
-} pigeon_channel_mode;
-
-// A v1 AES-256-GCM channel: [8-byte LE seq][ciphertext + tag].
-typedef struct {
-    uint8_t send_key[32];
-    uint8_t recv_key[32];
-    uint64_t send_seq;
-    uint64_t recv_seq;
-    pigeon_channel_mode mode;
-    bool established; // true after pigeon_channel_init / _init_symmetric
-} pigeon_channel;
-
-// Derive a 32-byte session key from local private key + peer public key.
-// info/info_len provide HKDF context. Output written to out_key (32 bytes).
-int pigeon_derive_session_key(const uint8_t *private_key,
-                              const uint8_t *peer_public_key,
-                              const uint8_t *info, size_t info_len,
-                              uint8_t *out_key);
-
-// HKDF-SHA256 diversify: out_key = HKDF(base_key, info). info_len <= 255.
-int pigeon_diversify_key(const uint8_t *base_key,
-                         const uint8_t *info, size_t info_len,
-                         uint8_t *out_key);
-
-// Initialise a channel with separate send/recv keys.
-void pigeon_channel_init(pigeon_channel *ch,
-                         const uint8_t *send_key,
-                         const uint8_t *recv_key,
-                         pigeon_channel_mode mode);
-
-// Initialise a symmetric channel (both directions from one master key).
-// is_server flips the send/recv direction labels.
-int pigeon_channel_init_symmetric(pigeon_channel *ch,
-                                  const uint8_t *master_key,
-                                  bool is_server);
-
-// Encrypt plaintext. Writes [8-byte seq LE][ciphertext+tag] to out.
-// Returns total output length, or -1 on error.
-int pigeon_channel_encrypt(pigeon_channel *ch,
-                           const uint8_t *plaintext, size_t plaintext_len,
-                           uint8_t *out, size_t out_len);
-
-// Decrypt [8-byte seq LE][ciphertext+tag]. Writes plaintext to out.
-// Returns plaintext length, or -1 on error.
-int pigeon_channel_decrypt(pigeon_channel *ch,
-                           const uint8_t *data, size_t data_len,
-                           uint8_t *out, size_t out_len);
-
-// --- Legacy single-stream context (v0.16 era) ---
-
-typedef struct {
-    pigeon_keypair keypair;
-    uint8_t peer_pubkey[32];
-    pigeon_channel stream_channel;
-    pigeon_channel datagram_channel;
-    uint8_t hkdf_scratch[96];
-    pigeon_transport transport;
-    uint8_t read_buf[PIGEON_MAX_MSG];
-    uint8_t write_buf[PIGEON_MAX_MSG];
-} pigeon_ctx;
-
-void pigeon_init(pigeon_ctx *ctx, const pigeon_transport *transport);
-int pigeon_send(pigeon_ctx *ctx, const uint8_t *data, size_t len);
-int pigeon_recv(pigeon_ctx *ctx, uint8_t *out, size_t out_len);
-int pigeon_send_datagram(pigeon_ctx *ctx, const uint8_t *data, size_t len);
-int pigeon_recv_datagram(pigeon_ctx *ctx, uint8_t *out, size_t out_len);
-
-// v1 datagram framing: AEAD([varint channel-id][payload]).
-int pigeon_encode_datagram(pigeon_channel *ch,
-                           uint64_t channel_id,
-                           const uint8_t *payload, size_t payload_len,
-                           uint8_t *out, size_t out_len);
-int pigeon_decode_datagram(pigeon_channel *ch,
-                           const uint8_t *wire, size_t wire_len,
-                           uint64_t *channel_id,
-                           uint8_t *payload_buf, size_t payload_buf_len);
-
-#ifdef __cplusplus
-}
-#endif
-
-#endif // PIGEON_V1_INTERNAL_H
-
 // --- Crypto ---
 
 
 
-// Pigeon crypto uses:
-// - X25519 ECDH for key exchange
-// - HKDF-SHA256 for key derivation
-// - AES-256-GCM for symmetric encryption
-// - Confirmation codes: HKDF of sorted pubkeys, mod 10^6
-//
-// Link against libsodium (-lsodium) or OpenSSL (-lcrypto) to provide
-// the underlying primitives. Define PIGEON_CRYPTO_LIBSODIUM or
-// PIGEON_CRYPTO_OPENSSL to select the backend.
+// Key pairs, randomness, wiping, instance IDs and the relay ownership
+// proof (🎯T73.10), on libsodium. The handshake is noise.c and the record
+// layer record.c; v1's AES-256-GCM channel and raw-key session-key
+// derivation are gone (🎯T73.12).
 
 #if defined(PIGEON_CRYPTO_LIBSODIUM)
 #include <sodium.h>
 
 int pigeon_generate_keypair(pigeon_keypair *kp)
 {
-    // libsodium's crypto_box uses X25519 internally.
-    // scalarmult base gives us the public key from a random secret.
-    randombytes_buf(kp->private_key, 32);
-    return crypto_scalarmult_base(kp->public_key, kp->private_key) == 0 ? 0 : -1;
+    if (!kp) return -1;
+    if (sodium_init() < 0) return -1;
+    randombytes_buf(kp->private_key, sizeof(kp->private_key));
+    if (crypto_scalarmult_base(kp->public_key, kp->private_key) != 0) {
+        sodium_memzero(kp, sizeof(*kp));
+        return -1;
+    }
+    return 0;
 }
 
 int pigeon_keypair_from_private(pigeon_keypair *kp, const uint8_t *private_key)
 {
     if (!kp || !private_key) return -1;
-    memcpy(kp->private_key, private_key, 32);
-    return crypto_scalarmult_base(kp->public_key, kp->private_key) == 0 ? 0 : -1;
+    if (sodium_init() < 0) return -1;
+    memcpy(kp->private_key, private_key, sizeof(kp->private_key));
+    if (crypto_scalarmult_base(kp->public_key, kp->private_key) != 0) {
+        sodium_memzero(kp, sizeof(*kp));
+        return -1;
+    }
+    return 0;
 }
 
 void pigeon_secure_zero(void *buf, size_t n)
@@ -1180,102 +1069,42 @@ void pigeon_secure_zero(void *buf, size_t n)
 
 void pigeon_random_bytes(uint8_t *buf, size_t n)
 {
+    if (!buf || n == 0) return;
+    // sodium_init is idempotent; randombytes_buf also initialises itself.
+    (void)sodium_init();
     randombytes_buf(buf, n);
 }
 
-// Internal: HKDF-SHA256 extract + expand. libsodium doesn't have HKDF
-// natively, so we build it from HMAC-SHA256.
+// HKDF output and PRK size: one SHA-256 block.
+#define HKDF_SHA256_LEN crypto_auth_hmacsha256_BYTES
+
+// HKDF-SHA256 with an empty salt and one 32-byte output block (all this
+// file needs). libsodium has no HKDF in this release, so it is built from
+// HMAC-SHA256. Every intermediate is wiped.
 static int hkdf_sha256(const uint8_t *ikm, size_t ikm_len,
                        const uint8_t *info, size_t info_len,
                        uint8_t *out, size_t out_len)
 {
-    // Extract: PRK = HMAC-SHA256(salt="", IKM)
-    uint8_t prk[32];
-    uint8_t salt[32] = {0}; // empty salt
+    if (!ikm || !out || out_len != HKDF_SHA256_LEN || (info_len > 0 && !info)) return -1;
+
+    static const uint8_t salt[HKDF_SHA256_LEN] = {0};
+    static const uint8_t block1 = 0x01;
+    uint8_t prk[HKDF_SHA256_LEN];
     crypto_auth_hmacsha256_state st;
 
-    crypto_auth_hmacsha256_init(&st, salt, 32);
+    // Extract: PRK = HMAC-SHA256(salt = 0^32, IKM)
+    crypto_auth_hmacsha256_init(&st, salt, sizeof(salt));
     crypto_auth_hmacsha256_update(&st, ikm, ikm_len);
     crypto_auth_hmacsha256_final(&st, prk);
 
     // Expand: OKM = HMAC-SHA256(PRK, info || 0x01)
-    // For 32 bytes output, one iteration is enough.
-    if (out_len > 32) return -1;
-
-    uint8_t expand_input[256 + 1]; // info + counter byte
-    if (info_len > 255) return -1;
-    memcpy(expand_input, info, info_len);
-    expand_input[info_len] = 0x01;
-
-    crypto_auth_hmacsha256_init(&st, prk, 32);
-    crypto_auth_hmacsha256_update(&st, expand_input, info_len + 1);
+    crypto_auth_hmacsha256_init(&st, prk, sizeof(prk));
+    if (info_len > 0) crypto_auth_hmacsha256_update(&st, info, info_len);
+    crypto_auth_hmacsha256_update(&st, &block1, 1);
     crypto_auth_hmacsha256_final(&st, out);
 
     sodium_memzero(prk, sizeof(prk));
-    return 0;
-}
-
-int pigeon_derive_session_key(const uint8_t *private_key,
-                              const uint8_t *peer_public_key,
-                              const uint8_t *info, size_t info_len,
-                              uint8_t *out_key)
-{
-    // ECDH: shared_secret = X25519(private_key, peer_public_key)
-    uint8_t shared[32];
-    if (crypto_scalarmult(shared, private_key, peer_public_key) != 0) {
-        return -1;
-    }
-
-    // KDF: session_key = HKDF-SHA256(shared_secret, info)
-    int ret = hkdf_sha256(shared, 32, info, info_len, out_key, 32);
-    sodium_memzero(shared, sizeof(shared));
-    return ret;
-}
-
-int pigeon_diversify_key(const uint8_t *base_key,
-                         const uint8_t *info, size_t info_len,
-                         uint8_t *out_key)
-{
-    if (!base_key || !out_key) return -1;
-    if (info_len > 0 && !info) return -1;
-    return hkdf_sha256(base_key, 32, info, info_len, out_key, 32);
-}
-
-// PROTOCOL v1 ONLY (removed by 🎯T73.8): see pigeon.h.
-int pigeon_derive_confirmation_code(const uint8_t *pub_a,
-                                    const uint8_t *pub_b,
-                                    char *out_code)
-{
-    // Sort keys lexicographically, concatenate.
-    uint8_t ikm[64];
-    int cmp = memcmp(pub_a, pub_b, 32);
-    if (cmp <= 0) {
-        memcpy(ikm, pub_a, 32);
-        memcpy(ikm + 32, pub_b, 32);
-    } else {
-        memcpy(ikm, pub_b, 32);
-        memcpy(ikm + 32, pub_a, 32);
-    }
-
-    // HKDF with info="pairing-confirmation"
-    uint8_t derived[32];
-    const uint8_t info[] = "pairing-confirmation";
-    int ret = hkdf_sha256(ikm, 64, info, sizeof(info) - 1, derived, 32);
-    if (ret != 0) return -1;
-
-    // First 4 bytes as big-endian uint32, mod 1000000, zero-padded.
-    uint32_t val = ((uint32_t)derived[0] << 24) |
-                   ((uint32_t)derived[1] << 16) |
-                   ((uint32_t)derived[2] << 8)  |
-                   ((uint32_t)derived[3]);
-    val %= 1000000;
-
-    // Write 6-digit code + null terminator.
-    for (int i = 5; i >= 0; i--) {
-        out_code[i] = '0' + (char)(val % 10);
-        val /= 10;
-    }
-    out_code[6] = '\0';
+    sodium_memzero(&st, sizeof(st));
     return 0;
 }
 
@@ -1313,6 +1142,7 @@ int pigeon_relay_auth_proof(const pigeon_keypair *identity,
     // all-zero result (low-order R).
     uint8_t shared[32];
     if (crypto_scalarmult(shared, identity->private_key, challenge) != 0) {
+        sodium_memzero(shared, sizeof(shared));
         return -1;
     }
     uint8_t key[32];
@@ -1320,7 +1150,10 @@ int pigeon_relay_auth_proof(const pigeon_keypair *identity,
                          k_relay_auth_info, sizeof(k_relay_auth_info) - 1,
                          key, sizeof(key));
     sodium_memzero(shared, sizeof(shared));
-    if (rv != 0) return -1;
+    if (rv != 0) {
+        sodium_memzero(key, sizeof(key));
+        return -1;
+    }
 
     uint8_t varint[UVARINT_MAX_LEN];
     size_t varint_len = 0;
@@ -1344,119 +1177,6 @@ int pigeon_relay_auth_proof(const pigeon_keypair *identity,
     sodium_memzero(key, sizeof(key));
     sodium_memzero(&st, sizeof(st));
     return 0;
-}
-
-void pigeon_channel_init(pigeon_channel *ch,
-                         const uint8_t *send_key,
-                         const uint8_t *recv_key,
-                         pigeon_channel_mode mode)
-{
-    memcpy(ch->send_key, send_key, 32);
-    memcpy(ch->recv_key, recv_key, 32);
-    ch->send_seq = 0;
-    ch->recv_seq = 0;
-    ch->mode = mode;
-    ch->established = true;
-}
-
-int pigeon_channel_init_symmetric(pigeon_channel *ch,
-                                  const uint8_t *master_key,
-                                  bool is_server)
-{
-    uint8_t c2s[32], s2c[32];
-    const uint8_t info_c2s[] = "client-to-server";
-    const uint8_t info_s2c[] = "server-to-client";
-
-    if (hkdf_sha256(master_key, 32, info_c2s, sizeof(info_c2s) - 1, c2s, 32) != 0)
-        return -1;
-    if (hkdf_sha256(master_key, 32, info_s2c, sizeof(info_s2c) - 1, s2c, 32) != 0)
-        return -1;
-
-    if (is_server) {
-        pigeon_channel_init(ch, s2c, c2s, PIGEON_MODE_STRICT);
-    } else {
-        pigeon_channel_init(ch, c2s, s2c, PIGEON_MODE_STRICT);
-    }
-
-    sodium_memzero(c2s, sizeof(c2s));
-    sodium_memzero(s2c, sizeof(s2c));
-    return 0;
-}
-
-int pigeon_channel_encrypt(pigeon_channel *ch,
-                           const uint8_t *plaintext, size_t plaintext_len,
-                           uint8_t *out, size_t out_len)
-{
-    // Output: [8-byte LE seq][ciphertext + 16-byte tag]
-    size_t needed = 8 + plaintext_len + crypto_aead_aes256gcm_ABYTES;
-    if (out_len < needed) return -1;
-
-    // Sequence number as little-endian 8 bytes.
-    uint64_t seq = ch->send_seq++;
-    for (int i = 0; i < 8; i++) {
-        out[i] = (uint8_t)(seq >> (i * 8));
-    }
-
-    // Nonce: LE64(seq) zero-padded to 12 bytes.
-    uint8_t nonce[12] = {0};
-    memcpy(nonce, out, 8);
-
-    // AAD is the 8-byte seq prefix.
-    unsigned long long ciphertext_len = 0;
-    if (crypto_aead_aes256gcm_encrypt(out + 8, &ciphertext_len,
-                                       plaintext, plaintext_len,
-                                       out, 8, // AAD = seq bytes
-                                       NULL, nonce, ch->send_key) != 0) {
-        return -1;
-    }
-
-    return (int)(8 + ciphertext_len);
-}
-
-int pigeon_channel_decrypt(pigeon_channel *ch,
-                           const uint8_t *data, size_t data_len,
-                           uint8_t *out, size_t out_len)
-{
-    if (data_len < 8 + crypto_aead_aes256gcm_ABYTES) return -1;
-
-    // Read sequence number (LE64).
-    uint64_t seq = 0;
-    for (int i = 0; i < 8; i++) {
-        seq |= (uint64_t)data[i] << (i * 8);
-    }
-
-    // Sequence validation.
-    if (ch->mode == PIGEON_MODE_STRICT) {
-        if (seq != ch->recv_seq) return -1;
-    } else {
-        if (seq < ch->recv_seq) return -1;  // reject replays and old
-    }
-
-    // Nonce: LE64(seq) zero-padded to 12 bytes.
-    uint8_t nonce[12] = {0};
-    memcpy(nonce, data, 8);
-
-    size_t ciphertext_len = data_len - 8;
-    if (out_len < ciphertext_len - crypto_aead_aes256gcm_ABYTES) return -1;
-
-    unsigned long long plaintext_len = 0;
-    if (crypto_aead_aes256gcm_decrypt(out, &plaintext_len,
-                                       NULL,
-                                       data + 8, ciphertext_len,
-                                       data, 8, // AAD = seq bytes
-                                       nonce, ch->recv_key) != 0) {
-        return -1;
-    }
-
-    if (ch->mode == PIGEON_MODE_STRICT) {
-        ch->recv_seq = seq + 1;
-    } else {
-        if (seq >= ch->recv_seq) {
-            ch->recv_seq = seq + 1;
-        }
-    }
-
-    return (int)plaintext_len;
 }
 
 #else
@@ -4447,191 +4167,6 @@ int pigeon_wire_relay_greeting_decode(const uint8_t *buf, size_t buf_len, pigeon
 }
 
 
-// --- Protocol v1 legacy context ---
-
-
-// Protocol v1 code kept for the not-yet-migrated v1 callers: the legacy
-// single-stream pigeon_ctx API and the v1 datagram framing. Declared in
-// the internal v1_internal.h, never in a public header (🎯T73 decision
-// 7). Deleted with the rest of v1 by 🎯T73.4-🎯T73.8.
-
-
-void pigeon_init(pigeon_ctx *ctx, const pigeon_transport *transport)
-{
-    memset(ctx, 0, sizeof(*ctx));
-    if (transport) {
-        ctx->transport = *transport;
-    }
-}
-
-int pigeon_send(pigeon_ctx *ctx, const uint8_t *data, size_t len)
-{
-    if (!ctx->transport.send_stream) return -1;
-    if (len > PIGEON_MAX_MSG) return -1;
-
-    const uint8_t *payload = data;
-    size_t payload_len = len;
-
-    if (ctx->stream_channel.established) {
-        // Encrypt into write_buf+4, leaving room for the 4-byte length prefix.
-        // Maximum ciphertext: 8 (seq) + len + 16 (tag).
-        if (8 + len + 16 + 4 > sizeof(ctx->write_buf)) return -1;
-        int ct_len = pigeon_channel_encrypt(&ctx->stream_channel,
-                                            data, len,
-                                            ctx->write_buf + 4,
-                                            sizeof(ctx->write_buf) - 4);
-        if (ct_len < 0) return -1;
-        // Write the 4-byte BE length prefix in front of the ciphertext.
-        uint32_t ulen = (uint32_t)ct_len;
-        ctx->write_buf[0] = (uint8_t)(ulen >> 24);
-        ctx->write_buf[1] = (uint8_t)(ulen >> 16);
-        ctx->write_buf[2] = (uint8_t)(ulen >> 8);
-        ctx->write_buf[3] = (uint8_t)(ulen);
-        return ctx->transport.send_stream(ctx->transport.userdata,
-                                          ctx->write_buf, (size_t)(4 + ct_len));
-    }
-
-    // No encryption: frame plaintext.
-    int frame_len = pigeon_frame_message(payload, payload_len,
-                                         ctx->write_buf, sizeof(ctx->write_buf));
-    if (frame_len < 0) return -1;
-
-    return ctx->transport.send_stream(ctx->transport.userdata,
-                                      ctx->write_buf, (size_t)frame_len);
-}
-
-int pigeon_recv(pigeon_ctx *ctx, uint8_t *out, size_t out_len)
-{
-    if (!ctx->transport.recv_stream) return -1;
-
-    // Read 4-byte length prefix.
-    uint8_t hdr[4];
-    size_t got = 0;
-    int err = ctx->transport.recv_stream(ctx->transport.userdata, hdr, 4, &got);
-    if (err || got != 4) return -1;
-
-    uint32_t frame_payload_len = pigeon_read_frame_length(hdr);
-    if (frame_payload_len > PIGEON_MAX_MSG) return -1;
-
-    if (ctx->stream_channel.established) {
-        // Read ciphertext into read_buf, then decrypt into out.
-        if (frame_payload_len > sizeof(ctx->read_buf)) return -1;
-        got = 0;
-        err = ctx->transport.recv_stream(ctx->transport.userdata,
-                                         ctx->read_buf, frame_payload_len, &got);
-        if (err || got != frame_payload_len) return -1;
-        return pigeon_channel_decrypt(&ctx->stream_channel,
-                                      ctx->read_buf, frame_payload_len,
-                                      out, out_len);
-    }
-
-    // No encryption: read plaintext directly into out.
-    if (frame_payload_len > out_len) return -1;
-    got = 0;
-    err = ctx->transport.recv_stream(ctx->transport.userdata, out, frame_payload_len, &got);
-    if (err || got != frame_payload_len) return -1;
-
-    return (int)frame_payload_len;
-}
-
-int pigeon_send_datagram(pigeon_ctx *ctx, const uint8_t *data, size_t len)
-{
-    if (!ctx->transport.send_datagram) return -1;
-
-    if (ctx->datagram_channel.established) {
-        if (8 + len + 16 > sizeof(ctx->write_buf)) return -1;
-        int ct_len = pigeon_channel_encrypt(&ctx->datagram_channel,
-                                            data, len,
-                                            ctx->write_buf,
-                                            sizeof(ctx->write_buf));
-        if (ct_len < 0) return -1;
-        return ctx->transport.send_datagram(ctx->transport.userdata,
-                                            ctx->write_buf, (size_t)ct_len);
-    }
-
-    return ctx->transport.send_datagram(ctx->transport.userdata, data, len);
-}
-
-int pigeon_recv_datagram(pigeon_ctx *ctx, uint8_t *out, size_t out_len)
-{
-    if (!ctx->transport.recv_datagram) return -1;
-
-    if (ctx->datagram_channel.established) {
-        // Receive into read_buf, then decrypt into out.
-        size_t got = 0;
-        int err = ctx->transport.recv_datagram(ctx->transport.userdata,
-                                               ctx->read_buf, sizeof(ctx->read_buf), &got);
-        if (err) return -1;
-        return pigeon_channel_decrypt(&ctx->datagram_channel,
-                                      ctx->read_buf, got,
-                                      out, out_len);
-    }
-
-    size_t got = 0;
-    int err = ctx->transport.recv_datagram(ctx->transport.userdata, out, out_len, &got);
-    if (err) return -1;
-    return (int)got;
-}
-
-// AEAD-wrapped datagram: wire = AEAD(plaintext). The *plaintext* layout
-// is protogen-generated (pigeon_wire_datagram_plaintext_encode); this
-// wrapper layers AEAD on top. Under T45 there is no clientTag prefix —
-// each session owns its own QUIC pipe, so the pipe is the demux.
-int pigeon_encode_datagram(pigeon_channel *ch,
-                           uint64_t channel_id,
-                           const uint8_t *payload, size_t payload_len,
-                           uint8_t *out, size_t out_len)
-{
-    if (!ch || !ch->established) return -1;
-    if (payload_len > PIGEON_MAX_MSG) return -1;
-
-    // Compose the AEAD-plaintext (the protogen byte format) on the
-    // heap: a per-call 1 MiB stack would overflow every host runtime
-    // (see T38 in the audit log).
-    size_t plain_cap = PIGEON_MAX_VARINT_LEN + PIGEON_MAX_MSG;
-    uint8_t *plain = (uint8_t *)malloc(plain_cap);
-    if (!plain) return -1;
-    int plain_len = pigeon_wire_datagram_plaintext_encode(channel_id,
-                                                          payload, payload_len,
-                                                          plain, plain_cap);
-    if (plain_len < 0) { free(plain); return -1; }
-
-    int ct = pigeon_channel_encrypt(ch, plain, (size_t)plain_len,
-                                    out, out_len);
-    free(plain);
-    if (ct < 0) return -1;
-    return ct;
-}
-
-int pigeon_decode_datagram(pigeon_channel *ch,
-                           const uint8_t *wire, size_t wire_len,
-                           uint64_t *channel_id,
-                           uint8_t *payload_buf, size_t payload_buf_len)
-{
-    if (!ch || !ch->established) return -1;
-
-    // AEAD-decrypt into a heap scratch buffer, then decode the
-    // protogen plaintext format. Heap-allocated for the same reason as
-    // pigeon_encode_datagram above (T38).
-    uint8_t *plain = (uint8_t *)malloc(PIGEON_MAX_MSG);
-    if (!plain) return -1;
-    int pn = pigeon_channel_decrypt(ch, wire, wire_len,
-                                    plain, PIGEON_MAX_MSG);
-    if (pn < 0) { free(plain); return -1; }
-
-    uint64_t cid = 0;
-    size_t payload_len = 0;
-    int dn = pigeon_wire_datagram_plaintext_decode(plain, (size_t)pn,
-                                                   &cid,
-                                                   payload_buf, payload_buf_len,
-                                                   &payload_len);
-    free(plain);
-    if (dn < 0) return -1;
-    if (channel_id) *channel_id = cid;
-    return (int)payload_len;
-}
-
-
 // --- Connection and framing ---
 
 
@@ -4699,40 +4234,6 @@ int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out)
 // with no backend/client variant and no 4-byte clientTag prefix. Call
 // sites use the generated names directly; we no longer hand-roll them
 // here.
-
-// --- Pairing pipe ---
-
-int pigeon_pairing_pipe_connect(pigeon_pairing_pipe *out,
-                                const pigeon_transport *transport,
-                                pigeon_stream_handle *primary)
-{
-    if (!out || !transport || !primary) return -1;
-    if (!transport->send_on_stream || !transport->recv_on_stream) return -1;
-    memset(out, 0, sizeof(*out));
-    out->transport = *transport;
-    out->primary = primary;
-    // v1 arrival marker: an empty message that lets the acceptor's
-    // listen worker know a client is bridged onto it.
-    return transport->send_on_stream(transport->userdata, primary, NULL, 0) == 0 ? 0 : -1;
-}
-
-int pigeon_pairing_pipe_send(const pigeon_pairing_pipe *p,
-                             const uint8_t *msg, size_t len)
-{
-    if (!p || !p->primary || (len > 0 && !msg)) return -1;
-    return p->transport.send_on_stream(p->transport.userdata, p->primary, msg, len) == 0 ? 0 : -1;
-}
-
-int pigeon_pairing_pipe_recv(const pigeon_pairing_pipe *p,
-                             uint8_t *buf, size_t buf_len)
-{
-    if (!p || !p->primary || (buf_len > 0 && !buf)) return -1;
-    size_t got = 0;
-    if (p->transport.recv_on_stream(p->transport.userdata, p->primary, buf, buf_len, &got) != 0) {
-        return -1;
-    }
-    return got > (size_t)INT32_MAX ? -1 : (int)got;
-}
 
 // --- Pairing driver FSM (generated-machine stepping) ---
 

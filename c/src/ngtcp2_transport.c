@@ -611,14 +611,6 @@ static int wait_stream_open(pigeon_ngtcp2_transport *t, int timeout_ms)
 
 // ---- pigeon_transport vtable functions ----
 
-static int raw_send_stream(void *userdata,
-                                  const uint8_t *data, size_t len)
-{
-    pigeon_ngtcp2_transport *t = userdata;
-    if (t->closed || t->stream_id == -1) return -1;
-    return write_stream(t, t->stream_id, data, len, 0);
-}
-
 // Read exactly `buf_len` bytes from the stream, blocking as needed.
 static int raw_recv_stream(void *userdata,
                                   uint8_t *buf, size_t buf_len,
@@ -1324,24 +1316,6 @@ static void io_leave(pigeon_ngtcp2_transport *t)
     pthread_mutex_unlock(&t->io_mu);
 }
 
-static int transport_send_stream(void *userdata, const uint8_t *data, size_t len)
-{
-    pigeon_ngtcp2_transport *t = userdata;
-    if (io_enter(t) != 0) return -1;
-    int rv = raw_send_stream(userdata, data, len);
-    io_leave(t);
-    return rv;
-}
-
-static int transport_recv_stream(void *userdata, uint8_t *buf, size_t len, size_t *out)
-{
-    pigeon_ngtcp2_transport *t = userdata;
-    if (io_enter(t) != 0) return -1;
-    int rv = raw_recv_stream(userdata, buf, len, out);
-    io_leave(t);
-    return rv;
-}
-
 static int transport_send_datagram(void *userdata, const uint8_t *data, size_t len)
 {
     pigeon_ngtcp2_transport *t = userdata;
@@ -1532,8 +1506,6 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
 
     // 7. Wire up the vtable.
     t->transport.userdata       = t;
-    t->transport.send_stream    = transport_send_stream;
-    t->transport.recv_stream    = transport_recv_stream;
     t->transport.send_datagram  = transport_send_datagram;
     t->transport.recv_datagram  = transport_recv_datagram;
     t->transport.open_stream    = transport_open_stream;

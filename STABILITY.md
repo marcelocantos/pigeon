@@ -358,9 +358,9 @@ Removed (🎯T73.6): `Channel`, `NewChannel`, `NewDatagramChannel`,
 `GenerateSessionSalt`; `DeriveConfirmationCode` (v2 codes come from the
 handshake hash, `pairing.Ceremony.Code`); `DeriveKeyFromSecret`,
 `GenerateNonce`, `GenerateSecret`; `KeyPair`, `GenerateKeyPair`. The Go
-cross-language vector generator (`crypto/testvectors_test.go`) went with them;
-`c/test/vectors.json` stays as a fixture for the Swift, Kotlin and TS v1 tests
-until 🎯T73.7–🎯T73.9.
+cross-language vector generator (`crypto/testvectors_test.go`) went with them,
+and its fixture `c/test/vectors.json` was deleted once no SDK read it
+(🎯T73.12).
 
 *Stability: Fluid — reshaped for protocol v2 (🎯T73).*
 
@@ -590,9 +590,9 @@ DH callback, so an identity store keeps its private key);
 it. Removed: the v1 JSON wire driver `pigeon_pair_acceptor` /
 `pigeon_pair_initiator`, `pigeon_confirm_fn`, `pigeon_sas_commit` /
 `pigeon_sas_commit_verify`, and the hand-rolled JSON and base64 helpers. The
-v1 record went with v1 activation (🎯T73.4);
-`pigeon_derive_confirmation_code` and `pigeon_pairing_pipe` are v1-only
-(Kotlin and Swift v1 pairing) until 🎯T73.7 / 🎯T73.8.
+v1 record went with v1 activation (🎯T73.4); `pigeon_derive_confirmation_code`
+and `pigeon_pairing_pipe` (with its v1 arrival marker) were removed once Swift
+and Kotlin paired through the C core (🎯T73.12).
 
 **Protocol v2 session API (🎯T73.3, breaking, unreleased):**
 `pigeon_session` and `pigeon_stream` are now opaque heap objects on the v2
@@ -617,8 +617,10 @@ session (🎯T73 decision 7): `pigeon_channel`, `pigeon_channel_mode`,
 `pigeon_session_init`, `pigeon_session_primary`, `pigeon_stream_bind_aead`,
 `pigeon_session_close(void)` (now `pigeon_session_free`; `pigeon_session_close`
 is the graceful primary close), and `pigeon_loopback_accept_with_header`. The
-v1 AEAD survives only in the internal `c/src/v1_internal.h` for the
-not-yet-migrated v1 code (the Kotlin SDK, 🎯T73.8). The in-memory
+internal v1 AEAD (`c/src/v1_internal.h`, `c/src/v1.c`, the AES-256-GCM
+channel and raw-key session-key derivation in `crypto.c`) and the legacy
+`send_stream` / `recv_stream` transport callbacks were deleted once nothing
+referenced them (🎯T73.12). The in-memory
 `pigeon_test_session_pair` (loopback.h) is the test-only way to get a session
 pair without a relay; it now runs the real session handshake on two minted
 records.
@@ -639,8 +641,6 @@ typedef struct { uint8_t private_key[32]; uint8_t public_key[32]; } pigeon_keypa
 typedef struct pigeon_stream_handle pigeon_stream_handle;  // opaque
 typedef struct {
     void *userdata;
-    int (*send_stream)(void *userdata, const uint8_t *data, size_t len);      // legacy
-    int (*recv_stream)(void *userdata, uint8_t *buf, size_t buf_len, size_t *out_len);
     int (*send_datagram)(void *userdata, const uint8_t *data, size_t len);
     int (*recv_datagram)(void *userdata, uint8_t *buf, size_t buf_len, size_t *out_len);
     int (*open_stream)(void *userdata, pigeon_stream_handle **out_handle);
@@ -692,7 +692,6 @@ typedef struct {
     const pigeon_dgchannel_def *datagrams;
     size_t datagram_count;
 } pigeon_session_args;
-typedef struct { pigeon_transport transport; pigeon_stream_handle *primary; } pigeon_pairing_pipe;
 
 // Callback types (unchanged)
 typedef bool (*pigeon_guard_fn)(void *ctx);
@@ -705,7 +704,6 @@ typedef struct { pigeon_initiator_state state; /* vars */ pigeon_action_fn actio
 
 // Crypto API
 int  pigeon_generate_keypair(pigeon_keypair *kp);
-int  pigeon_derive_confirmation_code(const uint8_t *pub_a, const uint8_t *pub_b, char *out_code); // v1 only (🎯T73.8)
 int  pigeon_frame_message(const uint8_t *payload, size_t len, uint8_t *buf, size_t buf_len);
 uint32_t pigeon_read_frame_length(const uint8_t *buf);
 
@@ -738,11 +736,6 @@ int  pigeon_datagram_recv(pigeon_datagram *d, uint8_t *buf, size_t buf_len, pige
 int  pigeon_session_peer_static(const pigeon_session *s, uint8_t out[32]);
 const char *pigeon_session_peer_instance_id(const pigeon_session *s);   // InstanceID(peer static)
 const char *pigeon_session_route(const pigeon_session *s);
-
-// v1 pairing pipe (Swift/Kotlin v1 JSON ceremony; removed by 🎯T73.7 / 🎯T73.8)
-int  pigeon_pairing_pipe_connect(pigeon_pairing_pipe *out, const pigeon_transport *transport, pigeon_stream_handle *primary);
-int  pigeon_pairing_pipe_send(const pigeon_pairing_pipe *p, const uint8_t *msg, size_t len);
-int  pigeon_pairing_pipe_recv(const pigeon_pairing_pipe *p, uint8_t *buf, size_t buf_len);
 
 // Pairing ceremony FSM (generated from protocol/pairing.yaml)
 void pigeon_responder_machine_init(pigeon_responder_machine *m);

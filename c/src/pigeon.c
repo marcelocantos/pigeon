@@ -69,37 +69,3 @@ int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out)
 // with no backend/client variant and no 4-byte clientTag prefix. Call
 // sites use the generated names directly; we no longer hand-roll them
 // here.
-
-// --- Pairing pipe ---
-
-int pigeon_pairing_pipe_connect(pigeon_pairing_pipe *out,
-                                const pigeon_transport *transport,
-                                pigeon_stream_handle *primary)
-{
-    if (!out || !transport || !primary) return -1;
-    if (!transport->send_on_stream || !transport->recv_on_stream) return -1;
-    memset(out, 0, sizeof(*out));
-    out->transport = *transport;
-    out->primary = primary;
-    // v1 arrival marker: an empty message that lets the acceptor's
-    // listen worker know a client is bridged onto it.
-    return transport->send_on_stream(transport->userdata, primary, NULL, 0) == 0 ? 0 : -1;
-}
-
-int pigeon_pairing_pipe_send(const pigeon_pairing_pipe *p,
-                             const uint8_t *msg, size_t len)
-{
-    if (!p || !p->primary || (len > 0 && !msg)) return -1;
-    return p->transport.send_on_stream(p->transport.userdata, p->primary, msg, len) == 0 ? 0 : -1;
-}
-
-int pigeon_pairing_pipe_recv(const pigeon_pairing_pipe *p,
-                             uint8_t *buf, size_t buf_len)
-{
-    if (!p || !p->primary || (buf_len > 0 && !buf)) return -1;
-    size_t got = 0;
-    if (p->transport.recv_on_stream(p->transport.userdata, p->primary, buf, buf_len, &got) != 0) {
-        return -1;
-    }
-    return got > (size_t)INT32_MAX ? -1 : (int)got;
-}

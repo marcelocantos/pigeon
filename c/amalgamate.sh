@@ -159,22 +159,11 @@ HEADER
         -e '/^\/\/ Code generated/d' \
         "$SRCDIR/src/session_gen.c"
 
-    # Protocol v1 internals (raw-key AEAD and the legacy context) that
-    # the not-yet-migrated v1 code still uses. Internal: pigeon.c only,
-    # never pigeon.h (🎯T73 decision 7).
-    echo ""
-    echo "// --- Protocol v1 internals (from v1_internal.h) ---"
-    echo ""
-    sed -e '/^\/\/ Copyright/d' \
-        -e '/^\/\/ SPDX/d' \
-        "$SRCDIR/src/v1_internal.h"
-
     # Crypto implementation (strip includes + copyright, keep #if guards).
     echo ""
     echo "// --- Crypto ---"
     echo ""
     sed -e '/^#include "pigeon\/pigeon.h"/d' \
-        -e '/^#include "v1_internal.h"/d' \
         -e '/^#include <string.h>/d' \
         -e '/^\/\/ Copyright/d' \
         -e '/^\/\/ SPDX/d' \
@@ -236,15 +225,6 @@ HEADER
         -e '/^\/\/ SPDX/d' \
         -e '/^\/\/ Code generated/d' \
         "$SRCDIR/src/wire_gen.c"
-
-    # Protocol v1 legacy context and datagram framing.
-    echo ""
-    echo "// --- Protocol v1 legacy context ---"
-    echo ""
-    sed -e '/^#include/d' \
-        -e '/^\/\/ Copyright/d' \
-        -e '/^\/\/ SPDX/d' \
-        "$SRCDIR/src/v1.c"
 
     # Conn/framing implementation (strip includes + copyright).
     echo ""
