@@ -28,20 +28,6 @@ typedef struct {
     uint8_t public_key[32];
 } pigeon_keypair;
 
-typedef enum {
-    PIGEON_MODE_STRICT = 0,   // streams: reject gaps
-    PIGEON_MODE_DATAGRAMS = 1 // datagrams: allow gaps, reject replays
-} pigeon_channel_mode;
-
-typedef struct {
-    uint8_t send_key[32];
-    uint8_t recv_key[32];
-    uint64_t send_seq;
-    uint64_t recv_seq;
-    pigeon_channel_mode mode;
-    bool established; // true after pigeon_channel_init / _init_symmetric
-} pigeon_channel;
-
 typedef struct {
     char peer_instance_id[64];
     char relay_url[256];
@@ -86,11 +72,10 @@ typedef struct {
     // open additional streams and return -1.
     //
     // Stream framing on the wire is length-prefixed messages (the
-    // transport handles framing). The first message on every stream
-    // is the unencrypted name-binding header produced by
-    // pigeon_encode_stream_header(); subsequent messages are AEAD-
-    // encrypted by pigeon_session_*_send and decrypted by the matching
-    // _recv on the peer.
+    // transport handles framing). On a session every message is a v2
+    // record (docs/protocol-v2.md section 11): the first frame of a
+    // stream carries its number and its sealed open record, and the
+    // stream name travels only inside it.
 
     // Open a new bidirectional stream. Returns 0 on success and writes
     // the stream handle to *out_handle.
@@ -102,6 +87,11 @@ typedef struct {
     int (*send_on_stream)(void *userdata, pigeon_stream_handle *handle,
                           const uint8_t *data, size_t len);
     // Receive the next length-prefixed message on a specific stream.
+    // Returns 0 with a message, PIGEON_TRANSPORT_STREAM_END when the
+    // peer ended its direction (FIN) at a message boundary, or -1 on a
+    // reset or failure. A transport that cannot tell FIN from reset may
+    // return -1 for both; the session then reports PIGEON_ERR_RESET
+    // rather than PIGEON_ERR_TRUNCATED, and never a clean end.
     int (*recv_on_stream)(void *userdata, pigeon_stream_handle *handle,
                           uint8_t *buf, size_t buf_len, size_t *out_len);
     // Close a specific stream with a write-side FIN (peer Recv sees EOF).
@@ -111,36 +101,9 @@ typedef struct {
     int (*reset_stream)(void *userdata, pigeon_stream_handle *handle);
 } pigeon_transport;
 
-// --- Client context ---
-// All library state. Allocate however you want: stack, static, embedded.
-
-typedef struct {
-    // Crypto state
-    pigeon_keypair keypair;
-    uint8_t peer_pubkey[32];
-    pigeon_channel stream_channel;
-    pigeon_channel datagram_channel;
-    uint8_t hkdf_scratch[96];
-
-    // Pairing record (post-ceremony state). Callers drive the
-    // pairing ceremony itself via the generated state machines
-    // (pigeon_acceptor_machine / pigeon_initiator_machine in
-    // pairingceremony_gen.h) — this struct doesn't pre-allocate
-    // the FSM.
-    pigeon_pairing_record record;
-
-    // Transport
-    pigeon_transport transport;
-
-    // Message buffers
-    uint8_t read_buf[PIGEON_MAX_MSG];
-    uint8_t write_buf[PIGEON_MAX_MSG];
-} pigeon_ctx;
-
-// --- API ---
-
-// Initialise context. Infallible for memory — just zeroes and sets defaults.
-void pigeon_init(pigeon_ctx *ctx, const pigeon_transport *transport);
+// recv_on_stream's return value for a clean transport-level end of the
+// peer's direction (QUIC STREAM FIN with no partial message pending).
+#define PIGEON_TRANSPORT_STREAM_END 1
 
 // --- Crypto ---
 
@@ -158,20 +121,6 @@ void pigeon_secure_zero(void *buf, size_t n);
 // Fill buf with n cryptographically-secure random bytes. Used to mint the
 // per-session activation nonce (see PIGEON_AUTH_NONCE_LEN in activation.h).
 void pigeon_random_bytes(uint8_t *buf, size_t n);
-
-// Derive a 32-byte session key from local private key + peer public key.
-// info/info_len provide HKDF context. Output written to out_key (32 bytes).
-int pigeon_derive_session_key(const uint8_t *private_key,
-                              const uint8_t *peer_public_key,
-                              const uint8_t *info, size_t info_len,
-                              uint8_t *out_key);
-
-// HKDF-SHA256 diversify: out_key = HKDF(base_key, info). Used to fork
-// independent stream / datagram AEAD keys from the session ECDH material
-// (🎯T53). base_key and out_key are 32 bytes; info_len must be ≤ 255.
-int pigeon_diversify_key(const uint8_t *base_key,
-                         const uint8_t *info, size_t info_len,
-                         uint8_t *out_key);
 
 // Derive a 6-digit confirmation code from two public keys. Order-independent.
 // Writes null-terminated 7-byte string to out_code.
@@ -240,44 +189,6 @@ int pigeon_relay_auth_proof(const pigeon_keypair *identity,
                             const uint8_t *challenge,
                             uint8_t *out_proof);
 
-// Initialise a channel with separate send/recv keys.
-void pigeon_channel_init(pigeon_channel *ch,
-                         const uint8_t *send_key,
-                         const uint8_t *recv_key,
-                         pigeon_channel_mode mode);
-
-// Initialise a symmetric channel (both directions from one master key).
-// is_server flips the send/recv direction labels.
-int pigeon_channel_init_symmetric(pigeon_channel *ch,
-                                  const uint8_t *master_key,
-                                  bool is_server);
-
-// Encrypt plaintext. Writes [8-byte seq LE][ciphertext+tag] to out.
-// Returns total output length, or -1 on error.
-int pigeon_channel_encrypt(pigeon_channel *ch,
-                           const uint8_t *plaintext, size_t plaintext_len,
-                           uint8_t *out, size_t out_len);
-
-// Decrypt [8-byte seq LE][ciphertext+tag]. Writes plaintext to out.
-// Returns plaintext length, or -1 on error.
-int pigeon_channel_decrypt(pigeon_channel *ch,
-                           const uint8_t *data, size_t data_len,
-                           uint8_t *out, size_t out_len);
-
-// --- Connection ---
-
-// Send a message (length-prefixed) through the transport, optionally encrypted.
-int pigeon_send(pigeon_ctx *ctx, const uint8_t *data, size_t len);
-
-// Receive a message. Writes to ctx->read_buf. Returns message length, or -1.
-int pigeon_recv(pigeon_ctx *ctx, uint8_t *out, size_t out_len);
-
-// Send a datagram, optionally encrypted.
-int pigeon_send_datagram(pigeon_ctx *ctx, const uint8_t *data, size_t len);
-
-// Receive a datagram. Returns datagram length, or -1.
-int pigeon_recv_datagram(pigeon_ctx *ctx, uint8_t *out, size_t out_len);
-
 // --- Wire framing ---
 
 // Write a 4-byte big-endian length prefix + payload to buf.
@@ -314,48 +225,62 @@ int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out);
 // pigeon_wire_stream_header_encode, pigeon_wire_stream_header_decode.
 // Under T45 the header is just [varint name-len][name].
 
-// Compose a datagram payload for a named channel:
-//   plain    = [varint channel-id][payload]
-//   wire     = AEAD(plain)
-// `out` must be sized for the final wire bytes. The pigeon_channel
-// supplied performs the AEAD encryption. Under T45 there is no
-// clientTag prefix — each session owns its own QUIC pipe. Returns total
-// wire bytes written, or -1 on error.
-int pigeon_encode_datagram(pigeon_channel *ch,
-                           uint64_t channel_id,
-                           const uint8_t *payload, size_t payload_len,
-                           uint8_t *out, size_t out_len);
-
-// Decode a datagram in the post-T45 framing: AEAD-decrypt using the
-// supplied channel, then parse the [varint channel-id][payload]
-// plaintext. On success writes the channel id to *channel_id and the
-// application payload to `payload_buf`; returns the payload length.
-// -1 on AEAD failure or any framing error.
-int pigeon_decode_datagram(pigeon_channel *ch,
-                           const uint8_t *wire, size_t wire_len,
-                           uint64_t *channel_id,
-                           uint8_t *payload_buf, size_t payload_buf_len);
-
-// --- Multi-channel session API (post-T22) ---
+// --- Status codes ---
 //
-// A pigeon_session is a single peer-to-peer association: backend ↔
-// one paired client (or vice-versa from the client side). Under T45's
-// remote-Listen L1 model each session owns its own end-to-end QUIC
-// pipe (the relay bridges the two connections opaquely), so both sides
-// are symmetric — there is no role discriminator and no relay-assigned
-// clientTag. The session owns the AEAD channel derived from the
-// PairingRecord plus a small fixed-size table of pre-declared datagram
-// channels (name → varint id, agreed by both peers up-front). Streams
-// are opened on demand and live as long as the underlying transport
-// stream.
+// The session, stream and datagram calls return 0 (or a length) on
+// success and one of these on failure. Codes marked "aborts" also
+// abort the session (docs/protocol-v2.md section 14): its keys are
+// wiped and every later call returns PIGEON_ERR_ABORTED.
+
+#define PIGEON_OK                  0
+#define PIGEON_ERR                (-1)  // bad argument, allocation or transport failure
+#define PIGEON_ERR_WRONG_CHANNEL  (-2)  // datagram for another declared channel (consumed)
+#define PIGEON_ERR_EOF            (-3)  // the peer closed its direction with a verified close record
+#define PIGEON_ERR_TRUNCATED      (-4)  // the stream ended (FIN) without a close record
+#define PIGEON_ERR_RESET          (-5)  // the stream was reset, or the transport failed
+#define PIGEON_ERR_AUTH           (-6)  // a record failed authentication (aborts)
+#define PIGEON_ERR_PROTOCOL       (-7)  // the peer broke the record protocol (aborts)
+#define PIGEON_ERR_EXHAUSTED      (-8)  // a counter would reach 2^64-1: reconnect
+#define PIGEON_ERR_ABORTED        (-9)  // the session was aborted earlier
+#define PIGEON_ERR_NAME           (-10) // invalid stream name; nothing was sent
+#define PIGEON_ERR_TOO_LARGE      (-11) // message over the record or datagram limit, or buffer too small
+#define PIGEON_ERR_HANDSHAKE      (-12) // key confirmation failed; no session was created
+#define PIGEON_ERR_SESSION_LOST   (-13) // the connection ended without a primary close record
+
+// --- Sessions (protocol v2) ---
+//
+// A pigeon_session is one end-to-end association between two peers,
+// built ONLY from a completed Noise handshake (noise.h): there is no
+// way to make one from raw keys and no plaintext mode (🎯T73 decision
+// 7). Its record layer is docs/protocol-v2.md sections 11 and 12:
+//
+//   * every stream has its own keys, derived from the handshake's
+//     directional master keys, the opener's role and a stream number
+//     the opener allocates; the receiver rejects a number it has seen;
+//   * the stream name travels only inside the first sealed record;
+//   * each record's type (data or close) is authenticated, and a stream
+//     that ends without a close record is reported as truncated;
+//   * datagrams carry an explicit sequence number checked against a
+//     64-entry replay window, with the channel ID and fragment header
+//     inside the ciphertext.
+//
+// Threading: send-side calls (open, send, close, datagram send) may run
+// concurrently from any thread; each stream's receive side and the
+// datagram receive side each accept one caller at a time, which may run
+// concurrently with senders. Free streams before their session.
 
 #define PIGEON_MAX_DATAGRAM_CHANNELS 16
 #define PIGEON_MAX_NAME_LEN 64
 
-// Maximum number of pre-arrived sub-streams buffered per session
-// while the application hasn't yet called accept_incoming_stream.
-// Declared up here (rather than next to the listener API below) so
-// the pigeon_session struct can size its incoming-stream array.
+// Stream names are 1..PIGEON_MAX_STREAM_NAME_LEN bytes of UTF-8.
+#define PIGEON_MAX_STREAM_NAME_LEN 64
+
+// The largest application message in one stream record:
+// PIGEON_MAX_MSG - 1 (type) - 16 (tag).
+#define PIGEON_MAX_RECORD_PLAINTEXT (PIGEON_MAX_MSG - 17)
+
+// Maximum number of peer-opened streams buffered per session while the
+// application waits for a differently-named stream.
 #define PIGEON_SESSION_MAX_INCOMING 8
 
 typedef struct {
@@ -363,186 +288,160 @@ typedef struct {
     uint64_t channel_id;
 } pigeon_dgchannel_def;
 
-// pigeon_listen_owner_fn closes / frees the resources behind the
-// owner cookie a listen-dialer hands to an adopted Session (see the
-// Listener API below). Declared here so the pigeon_session struct can
-// hold the teardown hooks.
+// pigeon_listen_owner_fn closes / frees the resources behind the owner
+// cookie a listen-dialer hands to an adopted session (see the Listener
+// API below).
 typedef void (*pigeon_listen_owner_fn)(void *owner);
 
-typedef struct {
-    // Base session keys (ECDH + direction||nonce). Never used raw for
-    // Encrypt: each stream and the datagram path diversify via
-    // pigeon_diversify_key (🎯T53). keys_ready is false in pairing mode.
-    uint8_t base_send_key[32];
-    uint8_t base_recv_key[32];
-    bool    keys_ready;
-
-    // ModeDatagrams channel for all connection-level datagrams.
-    // Independent of every stream's ModeStrict counter.
-    pigeon_channel dg_channel;
-
-    // Legacy alias: ModeStrict channel for the empty stream name
-    // (primary). Populated when keys_ready; established==false in
-    // pairing mode. Kept so older call sites that still encrypt via
-    // sess->channel (before per-stream aead on pigeon_stream) keep
-    // compiling; pigeon_stream_send prefers stream->aead.
-    pigeon_channel channel;
-
-    // Transport vtable + opaque userdata. Under T45 each session rides
-    // its own end-to-end QUIC pipe.
-    pigeon_transport transport;
-
-    // Optional owned-transport teardown hooks. When a Session is built
-    // by pigeon_listener_accept it ADOPTS the listen transport produced
-    // by the listen-dialer: owner is the dialer's opaque cookie, and
-    // pigeon_session_close invokes owner_close then owner_free on it.
-    // NULL on Sessions whose transport the caller owns separately (the
-    // lower-level pigeon_session_init path and the pigeon_connect
-    // wrapper, which closes the transport itself).
-    void                  *owner;
-    pigeon_listen_owner_fn owner_close;
-    pigeon_listen_owner_fn owner_free;
-
-    // Primary stream handle, populated by pigeon_connect_on_transport /
-    // (T32.2) pigeon_listener_accept. NULL when the session was built
-    // via the lower-level pigeon_session_init path and no primary has
-    // been bound. pigeon_session_primary() wraps this as a *pigeon_stream*.
-    //
-    // Lifetime: owned by the transport (the transport's open_stream /
-    // accept_stream produced it). The session does not close it on
-    // pigeon_session_close — the caller closes the transport, which
-    // tears down all streams it owns.
-    pigeon_stream_handle *primary;
-
-    // Pre-declared datagram channels.
-    pigeon_dgchannel_def datagrams[PIGEON_MAX_DATAGRAM_CHANNELS];
-    size_t               datagram_count;
-
-    // Heap-allocated scratch buffers used by the per-call I/O wrappers
-    // (pigeon_stream_send/recv, pigeon_datagram_send/recv). Sized at
-    // Reserved for ABI compatibility. Encrypted sends/receives now use
-    // per-call buffers so a blocked receive cannot alias a concurrent send;
-    // these pointers remain NULL on new sessions.
-    uint8_t      *scratch_a;
-    uint8_t      *scratch_b;
-    size_t        scratch_size;
-
-    // Sub-streams the peer opened on this session's own QUIC pipe that
-    // arrived while the application was waiting for a differently-named
-    // stream. Filled by pigeon_session_accept_incoming_stream as it
-    // pulls streams off this session's transport; drained by name on a
-    // later matching call. The C ABI is single-threaded so no lock is
-    // needed.
-    struct {
-        pigeon_stream_handle *handle;
-        char                  name[PIGEON_MAX_NAME_LEN];
-        bool                  in_use;
-    } incoming[PIGEON_SESSION_MAX_INCOMING];
-
-    // 🎯T59: max outer QUIC datagram size used when splitting Send into
-    // parts. Defaults to PIGEON_WIRE_MAX_DATAGRAM_PAYLOAD. next_dg_msg_id
-    // assigns MsgID values for multi-part messages.
-    size_t   max_dg_payload;
-    uint32_t next_dg_msg_id;
-} pigeon_session;
+typedef struct pigeon_session pigeon_session;
+typedef struct pigeon_stream pigeon_stream;
 
 // Metadata for one delivered datagram part (🎯T59). Whole messages have
-// total=1 and index=0. Multi-part messages share msg_id; parts are
-// delivered as each QUIC datagram arrives (no library reassembly).
+// total=1, index=0 and msg_id=0. Parts of a split message share msg_id
+// and are delivered as each QUIC datagram arrives (no reassembly).
 typedef struct {
     uint32_t msg_id;
     uint16_t index;
     uint16_t total;
 } pigeon_datagram_part;
 
-typedef struct {
-    pigeon_session       *session;
-    pigeon_stream_handle *handle;
-    char                  name[PIGEON_MAX_NAME_LEN];
-    // Per-stream ModeStrict AEAD (🎯T53). established when session
-    // keys_ready; empty otherwise (pairing-mode plaintext).
-    pigeon_channel        aead;
-} pigeon_stream;
-
+// A pre-declared datagram channel of a session. Holds no key material.
 typedef struct {
     pigeon_session *session;
     uint64_t        channel_id;
     char            name[PIGEON_MAX_NAME_LEN];
 } pigeon_datagram;
 
-// Initialise a session. Copies the transport vtable. Channel must
-// already be initialised (e.g. via pigeon_channel_init from
-// PairingRecord-derived send/recv keys).
-//
-// Returns 0 on success, -1 if validation fails (duplicate datagram ids,
-// names too long, etc.). The datagram-channel list is the pre-agreed
-// (name, id) mapping; both peers must declare an identical list.
-int pigeon_session_init(pigeon_session *s,
-                        const pigeon_transport *transport,
-                        const pigeon_channel *channel,
-                        const pigeon_dgchannel_def *datagrams,
-                        size_t datagram_count);
+typedef struct {
+    // The finished handshake (pigeon_noise_handshake_finish). The
+    // session moves its traffic keys out; the caller still frees it
+    // (it keeps the handshake hash and the remote static key). The
+    // session's role is the handshake's role.
+    struct pigeon_noise_result *handshake;
+    // The transport the session runs on; its vtable is copied.
+    const pigeon_transport     *transport;
+    // The stream the handshake ran on: the primary stream (section 4).
+    pigeon_stream_handle       *primary;
+    // Pre-agreed datagram channels; both peers declare the same list.
+    const pigeon_dgchannel_def *datagrams;
+    size_t                      datagram_count;
+} pigeon_session_args;
 
-// Open a fresh named stream toward the peer. Writes the
-// [varint name-len][name] header as the first message on the new
-// stream. Returns 0 on success.
+// Build a session from a finished handshake and run key confirmation
+// (section 7). The initiator sends the confirm record on the primary
+// stream before returning. The responder reads the primary stream until
+// the confirm record verifies, and fails with PIGEON_ERR_HANDSHAKE (no
+// session) if it does not. Returns 0 and writes *out on success.
+int pigeon_session_new(const pigeon_session_args *args, pigeon_session **out);
+
+// Close gracefully (section 13): send a close record on the primary
+// stream, then FIN it. Idempotent. Does not free the session.
+int pigeon_session_close(pigeon_session *s);
+
+// Read the primary stream for the peer's close record. Returns 0 on a
+// verified close, PIGEON_ERR_SESSION_LOST if the stream ended without
+// one, or an aborting error if the peer sent anything else.
+int pigeon_session_await_close(pigeon_session *s);
+
+// Tear down: close an adopted transport (pigeon_listener_accept), wipe
+// every key and free. Does not send a close record (call
+// pigeon_session_close first for a graceful end). NULL is ignored.
+void pigeon_session_free(pigeon_session *s);
+
+// True once the session has aborted (section 14).
+bool pigeon_session_aborted(const pigeon_session *s);
+
+// Datagrams dropped by the replay window, the tag check, plaintext
+// validation or an undeclared channel ID (section 12.5).
+uint64_t pigeon_session_datagrams_dropped(const pigeon_session *s);
+
+// The largest QUIC datagram the transport carries (default 1200). Sends
+// split payloads into parts sized from it. Returns -1 if max is too
+// small to carry the 40-byte overhead plus one payload byte.
+int pigeon_session_set_max_datagram_payload(pigeon_session *s, size_t max);
+
+// Open a fresh named stream. The name is 1..PIGEON_MAX_STREAM_NAME_LEN
+// bytes of UTF-8; anything else returns PIGEON_ERR_NAME and sends
+// nothing. Writes the stream-open frame (section 11.5) at once. Returns
+// PIGEON_ERR_EXHAUSTED when stream numbers run out.
 int pigeon_session_open_stream(pigeon_session *s,
                                const char *name,
-                               pigeon_stream *out_stream);
+                               pigeon_stream **out_stream);
+
+// Pull the next peer-opened stream with the given name off the
+// session's transport. Streams that arrive with another name are
+// buffered (up to PIGEON_SESSION_MAX_INCOMING; beyond that, reset).
+// A first frame with a seen, zero or too-old stream number, a bad tag
+// or an invalid name aborts the session (section 11.6).
+int pigeon_session_accept_incoming_stream(pigeon_session *s,
+                                          const char *name,
+                                          pigeon_stream **out_stream);
+
+// Accept the next peer-opened stream whatever its name (buffered
+// streams first). Same errors as pigeon_session_accept_incoming_stream;
+// PIGEON_ERR when the transport has no stream to accept.
+int pigeon_session_accept_next_stream(pigeon_session *s, pigeon_stream **out_stream);
+
+// The stream's name (NUL-terminated).
+const char *pigeon_stream_name(const pigeon_stream *st);
+
+// Seal and send one application message (at most
+// PIGEON_MAX_RECORD_PLAINTEXT bytes). Returns 0 or an error.
+int pigeon_stream_send(pigeon_stream *st, const uint8_t *msg, size_t msg_len);
+
+// Receive the next message into buf. Returns its length, or
+// PIGEON_ERR_EOF after the peer's verified close record,
+// PIGEON_ERR_TRUNCATED if the stream ended without one,
+// PIGEON_ERR_RESET on a reset, or another error.
+int pigeon_stream_recv(pigeon_stream *st, uint8_t *buf, size_t buf_len);
+
+// End this side's direction: send a close record, then FIN.
+int pigeon_stream_close_write(pigeon_stream *st);
+
+// Same as pigeon_stream_close_write.
+int pigeon_stream_close(pigeon_stream *st);
+
+// Abort the stream (RESET_STREAM). Falls back to close_stream if the
+// transport does not implement reset_stream.
+int pigeon_stream_reset(pigeon_stream *st);
+
+// Wipe the stream's keys and free it. Does not touch the transport
+// stream: close or reset it first. NULL is ignored.
+void pigeon_stream_free(pigeon_stream *st);
 
 // Look up a pre-declared datagram channel by name. Returns 0 on
-// success and populates *out, -1 if the name isn't in the session's
-// datagram-channel list.
+// success and populates *out, -1 if the name isn't declared.
 int pigeon_session_get_datagram(pigeon_session *s,
                                 const char *name,
                                 pigeon_datagram *out);
 
-// Wrap the session's primary stream (bound at pigeon_connect /
-// pigeon_listener_accept time) as a *pigeon_stream*. Mirrors Go's
-// Session.Primary() (T39.6.1).
-//
-// Meaningful in pairing-mode where the activation handshake is
-// skipped and the primary is otherwise unused — pairing.c and the
-// cross-language crypto-peer fixtures use this to talk on the
-// primary stream without opening a sub-stream (the modern client
-// side might not support multi-stream QUIC, e.g. Swift NWConnection).
-//
-// In activation-mode the primary is consumed by pigeon_run_*_activation
-// during session construction; reading from it after activation will
-// block. pigeon_session_primary() is safe to call regardless, but only
-// useful in pairing-mode.
-//
-// Returns 0 on success and populates *out_stream. Returns -1 if no
-// primary handle is bound on this session (legacy session_init path,
-// or session never went through pigeon_connect / pigeon_listener_accept).
-int pigeon_session_primary(pigeon_session *s, pigeon_stream *out_stream);
+// Send a logical message on the channel (section 12). A payload that
+// fits one datagram goes whole; a larger one is split into at most
+// 65535 parts, each sealed with its own sequence number.
+int pigeon_datagram_send(pigeon_datagram *d,
+                         const uint8_t *payload, size_t payload_len);
 
-// --- pigeon_connect (T32.3) ---
+// Receive the next datagram part. Datagrams that fail the replay
+// window, the tag or plaintext checks, or name an undeclared channel,
+// are dropped and counted, and the call reads the next one. Returns the
+// chunk length and fills *part; PIGEON_ERR_WRONG_CHANNEL if the next
+// valid datagram belongs to another declared channel (it is consumed);
+// or an error from the transport.
+int pigeon_datagram_recv(pigeon_datagram *d,
+                         uint8_t *buf, size_t buf_len,
+                         pigeon_datagram_part *part);
+
+// --- pigeon_connect_on_transport (v1 activation; replaced by 🎯T73.4) ---
 //
-// Bring up a client-side session against a paired backend. Two modes,
-// distinguished by whether `record` is supplied (mirrors Go's
-// pigeon.Connect from api.go):
+// Bring up a client-side session against a paired backend over a
+// transport whose primary stream is already bridged: run the v1
+// auth_request / auth_ok activation for device_id, then build a v2
+// session on the primary stream from keys derived from `record`. Both
+// `record` and `device_id` are required; pairing uses the pairing pipe
+// below instead. The caller owns `transport` (and `primary_handle`);
+// pigeon_session_free does NOT close them.
 //
-//   * Activation mode (record != NULL, device_id != NULL): runs the
-//     auth_request / auth_ok handshake against the device id; on
-//     success the returned session carries an AEAD channel derived
-//     from `record`.
-//   * Pairing mode (record == NULL, device_id == NULL): activation
-//     is skipped and the session is returned with channel.established
-//     == false. The caller drives the pairing ceremony over
-//     pigeon_session_primary() and re-derives the channel from the
-//     resulting PairingRecord (docs/DESIGN.md §3 L2).
-//
-// pigeon_connect_on_transport is the transport-agnostic core: write
-// the empty-name primary header, run client activation (or skip in
-// pairing mode), derive the AEAD channel from `record`, init the
-// session with the supplied datagram channel set, and bind the
-// primary handle. The caller owns `transport` (and `primary_handle`)
-// — pigeon_session_close does NOT close them. This factoring lets the
-// in-process loopback tests exercise the full handshake against
-// pigeon_run_backend_activation without bringing up a live relay.
-//
-// Returns 0 on success.
+// Returns 0 on success and writes *out_session.
 int pigeon_connect_on_transport(const pigeon_transport *transport,
                                 pigeon_stream_handle *primary_handle,
                                 const char *peer_instance_id,
@@ -550,57 +449,34 @@ int pigeon_connect_on_transport(const pigeon_transport *transport,
                                 const pigeon_pairing_record *record,
                                 const pigeon_dgchannel_def *datagrams,
                                 size_t datagram_count,
-                                pigeon_session *out_session);
+                                pigeon_session **out_session);
 
-// AEAD-encrypt and send one application-level message on the stream.
-// Returns 0 on success, -1 on transport or encryption error.
-// Finish stream open/accept: derive per-stream ModeStrict AEAD when
-// the session has activation keys (no-op in pairing mode). Call after
-// filling session/handle/name.
-int pigeon_stream_bind_aead(pigeon_stream *s);
-
-int pigeon_stream_send(pigeon_stream *s,
-                       const uint8_t *msg, size_t msg_len);
-
-// Receive the next application-level message on the stream. AEAD-
-// decrypts and copies the plaintext to `buf`. Returns the plaintext
-// length, or -1 on transport / decryption error.
-int pigeon_stream_recv(pigeon_stream *s,
-                       uint8_t *buf, size_t buf_len);
-
-// Close the write side (STREAM FIN). Same as pigeon_stream_close.
-int pigeon_stream_close_write(pigeon_stream *s);
-
-// Abort the stream (RESET_STREAM). Falls back to close if the
-// transport does not implement reset_stream.
-int pigeon_stream_reset(pigeon_stream *s);
-
-// Close the stream's underlying transport handle (write-side FIN).
-int pigeon_stream_close(pigeon_stream *s);
-
-// Free the heap scratch buffers allocated lazily on first send/recv.
-// Idempotent. Call when the session is no longer needed; the rest of
-// the pigeon_session struct can still be re-initialised afterwards.
-void pigeon_session_close(pigeon_session *s);
-
-// Send a logical message on the named channel. Small payloads go as one
-// whole part (0x00 + AEAD). Larger payloads are split into independently
-// AEAD'd parts (0x40 + msgID/index/total) so each can be delivered as it
-// arrives (🎯T59). Returns 0 on success, -1 on error.
-int pigeon_datagram_send(pigeon_datagram *d,
-                         const uint8_t *payload, size_t payload_len);
-
-// Receive the next part on the connection's datagram channel (🎯T59).
-// Each QUIC datagram is delivered immediately with part metadata — the
-// library does not reassemble multi-part messages.
+// --- Pairing pipe ---
 //
-// AEAD-decrypts, parses the channel-id, and — if the channel-id matches
-// the requested datagram — copies the application payload chunk to `buf`,
-// fills *part, and returns the chunk length. If the channel-id doesn't
-// match, returns -2. Returns -1 on framing / AEAD / transport error.
-int pigeon_datagram_recv(pigeon_datagram *d,
-                         uint8_t *buf, size_t buf_len,
-                         pigeon_datagram_part *part);
+// The primary stream of a pairing connection, before any session
+// exists. It is a different type from a session stream and has no
+// record layer: it carries the pairing ceremony, which does its own
+// cryptography (pigeon_pair_* today; the v2 pairing handshake from
+// 🎯T73.5).
+
+typedef struct {
+    pigeon_transport      transport;
+    pigeon_stream_handle *primary;
+} pigeon_pairing_pipe;
+
+// Bind a pipe to a bridged primary stream and send the v1 arrival
+// marker (an empty message) that tells the acceptor a client is here.
+int pigeon_pairing_pipe_connect(pigeon_pairing_pipe *out,
+                                const pigeon_transport *transport,
+                                pigeon_stream_handle *primary);
+
+// Send one ceremony message on the pipe.
+int pigeon_pairing_pipe_send(const pigeon_pairing_pipe *p,
+                             const uint8_t *msg, size_t len);
+
+// Receive one ceremony message. Returns its length or -1.
+int pigeon_pairing_pipe_recv(const pigeon_pairing_pipe *p,
+                             uint8_t *buf, size_t buf_len);
 
 // --- Pairing ceremony wire driver ---
 //
@@ -700,8 +576,8 @@ int pigeon_pairing_record_deserialize(pigeon_pairing_record *rec,
 // activation handshake, and returns one Session bound to that pipe.
 //
 // Memory: each accepted Session OWNS its own listen transport and
-// closes it on pigeon_session_close. The application is responsible
-// for closing accepted Sessions (call pigeon_session_close). The
+// closes it on pigeon_session_free. The application is responsible
+// for freeing accepted Sessions (call pigeon_session_free). The
 // register control connection is owned by the listener and torn down
 // by pigeon_listener_close.
 
@@ -733,8 +609,8 @@ typedef int (*pigeon_listen_dialer)(void *userdata,
                                     pigeon_stream_handle **out_primary,
                                     void **out_owner);
 
-// (pigeon_listen_owner_fn is declared above, next to the
-// pigeon_session struct that stores the teardown hooks.) owner_close
+// (pigeon_listen_owner_fn is declared above, with the session API.)
+// owner_close
 // is called first (tear down the QUIC connection), then owner_free
 // (release the heap).
 
@@ -773,13 +649,14 @@ int pigeon_listener_init(pigeon_listener **out,
 const char *pigeon_listener_instance_id(const pigeon_listener *l);
 
 // Dial a fresh listen connection, wait for the relay to bridge a
-// client onto it, run the auth_request / auth_ok activation handshake
-// against the resolver supplied to pigeon_listener_init, and return
-// the resulting session bound to that pipe.
+// client onto it, run the v1 auth_request / auth_ok activation against
+// the resolver supplied to pigeon_listener_init (replaced by the v2
+// session handshake in 🎯T73.4), and return a v2 session on that pipe.
+// The session exists only after the client's confirm record verifies.
 //
 // Returns 0 on success and writes the heap-allocated session pointer
 // into *out_session. The session owns its listen transport; the caller
-// owns the session and must release it with pigeon_session_close
+// owns the session and must release it with pigeon_session_free
 // (which closes the underlying transport). Returns -1 on dial /
 // activation failure or listener shutdown.
 int pigeon_listener_accept(pigeon_listener *l, pigeon_session **out_session);
@@ -787,19 +664,8 @@ int pigeon_listener_accept(pigeon_listener *l, pigeon_session **out_session);
 // Tear down the listener: close the register control transport and
 // free the listener struct itself. Idempotent on NULL. Sessions
 // already returned by pigeon_listener_accept are independently owned
-// and unaffected — close them via pigeon_session_close.
+// and unaffected — free them via pigeon_session_free.
 void pigeon_listener_close(pigeon_listener *l);
-
-// Pull the next peer-opened sub-stream with the given name off this
-// session's own QUIC pipe. Streams that arrive with a different name
-// are buffered for a later matching call. Returns 0 on success and
-// populates out_stream, -1 if the transport fails or shuts down.
-//
-// Because each session owns its connection, this accepts directly
-// from the session's transport — there is no listener demux to pump.
-int pigeon_session_accept_incoming_stream(pigeon_session *s,
-                                          const char *name,
-                                          pigeon_stream *out_stream);
 
 // --- pigeon_register convenience (high-level) ---
 //
@@ -842,9 +708,9 @@ int pigeon_register(const char *relay_host,
 //
 // `pigeon_connect` is the client-side mirror of `pigeon_register`:
 // brings up an ngtcp2 transport (PIGEON_ROLE_CONNECT), binds the
-// primary QUIC stream as a multi-channel slot, and runs the
-// auth_request / auth_ok activation handshake (pairing mode: an empty
-// arrival marker) via pigeon_connect_on_transport. Lives in the same
+// primary QUIC stream as a multi-channel slot, and runs the v1
+// auth_request / auth_ok activation via pigeon_connect_on_transport
+// (`record` and `device_id` are required). Lives in the same
 // compilation unit as pigeon_register because both depend on the
 // ngtcp2 transport.
 //
@@ -869,7 +735,7 @@ int pigeon_connect(const char *relay_host,
                    pigeon_connection **out_conn);
 
 // Return the connection's session pointer. The session is owned by
-// the connection; do NOT call pigeon_session_close on it. Stays valid
+// the connection; do NOT call pigeon_session_free on it. Stays valid
 // until pigeon_connect_close().
 pigeon_session *pigeon_connect_session(pigeon_connection *c);
 

@@ -833,9 +833,10 @@ static int slot_read_n(pigeon_ngtcp2_transport *t,
         size_t got = ringbuf_pop(&s->recv_buf, buf + total, want - total);
         total += got;
         if (total >= want) break;
-        // Never wait for more QUIC data once the receive half ended. This
-        // also rejects a truncated length prefix or truncated payload.
-        if (s->fin_received) return -1;
+        // Never wait for more QUIC data once the receive half ended. A
+        // FIN before any byte of the read is a clean end of stream; a FIN
+        // inside it is a truncated length prefix or payload.
+        if (s->fin_received) return total == 0 ? PIGEON_TRANSPORT_STREAM_END : -1;
         if (write_quic(t) != 0) return -1;
         uint64_t expiry = ngtcp2_conn_get_expiry2((ngtcp2_conn *)t->conn);
         uint64_t ts = now_ns();
@@ -852,7 +853,7 @@ static int slot_read_n(pigeon_ngtcp2_transport *t,
         }
         if (s->fin_received && s->recv_buf.used == 0 && total < want) {
             // Stream closed before our read could fill the buffer.
-            return -1;
+            return total == 0 ? PIGEON_TRANSPORT_STREAM_END : -1;
         }
     }
     return 0;
@@ -899,8 +900,10 @@ static int raw_recv_on_stream(void *userdata, pigeon_stream_handle *h,
     // Peel the 4-byte BE length prefix written by transport_send_on_stream
     // (and by the Go relay's writeMessage), then read exactly that many
     // payload bytes. Returns one whole message per call.
+    // A clean FIN at a message boundary is PIGEON_TRANSPORT_STREAM_END.
     uint8_t hdr[4];
-    if (slot_read_n(t, s, hdr, 4) != 0) return -1;
+    int hr = slot_read_n(t, s, hdr, 4);
+    if (hr != 0) return hr == PIGEON_TRANSPORT_STREAM_END ? hr : -1;
     uint32_t payload_len = ((uint32_t)hdr[0] << 24)
                          | ((uint32_t)hdr[1] << 16)
                          | ((uint32_t)hdr[2] <<  8)

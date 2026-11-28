@@ -314,6 +314,7 @@ struct pigeon_noise_result {
     uint8_t send_key[PIGEON_NOISE_CIPHER_KEY_LEN];
     uint8_t recv_key[PIGEON_NOISE_CIPHER_KEY_LEN];
     bool keys_taken;
+    bool initiator;
 };
 
 // Wipes every field and leaves the handshake unusable.
@@ -653,6 +654,7 @@ int pigeon_noise_handshake_finish(pigeon_noise_handshake *hs, pigeon_noise_resul
     memcpy(r->recv_key, hs->initiator ? k2 : k1, PIGEON_NOISE_CIPHER_KEY_LEN);
     memcpy(r->handshake_hash, hs->ss.h, PIGEON_NOISE_HASH_LEN);
     memcpy(r->remote_static, hs->rs, PIGEON_NOISE_KEY_LEN);
+    r->initiator = hs->initiator;
     sodium_memzero(k1, sizeof(k1));
     sodium_memzero(k2, sizeof(k2));
     noise_handshake_end(hs);
@@ -694,6 +696,13 @@ int pigeon_noise_result_take_split_keys(pigeon_noise_result *r,
     sodium_memzero(r->send_key, sizeof(r->send_key));
     sodium_memzero(r->recv_key, sizeof(r->recv_key));
     r->keys_taken = true;
+    return PIGEON_NOISE_OK;
+}
+
+int pigeon_noise_result_is_initiator(const pigeon_noise_result *r, bool *out)
+{
+    if (!r || !out) return PIGEON_NOISE_ERR_ARGUMENT;
+    *out = r->initiator;
     return PIGEON_NOISE_OK;
 }
 

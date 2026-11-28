@@ -55,6 +55,11 @@ int pigeon_noise_result_take_split_keys(struct pigeon_noise_result *r,
                                         uint8_t send_key[PIGEON_NOISE_CIPHER_KEY_LEN],
                                         uint8_t recv_key[PIGEON_NOISE_CIPHER_KEY_LEN]);
 
+// The role of the side that produced this result: true for the Noise
+// initiator. The record layer takes the session role from here, so a
+// caller cannot pair a result with the wrong role.
+int pigeon_noise_result_is_initiator(const struct pigeon_noise_result *r, bool *out);
+
 #if defined(PIGEON_NOISE_TEST_HOOKS)
 // TEST ONLY. Fixes the ephemeral private key the handshake will use, so
 // a test can reproduce published vectors. Must be called before this

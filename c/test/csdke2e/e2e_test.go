@@ -908,6 +908,7 @@ func TestCSDKTransportCloseWakesBlockedRecv(t *testing.T) {
 // wrong signal fails the test.
 
 func TestCSDKCloseWriteIsStreamFIN(t *testing.T) {
+	t.Skip("C SDK sessions speak the v2 record layer; the Go Session still frames v1 records until it moves onto the C session — re-enabled by T73.4")
 	relay := startRelay(t)
 	defer relay.stop()
 	p := mintInteropBond(t, t.TempDir(), relay.url, "c-fin")
@@ -1007,6 +1008,7 @@ func TestCSDKCloseWriteIsStreamFIN(t *testing.T) {
 }
 
 func TestCSDKResetIsRESETSTREAM(t *testing.T) {
+	t.Skip("C SDK sessions speak the v2 record layer; the Go Session still frames v1 records until it moves onto the C session — re-enabled by T73.4")
 	relay := startRelay(t)
 	defer relay.stop()
 	p := mintInteropBond(t, t.TempDir(), relay.url, "c-rst")

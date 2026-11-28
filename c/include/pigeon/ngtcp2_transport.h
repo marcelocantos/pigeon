@@ -268,11 +268,16 @@ pigeon_ngtcp2_as_transport(pigeon_ngtcp2_transport *t)
 // transport_recv_stream entries continue to work against t->recv_buf
 // only if pigeon_ngtcp2_transport_primary_handle has NOT been called.
 //
-// Required for handing the primary stream off to the post-T22
-// pigeon_session API (pigeon_connect_on_transport, pigeon_session_primary).
+// Required for handing the primary stream off to the session API
+// (pigeon_connect_on_transport) or a pairing pipe.
 // Returns NULL if the slot table is full or the primary has not been
 // opened yet. Idempotent: subsequent calls return the same handle.
 pigeon_stream_handle *
 pigeon_ngtcp2_transport_primary_handle(pigeon_ngtcp2_transport *t);
+
+// The ngtcp2 transport a pigeon_connect connection owns (for callers
+// that need to close the transport before pigeon_connect_close). The
+// connection still owns it.
+pigeon_ngtcp2_transport *pigeon_connect_transport(pigeon_connection *c);
 
 #endif // PIGEON_NGTCP2_TRANSPORT_H

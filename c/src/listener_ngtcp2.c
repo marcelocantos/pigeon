@@ -21,7 +21,7 @@
 // Memory model: the listener owns the register control transport and
 // tears it down inside pigeon_listener_close. Each accepted Session
 // owns its own listen transport (produced by the listen-dialer) and
-// closes it inside pigeon_session_close via the owner hooks.
+// closes it inside pigeon_session_free via the owner hooks.
 
 #include "pigeon/ngtcp2_transport.h"
 #include "pigeon/pigeon.h"
@@ -236,7 +236,7 @@ int pigeon_register(const char *relay_host,
 //
 // Fused client-side bring-up: spin up PIGEON_ROLE_CONNECT, bind the
 // primary stream as a multi-channel slot, and run the activation
-// handshake (or, in pairing mode, the empty arrival marker) via
+// handshake (v1; `record` and `device_id` are required) via
 // pigeon_connect_on_transport. The returned pigeon_connection owns the
 // underlying ngtcp2 transport; pigeon_connect_close tears everything
 // down.
@@ -246,7 +246,7 @@ int pigeon_register(const char *relay_host,
 
 struct pigeon_connection {
     pigeon_ngtcp2_transport *transport;
-    pigeon_session           session;
+    pigeon_session          *session;
 };
 
 int pigeon_connect(const char *relay_host,
@@ -285,7 +285,7 @@ int pigeon_connect(const char *relay_host,
 
     // Promote the primary QUIC stream into the multi-channel slot
     // table so pigeon_connect_on_transport can run client activation
-    // (or send the pairing arrival marker) against it via
+    // against it via
     // send_on_stream / recv_on_stream.
     pigeon_stream_handle *primary =
         pigeon_ngtcp2_transport_primary_handle(c->transport);
@@ -315,13 +315,19 @@ int pigeon_connect(const char *relay_host,
 pigeon_session *pigeon_connect_session(pigeon_connection *c)
 {
     if (!c) return NULL;
-    return &c->session;
+    return c->session;
+}
+
+pigeon_ngtcp2_transport *pigeon_connect_transport(pigeon_connection *c)
+{
+    return c ? c->transport : NULL;
 }
 
 void pigeon_connect_close(pigeon_connection *c)
 {
     if (!c) return;
-    pigeon_session_close(&c->session);
+    pigeon_session_free(c->session);
+    c->session = NULL;
     if (c->transport) {
         pigeon_ngtcp2_transport_close(c->transport);
         free(c->transport);

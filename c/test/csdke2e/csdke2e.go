@@ -245,7 +245,7 @@ type connectionHandle struct {
 // closeTransportOnly exercises transport-close while a vtable receive is in
 // flight. The session/connection box stays alive until Recv has returned.
 func (c *connectionHandle) closeTransportOnly() {
-	C.pigeon_ngtcp2_transport_close((*C.pigeon_ngtcp2_transport)(C.pigeon_connect_session(c.c).transport.userdata))
+	C.pigeon_ngtcp2_transport_close(C.pigeon_connect_transport(c.c))
 }
 
 func (c *connectionHandle) Close() {
@@ -268,15 +268,13 @@ type sessionHandle struct {
 }
 
 // Close tears down a caller-owned (listener-returned) session: closes
-// its scratch buffers + own listen transport, then frees the struct.
-// No-op for connection-owned sessions (pigeon_connect_close handles
-// those).
+// its own listen transport and frees it. No-op for connection-owned
+// sessions (pigeon_connect_close handles those).
 func (s *sessionHandle) Close() {
 	if s == nil || s.c == nil || !s.ownedByCaller {
 		return
 	}
-	C.pigeon_session_close(s.c)
-	C.free(unsafe.Pointer(s.c))
+	C.pigeon_session_free(s.c)
 	s.c = nil
 }
 
@@ -318,7 +316,7 @@ func (s *sessionHandle) datagram(name string) (*datagramHandle, error) {
 }
 
 type streamHandle struct {
-	c C.pigeon_stream
+	c *C.pigeon_stream
 }
 
 func (s *streamHandle) Send(msg []byte) error {
@@ -326,21 +324,21 @@ func (s *streamHandle) Send(msg []byte) error {
 	if len(msg) > 0 {
 		p = (*C.uint8_t)(unsafe.Pointer(&msg[0]))
 	}
-	if rv := C.pigeon_stream_send(&s.c, p, C.size_t(len(msg))); rv != 0 {
+	if rv := C.pigeon_stream_send(s.c, p, C.size_t(len(msg))); rv != 0 {
 		return errors.New("pigeon_stream_send failed")
 	}
 	return nil
 }
 
 func (s *streamHandle) CloseWrite() error {
-	if C.pigeon_stream_close_write(&s.c) != 0 {
+	if C.pigeon_stream_close_write(s.c) != 0 {
 		return errors.New("pigeon_stream_close_write failed")
 	}
 	return nil
 }
 
 func (s *streamHandle) Reset() error {
-	if C.pigeon_stream_reset(&s.c) != 0 {
+	if C.pigeon_stream_reset(s.c) != 0 {
 		return errors.New("pigeon_stream_reset failed")
 	}
 	return nil
@@ -350,7 +348,7 @@ func (s *streamHandle) Recv() ([]byte, error) {
 	// PIGEON_MAX_MSG is 1MB; allocate the buffer in Go so the cgo
 	// call can stamp directly into it.
 	buf := make([]byte, 1<<20)
-	n := C.pigeon_stream_recv(&s.c,
+	n := C.pigeon_stream_recv(s.c,
 		(*C.uint8_t)(unsafe.Pointer(&buf[0])),
 		C.size_t(len(buf)))
 	if n < 0 {

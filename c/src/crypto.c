@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "pigeon/pigeon.h"
+#include "v1_internal.h"
 #include <string.h>
 
 // Pigeon crypto uses:

@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "pigeon.h"
+#include "loopback.h"
+#include "v1_internal.h"
+#include "record_internal.h"
+#include "session_internal.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -1496,15 +1500,24 @@ static void loopback_make_transport(pigeon_transport *t, loopback_endpoint *e)
     t->recv_datagram   = loop_recv_datagram;
 }
 
+// Two sessions over the in-test loopback, built by a real in-memory
+// Noise handshake (pigeon_test_session_pair): no raw keys anywhere.
+static int make_session_pair(pigeon_transport *ta, pigeon_transport *tb,
+                             const pigeon_dgchannel_def *dgs, size_t n,
+                             pigeon_session **sa, pigeon_session **sb)
+{
+    pigeon_test_session_pair_args args = {
+        .initiator = ta,
+        .responder = tb,
+        .datagrams = dgs,
+        .datagram_count = n,
+    };
+    return pigeon_test_session_pair(&args, sa, sb);
+}
+
 static void test_session_stream_roundtrip(void)
 {
     TEST("session/stream round-trip via loopback transport (chat)");
-
-    // Two endpoints sharing the same symmetric AEAD key.
-    uint8_t key[32]; randombytes_buf(key, 32);
-    pigeon_channel ch_a, ch_b;
-    pigeon_channel_init(&ch_a, key, key, PIGEON_MODE_STRICT);
-    pigeon_channel_init(&ch_b, key, key, PIGEON_MODE_STRICT);
 
     loopback_endpoint ea, eb;
     loopback_endpoint_init(&ea, &eb);
@@ -1514,47 +1527,32 @@ static void test_session_stream_roundtrip(void)
     loopback_make_transport(&ta, &ea);
     loopback_make_transport(&tb, &eb);
 
-    // Under T45 both peers are symmetric: each owns its own pipe and
-    // writes the same [varint name-len][name] header.
-    pigeon_session sa, sb;
-    if (pigeon_session_init(&sa, &ta, &ch_a, NULL, 0) != 0) { FAIL("init A"); return; }
-    if (pigeon_session_init(&sb, &tb, &ch_b, NULL, 0) != 0) { FAIL("init B"); return; }
+    pigeon_session *sa = NULL, *sb = NULL;
+    if (make_session_pair(&ta, &tb, NULL, 0, &sa, &sb) != 0) { FAIL("handshake"); return; }
 
-    // A opens "chat". B accepts the next incoming stream and reads its
-    // header to confirm the name.
-    pigeon_stream sa_chat;
-    if (pigeon_session_open_stream(&sa, "chat", &sa_chat) != 0) { FAIL("A open chat"); return; }
-
-    pigeon_stream_handle *bh = NULL;
-    if (tb.accept_stream(tb.userdata, &bh) != 0) { FAIL("B accept_stream"); return; }
-    uint8_t hdr[PIGEON_MAX_STREAM_HEADER]; size_t hn = 0;
-    if (tb.recv_on_stream(tb.userdata, bh, hdr, sizeof(hdr), &hn) != 0) { FAIL("B recv header"); return; }
-    char name[32]; size_t nl = 0;
-    if (pigeon_wire_stream_header_decode(hdr, hn, name, sizeof(name), &nl) < 0) {
-        FAIL("B decode header"); return;
+    // A opens "chat"; B accepts it by name (the name is inside the
+    // sealed open record).
+    pigeon_stream *sa_chat = NULL, *sb_chat = NULL;
+    if (pigeon_session_open_stream(sa, "chat", &sa_chat) != 0) { FAIL("A open chat"); return; }
+    if (pigeon_session_accept_incoming_stream(sb, "chat", &sb_chat) != 0) {
+        FAIL("B accept chat"); return;
     }
-    if (nl != 4 || strcmp(name, "chat") != 0) { FAIL("name mismatch"); return; }
+    if (strcmp(pigeon_stream_name(sb_chat), "chat") != 0) { FAIL("name mismatch"); return; }
 
-    // Wrap B's accepted handle in a pigeon_stream and bind per-stream
-    // ModeStrict AEAD (🎯T53) before send/recv.
-    pigeon_stream sb_chat = (pigeon_stream){ .session = &sb, .handle = bh };
-    strcpy(sb_chat.name, "chat");
-    if (pigeon_stream_bind_aead(&sb_chat) != 0) { FAIL("B bind aead"); return; }
-
-    // A sends "hello" (encrypted), B reads "hello".
-    if (pigeon_stream_send(&sa_chat, (const uint8_t *)"hello", 5) != 0) { FAIL("A send"); return; }
+    if (pigeon_stream_send(sa_chat, (const uint8_t *)"hello", 5) != 0) { FAIL("A send"); return; }
     uint8_t buf[32];
-    int got = pigeon_stream_recv(&sb_chat, buf, sizeof(buf));
+    int got = pigeon_stream_recv(sb_chat, buf, sizeof(buf));
     if (got != 5 || memcmp(buf, "hello", 5) != 0) { FAIL("B recv"); return; }
 
-    // B sends "world" back, A reads "world".
-    if (pigeon_stream_send(&sb_chat, (const uint8_t *)"world", 5) != 0) { FAIL("B send"); return; }
-    got = pigeon_stream_recv(&sa_chat, buf, sizeof(buf));
+    if (pigeon_stream_send(sb_chat, (const uint8_t *)"world", 5) != 0) { FAIL("B send"); return; }
+    got = pigeon_stream_recv(sa_chat, buf, sizeof(buf));
     if (got != 5 || memcmp(buf, "world", 5) != 0) { FAIL("A recv"); return; }
 
-    pigeon_stream_close(&sa_chat);
-    pigeon_session_close(&sa);
-    pigeon_session_close(&sb);
+    pigeon_stream_close(sa_chat);
+    pigeon_stream_free(sa_chat);
+    pigeon_stream_free(sb_chat);
+    pigeon_session_free(sa);
+    pigeon_session_free(sb);
 
     loopback_endpoint_drain(&ea);
     loopback_endpoint_drain(&eb);
@@ -1576,15 +1574,13 @@ static int spy_close_n;
 static int spy_reset_n;
 static int spy_close_stream(void *ud, pigeon_stream_handle *h)
 {
-    (void)ud; (void)h;
     spy_close_n++;
-    return 0;
+    return loop_close_stream(ud, h);
 }
 static int spy_reset_stream(void *ud, pigeon_stream_handle *h)
 {
-    (void)ud; (void)h;
     spy_reset_n++;
-    return 0;
+    return loop_reset_stream(ud, h);
 }
 
 static void test_stream_fin_vs_reset_vtable(void)
@@ -1593,40 +1589,41 @@ static void test_stream_fin_vs_reset_vtable(void)
     if (spy_close_stream == spy_reset_stream) {
         FAIL("spy callbacks aliased"); return;
     }
-    pigeon_transport t;
-    memset(&t, 0, sizeof(t));
-    t.close_stream = spy_close_stream;
-    t.reset_stream = spy_reset_stream;
-    if (t.close_stream == t.reset_stream) {
+    loopback_endpoint ea, eb;
+    loopback_endpoint_init(&ea, &eb);
+    loopback_endpoint_init(&eb, &ea);
+    pigeon_transport ta, tb;
+    loopback_make_transport(&ta, &ea);
+    loopback_make_transport(&tb, &eb);
+    ta.close_stream = spy_close_stream;
+    ta.reset_stream = spy_reset_stream;
+    if (ta.close_stream == ta.reset_stream) {
         FAIL("vtable callbacks are the same pointer"); return;
     }
-    pigeon_session sess;
-    memset(&sess, 0, sizeof(sess));
-    sess.transport = t;
-    pigeon_stream st;
-    memset(&st, 0, sizeof(st));
-    st.session = &sess;
-    st.handle = (pigeon_stream_handle *)&st;
+    pigeon_session *sa = NULL, *sb = NULL;
+    if (make_session_pair(&ta, &tb, NULL, 0, &sa, &sb) != 0) { FAIL("handshake"); return; }
+    pigeon_stream *st = NULL;
+    if (pigeon_session_open_stream(sa, "spy", &st) != 0) { FAIL("open"); return; }
     spy_close_n = spy_reset_n = 0;
-    if (pigeon_stream_close_write(&st) != 0) { FAIL("close_write"); return; }
+    if (pigeon_stream_close_write(st) != 0) { FAIL("close_write"); return; }
     if (spy_close_n != 1 || spy_reset_n != 0) {
         FAIL("close_write did not hit only close_stream"); return;
     }
-    if (pigeon_stream_reset(&st) != 0) { FAIL("reset"); return; }
+    if (pigeon_stream_reset(st) != 0) { FAIL("reset"); return; }
     if (spy_reset_n != 1 || spy_close_n != 1) {
         FAIL("reset did not hit only reset_stream"); return;
     }
+    pigeon_stream_free(st);
+    pigeon_session_free(sa);
+    pigeon_session_free(sb);
+    loopback_endpoint_drain(&ea);
+    loopback_endpoint_drain(&eb);
     PASS();
 }
 
 static void test_session_datagram_roundtrip(void)
 {
     TEST("session/datagram round-trip via loopback (ping channel)");
-
-    uint8_t key[32]; randombytes_buf(key, 32);
-    pigeon_channel ch_a, ch_b;
-    pigeon_channel_init(&ch_a, key, key, PIGEON_MODE_DATAGRAMS);
-    pigeon_channel_init(&ch_b, key, key, PIGEON_MODE_DATAGRAMS);
 
     loopback_endpoint ea, eb;
     loopback_endpoint_init(&ea, &eb);
@@ -1638,17 +1635,16 @@ static void test_session_datagram_roundtrip(void)
 
     pigeon_dgchannel_def chans[] = { { "ping", 1 }, { "metric", 2 } };
 
-    pigeon_session sa, sb;
-    if (pigeon_session_init(&sa, &ta, &ch_a, chans, 2) != 0) { FAIL("init A"); return; }
-    if (pigeon_session_init(&sb, &tb, &ch_b, chans, 2) != 0) { FAIL("init B"); return; }
+    pigeon_session *sa = NULL, *sb = NULL;
+    if (make_session_pair(&ta, &tb, chans, 2, &sa, &sb) != 0) { FAIL("handshake"); return; }
 
     pigeon_datagram da_ping, db_ping, da_metric;
-    if (pigeon_session_get_datagram(&sa, "ping",   &da_ping)   != 0) { FAIL("A ping"); return; }
-    if (pigeon_session_get_datagram(&sb, "ping",   &db_ping)   != 0) { FAIL("B ping"); return; }
-    if (pigeon_session_get_datagram(&sa, "metric", &da_metric) != 0) { FAIL("A metric"); return; }
+    if (pigeon_session_get_datagram(sa, "ping",   &da_ping)   != 0) { FAIL("A ping"); return; }
+    if (pigeon_session_get_datagram(sb, "ping",   &db_ping)   != 0) { FAIL("B ping"); return; }
+    if (pigeon_session_get_datagram(sa, "metric", &da_metric) != 0) { FAIL("A metric"); return; }
 
-    // Under T45 the datagram wire is just AEAD([varint channel-id]
-    // [payload]) — both peers are symmetric, no tag prefix to strip.
+    // v2 datagram: LE64(seq) || ENCRYPT(header || payload); the channel
+    // ID and fragment header are inside the ciphertext.
     if (pigeon_datagram_send(&da_ping, (const uint8_t *)"p1", 2) != 0) { FAIL("A send ping"); return; }
     uint8_t buf[256];
     pigeon_datagram_part part;
@@ -1657,8 +1653,8 @@ static void test_session_datagram_roundtrip(void)
     if (part.total != 1 || part.index != 0) { FAIL("B part meta"); return; }
 
     // 🎯T59 multi-part: force tiny outer MTU so a medium payload splits.
-    sa.max_dg_payload = 80;
-    sb.max_dg_payload = 80;
+    if (pigeon_session_set_max_datagram_payload(sa, 80) != 0) { FAIL("set max A"); return; }
+    if (pigeon_session_set_max_datagram_payload(sb, 80) != 0) { FAIL("set max B"); return; }
     uint8_t big[200];
     for (int i = 0; i < 200; i++) big[i] = (uint8_t)i;
     if (pigeon_datagram_send(&da_ping, big, sizeof(big)) != 0) { FAIL("A send big"); return; }
@@ -1689,8 +1685,8 @@ static void test_session_datagram_roundtrip(void)
         FAIL("reassembled payload mismatch"); return;
     }
 
-    pigeon_session_close(&sa);
-    pigeon_session_close(&sb);
+    pigeon_session_free(sa);
+    pigeon_session_free(sb);
 
     loopback_endpoint_drain(&ea);
     loopback_endpoint_drain(&eb);
@@ -1958,12 +1954,15 @@ static int listener_test_dial(void *userdata,
 
 static void listener_test_owner_noop(void *owner) { (void)owner; }
 
-// Drive one client through activation over its own pipe: open the
-// primary stream and run the client activation driver. No stream
-// header — activation mode's auth_request is the first message.
+// Drive one client over its own pipe: open the primary stream and run
+// pigeon_connect_on_transport (v1 activation, then the v2 session and
+// its confirm record). The record mirrors listener_resolve's: one key
+// pair on both sides, so both derive the same masters.
 typedef struct {
     pigeon_transport *transport;
     const char       *device_id;
+    const pigeon_keypair *kp;
+    pigeon_session   *session;
     int               rc;
 } listener_client_args;
 
@@ -1975,10 +1974,13 @@ static void *run_listener_client(void *p)
         a->rc = -1;
         return NULL;
     }
-    pigeon_client_machine cm;
-    uint8_t cnonce[PIGEON_AUTH_NONCE_LEN];
-    a->rc = pigeon_run_client_activation(a->transport, h, a->device_id, /*route=*/"",
-                                         &cm, NULL, 0, cnonce);
+    pigeon_pairing_record rec;
+    memset(&rec, 0, sizeof(rec));
+    memcpy(rec.local_private_key, a->kp->private_key, 32);
+    memcpy(rec.local_public_key,  a->kp->public_key,  32);
+    memcpy(rec.peer_public_key,   a->kp->public_key,  32);
+    a->rc = pigeon_connect_on_transport(a->transport, h, "backend-instance",
+                                        a->device_id, &rec, NULL, 0, &a->session);
     return NULL;
 }
 
@@ -2040,8 +2042,8 @@ static void test_listener_two_clients(void)
 
     // Drive both clients concurrently; the listener accepts them one at
     // a time (one per staged pipe) on this thread.
-    listener_client_args ca = { &dctx.pipes[0].client_tr, "device-a", 0 };
-    listener_client_args cb = { &dctx.pipes[1].client_tr, "device-b", 0 };
+    listener_client_args ca = { &dctx.pipes[0].client_tr, "device-a", &rctx.kp, NULL, 0 };
+    listener_client_args cb = { &dctx.pipes[1].client_tr, "device-b", &rctx.kp, NULL, 0 };
     pthread_t tid_a, tid_b;
     if (pthread_create(&tid_a, NULL, run_listener_client, &ca) != 0) {
         FAIL("pthread_create A"); return;
@@ -2068,8 +2070,10 @@ static void test_listener_two_clients(void)
         FAIL("sessions share a transport"); return;
     }
 
-    pigeon_session_close(sessions[0]); free(sessions[0]);
-    pigeon_session_close(sessions[1]); free(sessions[1]);
+    pigeon_session_free(sessions[0]);
+    pigeon_session_free(sessions[1]);
+    pigeon_session_free(ca.session);
+    pigeon_session_free(cb.session);
     pigeon_listener_close(l);
     drain_pipes(&dctx);
     loopback_endpoint_drain(&ctrl_a);
@@ -2109,7 +2113,7 @@ static void test_listener_substream_demux(void)
     }
 
     // Client A connects and activates.
-    listener_client_args ca = { &dctx.pipes[0].client_tr, "device-first", 0 };
+    listener_client_args ca = { &dctx.pipes[0].client_tr, "device-first", &rctx.kp, NULL, 0 };
     pthread_t tid_a;
     if (pthread_create(&tid_a, NULL, run_listener_client, &ca) != 0) {
         FAIL("pthread_create A"); return;
@@ -2122,28 +2126,22 @@ static void test_listener_substream_demux(void)
 
     // The client opens a "logs" sub-stream on its own pipe; the session
     // should surface it via accept_incoming_stream.
-    pigeon_stream_handle *sub = NULL;
-    if (dctx.pipes[0].client_tr.open_stream(dctx.pipes[0].client_tr.userdata, &sub) != 0) {
+    pigeon_stream *sub = NULL;
+    if (pigeon_session_open_stream(ca.session, "logs", &sub) != 0) {
         FAIL("open sub"); return;
     }
-    uint8_t hdr[PIGEON_MAX_STREAM_HEADER];
-    int hn = pigeon_wire_stream_header_encode("logs", strlen("logs"),
-                                              hdr, sizeof(hdr));
-    if (hn < 0) { FAIL("encode sub header"); return; }
-    if (dctx.pipes[0].client_tr.send_on_stream(dctx.pipes[0].client_tr.userdata,
-                                               sub, hdr, (size_t)hn) != 0) {
-        FAIL("send sub header"); return;
-    }
-
-    pigeon_stream out_stream;
+    pigeon_stream *out_stream = NULL;
     if (pigeon_session_accept_incoming_stream(sess, "logs", &out_stream) != 0) {
         FAIL("sub-stream not delivered"); return;
     }
-    if (strcmp(out_stream.name, "logs") != 0) {
+    if (strcmp(pigeon_stream_name(out_stream), "logs") != 0) {
         FAIL("sub-stream wrong name"); return;
     }
 
-    pigeon_session_close(sess); free(sess);
+    pigeon_stream_free(sub);
+    pigeon_stream_free(out_stream);
+    pigeon_session_free(ca.session);
+    pigeon_session_free(sess);
     pigeon_listener_close(l);
     drain_pipes(&dctx);
     loopback_endpoint_drain(&ctrl_a);
@@ -2151,23 +2149,14 @@ static void test_listener_substream_demux(void)
     PASS();
 }
 
-// --- pigeon_connect / pigeon_session_primary (T32.3) ---
+// --- pigeon_connect_on_transport (T32.3) ---
 //
-// Fake-backend in-process loopback test. Mirrors the T32.1 activation
-// test plumbing: pair two loopback endpoints, client opens the primary
-// stream, backend accepts. The backend thread reads the empty-name
-// primary header that pigeon_connect_on_transport will write, then runs
-// pigeon_run_backend_activation; the client thread calls
-// pigeon_connect_on_transport, which writes the header + runs the
-// client activation handshake + derives the AEAD channel + initialises
-// the pigeon_session. After both sides complete, we exercise the
-// resulting session end-to-end by opening a named sub-stream and
-// sending an AEAD-encrypted application message.
-//
-// This test does NOT depend on T32.2's pigeon_register / Listener — the
-// backend half is open-coded here so T32.3 lands testable on its own
-// worktree. Once T32.2 lands, a follow-up will switch this to drive
-// pigeon_register on the backend side.
+// Fake-backend in-process loopback test: pair two loopback endpoints,
+// the client opens the primary stream, the backend accepts. A backend
+// thread runs pigeon_run_backend_activation, derives the v1 keys and
+// builds its v2 session (which waits for the client's confirm record);
+// the main thread runs pigeon_connect_on_transport. Then a sub-stream
+// carries one sealed message end to end.
 
 typedef struct {
     pigeon_transport       *transport;
@@ -2177,29 +2166,57 @@ typedef struct {
     char                   *device_id_seen;
     size_t                  device_id_cap;
     pigeon_pairing_record  *record;
+    const pigeon_dgchannel_def *datagrams;
+    size_t                  datagram_count;
     uint8_t                 nonce[PIGEON_AUTH_NONCE_LEN];
+    pigeon_session         *session;
     int                     rc;
 } backend_connect_thread_args;
+
+// The backend half of v1 activation, mirroring c/src/listener.c.
+static int backend_v1_session(backend_connect_thread_args *a)
+{
+    uint8_t send_info[15 + PIGEON_AUTH_NONCE_LEN];
+    uint8_t recv_info[15 + PIGEON_AUTH_NONCE_LEN];
+    memcpy(send_info, "backend->client", 15);
+    memcpy(send_info + 15, a->nonce, PIGEON_AUTH_NONCE_LEN);
+    memcpy(recv_info, "client->backend", 15);
+    memcpy(recv_info + 15, a->nonce, PIGEON_AUTH_NONCE_LEN);
+    uint8_t send_key[32], recv_key[32];
+    if (pigeon_derive_session_key(a->record->local_private_key, a->record->peer_public_key,
+                                  send_info, sizeof(send_info), send_key) != 0) return -1;
+    if (pigeon_derive_session_key(a->record->local_private_key, a->record->peer_public_key,
+                                  recv_info, sizeof(recv_info), recv_key) != 0) return -1;
+    pigeon_session_masters_args m = {
+        .role = PIGEON_RECORD_ROLE_RESPONDER,
+        .send_master = send_key,
+        .recv_master = recv_key,
+        .transport = a->transport,
+        .primary = a->stream,
+        .datagrams = a->datagrams,
+        .datagram_count = a->datagram_count,
+    };
+    return pigeon_session_new_from_masters(&m, &a->session);
+}
 
 static void *run_backend_connect_thread(void *p)
 {
     backend_connect_thread_args *a = (backend_connect_thread_args *)p;
 
     // Under T45 activation mode writes no primary header — the client's
-    // auth_request is the first message on the bridged pipe. Run the
-    // activation handshake directly.
+    // auth_request is the first message on the bridged pipe.
     a->rc = pigeon_run_backend_activation(a->transport, a->stream,
                                           activation_resolve, a->rctx,
                                           a->machine,
                                           a->device_id_seen, a->device_id_cap,
                                           a->record, a->nonce,
                                           /*out_route=*/NULL, 0);
+    if (a->rc == 0) a->rc = backend_v1_session(a);
     return NULL;
 }
 
 // Build a pigeon_pairing_record pair (backend + client) with matching
-// X25519 keys so DeriveChannel produces identical send/recv keys on
-// both sides. Returns 0 on success.
+// X25519 keys so both sides derive the same keys. Returns 0 on success.
 static int build_paired_records(pigeon_pairing_record *backend_rec,
                                 pigeon_pairing_record *client_rec)
 {
@@ -2227,14 +2244,12 @@ static void test_pigeon_connect_loopback(void)
 {
     TEST("pigeon_connect_on_transport: client ↔ fake-backend round-trip");
 
-    // 1. Loopback transport pair + primary stream.
     loopback_endpoint eb, ec;
     pigeon_transport tb, tc;
     pigeon_stream_handle *bs = NULL, *cs = NULL;
     activation_pair_setup(&eb, &ec, &tb, &tc, &bs, &cs);
     if (cs == NULL || bs == NULL) { loopback_endpoint_drain(&eb); loopback_endpoint_drain(&ec); return; }
 
-    // 2. Matching pairing records on both sides.
     pigeon_pairing_record backend_rec, client_rec;
     if (build_paired_records(&backend_rec, &client_rec) != 0) {
         FAIL("build paired records"); return;
@@ -2243,6 +2258,7 @@ static void test_pigeon_connect_loopback(void)
     activation_resolve_ctx rctx = { .match = true, .want_id = "client-device-1" };
     pigeon_backend_machine bm;
     char device_id_seen[PIGEON_AUTH_MAX_DEVICE_ID + 1] = {0};
+    pigeon_dgchannel_def dgs[] = { { "ping", 1 } };
 
     backend_connect_thread_args bargs = {
         .transport      = &tb,
@@ -2252,6 +2268,8 @@ static void test_pigeon_connect_loopback(void)
         .device_id_seen = device_id_seen,
         .device_id_cap  = sizeof(device_id_seen),
         .record         = &backend_rec,
+        .datagrams      = dgs,
+        .datagram_count = 1,
         .rc             = 0,
     };
     pthread_t tid;
@@ -2259,10 +2277,7 @@ static void test_pigeon_connect_loopback(void)
         FAIL("pthread_create"); return;
     }
 
-    // 3. Client side: pigeon_connect_on_transport runs client activation
-    //    + channel derive + session init (T45: no primary header).
-    pigeon_dgchannel_def dgs[] = { { "ping", 1 } };
-    pigeon_session csess;
+    pigeon_session *csess = NULL;
     int crc = pigeon_connect_on_transport(&tc, cs,
                                           /*peer_instance_id=*/"backend-1",
                                           /*device_id=*/"client-device-1",
@@ -2271,85 +2286,29 @@ static void test_pigeon_connect_loopback(void)
                                           &csess);
     pthread_join(tid, NULL);
 
-    if (bargs.rc != 0)          { FAIL("backend: activation"); return; }
-    if (crc != 0)               { FAIL("client: pigeon_connect_on_transport"); return; }
+    if (bargs.rc != 0)          { FAIL("backend: activation or confirm"); return; }
+    if (crc != 0 || !csess)     { FAIL("client: pigeon_connect_on_transport"); return; }
     if (strcmp(device_id_seen, "client-device-1") != 0) {
         FAIL("backend: wrong device id seen"); return;
     }
-    if (csess.primary != cs)    { FAIL("session.primary not bound"); return; }
-    if (!csess.channel.established) { FAIL("session.channel not established"); return; }
 
-    // 4. pigeon_session_primary smoke test.
-    pigeon_stream prim;
-    if (pigeon_session_primary(&csess, &prim) != 0) { FAIL("session_primary"); return; }
-    if (prim.handle != cs) { FAIL("session_primary handle mismatch"); return; }
-    if (prim.name[0] != '\0') { FAIL("session_primary name should be empty"); return; }
-
-    // 5. End-to-end: open a sub-stream "chat", send AEAD-encrypted msg.
-    //    We open the stream on the client side, then accept + decode the
-    //    header on the backend side, then read & decrypt one application
-    //    message using a transient pigeon_session anchored on the
-    //    backend's (matching) AEAD channel.
-    pigeon_stream chat;
-    if (pigeon_session_open_stream(&csess, "chat", &chat) != 0) {
-        FAIL("open chat"); return;
-    }
-
-    // Backend-side mirror: derive backend channel (send=backend->client,
-    // recv=client->backend; reverse of the client side's labels) and
-    // wrap it as a pigeon_session for the recv path.
-    // Fold the per-session nonce the backend decoded from the client's
-    // auth_request into the HKDF info (🎯T44.1): info = label || nonce.
-    uint8_t b_send[32], b_recv[32];
-    uint8_t b_send_info[15 + PIGEON_AUTH_NONCE_LEN];
-    uint8_t b_recv_info[15 + PIGEON_AUTH_NONCE_LEN];
-    memcpy(b_send_info, "backend->client", 15);
-    memcpy(b_send_info + 15, bargs.nonce, PIGEON_AUTH_NONCE_LEN);
-    memcpy(b_recv_info, "client->backend", 15);
-    memcpy(b_recv_info + 15, bargs.nonce, PIGEON_AUTH_NONCE_LEN);
-    if (pigeon_derive_session_key(backend_rec.local_private_key,
-                                  backend_rec.peer_public_key,
-                                  b_send_info, sizeof(b_send_info),
-                                  b_send) != 0) { FAIL("derive b_send"); return; }
-    if (pigeon_derive_session_key(backend_rec.local_private_key,
-                                  backend_rec.peer_public_key,
-                                  b_recv_info, sizeof(b_recv_info),
-                                  b_recv) != 0) { FAIL("derive b_recv"); return; }
-    pigeon_channel b_chan;
-    pigeon_channel_init(&b_chan, b_send, b_recv, PIGEON_MODE_STRICT);
-
-    pigeon_session bsess;
-    if (pigeon_session_init(&bsess, &tb, &b_chan,
-                            dgs, 1) != 0) { FAIL("backend session_init"); return; }
-
-    // Accept the chat stream the client opened, read and decode its header.
-    pigeon_stream_handle *b_chat = NULL;
-    if (tb.accept_stream(tb.userdata, &b_chat) != 0) { FAIL("backend accept chat"); return; }
-    uint8_t hbuf[PIGEON_MAX_STREAM_HEADER]; size_t hlen = 0;
-    if (tb.recv_on_stream(tb.userdata, b_chat, hbuf, sizeof(hbuf), &hlen) != 0) {
-        FAIL("backend read chat header"); return;
-    }
-    // T45: header is just [varint name-len][name].
-    char chat_name[PIGEON_MAX_NAME_LEN]; size_t cnl = 0;
-    if (pigeon_wire_stream_header_decode(hbuf, hlen, chat_name, sizeof(chat_name), &cnl) < 0) {
-        FAIL("backend decode chat header"); return;
-    }
-    if (cnl != 4 || strcmp(chat_name, "chat") != 0) { FAIL("chat name mismatch"); return; }
-
-    // Client sends "hello", backend reads decrypted.
-    if (pigeon_stream_send(&chat, (const uint8_t *)"hello", 5) != 0) {
+    pigeon_stream *chat = NULL, *b_chat = NULL;
+    if (pigeon_session_open_stream(csess, "chat", &chat) != 0) { FAIL("open chat"); return; }
+    if (pigeon_stream_send(chat, (const uint8_t *)"hello", 5) != 0) {
         FAIL("client chat send"); return;
     }
-    pigeon_stream b_chat_wrap = { .session = &bsess, .handle = b_chat };
-    strcpy(b_chat_wrap.name, "chat");
-    if (pigeon_stream_bind_aead(&b_chat_wrap) != 0) { FAIL("backend bind aead"); return; }
+    if (pigeon_session_accept_incoming_stream(bargs.session, "chat", &b_chat) != 0) {
+        FAIL("backend accept chat"); return;
+    }
     uint8_t buf[32];
-    int got = pigeon_stream_recv(&b_chat_wrap, buf, sizeof(buf));
+    int got = pigeon_stream_recv(b_chat, buf, sizeof(buf));
     if (got != 5 || memcmp(buf, "hello", 5) != 0) { FAIL("backend chat recv"); return; }
 
-    pigeon_stream_close(&chat);
-    pigeon_session_close(&csess);
-    pigeon_session_close(&bsess);
+    pigeon_stream_close(chat);
+    pigeon_stream_free(chat);
+    pigeon_stream_free(b_chat);
+    pigeon_session_free(csess);
+    pigeon_session_free(bargs.session);
 
     loopback_endpoint_drain(&eb);
     loopback_endpoint_drain(&ec);
@@ -2358,7 +2317,7 @@ static void test_pigeon_connect_loopback(void)
 
 static void test_pigeon_connect_pairing_mode(void)
 {
-    TEST("pigeon_connect_on_transport: pairing mode (no record, no activation)");
+    TEST("pairing: no key-less session; the pairing pipe is separate");
 
     loopback_endpoint eb, ec;
     pigeon_transport tb, tc;
@@ -2366,49 +2325,38 @@ static void test_pigeon_connect_pairing_mode(void)
     activation_pair_setup(&eb, &ec, &tb, &tc, &bs, &cs);
     if (cs == NULL || bs == NULL) { loopback_endpoint_drain(&eb); loopback_endpoint_drain(&ec); return; }
 
-    // In pairing mode the client passes record=NULL, device_id=NULL.
-    // No activation handshake runs; channel.established stays false.
-    // The backend side wouldn't run pigeon_run_backend_activation either
-    // (caller switches to ceremony mode), so for this test we only
-    // verify the client-side post-state and that Session.Primary() can
-    // round-trip plaintext (the pairing ceremony does its own crypto).
-    pigeon_session csess;
-    if (pigeon_connect_on_transport(&tc, cs,
-                                    /*peer_instance_id=*/"backend-1",
-                                    /*device_id=*/NULL,
-                                    /*record=*/NULL,
-                                    NULL, 0,
-                                    &csess) != 0) {
-        FAIL("pigeon_connect_on_transport(pairing-mode)"); return;
+    // A session without a record (the old plaintext pairing mode) is
+    // refused, and nothing is sent.
+    pigeon_session *csess = NULL;
+    if (pigeon_connect_on_transport(&tc, cs, "backend-1", NULL, NULL, NULL, 0, &csess) == 0 ||
+        csess != NULL) {
+        FAIL("record-less connect must fail"); return;
     }
-    if (csess.channel.established) { FAIL("channel should NOT be established"); return; }
-    if (csess.primary != cs)       { FAIL("primary handle not bound"); return; }
 
-    // Under T45 pairing mode, the client writes one empty "arrival
-    // marker" message on the primary (Connect's writeMessage(nil)) so
-    // the backend can gate Session creation on a real client match.
-    // Read it on the backend side: it is a zero-length message.
-    uint8_t hdr[PIGEON_MAX_STREAM_HEADER]; size_t hn = 0;
+    // The pairing pipe sends the empty v1 arrival marker, then carries
+    // ceremony messages verbatim (the ceremony does its own crypto).
+    pigeon_pairing_pipe pipe;
+    if (pigeon_pairing_pipe_connect(&pipe, &tc, cs) != 0) { FAIL("pipe connect"); return; }
+    uint8_t hdr[16]; size_t hn = 0;
     if (tb.recv_on_stream(tb.userdata, bs, hdr, sizeof(hdr), &hn) != 0) {
         FAIL("backend read arrival marker"); return;
     }
     if (hn != 0) { FAIL("arrival marker should be empty"); return; }
-
-    // Drive plaintext over the primary via Session.Primary() (pairing-
-    // ceremony idiom). Backend stays raw — read straight off the
-    // transport with no AEAD.
-    pigeon_stream prim;
-    if (pigeon_session_primary(&csess, &prim) != 0) { FAIL("session_primary"); return; }
-    if (pigeon_stream_send(&prim, (const uint8_t *)"hi", 2) != 0) {
-        FAIL("primary plaintext send"); return;
+    if (pigeon_pairing_pipe_send(&pipe, (const uint8_t *)"hi", 2) != 0) {
+        FAIL("pipe send"); return;
     }
     uint8_t buf[32]; size_t got = 0;
     if (tb.recv_on_stream(tb.userdata, bs, buf, sizeof(buf), &got) != 0) {
         FAIL("backend raw recv on primary"); return;
     }
-    if (got != 2 || memcmp(buf, "hi", 2) != 0) { FAIL("primary plaintext mismatch"); return; }
+    if (got != 2 || memcmp(buf, "hi", 2) != 0) { FAIL("pipe message mismatch"); return; }
+    if (tb.send_on_stream(tb.userdata, bs, (const uint8_t *)"yo", 2) != 0) {
+        FAIL("backend send"); return;
+    }
+    if (pigeon_pairing_pipe_recv(&pipe, buf, sizeof(buf)) != 2 || memcmp(buf, "yo", 2) != 0) {
+        FAIL("pipe recv"); return;
+    }
 
-    pigeon_session_close(&csess);
     loopback_endpoint_drain(&eb);
     loopback_endpoint_drain(&ec);
     PASS();

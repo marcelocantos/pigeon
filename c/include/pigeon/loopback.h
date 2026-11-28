@@ -39,18 +39,32 @@ void pigeon_loopback_pair(pigeon_loopback_endpoint *a,
 void pigeon_loopback_fill_transport(pigeon_transport *t,
                                     pigeon_loopback_endpoint *e);
 
-// Accept the next inbound stream and read its first message (the
-// stream-header). Writes the header bytes to hdr (up to hdr_len) and
-// the consumed length to *hdr_out_len. Returns the opaque transport
-// handle through *out_handle, or -1 if no stream is pending or the
-// header read fails.
-int pigeon_loopback_accept_with_header(pigeon_loopback_endpoint *e,
-                                       pigeon_stream_handle **out_handle,
-                                       uint8_t *hdr, size_t hdr_len,
-                                       size_t *hdr_out_len);
-
 // Free an endpoint allocated by pigeon_loopback_new. Idempotent on NULL.
 void pigeon_loopback_free(pigeon_loopback_endpoint *e);
+
+// --- In-memory session handshake (TEST ONLY) ---
+//
+// Runs a complete Noise_IKpsk2 session handshake (docs/protocol-v2.md
+// section 6) between two connected transports, with freshly generated
+// static keys and psk, then builds both v2 sessions; the responder's
+// session exists only after the initiator's confirm record verifies.
+// The initiator opens the primary stream on `initiator`; the responder
+// accepts it on `responder`. The steps run in order on the calling
+// thread, so each transport's receive must return a message the peer
+// has already sent (the loopback above, or any blocking transport).
+//
+// This is the only way tests in any SDK obtain a session without a
+// relay: no caller ever supplies key material.
+typedef struct {
+    const pigeon_transport     *initiator;
+    const pigeon_transport     *responder;
+    const pigeon_dgchannel_def *datagrams; // declared on both sessions
+    size_t                      datagram_count;
+} pigeon_test_session_pair_args;
+
+int pigeon_test_session_pair(const pigeon_test_session_pair_args *args,
+                             pigeon_session **out_initiator,
+                             pigeon_session **out_responder);
 
 #ifdef __cplusplus
 }

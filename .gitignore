@@ -21,6 +21,7 @@ web/playwright-report/
 android/.gradle/
 android/pigeon/build/
 android/build/
+android/pigeon-host/build/
 android/local.properties
 android/pigeon/.cxx/
 
@@ -44,6 +45,10 @@ c/test/test_ngtcp2
 c/test/test_noise
 c/test/test_noise_asan
 c/test/test_noise_asan.dSYM/
+c/test/test_record
+c/test/test_record_asan
+c/test/test_record_tsan
+c/test/test_record*.dSYM/
 
 # ProVerif built by scripts/formal-fetch-proverif.sh
 formal/.tools/

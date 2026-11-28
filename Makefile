@@ -150,11 +150,12 @@ test-c: amalgamate test-c-only
 # them in a parallel branch — the regen would rewrite Swift sources
 # mid-compile and trip "input file was modified during the build".
 test-c-only: $(SODIUM_SENTINEL)
-	clang -DPIGEON_CRYPTO_LIBSODIUM -Idist $(SODIUM_CFLAGS) \
+	clang -DPIGEON_CRYPTO_LIBSODIUM -Idist -Ic/src $(SODIUM_CFLAGS) \
 		dist/pigeon.c c/test/test_pigeon.c $(SODIUM_LDFLAGS) \
 		-o c/test/test_pigeon
 	./c/test/test_pigeon
 	$(MAKE) --no-print-directory test-c-noise
+	$(MAKE) --no-print-directory test-c-record
 
 # Noise_IKpsk2 handshake (🎯T73.2): published vectors plus negative
 # tests, built twice from the amalgamation — plain, then under ASan +
@@ -181,6 +182,33 @@ test-c-noise: $(SODIUM_SENTINEL)
 		UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
 		./c/test/test_noise_asan c/test/noise_vectors.txt
 
+# v2 record layer and session (🎯T73.3): the acceptance tests, built
+# three times from the amalgamation — plain, under ASan + UBSan, and the
+# concurrency tests under ThreadSanitizer. -Ic/src reaches the internal
+# record and session headers; nothing here is in the public headers.
+RECORD_TEST_CFLAGS = -DPIGEON_CRYPTO_LIBSODIUM -Idist -Ic/src $(SODIUM_CFLAGS)
+
+.PHONY: test-c-record
+test-c-record: $(SODIUM_SENTINEL)
+	clang $(RECORD_TEST_CFLAGS) \
+		dist/pigeon.c c/test/test_record.c $(SODIUM_LDFLAGS) -lpthread \
+		-o c/test/test_record
+	./c/test/test_record
+	clang -O1 -g -fno-omit-frame-pointer \
+		-fsanitize=address,undefined -fno-sanitize=function \
+		-fno-sanitize-recover=all \
+		$(RECORD_TEST_CFLAGS) \
+		dist/pigeon.c c/test/test_record.c $(SODIUM_LDFLAGS) -lpthread \
+		-o c/test/test_record_asan
+	ASAN_OPTIONS=detect_leaks=$(NOISE_ASAN_LEAKS):abort_on_error=1:halt_on_error=1 \
+		UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+		./c/test/test_record_asan
+	clang -O1 -g -fno-omit-frame-pointer -fsanitize=thread \
+		$(RECORD_TEST_CFLAGS) \
+		dist/pigeon.c c/test/test_record.c $(SODIUM_LDFLAGS) -lpthread \
+		-o c/test/test_record_tsan
+	TSAN_OPTIONS=halt_on_error=1 ./c/test/test_record_tsan --concurrency
+
 # --- Sanitiser-instrumented C tests ---
 #
 # AddressSanitizer + UndefinedBehaviorSanitizer catch the kinds of
@@ -193,7 +221,7 @@ test-c-noise: $(SODIUM_SENTINEL)
 test-c-asan: amalgamate $(SODIUM_SENTINEL)
 	clang -O1 -g -fno-omit-frame-pointer \
 		-fsanitize=address,undefined -fno-sanitize=function \
-		-DPIGEON_CRYPTO_LIBSODIUM -Idist $(SODIUM_CFLAGS) \
+		-DPIGEON_CRYPTO_LIBSODIUM -Idist -Ic/src $(SODIUM_CFLAGS) \
 		dist/pigeon.c c/test/test_pigeon.c $(SODIUM_LDFLAGS) \
 		-o c/test/test_pigeon_asan
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1:halt_on_error=1 \

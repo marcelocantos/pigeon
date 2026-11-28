@@ -13,6 +13,10 @@ add_library(pigeon STATIC
     src/pigeon.c
     src/crypto.c
     src/noise.c
+    src/record.c
+    src/session.c
+    src/v1.c
+    src/loopback.c
     src/pairingceremony_gen.c
     src/session_gen.c
     src/activation.c
@@ -20,7 +24,7 @@ add_library(pigeon STATIC
 )
 
 target_include_directories(pigeon PUBLIC include)
-target_include_directories(pigeon PRIVATE include/pigeon)
+target_include_directories(pigeon PRIVATE include/pigeon src)
 
 target_compile_definitions(pigeon PRIVATE
     PIGEON_MAX_MSG=${PIGEON_MAX_MSG}
