@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/marcelocantos/pigeon/crypto"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/webtransport-go"
 )
@@ -49,6 +50,11 @@ type transport struct {
 	dg         datagrammer
 	closer     io.Closer
 	instanceID string
+
+	// listenCapability is the relay-issued capability from a register
+	// ack for a relay-assigned ID (empty requested ID); listens on that
+	// ID present it. nil otherwise. See relayauth.go.
+	listenCapability []byte
 }
 
 func (t *transport) OpenStream() (io.ReadWriteCloser, error) {
@@ -93,47 +99,87 @@ var relayQUICConfig = &quic.Config{
 // traffic flows on it. The relay assigns (or echoes) the instance ID,
 // returned in transport.instanceID. Each accepted client rides its own
 // listen connection (dialListen), not this one. See docs/DESIGN.md §3 L1.
-func dialRegister(ctx context.Context, relayURL string, c Config) (*transport, error) {
+//
+// A non-empty c.InstanceID must be derived from identity, which answers
+// the relay's ownership challenge (relayauth.go). With an empty
+// c.InstanceID the relay assigns an ID and a listen capability, returned
+// in transport.listenCapability; identity may be nil.
+func dialRegister(ctx context.Context, relayURL string, c Config, identity crypto.Identity) (*transport, error) {
 	WakeRelay(ctx, relayURL, c)
 	if c.WebTransport {
-		return dialRegisterWebTransport(ctx, relayURL, c)
+		return dialRegisterWebTransport(ctx, relayURL, c, identity)
 	}
 	conn, stream, err := dialRelayQUIC(ctx, relayURL, c)
 	if err != nil {
 		return nil, fmt.Errorf("register: %w", err)
 	}
-	if err := writeMessage(stream, EncodeRelayGreetingRegister(c.Token, c.InstanceID)); err != nil {
-		conn.CloseWithError(0, "send handshake")
-		return nil, fmt.Errorf("register: handshake: %w", err)
-	}
-	idBytes, err := readMessage(stream)
+	id, capability, err := registerHandshake(stream, c, identity)
 	if err != nil {
-		conn.CloseWithError(0, "read ID")
-		return nil, fmt.Errorf("register: read ID: %w", err)
+		conn.CloseWithError(0, "register handshake")
+		return nil, err
 	}
-	return quicTransport(conn, stream, string(idBytes)), nil
+	tr := quicTransport(conn, stream, id)
+	tr.listenCapability = capability
+	return tr, nil
+}
+
+// registerHandshake runs the register greeting, the ownership proof (for
+// a requested ID) and the ack on the primary stream. Returns the assigned
+// instance ID and, for a relay-assigned ID, the listen capability.
+func registerHandshake(stream io.ReadWriter, c Config, identity crypto.Identity) (string, []byte, error) {
+	if err := writeMessage(stream, EncodeRelayGreetingRegister(c.Token, c.InstanceID)); err != nil {
+		return "", nil, fmt.Errorf("register: handshake: %w", err)
+	}
+	if c.InstanceID != "" {
+		cred := relayCredential{identity: identity}
+		if err := answerRelayChallenge(stream, relayAuthRoleRegister, c.InstanceID, cred); err != nil {
+			return "", nil, fmt.Errorf("register: %w", err)
+		}
+	}
+	ack, err := readMessage(stream)
+	if err != nil {
+		return "", nil, fmt.Errorf("register: read ID: %w", err)
+	}
+	id, capability, err := splitRegisterAck(ack, c.InstanceID)
+	if err != nil {
+		return "", nil, fmt.Errorf("register: %w", err)
+	}
+	return id, capability, nil
+}
+
+// listenHandshake runs the listen greeting, the ownership proof and the
+// ack on the primary stream.
+func listenHandshake(stream io.ReadWriter, instanceID string, c Config, cred relayCredential) error {
+	if err := writeMessage(stream, EncodeRelayGreetingListen(c.Token, instanceID)); err != nil {
+		return fmt.Errorf("listen: handshake: %w", err)
+	}
+	if err := answerRelayChallenge(stream, relayAuthRoleListen, instanceID, cred); err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	if _, err := readMessage(stream); err != nil {
+		return fmt.Errorf("listen: read ack: %w", err)
+	}
+	return nil
 }
 
 // dialListen parks a fresh QUIC connection as an available slot for the
 // instance. The relay matches the next arriving client to it and bridges
 // the two connections end-to-end; the returned transport then carries
 // that one client's session. The backend keeps several of these
-// outstanding (see Listener's listen pool) so clients never wait.
-func dialListen(ctx context.Context, relayURL, instanceID string, c Config) (*transport, error) {
+// outstanding (see Listener's listen pool) so clients never wait. cred
+// answers the relay's ownership challenge: the identity for a key-derived
+// ID, or the register ack's listen capability for a relay-assigned one.
+func dialListen(ctx context.Context, relayURL, instanceID string, c Config, cred relayCredential) (*transport, error) {
 	if c.WebTransport {
-		return dialListenWebTransport(ctx, relayURL, instanceID, c)
+		return dialListenWebTransport(ctx, relayURL, instanceID, c, cred)
 	}
 	conn, stream, err := dialRelayQUIC(ctx, relayURL, c)
 	if err != nil {
 		return nil, fmt.Errorf("listen: %w", err)
 	}
-	if err := writeMessage(stream, EncodeRelayGreetingListen(c.Token, instanceID)); err != nil {
-		conn.CloseWithError(0, "send handshake")
-		return nil, fmt.Errorf("listen: handshake: %w", err)
-	}
-	if _, err := readMessage(stream); err != nil {
-		conn.CloseWithError(0, "read ack")
-		return nil, fmt.Errorf("listen: read ack: %w", err)
+	if err := listenHandshake(stream, instanceID, c, cred); err != nil {
+		conn.CloseWithError(0, "listen handshake")
+		return nil, err
 	}
 	return quicTransport(conn, stream, instanceID), nil
 }
@@ -192,35 +238,29 @@ func quicTransport(conn *quic.Conn, stream *quic.Stream, instanceID string) *tra
 	}
 }
 
-func dialRegisterWebTransport(ctx context.Context, relayURL string, c Config) (*transport, error) {
+func dialRegisterWebTransport(ctx context.Context, relayURL string, c Config, identity crypto.Identity) (*transport, error) {
 	session, stream, err := dialRelayWebTransport(ctx, relayURL, c)
 	if err != nil {
 		return nil, fmt.Errorf("register: %w", err)
 	}
-	if err := writeMessage(stream, EncodeRelayGreetingRegister(c.Token, c.InstanceID)); err != nil {
-		session.CloseWithError(0, "send handshake")
-		return nil, fmt.Errorf("register: handshake: %w", err)
-	}
-	idBytes, err := readMessage(stream)
+	id, capability, err := registerHandshake(stream, c, identity)
 	if err != nil {
-		session.CloseWithError(0, "read ID")
-		return nil, fmt.Errorf("register: read ID: %w", err)
+		session.CloseWithError(0, "register handshake")
+		return nil, err
 	}
-	return wtTransport(session, stream, string(idBytes)), nil
+	tr := wtTransport(session, stream, id)
+	tr.listenCapability = capability
+	return tr, nil
 }
 
-func dialListenWebTransport(ctx context.Context, relayURL, instanceID string, c Config) (*transport, error) {
+func dialListenWebTransport(ctx context.Context, relayURL, instanceID string, c Config, cred relayCredential) (*transport, error) {
 	session, stream, err := dialRelayWebTransport(ctx, relayURL, c)
 	if err != nil {
 		return nil, fmt.Errorf("listen: %w", err)
 	}
-	if err := writeMessage(stream, EncodeRelayGreetingListen(c.Token, instanceID)); err != nil {
-		session.CloseWithError(0, "send handshake")
-		return nil, fmt.Errorf("listen: handshake: %w", err)
-	}
-	if _, err := readMessage(stream); err != nil {
-		session.CloseWithError(0, "read ack")
-		return nil, fmt.Errorf("listen: read ack: %w", err)
+	if err := listenHandshake(stream, instanceID, c, cred); err != nil {
+		session.CloseWithError(0, "listen handshake")
+		return nil, err
 	}
 	return wtTransport(session, stream, instanceID), nil
 }

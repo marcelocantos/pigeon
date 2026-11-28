@@ -157,6 +157,7 @@ type Listener struct {
 	instanceID string
 	relay      string
 	cfg        Config
+	cred       relayCredential // answers the relay's listen challenge
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -214,19 +215,23 @@ func Register(ctx context.Context, args *RegisterArgs) (*Listener, string, error
 		WebTransport: args.WebTransport,
 	}
 	// In activation mode, the backend's stable instance ID identifies
-	// the long-lived listener. In pairing mode, each ceremony wants a
-	// fresh random ID that goes into the QR token — let the relay
-	// assign one.
+	// the long-lived listener, and Identity proves ownership of it to
+	// the relay. In pairing mode, each ceremony wants a fresh random ID
+	// that goes into the QR token — let the relay assign one, along with
+	// the listen capability that binds listen dials to this registrant.
+	var cred relayCredential
 	if !pairingMode {
 		cfg.InstanceID = args.Identity.InstanceID()
+		cred.identity = args.Identity
 	}
-	control, err := dialRegister(ctx, args.Relay, cfg)
+	control, err := dialRegister(ctx, args.Relay, cfg, cred.identity)
 	if err != nil {
 		return nil, "", fmt.Errorf("relay register: %w", err)
 	}
 	// Subsequent listen dials reuse the assigned ID, not the requested
 	// one (which is empty in pairing mode).
 	cfg.InstanceID = control.instanceID
+	cred.listenCapability = control.listenCapability
 
 	lctx, cancel := context.WithCancel(ctx)
 	l := &Listener{
@@ -235,6 +240,7 @@ func Register(ctx context.Context, args *RegisterArgs) (*Listener, string, error
 		instanceID: control.instanceID,
 		relay:      args.Relay,
 		cfg:        cfg,
+		cred:       cred,
 		ctx:        lctx,
 		cancel:     cancel,
 		parked:     make(map[*transport]struct{}),
@@ -288,7 +294,7 @@ func (l *Listener) Close() error {
 // to re-park a fresh listen. listenPoolSize of these run concurrently.
 func (l *Listener) acceptWorker() {
 	for l.ctx.Err() == nil {
-		tr, err := dialListen(l.ctx, l.relay, l.instanceID, l.cfg)
+		tr, err := dialListen(l.ctx, l.relay, l.instanceID, l.cfg, l.cred)
 		if err != nil {
 			if l.ctx.Err() != nil {
 				return

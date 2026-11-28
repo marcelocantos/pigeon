@@ -56,6 +56,12 @@ type instance struct {
 	id      string
 	control relaySession
 
+	// listenCapability is set for relay-assigned IDs (empty requested
+	// ID): a listen must present it in place of a key proof. nil for
+	// key-derived IDs, whose listens prove the private key instead.
+	// See relayauth.go.
+	listenCapability []byte
+
 	ctx     context.Context
 	cancel  context.CancelFunc
 	listens chan relaySession

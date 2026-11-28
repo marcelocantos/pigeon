@@ -284,25 +284,21 @@ func (s *WebTransportServer) handleRegister(r *http.Request, sess *wtSession, to
 			return
 		}
 	}
-	id := requestedID
-	if id == "" {
-		id = generateID()
-	}
-	inst := newInstance(id, sess)
-	if err := s.hub.register(inst); err != nil {
-		slog.Warn("wt register: instance ID in use", "id", id, "err", err)
+	inst, ack, err := registerOnHub(s.hub, sess, requestedID)
+	if err != nil {
+		slog.Warn("wt register: refused", "err", err)
 		_ = sess.Close()
 		return
 	}
 	defer s.hub.unregister(inst)
-	if err := sess.WriteMessage([]byte(id)); err != nil {
+	if err := sess.WriteMessage(ack); err != nil {
 		slog.Error("register: write ID failed", "err", err)
 		_ = sess.Close()
 		return
 	}
-	slog.Info("instance registered", "id", id, "transport", "webtransport")
+	slog.Info("instance registered", "id", inst.id, "transport", "webtransport")
 	<-sess.Context().Done()
-	slog.Info("instance disconnected", "id", id)
+	slog.Info("instance disconnected", "id", inst.id)
 }
 
 func (s *WebTransportServer) handleListen(r *http.Request, sess *wtSession, token, instanceID string) {
@@ -324,9 +320,9 @@ func (s *WebTransportServer) handleListen(r *http.Request, sess *wtSession, toke
 			return
 		}
 	}
-	inst := s.hub.get(instanceID)
-	if inst == nil {
-		slog.Warn("wt listen: instance not found", "id", instanceID)
+	inst, err := listenOnHub(s.hub, sess, instanceID)
+	if err != nil {
+		slog.Warn("wt listen: refused", "err", err)
 		_ = sess.Close()
 		return
 	}

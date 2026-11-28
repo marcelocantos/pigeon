@@ -1,0 +1,423 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+package pigeon
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"io"
+	"math/big"
+	"net"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/marcelocantos/pigeon/crypto"
+	"golang.org/x/crypto/hkdf"
+)
+
+// Oracles for 🎯T73.10 (audit H5): registering or listening on an
+// instance ID requires proof of the private key the ID derives from.
+
+const (
+	authTestToken       = "relay-auth-test-token"
+	authTestDialTimeout = 5 * time.Second
+	// authTestReregisterWait bounds how long the owner retries after its
+	// control connection closes: the relay frees the slot asynchronously
+	// once it observes the close.
+	authTestReregisterWait = 5 * time.Second
+)
+
+// authTestRelay is one relay front end (raw QUIC or WebTransport). Both
+// share one hub, so an instance registered on one is visible to the other.
+type authTestRelay struct {
+	name         string
+	url          string
+	webTransport bool
+}
+
+func authTestCert(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	notBefore := time.Now().Add(-time.Hour)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+		NotBefore:    notBefore,
+		NotAfter:     notBefore.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+func listenUDP(t *testing.T) *net.UDPConn {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	return conn
+}
+
+// startAuthTestRelays starts a QUIC and a WebTransport relay sharing one
+// hub, both gated by auth.
+func startAuthTestRelays(t *testing.T, auth Auth) []authTestRelay {
+	t.Helper()
+	tlsCfg := &tls.Config{Certificates: []tls.Certificate{authTestCert(t)}}
+
+	wtConn := listenUDP(t)
+	wtSrv, err := NewWebTransportServer(wtConn.LocalAddr().String(), tlsCfg, auth)
+	if err != nil {
+		t.Fatalf("new wt server: %v", err)
+	}
+	go func() { _ = wtSrv.Serve(wtConn) }()
+
+	qConn := listenUDP(t)
+	qSrv := NewQUICServer(qConn.LocalAddr().String(), tlsCfg, auth, wtSrv.Hub())
+	go func() { _ = qSrv.ServeWithTLS(qConn, tlsCfg) }()
+
+	t.Cleanup(func() {
+		_ = qSrv.Close()
+		_ = wtSrv.Close()
+	})
+
+	relays := []authTestRelay{
+		{name: "quic", url: "https://" + qConn.LocalAddr().String()},
+		{name: "webtransport", url: "https://" + wtConn.LocalAddr().String(), webTransport: true},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), authTestDialTimeout)
+	defer cancel()
+	clientTLS := &tls.Config{InsecureSkipVerify: true}
+	if err := ProbeRelayQUIC(ctx, relays[0].url, clientTLS); err != nil {
+		t.Fatalf("probe quic relay: %v", err)
+	}
+	if err := ProbeRelayWebTransport(ctx, relays[1].url, clientTLS); err != nil {
+		t.Fatalf("probe wt relay: %v", err)
+	}
+	return relays
+}
+
+func newAuthTestIdentity(t *testing.T, name string) crypto.Identity {
+	t.Helper()
+	id, err := crypto.NewFileIdentity(filepath.Join(t.TempDir(), name+".json"))
+	if err != nil {
+		t.Fatalf("identity %s: %v", name, err)
+	}
+	return id
+}
+
+func authTestConfig(r authTestRelay, token, instanceID string) Config {
+	return Config{
+		Token:        token,
+		InstanceID:   instanceID,
+		TLS:          &tls.Config{InsecureSkipVerify: true},
+		WebTransport: r.webTransport,
+	}
+}
+
+func tryRegister(t *testing.T, r authTestRelay, token, instanceID string, identity crypto.Identity) (*transport, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), authTestDialTimeout)
+	defer cancel()
+	return dialRegister(ctx, r.url, authTestConfig(r, token, instanceID), identity)
+}
+
+func tryListen(t *testing.T, r authTestRelay, token, instanceID string, cred relayCredential) (*transport, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), authTestDialTimeout)
+	defer cancel()
+	return dialListen(ctx, r.url, instanceID, authTestConfig(r, token, instanceID), cred)
+}
+
+// TestRelayAuthRegisterWithoutKeyRefused: registering a victim's ID
+// without its private key is refused, whether or not the squatter holds
+// a valid bearer token, and on both transports.
+func TestRelayAuthRegisterWithoutKeyRefused(t *testing.T) {
+	victim := newAuthTestIdentity(t, "victim")
+	squatter := newAuthTestIdentity(t, "squatter")
+
+	for _, gated := range []bool{false, true} {
+		auth := Auth{}
+		token := ""
+		if gated {
+			auth = BearerTokenAuth(authTestToken)
+			token = authTestToken
+		}
+		for _, r := range startAuthTestRelays(t, auth) {
+			if tr, err := tryRegister(t, r, token, victim.InstanceID(), squatter); err == nil {
+				_ = tr.Close()
+				t.Fatalf("%s gated=%v: squatter registered the victim's ID", r.name, gated)
+			}
+			if tr, err := tryRegister(t, r, token, victim.InstanceID(), nil); err == nil {
+				_ = tr.Close()
+				t.Fatalf("%s gated=%v: register without any identity succeeded", r.name, gated)
+			}
+			if gated {
+				if tr, err := tryRegister(t, r, "wrong", victim.InstanceID(), victim); err == nil {
+					_ = tr.Close()
+					t.Fatalf("%s: register with a bad token succeeded", r.name)
+				}
+			}
+			tr, err := tryRegister(t, r, token, victim.InstanceID(), victim)
+			if err != nil {
+				t.Fatalf("%s gated=%v: owner register: %v", r.name, gated, err)
+			}
+			if tr.instanceID != victim.InstanceID() {
+				t.Fatalf("%s: assigned %q, want %q", r.name, tr.instanceID, victim.InstanceID())
+			}
+			_ = tr.Close()
+		}
+	}
+}
+
+// TestRelayAuthListenWithoutKeyRefused: parking a listen on a live
+// instance without its private key is refused; the owner's listen works.
+func TestRelayAuthListenWithoutKeyRefused(t *testing.T) {
+	owner := newAuthTestIdentity(t, "owner")
+	attacker := newAuthTestIdentity(t, "attacker")
+
+	for _, gated := range []bool{false, true} {
+		auth := Auth{}
+		token := ""
+		if gated {
+			auth = BearerTokenAuth(authTestToken)
+			token = authTestToken
+		}
+		relays := startAuthTestRelays(t, auth)
+		control, err := tryRegister(t, relays[0], token, owner.InstanceID(), owner)
+		if err != nil {
+			t.Fatalf("gated=%v: owner register: %v", gated, err)
+		}
+		for _, r := range relays {
+			if tr, err := tryListen(t, r, token, owner.InstanceID(), relayCredential{identity: attacker}); err == nil {
+				_ = tr.Close()
+				t.Fatalf("%s gated=%v: attacker parked a listen with its own key", r.name, gated)
+			}
+			forged := relayCredential{listenCapability: make([]byte, listenCapabilitySize)}
+			if tr, err := tryListen(t, r, token, owner.InstanceID(), forged); err == nil {
+				_ = tr.Close()
+				t.Fatalf("%s gated=%v: a capability was accepted for a key-derived ID", r.name, gated)
+			}
+			tr, err := tryListen(t, r, token, owner.InstanceID(), relayCredential{identity: owner})
+			if err != nil {
+				t.Fatalf("%s gated=%v: owner listen: %v", r.name, gated, err)
+			}
+			_ = tr.Close()
+		}
+		_ = control.Close()
+	}
+}
+
+// TestRelayAuthOwnerReregistersAfterSquat: failed squatting attempts
+// neither block the owner nor survive its reconnect.
+func TestRelayAuthOwnerReregistersAfterSquat(t *testing.T) {
+	owner := newAuthTestIdentity(t, "owner")
+	squatter := newAuthTestIdentity(t, "squatter")
+
+	for _, r := range startAuthTestRelays(t, Auth{}) {
+		if tr, err := tryRegister(t, r, "", owner.InstanceID(), squatter); err == nil {
+			_ = tr.Close()
+			t.Fatalf("%s: squatter registered while the owner was offline", r.name)
+		}
+		first, err := tryRegister(t, r, "", owner.InstanceID(), owner)
+		if err != nil {
+			t.Fatalf("%s: owner register after squat attempt: %v", r.name, err)
+		}
+		_ = first.Close()
+
+		// Owner is offline again; another squat attempt fails, and the
+		// owner then reclaims its ID once the relay frees the slot.
+		if tr, err := tryRegister(t, r, "", owner.InstanceID(), squatter); err == nil {
+			_ = tr.Close()
+			t.Fatalf("%s: squatter took the ID after the owner disconnected", r.name)
+		}
+		deadline := time.Now().Add(authTestReregisterWait)
+		for {
+			second, err := tryRegister(t, r, "", owner.InstanceID(), owner)
+			if err == nil {
+				_ = second.Close()
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: owner could not re-register: %v", r.name, err)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+}
+
+// TestRelayAuthAssignedIDNeedsCapability: an empty-ID register still
+// works (pairing-time instances), and a listen on the assigned ID is
+// admitted only with the capability from the register ack.
+func TestRelayAuthAssignedIDNeedsCapability(t *testing.T) {
+	stranger := newAuthTestIdentity(t, "stranger")
+
+	for _, r := range startAuthTestRelays(t, Auth{}) {
+		control, err := tryRegister(t, r, "", "", nil)
+		if err != nil {
+			t.Fatalf("%s: empty-ID register: %v", r.name, err)
+		}
+		id := control.instanceID
+		if id == "" {
+			t.Fatalf("%s: relay assigned an empty ID", r.name)
+		}
+		if len(control.listenCapability) != listenCapabilitySize {
+			t.Fatalf("%s: listen capability is %d bytes, want %d", r.name, len(control.listenCapability), listenCapabilitySize)
+		}
+
+		if tr, err := tryListen(t, r, "", id, relayCredential{identity: stranger}); err == nil {
+			_ = tr.Close()
+			t.Fatalf("%s: listen on an assigned ID with a key proof succeeded", r.name)
+		}
+		wrong := bytes.Clone(control.listenCapability)
+		wrong[0] ^= 0xff
+		if tr, err := tryListen(t, r, "", id, relayCredential{listenCapability: wrong}); err == nil {
+			_ = tr.Close()
+			t.Fatalf("%s: listen with a wrong capability succeeded", r.name)
+		}
+		tr, err := tryListen(t, r, "", id, relayCredential{listenCapability: control.listenCapability})
+		if err != nil {
+			t.Fatalf("%s: listen with the capability: %v", r.name, err)
+		}
+		_ = tr.Close()
+		_ = control.Close()
+	}
+}
+
+// TestRelayAuthProofBinding exercises the proof primitives: it verifies
+// for its own role and ID only, and rejects tampering and low-order keys.
+func TestRelayAuthProofBinding(t *testing.T) {
+	owner := newAuthTestIdentity(t, "owner")
+	other := newAuthTestIdentity(t, "other")
+	eph, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	challenge := eph.PublicKey().Bytes()
+	proof, err := relayAuthProof(owner, relayAuthRoleRegister, owner.InstanceID(), challenge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyRelayAuthProof(eph, relayAuthRoleRegister, owner.InstanceID(), proof); err != nil {
+		t.Fatalf("valid proof rejected: %v", err)
+	}
+	if err := verifyRelayAuthProof(eph, relayAuthRoleListen, owner.InstanceID(), proof); err == nil {
+		t.Fatal("register proof accepted as a listen proof")
+	}
+	if err := verifyRelayAuthProof(eph, relayAuthRoleRegister, other.InstanceID(), proof); err == nil {
+		t.Fatal("proof accepted for another instance ID")
+	}
+	tampered := bytes.Clone(proof)
+	tampered[len(tampered)-1] ^= 0x01
+	if err := verifyRelayAuthProof(eph, relayAuthRoleRegister, owner.InstanceID(), tampered); err == nil {
+		t.Fatal("tampered tag accepted")
+	}
+	freshEph, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyRelayAuthProof(freshEph, relayAuthRoleRegister, owner.InstanceID(), proof); err == nil {
+		t.Fatal("proof replayed against a fresh challenge")
+	}
+
+	// An all-zero S is a low-order point: X25519 with it is all zero.
+	// Claim the ID derived from it and send the tag an attacker would
+	// compute from the all-zero DH result.
+	zeroPub := make([]byte, x25519KeySize)
+	zeroID := crypto.InstanceIDFromPublicKey(zeroPub)
+	zeroKey := make([]byte, sha256.Size)
+	if _, err := io.ReadFull(hkdf.New(sha256.New, make([]byte, x25519KeySize), nil, []byte(relayAuthInfo)), zeroKey); err != nil {
+		t.Fatal(err)
+	}
+	lowOrder := append(bytes.Clone(zeroPub), relayAuthTag(zeroKey, relayAuthRoleRegister, zeroID, challenge, zeroPub)...)
+	if err := verifyRelayAuthProof(eph, relayAuthRoleRegister, zeroID, lowOrder); err == nil {
+		t.Fatal("low-order public key accepted")
+	}
+}
+
+// Frozen cross-language vector for the relay-auth proof. The C, Kotlin
+// and Swift ports assert the same bytes. Static private key s = 0x01..0x20,
+// relay ephemeral private key r = 0x40..0x5f.
+const (
+	relayAuthVectorID            = "qqj_9wO1CyKX9PbhNQj3JA"
+	relayAuthVectorChallenge     = "79a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a"
+	relayAuthVectorRegisterProof = "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7cdd4e88c058660f50fe61ae0d909f417d7638cd7ccf897ba8da7f02e638ea0a79"
+	relayAuthVectorListenProof   = "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c2f23f15ba06e40bd5f883ef238c635c2da9f918fc0830c1521f6b5932738541a"
+)
+
+// vectorIdentity is a crypto.Identity over a fixed X25519 key.
+type vectorIdentity struct{ key *ecdh.PrivateKey }
+
+func (v vectorIdentity) PublicKey() []byte { return v.key.PublicKey().Bytes() }
+func (v vectorIdentity) InstanceID() string {
+	return crypto.InstanceIDFromPublicKey(v.PublicKey())
+}
+func (v vectorIdentity) DeriveSharedSecret(peerPub, info []byte) ([]byte, error) {
+	pub, err := ecdh.X25519().NewPublicKey(peerPub)
+	if err != nil {
+		return nil, err
+	}
+	return crypto.DeriveSessionKey(v.key, pub, info)
+}
+func (v vectorIdentity) Sign([]byte) ([]byte, error) { return nil, errors.New("unused") }
+
+func TestRelayAuthVector(t *testing.T) {
+	static := make([]byte, x25519KeySize)
+	ephemeral := make([]byte, x25519KeySize)
+	for i := range static {
+		static[i] = byte(0x01 + i)
+		ephemeral[i] = byte(0x40 + i)
+	}
+	sk, err := ecdh.X25519().NewPrivateKey(static)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rk, err := ecdh.X25519().NewPrivateKey(ephemeral)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := vectorIdentity{key: sk}
+	if id.InstanceID() != relayAuthVectorID {
+		t.Fatalf("instance ID = %s, want %s", id.InstanceID(), relayAuthVectorID)
+	}
+	challenge := rk.PublicKey().Bytes()
+	if got := hex.EncodeToString(challenge); got != relayAuthVectorChallenge {
+		t.Fatalf("challenge = %s", got)
+	}
+	for _, tc := range []struct {
+		role byte
+		want string
+	}{
+		{relayAuthRoleRegister, relayAuthVectorRegisterProof},
+		{relayAuthRoleListen, relayAuthVectorListenProof},
+	} {
+		proof, err := relayAuthProof(id, tc.role, relayAuthVectorID, challenge)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := hex.EncodeToString(proof); got != tc.want {
+			t.Fatalf("role %d proof = %s, want %s", tc.role, got, tc.want)
+		}
+		if err := verifyRelayAuthProof(rk, tc.role, relayAuthVectorID, proof); err != nil {
+			t.Fatalf("role %d: vector does not verify: %v", tc.role, err)
+		}
+	}
+}

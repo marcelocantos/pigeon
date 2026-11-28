@@ -111,8 +111,19 @@ func decodeFileIdentity(blob *fileIdentityBlob) (*fileIdentity, error) {
 func (f *fileIdentity) PublicKey() []byte { return f.xPub }
 
 func (f *fileIdentity) InstanceID() string {
-	sum := sha256.Sum256(f.xPub)
-	return base64.RawURLEncoding.EncodeToString(sum[:16])
+	return InstanceIDFromPublicKey(f.xPub)
+}
+
+// instanceIDHashBytes is how many leading bytes of SHA-256(public key)
+// form the instance ID.
+const instanceIDHashBytes = 16
+
+// InstanceIDFromPublicKey derives the instance ID for an X25519 public
+// key: base64url-nopad(SHA-256(pub)[:16]). The relay uses it to check
+// that a peer registering or listening on an ID holds the matching key.
+func InstanceIDFromPublicKey(pub []byte) string {
+	sum := sha256.Sum256(pub)
+	return base64.RawURLEncoding.EncodeToString(sum[:instanceIDHashBytes])
 }
 
 func (f *fileIdentity) DeriveSharedSecret(peerPub, info []byte) ([]byte, error) {

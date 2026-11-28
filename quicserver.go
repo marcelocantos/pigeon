@@ -211,25 +211,21 @@ func (s *QUICServer) handleRegister(conn *quic.Conn, sess *quicSession, token, r
 			return
 		}
 	}
-	id := requestedID
-	if id == "" {
-		id = generateID()
-	}
-	inst := newInstance(id, sess)
-	if err := s.hub.register(inst); err != nil {
-		slog.Warn("quic register: instance ID in use", "id", id, "err", err)
-		conn.CloseWithError(1, "instance ID in use")
+	inst, ack, err := registerOnHub(s.hub, sess, requestedID)
+	if err != nil {
+		slog.Warn("quic register: refused", "err", err)
+		conn.CloseWithError(1, "register refused")
 		return
 	}
 	defer s.hub.unregister(inst)
-	if err := sess.WriteMessage([]byte(id)); err != nil {
+	if err := sess.WriteMessage(ack); err != nil {
 		slog.Error("quic register: write ID failed", "err", err)
 		conn.CloseWithError(1, "failed to write ID")
 		return
 	}
-	slog.Info("instance registered", "id", id, "transport", "quic")
+	slog.Info("instance registered", "id", inst.id, "transport", "quic")
 	<-conn.Context().Done()
-	slog.Info("instance disconnected", "id", id)
+	slog.Info("instance disconnected", "id", inst.id)
 }
 
 func (s *QUICServer) handleListen(conn *quic.Conn, sess *quicSession, token, instanceID string) {
@@ -252,10 +248,10 @@ func (s *QUICServer) handleListen(conn *quic.Conn, sess *quicSession, token, ins
 			return
 		}
 	}
-	inst := s.hub.get(instanceID)
-	if inst == nil {
-		slog.Warn("quic listen: instance not found", "id", instanceID)
-		conn.CloseWithError(1, "instance not found")
+	inst, err := listenOnHub(s.hub, sess, instanceID)
+	if err != nil {
+		slog.Warn("quic listen: refused", "err", err)
+		conn.CloseWithError(1, "listen refused")
 		return
 	}
 	if err := sess.WriteMessage([]byte(instanceID)); err != nil {
