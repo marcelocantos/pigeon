@@ -8,9 +8,12 @@
 //
 // A session exists only after a completed handshake: there is no
 // initialiser that takes key material and no plaintext mode (🎯T73
-// decision 7). Tests build sessions with `handshakePair`, which runs a
-// real in-memory Noise handshake. Pairing runs on a `PigeonPairingPipe`,
-// a separate type with no record layer.
+// decision 7). A client builds one from a stored pairing record with
+// `PigeonSession.connect` (pigeon_session_connect); a backend accepts
+// them from a `PigeonListener` (pigeon_session_accept). Tests build
+// sessions with `handshakePair`, which runs a real in-memory Noise
+// handshake. Pairing (Pairing.swift) is a separate type with no record
+// layer.
 
 import CPigeon
 import Foundation
@@ -37,7 +40,10 @@ public enum PigeonSessionError: LocalizedError {
     case endOfStream
     /// The stream ended without a close record (docs/protocol-v2.md 11.7).
     case truncated
-    case pairingPipe(Int32)
+    /// Session handshake (backend): no pairing record for the client.
+    case unknownPeer
+    /// The session's close failed, or the peer's close record never came.
+    case close(Int32)
 
     public var errorDescription: String? {
         switch self {
@@ -66,15 +72,17 @@ public enum PigeonSessionError: LocalizedError {
         case .bufferTooSmall(let needed):
             return "receive buffer too small (need \(needed) bytes)"
         case .connectFailed(let rc):
-            return "pigeon_connect_on_transport failed (rc=\(rc))"
+            return "session handshake failed (rc=\(rc))"
         case .noPrimary:
             return "session has no primary stream bound"
         case .endOfStream:
             return "end of stream (peer closed)"
         case .truncated:
             return "stream truncated (ended without a close record)"
-        case .pairingPipe(let rc):
-            return "pairing pipe call failed (rc=\(rc))"
+        case .unknownPeer:
+            return "no pairing record for the connecting peer"
+        case .close(let rc):
+            return "session close failed (rc=\(rc))"
         }
     }
 }
@@ -110,10 +118,90 @@ public final class PigeonSession: @unchecked Sendable {
     // as long as the session.
     private let transportAnchors: [AnyObject]
 
-    private init(adopting ptr: OpaquePointer, transportAnchors: [AnyObject]) {
+    // Closes the transport after the session is freed (an Ngtcp2Transport
+    // the session owns); a no-op for borrowed transports.
+    private let closeTransport: () -> Void
+
+    init(adopting ptr: OpaquePointer, transportAnchors: [AnyObject],
+         worker: BigStackWorker = BigStackWorker(),
+         closeTransport: @escaping () -> Void = {}) {
         self.sessionPtr = ptr
-        self.worker = BigStackWorker()
+        self.worker = worker
         self.transportAnchors = transportAnchors
+        self.closeTransport = closeTransport
+    }
+
+    /// Client: dial connect:<peer instance ID> on the record's relay (or
+    /// `relayURL`) and run the protocol v2 session handshake as the
+    /// initiator (docs/protocol-v2.md section 10), with `record`'s
+    /// pairing secret as the psk and `identity` as the static key. Returns
+    /// once message 2 has decrypted and the confirm record is sent.
+    ///
+    /// `route` (0...128 bytes of UTF-8, no NUL) selects a service under a
+    /// multi-service backend; it travels only inside the encrypted
+    /// handshake. Both peers must declare the same `datagramChannels`.
+    public static func connect(
+        record: PairingRecord,
+        identity: PigeonIdentity,
+        route: String = "",
+        relayURL: String? = nil,
+        datagramChannels: [DatagramChannelDef] = [],
+        verifyPeer: Bool = false,
+        caCertFile: String? = nil,
+        timeoutMs: Int32 = 0
+    ) async throws -> PigeonSession {
+        let peer = try identity.peer(of: record)
+        guard peer.isInitiator else { throw PigeonPairingError.malformedRecord }
+        let (host, port) = try relayEndpoint(relayURL ?? peer.relayURL)
+        let dgArray = try datagramDefs(datagramChannels)
+        let worker = BigStackWorker()
+        let result: Result<PigeonSession, Error> = await worker.run {
+            Result {
+                let transport = try Ngtcp2Transport(
+                    host: host, port: port, role: .connect(peerInstanceID: peer.peerInstanceID),
+                    verifyPeer: verifyPeer, caCertFile: caCertFile, timeoutMs: timeoutMs)
+                let primary: OpaquePointer
+                do {
+                    primary = try transport.primaryHandle()
+                } catch {
+                    transport.close()
+                    throw error
+                }
+                var rec = pigeon_pairing_record()
+                defer { pigeon_pairing_record_wipe(&rec) }
+                guard identity.decode(record, into: &rec) == PIGEON_OK else {
+                    transport.close()
+                    throw PigeonPairingError.malformedRecord
+                }
+                var out: OpaquePointer? = nil
+                let rc: Int32 = identity.withStaticKey { key in
+                    transport.withCTransport { t in
+                        route.withCString { routeC in
+                            withUnsafePointer(to: &rec) { recPtr in
+                                dgArray.withUnsafeBufferPointer { dg in
+                                    var args = pigeon_session_handshake_args()
+                                    args.identity = key
+                                    args.record = recPtr
+                                    args.route = routeC
+                                    args.transport = t
+                                    args.primary = primary
+                                    args.datagrams = datagramChannels.isEmpty ? nil : dg.baseAddress
+                                    args.datagram_count = datagramChannels.count
+                                    return pigeon_session_connect(&args, &out)
+                                }
+                            }
+                        }
+                    }
+                }
+                guard rc == PIGEON_OK, let out else {
+                    transport.close()
+                    throw PigeonSessionError.connectFailed(rc)
+                }
+                return PigeonSession(adopting: out, transportAnchors: [transport, identity],
+                                     worker: worker, closeTransport: { transport.close() })
+            }
+        }
+        return try result.get()
     }
 
     /// TEST ONLY. Runs a complete Noise_IKpsk2 session handshake (fresh
@@ -151,19 +239,16 @@ public final class PigeonSession: @unchecked Sendable {
     // Translate the Swift datagram channel list into a contiguous array
     // of pigeon_dgchannel_def. Names are zero-padded into the fixed
     // 64-byte buffer (PIGEON_MAX_NAME_LEN, including the NUL).
-    private static func datagramDefs(_ chans: [DatagramChannelDef]) throws -> [pigeon_dgchannel_def] {
+    static func datagramDefs(_ chans: [DatagramChannelDef]) throws -> [pigeon_dgchannel_def] {
         var dgArray = [pigeon_dgchannel_def](repeating: pigeon_dgchannel_def(),
                                              count: max(1, chans.count))
         for (i, d) in chans.enumerated() {
             let bytes = Array(d.name.utf8)
-            if bytes.count >= 64 {
+            if bytes.count >= Int(PIGEON_MAX_NAME_LEN) {
                 throw PigeonSessionError.nameTooLong(d.name)
             }
-            withUnsafeMutableBytes(of: &dgArray[i].name) { rawDest in
-                let dest = rawDest.bindMemory(to: UInt8.self).baseAddress!
-                bytes.withUnsafeBufferPointer { src in
-                    if let s = src.baseAddress { memcpy(dest, s, bytes.count) }
-                }
+            withUnsafeMutableBytes(of: &dgArray[i].name) { dest in
+                dest.copyBytes(from: bytes)
             }
             dgArray[i].channel_id = d.channelID
         }
@@ -171,13 +256,48 @@ public final class PigeonSession: @unchecked Sendable {
     }
 
     deinit {
-        // Wipes every key and frees the session. Streams and datagrams
-        // hold a strong reference to their session, so none outlive it.
+        // Wipes every key and frees the session, then closes a transport
+        // the session owns. Streams and datagrams hold a strong reference
+        // to their session, so none outlive it.
         pigeon_session_free(sessionPtr)
+        closeTransport()
     }
 
     /// True once the session aborted (a forged or malformed record).
     public var isAborted: Bool { pigeon_session_aborted(sessionPtr) }
+
+    /// InstanceID of the peer, computed from its authenticated static
+    /// key (never read from the wire).
+    public var peerInstanceID: String {
+        pigeon_session_peer_instance_id(sessionPtr).map { String(cString: $0) } ?? ""
+    }
+
+    /// The peer's authenticated static public key (32 bytes).
+    public var peerStaticPublic: Data {
+        var out = [UInt8](repeating: 0, count: Int(PIGEON_NOISE_KEY_LEN))
+        _ = pigeon_session_peer_static(sessionPtr, &out)
+        return Data(out)
+    }
+
+    /// The route the client selected in its handshake; "" for the default
+    /// service.
+    public var route: String {
+        pigeon_session_route(sessionPtr).map { String(cString: $0) } ?? ""
+    }
+
+    /// Close gracefully (docs/protocol-v2.md section 13): send the close
+    /// record on the primary stream, then FIN it. Idempotent. The
+    /// transport closes when the session is released.
+    public func close() async throws {
+        let rc = await worker.run { pigeon_session_close(self.sessionPtr) }
+        if rc != PIGEON_OK { throw PigeonSessionError.close(rc) }
+    }
+
+    /// Wait for the peer's close record on the primary stream.
+    public func awaitClose() async throws {
+        let rc = await worker.run { pigeon_session_await_close(self.sessionPtr) }
+        if rc != PIGEON_OK { throw PigeonSessionError.close(rc) }
+    }
 
     // MARK: Streams
 
@@ -313,57 +433,6 @@ public final class PigeonStream: @unchecked Sendable {
     public func reset() throws {
         let rc = pigeon_stream_reset(ptr)
         if rc != 0 { throw PigeonSessionError.streamClose(rc) }
-    }
-}
-
-// MARK: - PigeonPairingPipe
-
-/// The primary stream of a pairing connection before any session
-/// exists (`pigeon_pairing_pipe`). It is not a session and has no
-/// record layer: it carries the pairing ceremony, which does its own
-/// cryptography (the v1 ceremony today, the v2 pairing handshake from
-/// 🎯T73.5).
-public final class PigeonPairingPipe: @unchecked Sendable {
-    private var pipe = pigeon_pairing_pipe()
-    private let worker = BigStackWorker()
-    private let transportAnchor: PigeonTransport
-
-    /// Bind to a bridged primary stream and send the v1 arrival marker.
-    public init(transport: PigeonTransport, primaryHandle: OpaquePointer) throws {
-        self.transportAnchor = transport
-        let rc: Int32 = transport.withCTransport { t in
-            pigeon_pairing_pipe_connect(&pipe, t, primaryHandle)
-        }
-        if rc != 0 { throw PigeonSessionError.pairingPipe(rc) }
-    }
-
-    public func send(_ data: Data) async throws {
-        let rc: Int32 = await worker.run {
-            data.withUnsafeBytes { rb -> Int32 in
-                let base = rb.bindMemory(to: UInt8.self).baseAddress
-                return pigeon_pairing_pipe_send(&self.pipe, base, data.count)
-            }
-        }
-        if rc != 0 { throw PigeonSessionError.pairingPipe(rc) }
-    }
-
-    public func recv() async throws -> Data {
-        let result: Result<Data, PigeonSessionError> = await worker.run {
-            let cap = Int(PIGEON_MAX_MSG)
-            let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: cap)
-            defer { buf.deallocate() }
-            let n = pigeon_pairing_pipe_recv(&self.pipe, buf, cap)
-            if n < 0 { return .failure(.pairingPipe(n)) }
-            return .success(Data(bytes: buf, count: Int(n)))
-        }
-        return try result.get()
-    }
-
-    /// FIN the primary stream.
-    public func close() {
-        if let closeFn = pipe.transport.close_stream {
-            _ = closeFn(pipe.transport.userdata, pipe.primary)
-        }
     }
 }
 

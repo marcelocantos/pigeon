@@ -131,7 +131,7 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
     ///     `verifyPeer == true`.
     ///   - timeoutMs: overall connect + handshake timeout. Pass 0 to
     ///     use the C-side default (10000 ms).
-    public init(
+    public convenience init(
         host: String,
         port: String,
         role: Ngtcp2Role,
@@ -139,6 +139,85 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
         caCertFile: String? = nil,
         timeoutMs: Int32 = 0
     ) throws {
+        // Ownership proof inputs (🎯T73.10), validated before dialing.
+        var privateKeyArg: Data? = nil
+        switch role {
+        case .connect: break
+        case .register(_, _, let privateKey): privateKeyArg = privateKey
+        case .listen(_, _, let privateKey, _): privateKeyArg = privateKey
+        }
+        let keySize = MemoryLayout.size(ofValue: pigeon_keypair().private_key)
+        let identity = UnsafeMutablePointer<pigeon_keypair>.allocate(capacity: 1)
+        identity.initialize(to: pigeon_keypair())
+        defer {
+            pigeon_secure_zero(identity, MemoryLayout<pigeon_keypair>.size)
+            identity.deallocate()
+        }
+        if let privateKey = privateKeyArg {
+            let rv: Int32 = privateKey.count == keySize
+                ? privateKey.withUnsafeBytes { raw in
+                    pigeon_keypair_from_private(identity, raw.bindMemory(to: UInt8.self).baseAddress)
+                }
+                : -1
+            if rv != 0 {
+                throw Ngtcp2TransportError.initFailed(message: "identityPrivateKey must be a \(keySize)-byte X25519 private key")
+            }
+        }
+        try self.init(host: host, port: port, role: role,
+                      identityKeypair: privateKeyArg == nil ? nil : UnsafePointer(identity),
+                      verifyPeer: verifyPeer, caCertFile: caCertFile, timeoutMs: timeoutMs)
+    }
+
+    /// As the public initialiser, with the ownership proof computed from
+    /// `identity` (the role's `identityPrivateKey` is ignored).
+    convenience init(
+        host: String,
+        port: String,
+        role: Ngtcp2Role,
+        identity: PigeonIdentity,
+        verifyPeer: Bool,
+        caCertFile: String?,
+        timeoutMs: Int32
+    ) throws {
+        try self.init(host: host, port: port, role: role,
+                      identityKeypair: UnsafePointer(identity.keypair),
+                      verifyPeer: verifyPeer, caCertFile: caCertFile, timeoutMs: timeoutMs)
+    }
+
+    private init(
+        host: String,
+        port: String,
+        role: Ngtcp2Role,
+        identityKeypair: UnsafePointer<pigeon_keypair>?,
+        verifyPeer: Bool,
+        caCertFile: String?,
+        timeoutMs: Int32
+    ) throws {
+        // Marshal the role enum into the C fields.
+        let cRole: pigeon_role
+        let instanceArg: String?
+        let tokenArg: String?
+        var capabilityArg: Data? = nil
+        switch role {
+        case .connect(let peerID):
+            cRole = PIGEON_ROLE_CONNECT
+            instanceArg = peerID
+            tokenArg = nil
+        case .register(let selfID, let token, _):
+            cRole = PIGEON_ROLE_REGISTER
+            instanceArg = selfID
+            tokenArg = token
+        case .listen(let instID, let token, _, let capability):
+            cRole = PIGEON_ROLE_LISTEN
+            instanceArg = instID
+            tokenArg = token
+            capabilityArg = capability
+        }
+        let capabilityBytes = capabilityArg.map { [UInt8]($0) }
+        if let cap = capabilityBytes, cap.count != Int(PIGEON_LISTEN_CAPABILITY_LEN) {
+            throw Ngtcp2TransportError.initFailed(message: "listenCapability must be \(PIGEON_LISTEN_CAPABILITY_LEN) bytes")
+        }
+
         let tPtr = UnsafeMutablePointer<pigeon_ngtcp2_transport>.allocate(capacity: 1)
         // The struct is ~1.1 MiB (17 × 64 KiB ringbufs + slot tables);
         // do NOT construct it as a Swift value type via
@@ -149,52 +228,6 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
         // initialise before calling init").
         memset(UnsafeMutableRawPointer(tPtr), 0,
                MemoryLayout<pigeon_ngtcp2_transport>.size)
-
-        // Marshal the role enum into the C fields.
-        let cRole: pigeon_role
-        let instanceArg: String?
-        let tokenArg: String?
-        var privateKeyArg: Data? = nil
-        var capabilityArg: Data? = nil
-        switch role {
-        case .connect(let peerID):
-            cRole = PIGEON_ROLE_CONNECT
-            instanceArg = peerID
-            tokenArg = nil
-        case .register(let selfID, let token, let privateKey):
-            cRole = PIGEON_ROLE_REGISTER
-            instanceArg = selfID
-            tokenArg = token
-            privateKeyArg = privateKey
-        case .listen(let instID, let token, let privateKey, let capability):
-            cRole = PIGEON_ROLE_LISTEN
-            instanceArg = instID
-            tokenArg = token
-            privateKeyArg = privateKey
-            capabilityArg = capability
-        }
-
-        // Ownership proof inputs (🎯T73.10), validated before dialing.
-        let keySize = MemoryLayout.size(ofValue: pigeon_keypair().private_key)
-        var identity = pigeon_keypair()
-        defer { pigeon_secure_zero(&identity, MemoryLayout<pigeon_keypair>.size) }
-        if let privateKey = privateKeyArg {
-            let rv: Int32 = privateKey.count == keySize
-                ? privateKey.withUnsafeBytes { raw in
-                    pigeon_keypair_from_private(&identity, raw.bindMemory(to: UInt8.self).baseAddress)
-                }
-                : -1
-            if rv != 0 {
-                tPtr.deallocate()
-                throw Ngtcp2TransportError.initFailed(message: "identityPrivateKey must be a \(keySize)-byte X25519 private key")
-            }
-        }
-        let capabilityBytes = capabilityArg.map { [UInt8]($0) }
-        if let cap = capabilityBytes, cap.count != Int(PIGEON_LISTEN_CAPABILITY_LEN) {
-            tPtr.deallocate()
-            throw Ngtcp2TransportError.initFailed(message: "listenCapability must be \(PIGEON_LISTEN_CAPABILITY_LEN) bytes")
-        }
-        let hasIdentity = privateKeyArg != nil
 
         // Build the C config inside the closure so the CString pointers
         // live until pigeon_ngtcp2_transport_init returns — it copies
@@ -213,15 +246,13 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
                             cfg.timeout_ms = timeoutMs
                             cfg.role = cRole
                             cfg.token = tokC
-                            return withUnsafePointer(to: &identity) { idPtr in
-                                cfg.identity = hasIdentity ? idPtr : nil
-                                guard let cap = capabilityBytes else {
-                                    return pigeon_ngtcp2_transport_init(tPtr, &cfg)
-                                }
-                                return cap.withUnsafeBufferPointer { capPtr in
-                                    cfg.listen_capability = capPtr.baseAddress
-                                    return pigeon_ngtcp2_transport_init(tPtr, &cfg)
-                                }
+                            cfg.identity = identityKeypair
+                            guard let cap = capabilityBytes else {
+                                return pigeon_ngtcp2_transport_init(tPtr, &cfg)
+                            }
+                            return cap.withUnsafeBufferPointer { capPtr in
+                                cfg.listen_capability = capPtr.baseAddress
+                                return pigeon_ngtcp2_transport_init(tPtr, &cfg)
                             }
                         }
                     }
@@ -294,8 +325,8 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
     /// `pigeon_stream_handle`. Idempotent: subsequent calls return
     /// the same handle.
     ///
-    /// Required for handing the primary off to `pigeon_connect_on_transport`
-    /// (the modern client wire). The C-side function returns NULL if
+    /// Required for handing the primary off to a session handshake
+    /// (`pigeon_session_connect` / `pigeon_session_accept`) or a pairing. The C-side function returns NULL if
     /// the slot table is full or the primary has not been opened yet;
     /// either case maps to `.noPrimaryHandle`.
     public func primaryHandle() throws -> OpaquePointer {
@@ -308,7 +339,7 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
     }
 
     /// Pointer to the underlying C transport struct, for callers that
-    /// need to drop into the C API (e.g. `pigeon_connect_on_transport`).
+    /// need to drop into the C API directly.
     /// Use with care: the lifetime of the pointer is tied to `self`.
     public var rawTransport: UnsafeMutablePointer<pigeon_ngtcp2_transport> {
         return cTransport

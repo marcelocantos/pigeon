@@ -33,10 +33,15 @@ import PackageDescription
 // (Xcode) may depend on this package; pure SPM library dependents may not.
 //
 // Products:
-//   * PigeonCore — pure Swift (pairing artifacts, machines). Links on iOS
-//     device without host-only static libs.
-//   * Pigeon — full stack (PigeonCore + CPigeon + ngtcp2). Host macOS
-//     vendor .a today; iOS once multi-platform vendor build exists.
+//   * PigeonCore — pure Swift, no key handling: value types that hold
+//     opaque bytes the C core produced (PairingRecord, PairingArtifact,
+//     StoredIdentity), credential stores, generated machines and wire
+//     helpers, and the unencrypted legacy PigeonConn relay pipe. Links on
+//     iOS device without host-only static libs.
+//   * Pigeon — full stack (PigeonCore + CPigeon + ngtcp2): identities,
+//     pairing, sessions and listeners. Every handshake and AEAD runs in
+//     the C core (🎯T73.7). Host macOS vendor .a today; iOS once a
+//     multi-platform vendor build exists.
 let packageRoot = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()
     .path
@@ -74,7 +79,8 @@ let package = Package(
             cSettings: cpigeonCSettings,
             linkerSettings: cpigeonLinkerSettings
         ),
-        // Pure Swift: pairing, machines, wire helpers — no CPigeon.
+        // Pure Swift: opaque record/artifact types, credential stores,
+        // machines, wire helpers — no CPigeon and no cryptography.
         .target(
             name: "PigeonCore",
             path: "Sources/PigeonCore"

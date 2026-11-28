@@ -3,17 +3,16 @@
 //
 // Transport bridging — Swift code provides a `PigeonTransport`
 // implementation, the bindings hand its underlying `pigeon_transport`
-// struct to the session or pairing-pipe calls. There are two flavours
-// today:
+// struct to the C core's session, handshake and pairing calls. There are
+// two flavours:
 //
 //   * `LoopbackTransport` — wraps the in-process loopback transport
 //     in CPigeon. Used by the unit tests so we can exercise
-//     pigeon_session / pigeon_stream / pigeon_datagram without a
-//     real QUIC stack.
+//     pigeon_session / pigeon_stream / pigeon_datagram and pairing
+//     without a real QUIC stack.
 //
-//   * (Coming with T29 part 2) An ngtcp2-backed transport that uses
-//     the multi-stream QUIC implementation in c/src/ngtcp2_transport.c
-//     once that worker lands.
+//   * `Ngtcp2Transport` (Ngtcp2Transport.swift) — the vendored ngtcp2
+//     QUIC client that dials the relay.
 //
 // User-defined transports written in pure Swift can come later — the
 // C-callback shape of pigeon_transport makes it awkward to pass

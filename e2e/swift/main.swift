@@ -1,9 +1,10 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-// Standalone E2E test for Swift QUIC relay connectivity.
-// Uses raw NWConnection (not the PigeonRelay wrapper) to prove the
-// protocol works end-to-end. PigeonRelay wrapper tests are separate.
+// Standalone E2E test for Swift QUIC relay connectivity. The relay-wire
+// checks use raw NWConnection; the protocol v2 check pairs two Swift
+// peers through the relay and reconnects them with the session
+// handshake (both in the C core, over Ngtcp2Transport).
 //
 // Usage:
 //   swift build && .build/debug/pigeon-e2e-swift                                # local (auto-starts relay)
@@ -19,7 +20,10 @@ import Pigeon
 // MARK: - Config
 
 let relayHost = ProcessInfo.processInfo.environment["PIGEON_RELAY_HOST"] ?? "127.0.0.1"
-let relayPort = UInt16(ProcessInfo.processInfo.environment["PIGEON_RELAY_PORT"] ?? "4433")!
+guard let relayPort = UInt16(ProcessInfo.processInfo.environment["PIGEON_RELAY_PORT"] ?? "4433") else {
+    print("[FATAL] PIGEON_RELAY_PORT must be a UDP port number")
+    exit(2)
+}
 let relayToken = ProcessInfo.processInfo.environment["PIGEON_TOKEN"]
 let isLocal = relayHost == "127.0.0.1" || relayHost == "localhost"
 
@@ -29,7 +33,10 @@ func quicConnect(_ host: String, _ port: UInt16) async throws -> NWConnection {
     let opts = NWProtocolQUIC.Options(alpn: ["pigeon"])
     sec_protocol_options_set_verify_block(opts.securityProtocolOptions, { _, _, c in c(true) }, .main)
     let params = NWParameters(quic: opts)
-    let ep = NWEndpoint.hostPort(host: .init(host), port: NWEndpoint.Port(rawValue: port)!)
+    guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+        throw NSError(domain: "", code: 0, userInfo: [NSLocalizedDescriptionKey: "invalid port \(port)"])
+    }
+    let ep = NWEndpoint.hostPort(host: .init(host), port: nwPort)
     let q = DispatchQueue(label: "pigeon.\(arc4random())")
     let conn = NWConnection(to: ep, using: params)
 
@@ -104,6 +111,8 @@ class LocalRelay {
         build.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         build.arguments = ["go", "build", "-o", "/tmp/pigeon-e2e-server", "./cmd/pigeon"]
         build.currentDirectoryURL = repoRoot
+        // The repo is its own module; ignore any go.work above it.
+        build.environment = ProcessInfo.processInfo.environment.merging(["GOWORK": "off"]) { _, new in new }
         build.standardOutput = FileHandle.nullDevice
         build.standardError = FileHandle.nullDevice
         try build.run()
@@ -255,55 +264,45 @@ func runTests(_ host: String, _ port: UInt16) async {
         backend.cancel(); client.cancel()
     }
 
-    await test("encrypted round-trip") {
-        let (control, id) = try await register(host, port)
-        defer { control.cancel() }
-        let backend = try await listen(host, port, id)
-        let client = try await connect(host, port, id)
+    await test("v2 pair then reconnect (Swift responder, Swift initiator)") {
+        let relayURL = "https://\(host):\(port)"
+        let backendID = try PigeonIdentity.generate()
+        let clientID = try PigeonIdentity.generate()
 
-        let bKP = E2EKeyPair(), cKP = E2EKeyPair()
+        let responder = try await PigeonPairingResponder.register(
+            relayURL: relayURL, identity: backendID, relayToken: relayToken)
+        defer { responder.close() }
+        async let accepted = responder.accept()
+        let clientPairing = try await PigeonPairing.initiate(token: responder.tokenText, identity: clientID)
+        let backendPairing = try await accepted
+        guard try clientPairing.code() == backendPairing.code() else {
+            throw NSError(domain: "", code: 0, userInfo: [NSLocalizedDescriptionKey: "confirmation codes differ"])
+        }
+        async let backendConfirm = backendPairing.confirm()
+        let clientRecord = try await clientPairing.confirm()
+        let backendRecord = try await backendConfirm
 
-        // Exchange public keys through relay.
-        try await writeMsg(client, cKP.publicKeyData)
-        try await writeMsg(backend, bKP.publicKeyData)
-        let cPub = try await readMsg(backend)
-        let bPub = try await readMsg(client)
+        let listener = try await PigeonListener.register(
+            relayURL: relayURL, identity: backendID, relayToken: relayToken
+        ) { peerID in peerID == clientID.instanceID ? backendRecord : nil }
+        defer { listener.close() }
+        async let serverSession = listener.accept()
+        let client = try await PigeonSession.connect(record: clientRecord, identity: clientID)
+        let server = try await serverSession
 
-        // Derive keys, create channels.
-        let bSend = try bKP.deriveSessionKey(peerPublicKey: cPub, info: Data("b2c".utf8))
-        let bRecv = try bKP.deriveSessionKey(peerPublicKey: cPub, info: Data("c2b".utf8))
-        let cSend = try cKP.deriveSessionKey(peerPublicKey: bPub, info: Data("c2b".utf8))
-        let cRecv = try cKP.deriveSessionKey(peerPublicKey: bPub, info: Data("b2c".utf8))
-        let bCh = E2EChannel(sendKey: bSend, recvKey: bRecv)
-        let cCh = E2EChannel(sendKey: cSend, recvKey: cRecv)
-
-        // Client → backend encrypted.
-        let pt = Data("secret from swift".utf8)
-        try await writeMsg(client, try cCh.encrypt(pt))
-        let ct = try await readMsg(backend)
-        let decrypted = try bCh.decrypt(ct)
-        guard decrypted == pt else { throw NSError(domain: "", code: 0, userInfo: [NSLocalizedDescriptionKey: "decrypt mismatch"]) }
-
-        // Backend → client encrypted.
-        let reply = Data("secret reply".utf8)
-        try await writeMsg(backend, try bCh.encrypt(reply))
-        let replyCt = try await readMsg(client)
-        guard try cCh.decrypt(replyCt) == reply else { throw NSError(domain: "", code: 0, userInfo: [NSLocalizedDescriptionKey: "reply decrypt mismatch"]) }
-
-        backend.cancel(); client.cancel()
-    }
-
-    await test("confirmation code cross-platform vector") {
-        let code = deriveConfirmationCode(Data(repeating: 0x01, count: 32), Data(repeating: 0x02, count: 32))
-        guard code == "629624" else { throw NSError(domain: "", code: 0, userInfo: [NSLocalizedDescriptionKey: "got '\(code)'"]) }
-    }
-
-    await test("confirmation codes match") {
-        let a = E2EKeyPair(), b = E2EKeyPair()
-        let codeA = deriveConfirmationCode(a.publicKeyData, b.publicKeyData)
-        let codeB = deriveConfirmationCode(b.publicKeyData, a.publicKeyData)
-        guard codeA == codeB else { throw NSError(domain: "", code: 0, userInfo: [NSLocalizedDescriptionKey: "\(codeA) != \(codeB)"]) }
-        guard codeA.count == 6 else { throw NSError(domain: "", code: 0, userInfo: [NSLocalizedDescriptionKey: "not 6 digits"]) }
+        let up = try await client.openStream(name: "chat")
+        try await up.send(Data("hello from swift".utf8))
+        let down = try await server.acceptStream(name: "chat")
+        let got = String(decoding: try await down.recv(), as: UTF8.self)
+        guard got == "hello from swift" else {
+            throw NSError(domain: "", code: 0, userInfo: [NSLocalizedDescriptionKey: "got '\(got)'"])
+        }
+        try await down.send(Data("reply from swift".utf8))
+        let reply = String(decoding: try await up.recv(), as: UTF8.self)
+        guard reply == "reply from swift" else {
+            throw NSError(domain: "", code: 0, userInfo: [NSLocalizedDescriptionKey: "got '\(reply)'"])
+        }
+        try await client.close()
     }
 }
 
@@ -326,9 +325,10 @@ func main() {
         if isLocal {
             print("Starting local relay...")
             do {
-                relay = try LocalRelay.start()
+                let local = try LocalRelay.start()
+                relay = local
                 host = "127.0.0.1"
-                port = relay!.quicPort
+                port = local.quicPort
                 print("Relay on port \(port)")
             } catch {
                 print("[FATAL] \(error)")

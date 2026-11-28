@@ -1,5 +1,11 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
+//
+// Value types for what a device keeps after pairing (protocol v2,
+// docs/protocol-v2.md section 9). They hold OPAQUE bytes produced by the
+// C core: PigeonCore never parses, derives from or checks key material.
+// The Pigeon target decodes a record (pigeon_pairing_record_decode) when
+// it runs a session handshake with it.
 
 import Foundation
 
@@ -15,41 +21,74 @@ public enum PairingError: LocalizedError, Equatable {
     case missingField(String)
     /// The text encoding could not be decoded.
     case malformedText
-    /// The session-salt handshake (🎯T50) failed.
-    case sessionSaltHandshake(String)
 
     public var errorDescription: String? {
         switch self {
         case .expired(let at): "Pairing artifact expired at \(at)"
         case .missingField(let f): "Pairing artifact missing field: \(f)"
         case .malformedText: "Malformed pairing artifact text encoding"
-        case .sessionSaltHandshake(let msg): "Session salt handshake failed: \(msg)"
         }
     }
 }
 
-/// The persistable+expirable envelope around a completed pairing.
-/// The cryptographic core lives in `record`; the wrapping fields carry
-/// the lifecycle metadata that lets a client detect expiry and prompt
-/// re-pair.
+/// The stored pairing record: the C core's "PGR" version 2 encoding of
+/// the peer's authenticated static public key, its instance ID, the
+/// pairing secret, the relay URL and this side's role.
 ///
-/// The artifact is what gets QR-encoded for transport from the
-/// pairing host to the client device, and what a `CredentialStore`
-/// persists across restarts.
+/// It holds no private key (the local static private key stays with the
+/// identity), but it does hold the pairing secret: store it under OS
+/// protection (`KeychainCredentialStore`, or `FileCredentialStore`'s 0600
+/// file). The bytes are checked against the identity in use each time
+/// the Pigeon target decodes them.
+public struct PairingRecord: Codable, Sendable, Equatable {
+    /// The encoded record, exactly as the C core produced it.
+    public let encoded: Data
+
+    public init(encoded: Data) {
+        self.encoded = encoded
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        let text = try c.decode(String.self)
+        guard let data = Data(base64Encoded: text) else {
+            throw DecodingError.dataCorruptedError(
+                in: c, debugDescription: "pairing record is not base64")
+        }
+        self.encoded = data
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(encoded.base64EncodedString())
+    }
+}
+
+/// The device's long-term X25519 private key as stored bytes. Produced
+/// and consumed only by the Pigeon target's `PigeonIdentity`; persist it
+/// with a `CredentialStore`. It never appears in a `PairingArtifact`.
+public struct StoredIdentity: Sendable {
+    public let secret: Data
+
+    public init(secret: Data) {
+        self.secret = secret
+    }
+}
+
+/// The persistable, expirable envelope around a stored `PairingRecord`:
+/// what a `CredentialStore` keeps across restarts.
 ///
-/// Wire format matches the Go and Kotlin SDKs: snake_case JSON keys,
-/// ISO-8601 timestamps, base64 byte fields. An artifact minted in Go
-/// and emitted by `pigeon-pair` decodes correctly in Swift via
-/// `PairingArtifact.fromJSON(_:)` / `.fromText(_:)`.
+/// JSON form: `{"record":"<base64 PGR bytes>","issued_at":"<ISO-8601>",
+/// "expires_at":"<ISO-8601>"}`; `toText()` is base64url-nopad of that
+/// JSON. Neither form carries a private key: a record is useful only with
+/// the identity it was made for.
 public struct PairingArtifact: Codable, Sendable {
     public var record: PairingRecord
-    public var token: String
     public var issuedAt: Date
     public var expiresAt: Date?
 
-    public init(record: PairingRecord, token: String = "", issuedAt: Date = Date(), ttl: TimeInterval = defaultPairingTTL) {
+    public init(record: PairingRecord, issuedAt: Date = Date(), ttl: TimeInterval = defaultPairingTTL) {
         self.record = record
-        self.token = token
         self.issuedAt = issuedAt
         if ttl > 0 {
             self.expiresAt = issuedAt.addingTimeInterval(ttl)
@@ -60,7 +99,6 @@ public struct PairingArtifact: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case record
-        case token
         case issuedAt = "issued_at"
         case expiresAt = "expires_at"
     }
@@ -68,7 +106,6 @@ public struct PairingArtifact: Codable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.record = try c.decode(PairingRecord.self, forKey: .record)
-        self.token = (try? c.decode(String.self, forKey: .token)) ?? ""
         self.issuedAt = try c.decode(Date.self, forKey: .issuedAt)
         let zero = Date(timeIntervalSince1970: 0)
         if let exp = try? c.decode(Date.self, forKey: .expiresAt), exp != zero {
@@ -81,7 +118,6 @@ public struct PairingArtifact: Codable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(record, forKey: .record)
-        try c.encode(token, forKey: .token)
         try c.encode(issuedAt, forKey: .issuedAt)
         // Encode zero (epoch) when no expiry, mirroring Go's time.Time zero value.
         try c.encode(expiresAt ?? Date(timeIntervalSince1970: 0), forKey: .expiresAt)
@@ -94,161 +130,38 @@ public struct PairingArtifact: Codable, Sendable {
         return now >= exp
     }
 
-    /// Serialises the artifact to canonical JSON. Wire-compatible with
-    /// the Go and Kotlin SDKs.
+    /// Serialises the artifact to canonical JSON.
     public func toJSON() throws -> Data {
-        let enc = JSONEncoder.pigeonArtifact
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
         return try enc.encode(self)
     }
 
     /// Deserialises an artifact from canonical JSON.
     public static func fromJSON(_ data: Data) throws -> PairingArtifact {
-        let dec = JSONDecoder.pigeonArtifact
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
         return try dec.decode(PairingArtifact.self, from: data)
     }
 
-    /// Returns the canonical single-line text encoding: base64url of
-    /// the JSON bytes, with no padding. Suitable for transport via QR
-    /// payload, launch argument, environment variable, pasteboard, or
-    /// any other channel that wants a single token of text.
+    /// Returns the canonical single-line text encoding: base64url of the
+    /// JSON bytes, with no padding. It carries the pairing secret, so
+    /// treat it like the stored record.
     public func toText() throws -> String {
-        let json = try toJSON()
-        return base64URLNoPad(json)
+        let s = try toJSON().base64EncodedString()
+        return s.replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
     }
 
     /// Decodes the canonical text encoding produced by `toText()`.
     public static func fromText(_ text: String) throws -> PairingArtifact {
-        guard let data = base64URLDecode(text) else {
+        var t = text.replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        t += String(repeating: "=", count: (4 - t.count % 4) % 4)
+        guard let data = Data(base64Encoded: t) else {
             throw PairingError.malformedText
         }
         return try fromJSON(data)
     }
-}
-
-#if canImport(Network)
-import Network
-
-extension PigeonConn {
-    /// Connect to the relay using a persisted [PairingArtifact] and
-    /// return the conn alongside the derived [E2EChannel] ready for
-    /// encrypted send/recv.
-    ///
-    /// The relay URL and peer instance ID come from the artifact; the
-    /// artifact's expiry is checked up front and throws
-    /// `PairingError.expired(at:)` (matchable for re-pair routing).
-    ///
-    /// After the relay bridge is live, runs the 🎯T50 session-salt
-    /// handshake on the primary stream: mints a fresh
-    /// `sessionSaltLen`-byte salt, sends it plaintext, waits for
-    /// `sessionSaltAck`, then derives the AEAD channel with
-    /// HKDF info = direction-label || salt so each reconnect gets
-    /// distinct keys (counter-reset-to-0 under a reused key is no
-    /// longer possible).
-    ///
-    /// The peer must call `acceptSessionSalt(record:)` on its bridged
-    /// conn with the mirrored PairingRecord.
-    public static func connect(
-        artifact: PairingArtifact,
-        quicOptions: NWProtocolQUIC.Options? = nil
-    ) async throws -> (PigeonConn, E2EChannel) {
-        if artifact.isExpired() {
-            throw PairingError.expired(at: artifact.expiresAt ?? Date())
-        }
-        let (host, port) = try parseRelayURL(artifact.record.relayURL)
-        let conn = try await PigeonConn.connect(
-            host: host, port: port,
-            instanceID: artifact.record.peerInstanceID,
-            quicOptions: quicOptions)
-        let channel = try await conn.initiateSessionSalt(
-            record: artifact.record,
-            sendInfo: Data("client-to-server".utf8),
-            recvInfo: Data("server-to-client".utf8))
-        return (conn, channel)
-    }
-
-    /// Client side of the 🎯T50 session-salt handshake: mint salt,
-    /// send it, wait for `sessionSaltAck`, derive channel with
-    /// info = label || salt.
-    public func initiateSessionSalt(
-        record: PairingRecord,
-        sendInfo: Data,
-        recvInfo: Data
-    ) async throws -> E2EChannel {
-        let salt = generateSessionSalt()
-        try await send(salt)
-        let ack = try await recv()
-        guard String(data: ack, encoding: .utf8) == sessionSaltAck else {
-            throw PairingError.sessionSaltHandshake(
-                "expected \(sessionSaltAck), got \(String(data: ack, encoding: .utf8) ?? "<binary>")")
-        }
-        return try record.deriveChannel(
-            sendInfo: sendInfo, recvInfo: recvInfo, sessionSalt: salt)
-    }
-
-    /// Peer/backend side of the 🎯T50 session-salt handshake: read the
-    /// client's salt, reply `sessionSaltAck`, derive channel with the
-    /// same salt (direction labels are the caller's responsibility —
-    /// typically the reverse of the client's).
-    public func acceptSessionSalt(
-        record: PairingRecord,
-        sendInfo: Data,
-        recvInfo: Data
-    ) async throws -> E2EChannel {
-        let salt = try await recv()
-        guard salt.count == sessionSaltLen else {
-            throw PairingError.sessionSaltHandshake(
-                "expected \(sessionSaltLen)-byte salt, got \(salt.count)")
-        }
-        try await send(Data(sessionSaltAck.utf8))
-        return try record.deriveChannel(
-            sendInfo: sendInfo, recvInfo: recvInfo, sessionSalt: salt)
-    }
-}
-
-private func parseRelayURL(_ urlString: String) throws -> (String, UInt16) {
-    guard let url = URL(string: urlString),
-          let host = url.host, !host.isEmpty else {
-        throw PairingError.missingField("relay_url")
-    }
-    let port: UInt16
-    if let p = url.port {
-        port = UInt16(p)
-    } else {
-        // Default to the raw-QUIC ALPN port; matches Go pigeon.quicAddr.
-        port = 4433
-    }
-    return (host, port)
-}
-
-#endif
-
-private extension JSONEncoder {
-    static var pigeonArtifact: JSONEncoder {
-        let enc = JSONEncoder()
-        enc.dateEncodingStrategy = .iso8601
-        return enc
-    }
-}
-
-private extension JSONDecoder {
-    static var pigeonArtifact: JSONDecoder {
-        let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
-        return dec
-    }
-}
-
-private func base64URLNoPad(_ data: Data) -> String {
-    let s = data.base64EncodedString()
-    return s.replacingOccurrences(of: "+", with: "-")
-        .replacingOccurrences(of: "/", with: "_")
-        .replacingOccurrences(of: "=", with: "")
-}
-
-private func base64URLDecode(_ s: String) -> Data? {
-    var t = s.replacingOccurrences(of: "-", with: "+")
-        .replacingOccurrences(of: "_", with: "/")
-    let pad = (4 - t.count % 4) % 4
-    t += String(repeating: "=", count: pad)
-    return Data(base64Encoded: t)
 }

@@ -3,7 +3,6 @@
 
 #if canImport(Network)
 
-import CryptoKit
 import Foundation
 import Network
 
@@ -37,6 +36,11 @@ public enum PigeonRelayError: LocalizedError {
 /// Maximum message size for length-prefixed framing (1 MiB, matching Go server).
 private let maxMessageSize: UInt32 = 1_048_576
 
+/// Length of the relay's listen-ownership challenge (an X25519 public key)
+/// and of the listen capability a relay-assigned register returns (🎯T73.10).
+private let relayChallengeSize = 32
+private let listenCapabilitySize = 32
+
 /// Connection to a pigeon relay over raw QUIC (ALPN "pigeon").
 ///
 /// Use the static `register` and `connect` methods to establish a connection.
@@ -45,15 +49,16 @@ private let maxMessageSize: UInt32 = 1_048_576
 ///
 /// Available on Apple platforms only (requires Network.framework).
 ///
-/// **Legacy.** This is the v0.16-era single-channel client built on
-/// Network.framework's QUIC stack. T29 introduced the multi-channel
-/// `PigeonSession` / `PigeonStream` / `PigeonDatagram` API on top of
-/// the C peer-library (see `Session.swift`). New code should prefer
-/// that path; `PigeonConn` stays for backwards compatibility with legacy
-/// unit tests and artifact-reconnect helpers until those callers port.
-/// Cross-language relay E2E (`Tests/PigeonRelayE2ETests`) uses
-/// `PigeonSession` + `Ngtcp2Transport`, not this type.
-@available(*, deprecated, message: "Use PigeonSession from Session.swift; this single-channel client over Network.framework predates the post-T22 wire and lacks named streams / per-channel datagrams.")
+/// **Legacy, and not end-to-end encrypted.** This is the v0.16-era
+/// single-channel client built on Network.framework's QUIC stack. It
+/// speaks only the relay greeting and moves raw framed bytes: it has no
+/// handshake, no record layer and no key material. Protocol v2 (🎯T73.7)
+/// removed its crypto-bearing API (`connect(artifact:)`, the session-salt
+/// handshake, the `listen` key proof) instead of keeping a second Swift
+/// crypto stack; a v2 session needs the C core, which runs over
+/// `Ngtcp2Transport` (`PigeonSession.connect` / `PigeonListener`).
+/// Application data must not travel on a `PigeonConn`.
+@available(*, deprecated, message: "Not end-to-end encrypted. Use PigeonSession.connect / PigeonListener (Pigeon target), which run the protocol v2 handshake in the C core.")
 public final class PigeonConn: @unchecked Sendable {
     /// The relay-assigned instance ID (set after register, or the target ID for connect).
     public let instanceID: String
@@ -118,12 +123,12 @@ public final class PigeonConn: @unchecked Sendable {
         // Read the relay-assigned instance ID, followed by the listen
         // capability that binds listens on it to this registrant (🎯T73.10).
         let ack = try await readMessage(conn)
-        guard ack.count > RelayAuth.capabilitySize else {
+        guard ack.count > listenCapabilitySize else {
             throw PigeonRelayError.handshakeFailed("register ack lacks a listen capability")
         }
-        let split = ack.count - RelayAuth.capabilitySize
+        let split = ack.count - listenCapabilitySize
         let instanceID = String(decoding: ack.prefix(split), as: UTF8.self)
-        let capability = Data(ack.suffix(RelayAuth.capabilitySize))
+        let capability = Data(ack.suffix(listenCapabilitySize))
 
         let pigeonConn = PigeonConn(connection: conn, queue: queue, instanceID: instanceID,
                                     listenCapability: capability)
@@ -141,20 +146,21 @@ public final class PigeonConn: @unchecked Sendable {
     /// connection, so `listen` is offered for callers that want to park
     /// an explicit slot for `instanceID` before a client connects.
     ///
-    /// The relay first challenges the listen (🎯T73.10): pass `identity`
-    /// for a key-derived ID, or `listenCapability` (from `register`) for a
-    /// relay-assigned one. It then acks the greeting (echoing the instance
-    /// ID) and parks the connection until a client matches.
+    /// The relay first challenges the listen (🎯T73.10); this client
+    /// answers with `listenCapability` (from `register`), which binds the
+    /// listen to a relay-assigned ID. A listen on a key-derived ID needs a
+    /// key proof, which only the C core computes (`Ngtcp2Transport`).
+    /// The relay then acks the greeting (echoing the instance ID) and
+    /// parks the connection until a client matches.
     public static func listen(
         host: String, port: UInt16,
         instanceID: String,
         token: String? = nil,
-        identity: Curve25519.KeyAgreement.PrivateKey? = nil,
-        listenCapability: Data? = nil,
+        listenCapability: Data,
         quicOptions: NWProtocolQUIC.Options? = nil
     ) async throws -> PigeonConn {
-        guard identity != nil || listenCapability?.count == RelayAuth.capabilitySize else {
-            throw PigeonRelayError.handshakeFailed("listen needs an identity or a 32-byte listen capability")
+        guard listenCapability.count == listenCapabilitySize else {
+            throw PigeonRelayError.handshakeFailed("listen needs a \(listenCapabilitySize)-byte listen capability")
         }
         await wakeRelay(host: host, port: port)
 
@@ -167,16 +173,10 @@ public final class PigeonConn: @unchecked Sendable {
         try await writeMessage(conn, handshake)
 
         let challenge = try await readMessage(conn)
-        if let capability = listenCapability {
-            guard challenge.count == RelayAuth.keySize else {
-                throw PigeonRelayError.handshakeFailed("relay challenge has the wrong length")
-            }
-            try await writeMessage(conn, capability)
-        } else if let identity {
-            try await writeMessage(conn, try RelayAuth.proof(
-                identity: identity, role: RelayAuth.roleListen,
-                instanceID: instanceID, challenge: challenge))
+        guard challenge.count == relayChallengeSize else {
+            throw PigeonRelayError.handshakeFailed("relay challenge has the wrong length")
         }
+        try await writeMessage(conn, listenCapability)
 
         // The relay acks the listen greeting (echoing the instance ID)
         // once the slot is parked.
@@ -525,9 +525,6 @@ internal func decodeLengthPrefix(_ data: Data) -> UInt32 {
         | UInt32(data[data.startIndex + 2]) << 8
         | UInt32(data[data.startIndex + 3])
 }
-
-// TODO(T12): Add setChannel/setDatagramChannel for automatic E2E encryption.
-// Currently callers must encrypt/decrypt manually using E2EChannel.
 
 // The relay greeting (register / listen / connect) is built by the
 // protogen-generated PigeonWire.encodeRelayGreeting* encoders in

@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // E2E relay tests that start a local Go relay subprocess, run
-// register/connect/stream/crypto round-trips, and tear down.
-// Adapted from e2e/swift/main.swift for XCTest integration.
+// register/connect/stream round-trips on the raw relay wire, and run
+// protocol v2 pairing and reconnect (the C core's handshakes) between
+// Swift and a Go peer, and between two Swift peers.
 
 #if canImport(Network)
 
@@ -30,6 +31,8 @@ final class RelayE2ETests: XCTestCase {
         build.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         build.arguments = ["go", "build", "-o", "/tmp/pigeon-e2e-server", "./cmd/pigeon"]
         build.currentDirectoryURL = repoRoot
+        // The repo is its own module; ignore any go.work above it.
+        build.environment = ProcessInfo.processInfo.environment.merging(["GOWORK": "off"]) { _, new in new }
         build.standardOutput = FileHandle.nullDevice
         build.standardError = FileHandle.nullDevice
         try build.run()
@@ -136,235 +139,147 @@ final class RelayE2ETests: XCTestCase {
         backend.cancel(); client.cancel()
     }
 
-    func testEncryptedRoundTrip() async throws {
-        let (control, id) = try await register()
-        defer { control.cancel() }
-        let backend = try await listen(id)
-        let client = try await connect(id)
+    // MARK: - Protocol v2 pairing and reconnect
 
-        let bKP = E2EKeyPair(), cKP = E2EKeyPair()
+    private var relayURL: String { "https://127.0.0.1:\(relayPort!)" }
 
-        // Exchange public keys through relay.
-        try await writeMsg(client, cKP.publicKeyData)
-        try await writeMsg(backend, bKP.publicKeyData)
-        let cPub = try await readMsg(backend)
-        let bPub = try await readMsg(client)
-
-        // Derive keys, create channels.
-        let bSend = try bKP.deriveSessionKey(peerPublicKey: cPub, info: Data("b2c".utf8))
-        let bRecv = try bKP.deriveSessionKey(peerPublicKey: cPub, info: Data("c2b".utf8))
-        let cSend = try cKP.deriveSessionKey(peerPublicKey: bPub, info: Data("c2b".utf8))
-        let cRecv = try cKP.deriveSessionKey(peerPublicKey: bPub, info: Data("b2c".utf8))
-        let bCh = E2EChannel(sendKey: bSend, recvKey: bRecv)
-        let cCh = E2EChannel(sendKey: cSend, recvKey: cRecv)
-
-        // Client → backend encrypted.
-        let pt = Data("secret from swift".utf8)
-        try await writeMsg(client, try cCh.encrypt(pt))
-        let ct = try await readMsg(backend)
-        let decrypted = try bCh.decrypt(ct)
-        XCTAssertEqual(decrypted, pt)
-
-        // Backend → client encrypted.
-        let reply = Data("secret reply".utf8)
-        try await writeMsg(backend, try bCh.encrypt(reply))
-        let replyCt = try await readMsg(client)
-        XCTAssertEqual(try cCh.decrypt(replyCt), reply)
-
-        backend.cancel(); client.cancel()
-    }
-
-    /// 🎯T37: Cross-language confirmation-code test wired through the
-    /// real Ngtcp2Transport + PigeonSession path.
-    ///
-    /// Wire: Swift PigeonSession (via Ngtcp2Transport role .connect) ↔
-    /// Go relay ↔ Go crypto-peer (pigeon.Register pairing-mode, listener.Accept).
-    ///
-    /// Replaces the previous NWConnection-based variant that spoke the
-    /// raw QUIC stream directly. The post-🎯T37 path goes through the
-    /// vendored ngtcp2 client + libpigeon multi-stream session glue,
-    /// so this exercises:
-    ///
-    ///   * Ngtcp2Transport.init → pigeon_ngtcp2_transport_init → real
-    ///     QUIC handshake + relay greeting (connect:<id>).
-    ///   * PigeonPairingPipe → pigeon_pairing_pipe_connect (writes the
-    ///     empty arrival marker) → pigeon_pairing_pipe_send / _recv on
-    ///     the primary stream. The pairing pipe is not a session: the
-    ///     v1 ceremony does its own crypto (🎯T73.5 replaces it).
+    /// 🎯T73.7: Swift pairs with a Go responder (pairing.Pairer) through
+    /// the relay. Both sides run the C core's Noise_IKpsk2 "pair"
+    /// handshake; the codes they show must match, and each record names
+    /// the other side by its key-derived instance ID.
     func testCrossLanguageConfirmationCode() async throws {
-        // The Go side of this test (cmd/crypto-peer) ran the v1 plaintext
-        // pairing-mode session that protocol v2 removed (🎯T73.4 /
-        // 🎯T73.6). The Swift v1 ceremony it talks to moves to v2 pairing
-        // with 🎯T73.7.
-        throw XCTSkip("v1 pairing-mode Go peer removed (🎯T73.6) — re-enabled by T73.7")
+        let peer = try GoPeer(relayURL: relayURL, mode: "pair")
+        defer { peer.stop() }
+        let token = try peer.expect("TOKEN")
 
-        // T45: the C Ngtcp2Transport (dist/pigeon.c) is ported to the
-        // remote-Listen wire — its `connect` greeting consumes the relay's
-        // "ok" ack, and the pairing pipe writes the empty arrival marker
-        // the Go backend's accept worker waits for. So
-        // the first primary read here is the peer's 32-byte public key.
+        let identity = try PigeonIdentity.generate()
+        let pairing = try await PigeonPairing.initiate(token: token, identity: identity)
+        let swiftCode = try pairing.code()
+        let record = try await pairing.confirm()
 
-        // Build the crypto-peer binary.
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()  // PigeonRelayE2ETests/
-            .deletingLastPathComponent()  // Tests/
-            .deletingLastPathComponent()  // repo root
+        let goCode = try peer.expect("CODE")
+        XCTAssertEqual(swiftCode, goCode, "Swift and Go confirmation codes must match")
+        XCTAssertEqual(swiftCode.count, 6)
+        XCTAssertEqual(try peer.expect("PAIRED"), identity.instanceID)
+        let paired = try identity.peer(of: record)
+        XCTAssertTrue(paired.isInitiator)
+        XCTAssertEqual(paired.relayURL, relayURL)
+        XCTAssertEqual(paired.peerStaticPublic, try PigeonPairingToken(text: token).responderStaticPublic)
+    }
 
-        let buildPeer = Process()
-        buildPeer.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        buildPeer.arguments = ["go", "build", "-o", "/tmp/pigeon-crypto-peer", "./cmd/crypto-peer"]
-        buildPeer.currentDirectoryURL = repoRoot
-        buildPeer.standardOutput = FileHandle.nullDevice
-        buildPeer.standardError = FileHandle.nullDevice
-        try buildPeer.run()
-        buildPeer.waitUntilExit()
-        guard buildPeer.terminationStatus == 0 else {
-            throw NSError(domain: "Build", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "go build crypto-peer failed (\(buildPeer.terminationStatus))"])
+    /// 🎯T73.7: a Swift client pairs with a Go backend through the relay,
+    /// disconnects, then reconnects with the stored identity and record
+    /// (session handshake in the C core) and exchanges a stream message
+    /// each way and a datagram each way.
+    func testPairThenReconnectToGoBackend() async throws {
+        let peer = try GoPeer(relayURL: relayURL, mode: "")
+        defer { peer.stop() }
+        let token = try peer.expect("TOKEN")
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = FileCredentialStore(url: dir.appendingPathComponent("pairing.json"))
+        do {
+            let identity = try PigeonIdentity.loadOrCreate(in: store)
+            let pairing = try await PigeonPairing.initiate(token: token, identity: identity)
+            try store.save(PairingArtifact(record: try await pairing.confirm()))
+            XCTAssertEqual(try peer.expect("PAIRED"), identity.instanceID)
+        }
+        _ = try peer.expect("READY")
+
+        let identity = try PigeonIdentity(stored: try store.loadIdentity())
+        let session = try await PigeonSession.connect(
+            record: try store.load().record, identity: identity,
+            datagramChannels: [DatagramChannelDef(name: "dg", channelID: 1)])
+        XCTAssertEqual(session.peerInstanceID,
+                       try identity.peer(of: try store.load().record).peerInstanceID)
+
+        let stream = try await session.openStream(name: "echo")
+        try await stream.send(Data("hello from swift".utf8))
+        let streamReply = try await stream.recv()
+        XCTAssertEqual(String(decoding: streamReply, as: UTF8.self), "hello from go")
+
+        let dg = try session.datagram(named: "dg")
+        let reply = try await sendDatagramUntilReply(dg, Data("dgram from swift".utf8))
+        XCTAssertEqual(reply.map { String(decoding: $0, as: UTF8.self) }, "dgram from go")
+        XCTAssertEqual(try peer.expect("SERVED"), "hello from swift|dgram from swift")
+        try await session.close()
+    }
+
+    /// Swift on both sides: a Swift responder (PigeonPairingResponder)
+    /// pairs with a Swift initiator through the relay, then a Swift
+    /// backend (PigeonListener) accepts the client's reconnect on a route.
+    func testSwiftPairsAndReconnectsWithSwiftBackend() async throws {
+        let backendID = try PigeonIdentity.generate()
+        let clientID = try PigeonIdentity.generate()
+
+        let responder = try await PigeonPairingResponder.register(relayURL: relayURL, identity: backendID)
+        defer { responder.close() }
+        async let accepted = responder.accept()
+        let clientPairing = try await PigeonPairing.initiate(token: responder.tokenText, identity: clientID)
+        let backendPairing = try await accepted
+        XCTAssertEqual(try clientPairing.code(), try backendPairing.code())
+        XCTAssertEqual(try clientPairing.peerStaticPublic(), backendID.publicKey)
+        async let backendConfirm = backendPairing.confirm()
+        let clientRecord = try await clientPairing.confirm()
+        let backendRecord = try await backendConfirm
+        XCTAssertEqual(try backendID.peer(of: backendRecord).peerInstanceID, clientID.instanceID)
+
+        // A token pairs at most once: the responder will not listen for
+        // another initiator with it.
+        do {
+            _ = try await responder.accept()
+            XCTFail("a used token must not pair again")
+        } catch PigeonPairingError.tokenUsed {
         }
 
-        // Start crypto-peer subprocess pointing to the relay. Instance ID
-        // arrives on stdout; stderr carries slog + quic-go diagnostics
-        // (including the UDP-buffer warning on CI runners that used to
-        // contaminate the first stderr line when the ID was printed there).
-        let peer = Process()
-        peer.executableURL = URL(fileURLWithPath: "/tmp/pigeon-crypto-peer")
-        peer.arguments = ["https://127.0.0.1:\(relayPort!)"]
-        peer.environment = ProcessInfo.processInfo.environment.merging(
-            ["PIGEON_INSECURE": "1"]) { _, new in new }
-        let peerStdout = Pipe()
-        peer.standardOutput = peerStdout
-        let peerStderr = Pipe()
-        peer.standardError = peerStderr
-        try peer.run()
-        defer { peer.terminate(); peer.waitUntilExit() }
+        let channels = [DatagramChannelDef(name: "dg", channelID: 7)]
+        let listener = try await PigeonListener.register(
+            relayURL: relayURL, identity: backendID, datagramChannels: channels
+        ) { peerID in peerID == clientID.instanceID ? backendRecord : nil }
+        defer { listener.close() }
+        XCTAssertEqual(listener.instanceID, backendID.instanceID)
 
-        // Close the write ends in the parent so read() sees EOF on exit.
-        peerStdout.fileHandleForWriting.closeFile()
-        peerStderr.fileHandleForWriting.closeFile()
+        async let serverSession = listener.accept()
+        let client = try await PigeonSession.connect(
+            record: clientRecord, identity: clientID, route: "svc", datagramChannels: channels)
+        let server = try await serverSession
+        XCTAssertEqual(server.route, "svc")
+        XCTAssertEqual(server.peerInstanceID, clientID.instanceID)
+        XCTAssertEqual(client.peerInstanceID, backendID.instanceID)
 
-        // Forward crypto-peer's stderr to the test process's stderr so
-        // diagnostics reach CI logs.
-        peerStderr.fileHandleForReading.readabilityHandler = { h in
-            let data = h.availableData
-            if data.isEmpty { return }
-            FileHandle.standardError.write("[crypto-peer] ".data(using: .utf8)!)
-            FileHandle.standardError.write(data)
-        }
+        let up = try await client.openStream(name: "chat")
+        try await up.send(Data("ping".utf8))
+        let down = try await server.acceptStream(name: "chat")
+        let ping = try await down.recv()
+        XCTAssertEqual(String(decoding: ping, as: UTF8.self), "ping")
+        try await down.send(Data("pong".utf8))
+        let pong = try await up.recv()
+        XCTAssertEqual(String(decoding: pong, as: UTF8.self), "pong")
 
-        // Read instance ID from crypto-peer's stdout (first line).
-        // Use a DispatchSemaphore for a reliable timeout: schedule a
-        // 15-second timeout that kills the peer, which unblocks read().
-        let sem = DispatchSemaphore(value: 0)
-        var instanceIDResult = ""
-        let readFD = peerStdout.fileHandleForReading.fileDescriptor
-        DispatchQueue.global(qos: .userInitiated).async {
-            var lineData = Data()
-            var buf = [UInt8](repeating: 0, count: 1)
-            while true {
-                let n = read(readFD, &buf, 1)
-                if n <= 0 { break }
-                if buf[0] == UInt8(ascii: "\n") { break }
-                lineData.append(buf[0])
+        try await client.datagram(named: "dg").send(Data("d-up".utf8))
+        let gotUp = try await server.datagram(named: "dg").recv()
+        XCTAssertEqual(gotUp.map { String(decoding: $0.payload, as: UTF8.self) }, "d-up")
+        try await server.datagram(named: "dg").send(Data("d-down".utf8))
+        let gotDown = try await client.datagram(named: "dg").recv()
+        XCTAssertEqual(gotDown.map { String(decoding: $0.payload, as: UTF8.self) }, "d-down")
+
+        // The close record is sent; whether it reaches the server is up to
+        // the relay, which tears the bridge down when the primary stream
+        // ends and can drop the record in flight (session_lost).
+        try await client.close()
+    }
+
+    /// Datagrams are unreliable: send, and resend while no reply arrives.
+    /// Each recv waits up to the transport's 5 s datagram budget.
+    private func sendDatagramUntilReply(_ dg: PigeonDatagram, _ payload: Data) async throws -> Data? {
+        for _ in 0..<5 {
+            try await dg.send(payload)
+            if let part = try? await dg.recv() {
+                return part.payload
             }
-            instanceIDResult = String(decoding: lineData, as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            sem.signal()
         }
-
-        // Wait up to 15s for the instance ID; on timeout, kill peer to
-        // unblock read() and then check what we got.
-        if sem.wait(timeout: .now() + 15) == .timedOut {
-            peer.terminate()
-            sem.wait()  // wait for read() to return after kill
-        }
-
-        guard !instanceIDResult.isEmpty else {
-            XCTFail("crypto-peer did not print an instance ID (pipe returned EOF with no data)")
-            return
-        }
-        let instanceID = instanceIDResult
-
-        // Build the Ngtcp2Transport on a dedicated worker thread. The
-        // ngtcp2 init runs the QUIC handshake synchronously (blocks on
-        // select() inside the C code); we don't want that on Swift's
-        // cooperative pool. Also keep the transport's lifetime tied to
-        // this scope — the transport's userdata pointer flows into
-        // PigeonSession, which retains the transport, so it stays alive
-        // while we use the session.
-        let transport: Ngtcp2Transport = try await Task.detached(priority: .userInitiated) {
-            try Ngtcp2Transport(
-                host: "127.0.0.1",
-                port: String(self.relayPort!),
-                role: .connect(peerInstanceID: instanceID),
-                verifyPeer: false,
-                timeoutMs: 15000
-            )
-        }.value
-        defer { transport.close() }
-
-        // Promote the primary stream into the multi-channel slot table
-        // and bind a pairing pipe to it. Each pipe message is one
-        // length-prefixed frame on the QUIC stream, matching the framing
-        // the Go peer-library Stream.Send/Recv produces on the other side.
-        let primary = try transport.primaryHandle()
-        let primaryStream = try PigeonPairingPipe(
-            transport: transport,
-            primaryHandle: primary
-        )
-
-        // 1. Receive crypto-peer's 32-byte public key.
-        let peerPublicKey = try await primaryStream.recv()
-        XCTAssertEqual(peerPublicKey.count, 32, "peer public key should be 32 bytes")
-
-        // 2. Send our 32-byte public key.
-        let myKeyPair = E2EKeyPair()
-        try await primaryStream.send(myKeyPair.publicKeyData)
-
-        // 3. Receive crypto-peer's 6-byte confirmation code.
-        let peerCodeData = try await primaryStream.recv()
-        let peerCode = String(decoding: peerCodeData, as: UTF8.self)
-
-        // Derive own confirmation code and assert cross-language agreement.
-        let myCode = deriveConfirmationCode(myKeyPair.publicKeyData, peerPublicKey)
-        XCTAssertEqual(myCode, peerCode,
-                       "Swift and Go confirmation codes must match (cross-language HKDF verification)")
-        XCTAssertEqual(myCode.count, 6, "confirmation code should be 6 digits")
-
-        // Politely close the stream so crypto-peer's trailing stream.Recv
-        // returns and it exits cleanly. The legacy NWConnection variant
-        // relied on connection cancellation for the same effect; here
-        // the PigeonSession close+ Ngtcp2Transport.close in the defers
-        // tear everything down.
-        primaryStream.close()
-    }
-
-    /// Reads one length-prefixed message from `c`, cancelling `c` after
-    /// `seconds` if no data arrives. Cancelling the connection guarantees
-    /// the underlying NWConnection.receive() callback fires, so the caller
-    /// is never left waiting forever.
-    private func readMsgWithTimeout(_ c: NWConnection, _ seconds: Double) async throws -> Data {
-        // Schedule connection cancellation after the timeout.
-        let item = DispatchWorkItem { c.cancel() }
-        DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: item)
-        defer { item.cancel() }
-        return try await readMsg(c)
-    }
-
-    func testConfirmationCodeCrossplatformVector() {
-        let code = deriveConfirmationCode(
-            Data(repeating: 0x01, count: 32),
-            Data(repeating: 0x02, count: 32)
-        )
-        XCTAssertEqual(code, "629624")
-    }
-
-    func testConfirmationCodesMatch() {
-        let a = E2EKeyPair(), b = E2EKeyPair()
-        let codeA = deriveConfirmationCode(a.publicKeyData, b.publicKeyData)
-        let codeB = deriveConfirmationCode(b.publicKeyData, a.publicKeyData)
-        XCTAssertEqual(codeA, codeB)
-        XCTAssertEqual(codeA.count, 6)
+        return nil
     }
 
     // MARK: - QUIC helpers
@@ -513,4 +428,100 @@ final class RelayE2ETests: XCTestCase {
     }
 }
 
+/// The Go side of the cross-language tests: the pairing package's test
+/// binary in helper mode (pairing/cross_swift_test.go runGoPeerForSwift),
+/// which prints one line per step on stdout.
+final class GoPeer {
+    private let process: Process
+    private let lock = NSLock()
+    private var lines: [String] = []
+    private var partial = Data()
+    private let arrived = DispatchSemaphore(value: 0)
+
+    private static let binary: Result<URL, Error> = {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let out = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pigeon-go-pairing-peer-\(getpid())")
+        let build = Process()
+        build.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        build.arguments = ["go", "test", "-c", "-o", out.path, "./pairing"]
+        build.currentDirectoryURL = repoRoot
+        // The repo is its own module; ignore any go.work above it.
+        build.environment = ProcessInfo.processInfo.environment.merging(["GOWORK": "off"]) { _, new in new }
+        build.standardOutput = FileHandle.nullDevice
+        build.standardError = FileHandle.nullDevice
+        return Result {
+            try build.run()
+            build.waitUntilExit()
+            guard build.terminationStatus == 0 else {
+                throw NSError(domain: "Build", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "go test -c ./pairing failed (\(build.terminationStatus))"])
+            }
+            return out
+        }
+    }()
+
+    init(relayURL: String, mode: String) throws {
+        process = Process()
+        process.executableURL = try Self.binary.get()
+        process.environment = ProcessInfo.processInfo.environment.merging(
+            ["PIGEON_GO_PEER_RELAY": relayURL, "PIGEON_GO_PEER_MODE": mode]) { _, new in new }
+        let stdout = Pipe()
+        process.standardOutput = stdout
+        let stderr = Pipe()
+        process.standardError = stderr
+        stderr.fileHandleForReading.readabilityHandler = { h in
+            let data = h.availableData
+            if !data.isEmpty { FileHandle.standardError.write(data) }
+        }
+        stdout.fileHandleForReading.readabilityHandler = { [weak self] h in
+            self?.received(h.availableData)
+        }
+        try process.run()
+    }
+
+    private func received(_ data: Data) {
+        guard !data.isEmpty else { return }
+        lock.lock()
+        partial.append(data)
+        var complete: [String] = []
+        while let nl = partial.firstIndex(of: UInt8(ascii: "\n")) {
+            complete.append(String(decoding: partial[partial.startIndex..<nl], as: UTF8.self))
+            partial.removeSubrange(partial.startIndex...nl)
+        }
+        lines.append(contentsOf: complete)
+        lock.unlock()
+        for _ in complete { arrived.signal() }
+    }
+
+    /// The rest of the next line that starts with `prefix` (lines before
+    /// it are skipped). Throws after `timeout` seconds.
+    func expect(_ prefix: String, timeout: TimeInterval = 30) throws -> String {
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            lock.lock()
+            while !lines.isEmpty {
+                let line = lines.removeFirst()
+                if line == prefix { lock.unlock(); return "" }
+                if line.hasPrefix(prefix + " ") {
+                    lock.unlock()
+                    return String(line.dropFirst(prefix.count + 1))
+                }
+            }
+            lock.unlock()
+            if arrived.wait(timeout: .now() + max(0, deadline.timeIntervalSinceNow)) == .timedOut {
+                throw NSError(domain: "GoPeer", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "no \(prefix) line from the Go peer within \(timeout)s"])
+            }
+        }
+    }
+
+    func stop() {
+        if process.isRunning { process.terminate() }
+        process.waitUntilExit()
+    }
+}
+
 #endif
+
