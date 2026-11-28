@@ -27,6 +27,11 @@ pigeon_ngtcp2_transport_last_error(const pigeon_ngtcp2_transport *t);
 const char *
 pigeon_ngtcp2_transport_instance_id(const pigeon_ngtcp2_transport *t);
 
+// The PIGEON_LISTEN_CAPABILITY_LEN-byte listen capability a REGISTER with
+// an empty instance ID received (🎯T73.10), or NULL. Valid until close.
+const uint8_t *
+pigeon_ngtcp2_transport_listen_capability(const pigeon_ngtcp2_transport *t);
+
 #ifdef __cplusplus
 }
 #endif

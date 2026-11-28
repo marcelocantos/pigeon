@@ -62,7 +62,7 @@ type interopBond struct {
 
 func mintInteropBond(t *testing.T, tmp, relayURL, suffix string) *interopBond {
 	t.Helper()
-	bid, err := crypto.NewFileIdentity(tmp + "/bond-backend-" + suffix + ".json")
+	bid, err := newBackendIdentity(tmp + "/bond-backend-" + suffix + ".json")
 	if err != nil {
 		t.Fatalf("backend identity: %v", err)
 	}
@@ -495,7 +495,7 @@ func TestInteropGoBackendTwoCClients(t *testing.T) {
 	const numClients = 2
 
 	tmp := t.TempDir()
-	bid, err := crypto.NewFileIdentity(tmp + "/twoc-backend.json")
+	bid, err := newBackendIdentity(tmp + "/twoc-backend.json")
 	if err != nil {
 		t.Fatalf("backend id: %v", err)
 	}
@@ -642,7 +642,7 @@ func TestInteropCBackendTwoGoClients(t *testing.T) {
 	const numClients = 2
 
 	tmp := t.TempDir()
-	bid, err := crypto.NewFileIdentity(tmp + "/twog-backend.json")
+	bid, err := newBackendIdentity(tmp + "/twog-backend.json")
 	if err != nil {
 		t.Fatalf("backend id: %v", err)
 	}

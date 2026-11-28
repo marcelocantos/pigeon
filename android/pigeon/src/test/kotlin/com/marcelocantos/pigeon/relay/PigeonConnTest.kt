@@ -53,6 +53,9 @@ fun createTransportPair(): Pair<MockTransport, MockTransport> {
     return a to b
 }
 
+// Listen capability a fake relay appends to an empty-ID register ack (🎯T73.10).
+private val TEST_CAPABILITY = ByteArray(32) { 7 }
+
 class PigeonConnTest {
     @Test
     fun `register handshake without token`() {
@@ -66,7 +69,7 @@ class PigeonConnTest {
         // Server reads the handshake and responds with an instance ID.
         val handshake = readMessage(server.inputStream)
         assertEquals("register", String(handshake))
-        writeMessage(server.outputStream, "test-id-123".toByteArray())
+        writeMessage(server.outputStream, "test-id-123".toByteArray() + TEST_CAPABILITY)
 
         result.join(5000)
 
@@ -86,7 +89,7 @@ class PigeonConnTest {
         // Post-T45 the register greeting carries both fields once either
         // is non-empty: `register:<token>:<instanceID>` (id empty here).
         assertEquals("register:secret-token:", String(handshake))
-        writeMessage(server.outputStream, "id-456".toByteArray())
+        writeMessage(server.outputStream, "id-456".toByteArray() + TEST_CAPABILITY)
 
         thread.join(5000)
     }
@@ -96,13 +99,17 @@ class PigeonConnTest {
         val (client, server) = createTransportPair()
 
         val thread = Thread {
-            listen(client, "target-instance")
+            listen(client, "target-instance", listenCapability = TEST_CAPABILITY)
         }.also { it.start() }
 
         val handshake = readMessage(server.inputStream)
         // listen greeting echoes the instance ID in the id field:
         // `listen::<instanceID>` (token empty).
         assertEquals("listen::target-instance", String(handshake))
+        // 🎯T73.10: the relay challenges; a listen on a relay-assigned ID
+        // answers with the register ack's capability.
+        writeMessage(server.outputStream, ByteArray(32) { 9 })
+        assertContentEquals(TEST_CAPABILITY, readMessage(server.inputStream))
         // Relay acks with the instance ID before parking.
         writeMessage(server.outputStream, "target-instance".toByteArray())
 
@@ -142,7 +149,7 @@ class PigeonConnTest {
         // Server side: complete handshake, then exchange messages.
         val handshake = readMessage(serverTransport.inputStream)
         assertEquals("register", String(handshake))
-        writeMessage(serverTransport.outputStream, "id-raw".toByteArray())
+        writeMessage(serverTransport.outputStream, "id-raw".toByteArray() + TEST_CAPABILITY)
 
         // Read the message the client sent.
         val msg = readMessage(serverTransport.inputStream)
@@ -173,7 +180,7 @@ class PigeonConnTest {
 
         // Server side: complete handshake.
         readMessage(serverTransport.inputStream)
-        writeMessage(serverTransport.outputStream, "id-enc".toByteArray())
+        writeMessage(serverTransport.outputStream, "id-enc".toByteArray() + TEST_CAPABILITY)
 
         // Read the encrypted message the client sent.
         val ciphertext = readMessage(serverTransport.inputStream)
@@ -207,7 +214,7 @@ class PigeonConnTest {
 
         // Complete handshake.
         readMessage(serverTransport.inputStream)
-        writeMessage(serverTransport.outputStream, "id-dg".toByteArray())
+        writeMessage(serverTransport.outputStream, "id-dg".toByteArray() + TEST_CAPABILITY)
 
         // Receive datagram from client.
         val dg = serverTransport.receiveDatagram()
@@ -242,7 +249,7 @@ class PigeonConnTest {
 
         // Complete handshake.
         readMessage(serverTransport.inputStream)
-        writeMessage(serverTransport.outputStream, "id-edg".toByteArray())
+        writeMessage(serverTransport.outputStream, "id-edg".toByteArray() + TEST_CAPABILITY)
 
         // Receive encrypted datagram, decrypt server-side.
         val encDg = serverTransport.receiveDatagram()

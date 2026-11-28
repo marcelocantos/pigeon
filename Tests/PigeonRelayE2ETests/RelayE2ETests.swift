@@ -420,9 +420,18 @@ final class RelayE2ETests: XCTestCase {
     private func register() async throws -> (NWConnection, String) {
         let c = try await quicConnect()
         try await writeMsg(c, PigeonWire.encodeRelayGreetingRegister(token: "", instanceId: ""))
-        let id = String(decoding: try await readMsg(c), as: UTF8.self)
+        // 🎯T73.10: a relay-assigned ID is followed by the listen
+        // capability that listens on it must present.
+        let ack = try await readMsg(c)
+        let split = ack.count - listenCapabilitySize
+        XCTAssertGreaterThan(split, 0, "register ack lacks a listen capability")
+        let id = String(decoding: ack.prefix(max(split, 0)), as: UTF8.self)
+        listenCapabilities[id] = Data(ack.suffix(listenCapabilitySize))
         return (c, id)
     }
+
+    private let listenCapabilitySize = 32
+    private var listenCapabilities: [String: Data] = [:]
 
     /// Park a backend `listen` slot for `id` (T45). The relay acks with the
     /// instance ID and then bridges the next matching client onto this
@@ -431,6 +440,9 @@ final class RelayE2ETests: XCTestCase {
     private func listen(_ id: String) async throws -> NWConnection {
         let c = try await quicConnect()
         try await writeMsg(c, PigeonWire.encodeRelayGreetingListen(token: "", instanceId: id))
+        // 🎯T73.10: answer the relay's challenge with the capability.
+        _ = try await readMsg(c)
+        try await writeMsg(c, listenCapabilities[id] ?? Data())
         _ = try await readMsg(c)  // relay acks with the instance ID
         return c
     }

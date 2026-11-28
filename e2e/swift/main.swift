@@ -173,16 +173,29 @@ func test(_ name: String, _ body: @escaping () async throws -> Void) async {
 // client to a parked listen and bridges the two connections end-to-end.
 // Greetings go through the generated PigeonWire encoders.
 
+// 🎯T73.10: a relay-assigned register ack carries the instance ID followed
+// by a 32-byte listen capability; listens on that ID answer the relay's
+// challenge with it.
+let listenCapabilitySize = 32
+var listenCapabilities: [String: Data] = [:]
+
 func register(_ host: String, _ port: UInt16) async throws -> (NWConnection, String) {
     let c = try await quicConnect(host, port)
     try await writeMsg(c, PigeonWire.encodeRelayGreetingRegister(token: relayToken ?? "", instanceId: ""))
-    let id = String(decoding: try await readMsg(c), as: UTF8.self)
+    let ack = try await readMsg(c)
+    guard ack.count > listenCapabilitySize else {
+        throw NSError(domain: "", code: 0, userInfo: [NSLocalizedDescriptionKey: "register ack lacks a listen capability"])
+    }
+    let id = String(decoding: ack.prefix(ack.count - listenCapabilitySize), as: UTF8.self)
+    listenCapabilities[id] = Data(ack.suffix(listenCapabilitySize))
     return (c, id)
 }
 
 func listen(_ host: String, _ port: UInt16, _ id: String) async throws -> NWConnection {
     let c = try await quicConnect(host, port)
     try await writeMsg(c, PigeonWire.encodeRelayGreetingListen(token: relayToken ?? "", instanceId: id))
+    _ = try await readMsg(c)  // relay's ownership challenge
+    try await writeMsg(c, listenCapabilities[id] ?? Data())
     _ = try await readMsg(c)  // relay acks with the instance ID
     return c
 }

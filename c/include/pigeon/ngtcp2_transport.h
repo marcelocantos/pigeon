@@ -17,10 +17,17 @@
 //   3. Send a length-prefixed greeting on it (4-byte big-endian length):
 //      "connect:<id>", "register[:<token>[:<id>]]", or
 //      "listen[:<token>[:<id>]]" per the transport's role.
-//   4. Read the relay's framed ack: the assigned instance ID (register),
-//      the instance-ID ack (listen), or "ok" (connect, once bridged).
-//   5. Use that stream for all subsequent pigeon_transport stream calls.
-//   6. Send/receive QUIC datagrams for pigeon_transport datagram calls.
+//   4. REGISTER with an instance ID, and every LISTEN: answer the relay's
+//      ownership challenge (🎯T73.10). The relay sends a framed 32-byte
+//      ephemeral public key; reply with a framed key proof
+//      (pigeon_relay_auth_proof) or, for a LISTEN on a relay-assigned ID,
+//      the listen capability from the register ack.
+//   5. Read the relay's framed ack: the assigned instance ID (register;
+//      followed by a 32-byte listen capability when the relay assigned
+//      the ID), the instance-ID ack (listen), or "ok" (connect, once
+//      bridged).
+//   6. Use that stream for all subsequent pigeon_transport stream calls.
+//   7. Send/receive QUIC datagrams for pigeon_transport datagram calls.
 //
 // Memory model
 // ------------
@@ -108,6 +115,16 @@ typedef struct {
     int         timeout_ms;     // overall connect+handshake timeout in ms (0 = 10 000)
     pigeon_role role;           // CONNECT (default), REGISTER, or LISTEN
     const char *token;          // optional bearer token for REGISTER/LISTEN (NULL/"" = none)
+
+    // Ownership proof (🎯T73.10). identity is the X25519 keypair the
+    // instance ID derives from: required for REGISTER with a non-empty
+    // instance_id and for LISTEN on a key-derived ID. It is used during
+    // init only and not retained. listen_capability
+    // (PIGEON_LISTEN_CAPABILITY_LEN bytes) is the capability a REGISTER
+    // with an empty instance_id received; a LISTEN on that relay-assigned
+    // ID presents it in place of a key proof. NULL when unused.
+    const pigeon_keypair *identity;
+    const uint8_t        *listen_capability;
 } pigeon_ngtcp2_config;
 
 // Internal ring-buffer for stream receive data.
@@ -213,6 +230,12 @@ typedef struct pigeon_ngtcp2_transport {
     int         verify_peer;
     pigeon_role role;
     char        token[128];
+
+    // ---- ownership proof (🎯T73.10) ----
+    // Set by a REGISTER with an empty instance_id: the relay-issued
+    // capability that LISTEN dials on the assigned ID must present.
+    uint8_t     listen_capability[PIGEON_LISTEN_CAPABILITY_LEN];
+    bool        has_listen_capability;
 } pigeon_ngtcp2_transport;
 
 // Initialize the transport and establish a QUIC connection to the relay.

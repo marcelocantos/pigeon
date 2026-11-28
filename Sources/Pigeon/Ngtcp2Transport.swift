@@ -72,14 +72,26 @@ public enum Ngtcp2Role: Sendable {
     /// connection open for the instance's lifetime (no client traffic
     /// flows on it). After init, read the ID via
     /// `Ngtcp2Transport.instanceID`.
-    case register(selfInstanceID: String? = nil, token: String? = nil)
+    ///
+    /// Ownership proof (🎯T73.10): a non-empty `selfInstanceID` must be
+    /// derived from `identityPrivateKey` (the 32-byte X25519 private
+    /// key), which answers the relay's challenge. With no
+    /// `selfInstanceID` the relay assigns an ID and returns a listen
+    /// capability, read via `Ngtcp2Transport.listenCapability`.
+    case register(selfInstanceID: String? = nil, token: String? = nil,
+                  identityPrivateKey: Data? = nil)
 
     /// Backend listen slot. Runs the `listen` handshake against an
     /// already-registered instance; the relay parks the connection and
     /// bridges the next arriving client onto it end-to-end. Each
     /// accepted client rides its own listen connection — there is no
     /// per-client tag demux (docs/DESIGN.md §3 L1).
-    case listen(instanceID: String, token: String? = nil)
+    ///
+    /// Ownership proof (🎯T73.10): pass `identityPrivateKey` for a
+    /// key-derived ID, or the register's `listenCapability` for a
+    /// relay-assigned one.
+    case listen(instanceID: String, token: String? = nil,
+                identityPrivateKey: Data? = nil, listenCapability: Data? = nil)
 }
 
 /// QUIC transport for PigeonSession, backed by the vendored ngtcp2 +
@@ -97,6 +109,11 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
     /// it is the relay-assigned (or echoed self-assigned) ID after the
     /// handshake completes.
     public let instanceID: String
+
+    /// For `.register` with no `selfInstanceID`: the relay-issued listen
+    /// capability that `.listen` on `instanceID` must present
+    /// (🎯T73.10). nil otherwise.
+    public let listenCapability: Data?
 
     /// Create the transport and run the QUIC handshake plus the
     /// pigeon role handshake. Blocks the calling thread for up to
@@ -137,20 +154,47 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
         let cRole: pigeon_role
         let instanceArg: String?
         let tokenArg: String?
+        var privateKeyArg: Data? = nil
+        var capabilityArg: Data? = nil
         switch role {
         case .connect(let peerID):
             cRole = PIGEON_ROLE_CONNECT
             instanceArg = peerID
             tokenArg = nil
-        case .register(let selfID, let token):
+        case .register(let selfID, let token, let privateKey):
             cRole = PIGEON_ROLE_REGISTER
             instanceArg = selfID
             tokenArg = token
-        case .listen(let instID, let token):
+            privateKeyArg = privateKey
+        case .listen(let instID, let token, let privateKey, let capability):
             cRole = PIGEON_ROLE_LISTEN
             instanceArg = instID
             tokenArg = token
+            privateKeyArg = privateKey
+            capabilityArg = capability
         }
+
+        // Ownership proof inputs (🎯T73.10), validated before dialing.
+        let keySize = MemoryLayout.size(ofValue: pigeon_keypair().private_key)
+        var identity = pigeon_keypair()
+        defer { pigeon_secure_zero(&identity, MemoryLayout<pigeon_keypair>.size) }
+        if let privateKey = privateKeyArg {
+            let rv: Int32 = privateKey.count == keySize
+                ? privateKey.withUnsafeBytes { raw in
+                    pigeon_keypair_from_private(&identity, raw.bindMemory(to: UInt8.self).baseAddress)
+                }
+                : -1
+            if rv != 0 {
+                tPtr.deallocate()
+                throw Ngtcp2TransportError.initFailed(message: "identityPrivateKey must be a \(keySize)-byte X25519 private key")
+            }
+        }
+        let capabilityBytes = capabilityArg.map { [UInt8]($0) }
+        if let cap = capabilityBytes, cap.count != Int(PIGEON_LISTEN_CAPABILITY_LEN) {
+            tPtr.deallocate()
+            throw Ngtcp2TransportError.initFailed(message: "listenCapability must be \(PIGEON_LISTEN_CAPABILITY_LEN) bytes")
+        }
+        let hasIdentity = privateKeyArg != nil
 
         // Build the C config inside the closure so the CString pointers
         // live until pigeon_ngtcp2_transport_init returns — it copies
@@ -169,7 +213,16 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
                             cfg.timeout_ms = timeoutMs
                             cfg.role = cRole
                             cfg.token = tokC
-                            return pigeon_ngtcp2_transport_init(tPtr, &cfg)
+                            return withUnsafePointer(to: &identity) { idPtr in
+                                cfg.identity = hasIdentity ? idPtr : nil
+                                guard let cap = capabilityBytes else {
+                                    return pigeon_ngtcp2_transport_init(tPtr, &cfg)
+                                }
+                                return cap.withUnsafeBufferPointer { capPtr in
+                                    cfg.listen_capability = capPtr.baseAddress
+                                    return pigeon_ngtcp2_transport_init(tPtr, &cfg)
+                                }
+                            }
                         }
                     }
                 }
@@ -196,6 +249,9 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
         // assigned by the relay.
         let idC = pigeon_ngtcp2_transport_instance_id(tPtr)
         self.instanceID = idC.map { String(cString: $0) } ?? ""
+        self.listenCapability = pigeon_ngtcp2_transport_listen_capability(tPtr).map {
+            Data(bytes: $0, count: Int(PIGEON_LISTEN_CAPABILITY_LEN))
+        }
     }
 
     deinit {

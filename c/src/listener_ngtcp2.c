@@ -26,6 +26,8 @@
 #include "pigeon/ngtcp2_transport.h"
 #include "pigeon/pigeon.h"
 
+#include <openssl/crypto.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -68,7 +70,22 @@ typedef struct {
     char instance_id[64];
     char token[128];
     bool have_token;
+
+    // Ownership proof for each listen dial (🎯T73.10): the identity for
+    // a key-derived ID, or the register ack's capability for a
+    // relay-assigned one. Wiped by listen_dial_ctx_free.
+    pigeon_keypair identity;
+    bool           have_identity;
+    uint8_t        listen_capability[PIGEON_LISTEN_CAPABILITY_LEN];
+    bool           have_listen_capability;
 } listen_dial_ctx;
+
+static void listen_dial_ctx_free(void *p)
+{
+    if (!p) return;
+    OPENSSL_cleanse(p, sizeof(listen_dial_ctx));
+    free(p);
+}
 
 // pigeon_listen_dialer implementation: dial one fresh listen
 // connection, wait for the relay's instance-ID ack, and hand back the
@@ -94,6 +111,9 @@ static int ngtcp2_dial_listen(void *userdata,
         .timeout_ms   = 0,
         .role         = PIGEON_ROLE_LISTEN,
         .token        = ctx->have_token ? ctx->token : NULL,
+        .identity     = ctx->have_identity ? &ctx->identity : NULL,
+        .listen_capability =
+            ctx->have_listen_capability ? ctx->listen_capability : NULL,
     };
     if (pigeon_ngtcp2_transport_init(tr, &cfg) != 0) {
         free(tr);
@@ -117,6 +137,7 @@ static int ngtcp2_dial_listen(void *userdata,
 int pigeon_register(const char *relay_host,
                     const char *relay_port,
                     const char *self_instance_id,
+                    const pigeon_keypair *identity,
                     const char *token,
                     pigeon_resolve_device_fn pairing,
                     void *pairing_userdata,
@@ -126,6 +147,9 @@ int pigeon_register(const char *relay_host,
                     char *out_instance_id, size_t out_instance_id_cap)
 {
     if (!relay_host || !relay_port || !pairing || !out_listener) return -1;
+    // A requested instance ID must be proven with its keypair.
+    bool requested_id = self_instance_id != NULL && self_instance_id[0] != '\0';
+    if (requested_id && identity == NULL) return -1;
 
     // 1. Dial the register control connection. The relay echoes back
     //    the assigned instance ID (into ctrl->instance_id) and holds
@@ -143,6 +167,7 @@ int pigeon_register(const char *relay_host,
         .timeout_ms  = 0,
         .role        = PIGEON_ROLE_REGISTER,
         .token       = token,
+        .identity    = identity,
     };
     if (pigeon_ngtcp2_transport_init(ctrl, &ctrl_cfg) != 0) {
         free(ctrl);
@@ -173,6 +198,14 @@ int pigeon_register(const char *relay_host,
         snprintf(dctx->token, sizeof(dctx->token), "%s", token);
         dctx->have_token = true;
     }
+    if (ctrl->has_listen_capability) {
+        memcpy(dctx->listen_capability, ctrl->listen_capability,
+               PIGEON_LISTEN_CAPABILITY_LEN);
+        dctx->have_listen_capability = true;
+    } else if (identity != NULL) {
+        dctx->identity = *identity;
+        dctx->have_identity = true;
+    }
 
     // 3. Build the listener around the control transport + listen-dialer.
     if (pigeon_listener_init(out_listener,
@@ -183,7 +216,7 @@ int pigeon_register(const char *relay_host,
                              ngtcp2_free_trampoline,
                              pairing, pairing_userdata,
                              datagrams, datagram_count) != 0) {
-        free(dctx);
+        listen_dial_ctx_free(dctx);
         pigeon_ngtcp2_transport_close(ctrl);
         free(ctrl);
         return -1;
@@ -195,7 +228,7 @@ int pigeon_register(const char *relay_host,
     pigeon_listener_set_owned_control(*out_listener, ctrl,
                                       ngtcp2_close_trampoline,
                                       ngtcp2_free_trampoline);
-    pigeon_listener_set_dial_userdata_free(*out_listener, free);
+    pigeon_listener_set_dial_userdata_free(*out_listener, listen_dial_ctx_free);
     return 0;
 }
 

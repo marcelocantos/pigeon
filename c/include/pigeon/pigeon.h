@@ -147,6 +147,14 @@ void pigeon_init(pigeon_ctx *ctx, const pigeon_transport *transport);
 // Generate an X25519 key pair. Returns 0 on success, -1 on error.
 int pigeon_generate_keypair(pigeon_keypair *kp);
 
+// Rebuild an X25519 key pair from its 32-byte private key (for callers
+// that store only the private key). Returns 0 on success, -1 on error.
+int pigeon_keypair_from_private(pigeon_keypair *kp, const uint8_t *private_key);
+
+// Zero n bytes at buf in a way the compiler cannot elide. For wiping
+// private keys and capabilities held by language bindings.
+void pigeon_secure_zero(void *buf, size_t n);
+
 // Fill buf with n cryptographically-secure random bytes. Used to mint the
 // per-session activation nonce (see PIGEON_AUTH_NONCE_LEN in activation.h).
 void pigeon_random_bytes(uint8_t *buf, size_t n);
@@ -187,6 +195,50 @@ int pigeon_sas_commit(const uint8_t *eph_pub,
 int pigeon_sas_commit_verify(const uint8_t *eph_pub,
                              const uint8_t *blind,
                              const uint8_t *commit);
+
+// --- Relay ownership proof (🎯T73.10) ---
+//
+// Registering or listening on an instance ID requires proof of the
+// X25519 private key the ID is derived from:
+//
+//   instance_id = base64url-nopad(SHA-256(public_key)[:16])
+//
+// The relay sends a 32-byte ephemeral public key R; the peer replies
+// with S || tag (PIGEON_RELAY_AUTH_PROOF_LEN bytes), where S is its
+// static public key and
+//
+//   key = HKDF-SHA256(X25519(s, R), salt = empty, info = "pigeon/v2/relay-auth")
+//   tag = HMAC-SHA256(key, role || uvarint(len(id)) || id || R || S)
+//
+// A register with an empty instance ID skips the proof; the relay
+// appends a PIGEON_LISTEN_CAPABILITY_LEN-byte listen capability to the
+// register ack, and listens on that ID reply with it instead.
+
+#define PIGEON_RELAY_AUTH_ROLE_REGISTER 0x01
+#define PIGEON_RELAY_AUTH_ROLE_LISTEN   0x02
+#define PIGEON_RELAY_AUTH_CHALLENGE_LEN 32
+#define PIGEON_RELAY_AUTH_PROOF_LEN     64
+#define PIGEON_LISTEN_CAPABILITY_LEN    32
+
+// Instance-ID length (excluding NUL) for a key-derived ID.
+#define PIGEON_INSTANCE_ID_LEN 22
+
+// Derive the instance ID for a 32-byte X25519 public key. Writes a
+// NUL-terminated string into out (out_cap must be > PIGEON_INSTANCE_ID_LEN).
+// Returns 0 on success, -1 on error.
+int pigeon_instance_id_from_public_key(const uint8_t *public_key,
+                                       char *out, size_t out_cap);
+
+// Compute the reply to a relay ownership challenge. role is
+// PIGEON_RELAY_AUTH_ROLE_REGISTER or _LISTEN; challenge is the relay's
+// PIGEON_RELAY_AUTH_CHALLENGE_LEN-byte ephemeral public key. Writes
+// PIGEON_RELAY_AUTH_PROOF_LEN bytes (S || tag) to out_proof. Returns 0
+// on success, -1 on error (including an all-zero DH result).
+int pigeon_relay_auth_proof(const pigeon_keypair *identity,
+                            uint8_t role,
+                            const char *instance_id, size_t instance_id_len,
+                            const uint8_t *challenge,
+                            uint8_t *out_proof);
 
 // Initialise a channel with separate send/recv keys.
 void pigeon_channel_init(pigeon_channel *ch,
@@ -766,9 +818,18 @@ int pigeon_session_accept_incoming_stream(pigeon_session *s,
 // truncated if the buffer is too small), and returns 0. The listener
 // owns the register control transport; pigeon_listener_close tears it
 // down. Each accepted Session owns its own listen transport.
+//
+// self_instance_id NULL/"" asks the relay to assign a random ID (pairing-
+// time instances); identity may then be NULL, and the listener's listen
+// dials present the capability the relay returns. A non-empty
+// self_instance_id must be derived from identity (see
+// pigeon_instance_id_from_public_key), which answers the relay's
+// ownership challenge on the register and on every listen dial. The
+// listener keeps a copy of identity and wipes it on close.
 int pigeon_register(const char *relay_host,
                     const char *relay_port,
                     const char *self_instance_id,  // may be NULL
+                    const pigeon_keypair *identity, // required with self_instance_id
                     const char *token,             // may be NULL
                     pigeon_resolve_device_fn pairing,
                     void *pairing_userdata,

@@ -225,9 +225,15 @@ object PigeonNative {
     // IllegalArgumentException, rather than being silently ignored.
     // REGISTER/LISTEN may send a token. Production passes verifyPeer=true;
     // an insecure connection requires an explicit device-test opt-out.
+    // Ownership proof (🎯T73.10): REGISTER with a non-empty instanceId and
+    // LISTEN on a key-derived ID pass identityPrivateKey (the 32-byte X25519
+    // private key the ID derives from); LISTEN on a relay-assigned ID passes
+    // the 32-byte listenCapability from its register ack. CONNECT passes
+    // null for both.
     @JvmStatic external fun connectionOpen(
         host: String, port: String, instanceId: String, role: Int,
         token: String?, verifyPeer: Boolean, caCertFile: String?, timeoutMs: Int,
+        identityPrivateKey: ByteArray?, listenCapability: ByteArray?,
     ): Long
 
     /** channel must be a live channelInit handle; pairing CONNECT requires an

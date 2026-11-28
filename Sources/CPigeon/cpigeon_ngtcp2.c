@@ -48,3 +48,9 @@ pigeon_ngtcp2_transport_instance_id(const pigeon_ngtcp2_transport *t)
 {
     return t ? t->instance_id : "";
 }
+
+const uint8_t *
+pigeon_ngtcp2_transport_listen_capability(const pigeon_ngtcp2_transport *t)
+{
+    return (t && t->has_listen_capability) ? t->listen_capability : NULL;
+}

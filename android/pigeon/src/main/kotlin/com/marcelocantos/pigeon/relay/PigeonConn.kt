@@ -58,6 +58,11 @@ class PigeonConn internal constructor(
     private val transport: QuicTransport,
     /** The relay-assigned instance ID. */
     val instanceID: String,
+    /**
+     * For a [register] with an empty instance ID: the relay-issued capability
+     * that [listen] on [instanceID] must present (🎯T73.10). null otherwise.
+     */
+    val listenCapability: ByteArray? = null,
 ) {
     private var channel: E2EChannel? = null
     private var dgChannel: E2EChannel? = null
@@ -139,12 +144,16 @@ class PigeonConn internal constructor(
  * client traffic flows on it — each accepted client rides its own listen
  * connection (see [listen]).
  *
- * Sends the `register[:token[:instanceID]]` greeting over [transport] and
- * reads the relay-assigned instance ID.
+ * Sends the `register[:token[:instanceID]]` greeting over [transport],
+ * proves ownership of a requested [instanceID] with [identity] (🎯T73.10),
+ * and reads the relay-assigned instance ID. With an empty [instanceID]
+ * the relay assigns one and returns a listen capability
+ * ([PigeonConn.listenCapability]) after it.
  *
  * @param transport a QUIC transport connected to the relay with ALPN "pigeon"
  * @param token optional bearer token for authentication
  * @param instanceID optional requested instance ID (relay echoes it back)
+ * @param identity the keypair [instanceID] derives from; required with [instanceID]
  * @return a [PigeonConn] holding the control connection
  */
 fun register(
@@ -152,12 +161,20 @@ fun register(
     token: String? = null,
     host: String? = null,
     instanceID: String = "",
+    identity: RelayIdentity? = null,
 ): PigeonConn {
+    require(instanceID.isEmpty() || identity != null) { "a requested instance ID needs its identity" }
     if (host != null) wakeRelay(host)
     val greeting = PigeonWire.encodeRelayGreetingRegister(token ?: "", instanceID)
     writeMessage(transport.outputStream, greeting)
-    val id = readMessage(transport.inputStream)
-    return PigeonConn(transport, String(id))
+    if (instanceID.isNotEmpty()) {
+        RelayAuth.answer(transport, RelayAuth.ROLE_REGISTER, instanceID, identity, null)
+    }
+    val ack = readMessage(transport.inputStream)
+    if (instanceID.isNotEmpty()) return PigeonConn(transport, String(ack, Charsets.UTF_8))
+    check(ack.size > RelayAuth.CAPABILITY_SIZE) { "register ack lacks a listen capability" }
+    val split = ack.size - RelayAuth.CAPABILITY_SIZE
+    return PigeonConn(transport, String(ack, 0, split, Charsets.UTF_8), ack.copyOfRange(split, ack.size))
 }
 
 /**
@@ -168,7 +185,10 @@ fun register(
  * connections end-to-end. The returned [PigeonConn] then carries that one
  * client's traffic.
  *
- * Sends the `listen[:token[:instanceID]]` greeting over [transport].
+ * Sends the `listen[:token[:instanceID]]` greeting over [transport] and
+ * answers the relay's ownership challenge (🎯T73.10): with [identity] for
+ * a key-derived ID, or with [listenCapability] (from the register ack)
+ * for a relay-assigned one.
  *
  * @param transport a QUIC transport connected to the relay with ALPN "pigeon"
  * @param instanceID the instance to listen on (from [register])
@@ -180,10 +200,14 @@ fun listen(
     instanceID: String,
     token: String? = null,
     host: String? = null,
+    identity: RelayIdentity? = null,
+    listenCapability: ByteArray? = null,
 ): PigeonConn {
+    require(identity != null || listenCapability != null) { "listen needs an identity or listen capability" }
     if (host != null) wakeRelay(host)
     val greeting = PigeonWire.encodeRelayGreetingListen(token ?: "", instanceID)
     writeMessage(transport.outputStream, greeting)
+    RelayAuth.answer(transport, RelayAuth.ROLE_LISTEN, instanceID, identity, listenCapability)
     // Ack carries the instance ID; the connection then parks until a
     // client is bridged onto it.
     readMessage(transport.inputStream)

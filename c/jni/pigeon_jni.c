@@ -1305,19 +1305,58 @@ static void throw_state(JNIEnv *env, const char *msg)
 
 // Kotlin: connectionOpen(String host, String port, String instanceId,
 //     int role, String? token, boolean verifyPeer, String? caCertFile,
-//     int timeoutMs): Long. Production callers pass verifyPeer=true;
-// disabling verification is an explicit test/development decision.
+//     int timeoutMs, ByteArray? identityPrivateKey,
+//     ByteArray? listenCapability): Long. Production callers pass
+// verifyPeer=true; disabling verification is an explicit
+// test/development decision.
+//
+// Ownership proof (🎯T73.10): REGISTER with a non-empty instanceId and
+// LISTEN on a key-derived ID need identityPrivateKey, the 32-byte X25519
+// private key the ID derives from. LISTEN on a relay-assigned ID passes
+// the 32-byte listenCapability from that ID's register ack instead.
+// Both must be null for CONNECT.
 JNIEXPORT jlong JNICALL
 Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionOpen(
     JNIEnv *env, jclass cls, jstring host, jstring port, jstring instanceId,
     jint role, jstring token, jboolean verifyPeer, jstring caCertFile,
-    jint timeoutMs)
+    jint timeoutMs, jbyteArray identityPrivateKey, jbyteArray listenCapability)
 {
     (void)cls;
     if (!host || !port || !instanceId || role < PIGEON_ROLE_CONNECT ||
         role > PIGEON_ROLE_LISTEN || timeoutMs < 0) {
         throw_argument(env, "invalid connection configuration");
         return 0;
+    }
+    if (identityPrivateKey &&
+        (*env)->GetArrayLength(env, identityPrivateKey) != (jsize)sizeof(((pigeon_keypair *)0)->private_key)) {
+        throw_argument(env, "identityPrivateKey must be 32 bytes");
+        return 0;
+    }
+    if (listenCapability &&
+        (*env)->GetArrayLength(env, listenCapability) != PIGEON_LISTEN_CAPABILITY_LEN) {
+        throw_argument(env, "listenCapability must be 32 bytes");
+        return 0;
+    }
+    if (role == PIGEON_ROLE_CONNECT && (identityPrivateKey || listenCapability)) {
+        throw_argument(env, "CONNECT takes no identity or listen capability");
+        return 0;
+    }
+    pigeon_keypair identity;
+    bool have_identity = false;
+    if (identityPrivateKey) {
+        uint8_t priv[sizeof(identity.private_key)];
+        (*env)->GetByteArrayRegion(env, identityPrivateKey, 0, (jsize)sizeof(priv), (jbyte *)priv);
+        int rv = pigeon_keypair_from_private(&identity, priv);
+        pigeon_secure_zero(priv, sizeof(priv));
+        if (rv != 0) {
+            throw_argument(env, "invalid identityPrivateKey");
+            return 0;
+        }
+        have_identity = true;
+    }
+    uint8_t capability[PIGEON_LISTEN_CAPABILITY_LEN];
+    if (listenCapability) {
+        (*env)->GetByteArrayRegion(env, listenCapability, 0, PIGEON_LISTEN_CAPABILITY_LEN, (jbyte *)capability);
     }
     const char *h = (*env)->GetStringUTFChars(env, host, NULL);
     const char *p = (*env)->GetStringUTFChars(env, port, NULL);
@@ -1343,6 +1382,8 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionOpen(
         .role = (pigeon_role)role, .token = tok,
         .verify_peer = verifyPeer == JNI_TRUE, .ca_cert_file = ca,
         .timeout_ms = timeoutMs,
+        .identity = have_identity ? &identity : NULL,
+        .listen_capability = listenCapability ? capability : NULL,
     };
     if (pigeon_ngtcp2_transport_init(&c->transport, &cfg) != 0) {
         // init cleans up its own partial state on error.
@@ -1352,6 +1393,8 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionOpen(
     }
     result = (jlong)(intptr_t)c;
 done:
+    pigeon_secure_zero(&identity, sizeof(identity));
+    pigeon_secure_zero(capability, sizeof(capability));
     if (ca) (*env)->ReleaseStringUTFChars(env, caCertFile, ca);
     if (tok) (*env)->ReleaseStringUTFChars(env, token, tok);
     if (id) (*env)->ReleaseStringUTFChars(env, instanceId, id);

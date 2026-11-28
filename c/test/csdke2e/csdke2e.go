@@ -49,11 +49,57 @@ package csdke2e
 import "C"
 
 import (
+	"crypto/ecdh"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"runtime/cgo"
+	"sync"
 	"unsafe"
+
+	"github.com/marcelocantos/pigeon/crypto"
 )
+
+// --- backend identities (🎯T73.10) ---
+
+// backendKeys maps a backend instance ID to its X25519 keypair so
+// registerBackend can answer the relay's ownership challenge. Populated
+// by newBackendIdentity; crypto.Identity itself never exposes the key.
+var backendKeys sync.Map // string → C.pigeon_keypair
+
+// newBackendIdentity creates (or loads) a file identity at path and
+// records its X25519 keypair for registerBackend, which hands it to
+// the C SDK's pigeon_register.
+func newBackendIdentity(path string) (crypto.Identity, error) {
+	id, err := crypto.NewFileIdentity(path)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var blob struct {
+		X25519Private []byte `json:"x25519_private"`
+	}
+	if err := json.Unmarshal(raw, &blob); err != nil {
+		return nil, fmt.Errorf("parse identity %s: %w", path, err)
+	}
+	priv, err := ecdh.X25519().NewPrivateKey(blob.X25519Private)
+	if err != nil {
+		return nil, fmt.Errorf("identity %s: %w", path, err)
+	}
+	var kp C.pigeon_keypair
+	for i, b := range priv.Bytes() {
+		kp.private_key[i] = C.uint8_t(b)
+	}
+	for i, b := range priv.PublicKey().Bytes() {
+		kp.public_key[i] = C.uint8_t(b)
+	}
+	backendKeys.Store(id.InstanceID(), kp)
+	return id, nil
+}
 
 // --- pigeon_register ---
 
@@ -62,6 +108,16 @@ import (
 // is invoked synchronously from pigeon_listener_accept whenever a
 // new client primary arrives.
 func registerBackend(host, port, selfInstanceID string,
+	datagrams map[string]uint64,
+	resolver func(deviceID string) (*PairingRecord, bool),
+) (*listenerHandle, error) {
+	return registerBackendAs(host, port, selfInstanceID, selfInstanceID, datagrams, resolver)
+}
+
+// registerBackendAs is registerBackend presenting the keypair recorded
+// for keyOwnerID while claiming selfInstanceID. Passing a different
+// keyOwnerID models a squatter (🎯T73.10); the relay must refuse it.
+func registerBackendAs(host, port, selfInstanceID, keyOwnerID string,
 	datagrams map[string]uint64,
 	resolver func(deviceID string) (*PairingRecord, bool),
 ) (*listenerHandle, error) {
@@ -85,9 +141,18 @@ func registerBackend(host, port, selfInstanceID string,
 	box := (*resolveBox)(C.malloc(C.size_t(unsafe.Sizeof(resolveBox{}))))
 	box.handle = C.uintptr_t(rh)
 
+	// The relay demands proof of the key behind a requested ID. An ID
+	// with no recorded key registers without one and is refused.
+	var identity *C.pigeon_keypair
+	if v, ok := backendKeys.Load(keyOwnerID); ok {
+		// pigeon_register copies the keypair; it does not retain this pointer.
+		kp := v.(C.pigeon_keypair)
+		identity = &kp
+	}
+
 	var l *C.pigeon_listener
 	var assigned [128]C.char
-	rv := C.pigeon_register(cHost, cPort, cID /*token*/, nil,
+	rv := C.pigeon_register(cHost, cPort, cID, identity /*token*/, nil,
 		C.pigeon_resolve_device_fn(C.csdke2eResolveTrampoline),
 		unsafe.Pointer(box),
 		defsPtr, C.size_t(n),

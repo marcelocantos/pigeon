@@ -174,7 +174,7 @@ internal object NativeRelayClientDriver : RelayClientDriver {
         // The CONNECT greeting cannot carry a bearer token; never discard it.
         require(token.isNullOrEmpty()) { "CONNECT bearer token is not supported" }
         val connection = PigeonNative.connectionOpen(endpoint.host, endpoint.port, instanceID,
-            0, null, tls.verifyPeer, tls.caCertFile, tls.timeoutMs)
+            0, null, tls.verifyPeer, tls.caCertFile, tls.timeoutMs, null, null)
         check(connection != 0L) { "native relay connection failed" }
         var channel = 0L
         try {

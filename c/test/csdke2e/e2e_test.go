@@ -113,7 +113,7 @@ type bond struct {
 
 func mintBond(t *testing.T, tmp, relayURL, suffix string) *bond {
 	t.Helper()
-	bid, err := crypto.NewFileIdentity(tmp + "/backend-" + suffix + ".json")
+	bid, err := newBackendIdentity(tmp + "/backend-" + suffix + ".json")
 	if err != nil {
 		t.Fatalf("backend identity: %v", err)
 	}
@@ -499,7 +499,7 @@ func TestCSDKTwoConcurrentClients(t *testing.T) {
 	const numClients = 2
 
 	tmp := t.TempDir()
-	bid, err := crypto.NewFileIdentity(tmp + "/backend.json")
+	bid, err := newBackendIdentity(tmp + "/backend.json")
 	if err != nil {
 		t.Fatalf("backend id: %v", err)
 	}

@@ -3,6 +3,7 @@
 
 #if canImport(Network)
 
+import CryptoKit
 import Foundation
 import Network
 
@@ -57,6 +58,10 @@ public final class PigeonConn: @unchecked Sendable {
     /// The relay-assigned instance ID (set after register, or the target ID for connect).
     public let instanceID: String
 
+    /// For a `register` (relay-assigned ID): the capability that `listen`
+    /// on `instanceID` must present (🎯T73.10). nil otherwise.
+    public let listenCapability: Data?
+
     private let connection: NWConnection
     private let queue: DispatchQueue
     private let datagramQueue: DispatchQueue
@@ -64,11 +69,13 @@ public final class PigeonConn: @unchecked Sendable {
     /// Buffer for received datagrams, consumed by `recvDatagram`.
     private let datagramContinuations = DatagramChannel()
 
-    private init(connection: NWConnection, queue: DispatchQueue, instanceID: String) {
+    private init(connection: NWConnection, queue: DispatchQueue, instanceID: String,
+                 listenCapability: Data? = nil) {
         self.connection = connection
         self.queue = queue
         self.datagramQueue = DispatchQueue(label: "com.pigeon.datagram", target: queue)
         self.instanceID = instanceID
+        self.listenCapability = listenCapability
     }
 
     // MARK: - Public API
@@ -108,11 +115,18 @@ public final class PigeonConn: @unchecked Sendable {
         // Send handshake.
         try await writeMessage(conn, handshake)
 
-        // Read instance ID.
-        let idData = try await readMessage(conn)
-        let instanceID = String(decoding: idData, as: UTF8.self)
+        // Read the relay-assigned instance ID, followed by the listen
+        // capability that binds listens on it to this registrant (🎯T73.10).
+        let ack = try await readMessage(conn)
+        guard ack.count > RelayAuth.capabilitySize else {
+            throw PigeonRelayError.handshakeFailed("register ack lacks a listen capability")
+        }
+        let split = ack.count - RelayAuth.capabilitySize
+        let instanceID = String(decoding: ack.prefix(split), as: UTF8.self)
+        let capability = Data(ack.suffix(RelayAuth.capabilitySize))
 
-        let pigeonConn = PigeonConn(connection: conn, queue: queue, instanceID: instanceID)
+        let pigeonConn = PigeonConn(connection: conn, queue: queue, instanceID: instanceID,
+                                    listenCapability: capability)
         pigeonConn.startDatagramReceiver()
         return pigeonConn
     }
@@ -127,14 +141,21 @@ public final class PigeonConn: @unchecked Sendable {
     /// connection, so `listen` is offered for callers that want to park
     /// an explicit slot for `instanceID` before a client connects.
     ///
-    /// The relay acks the greeting (echoing the instance ID) and then
-    /// parks the connection until a client matches.
+    /// The relay first challenges the listen (🎯T73.10): pass `identity`
+    /// for a key-derived ID, or `listenCapability` (from `register`) for a
+    /// relay-assigned one. It then acks the greeting (echoing the instance
+    /// ID) and parks the connection until a client matches.
     public static func listen(
         host: String, port: UInt16,
         instanceID: String,
         token: String? = nil,
+        identity: Curve25519.KeyAgreement.PrivateKey? = nil,
+        listenCapability: Data? = nil,
         quicOptions: NWProtocolQUIC.Options? = nil
     ) async throws -> PigeonConn {
+        guard identity != nil || listenCapability?.count == RelayAuth.capabilitySize else {
+            throw PigeonRelayError.handshakeFailed("listen needs an identity or a 32-byte listen capability")
+        }
         await wakeRelay(host: host, port: port)
 
         let handshake = PigeonWire.encodeRelayGreetingListen(
@@ -144,6 +165,18 @@ public final class PigeonConn: @unchecked Sendable {
         let (conn, queue) = try await openConnection(host: host, port: port, quicOptions: quicOptions)
 
         try await writeMessage(conn, handshake)
+
+        let challenge = try await readMessage(conn)
+        if let capability = listenCapability {
+            guard challenge.count == RelayAuth.keySize else {
+                throw PigeonRelayError.handshakeFailed("relay challenge has the wrong length")
+            }
+            try await writeMessage(conn, capability)
+        } else if let identity {
+            try await writeMessage(conn, try RelayAuth.proof(
+                identity: identity, role: RelayAuth.roleListen,
+                instanceID: instanceID, challenge: challenge))
+        }
 
         // The relay acks the listen greeting (echoing the instance ID)
         // once the slot is parked.

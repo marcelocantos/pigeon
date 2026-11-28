@@ -38,6 +38,7 @@
 #include <ngtcp2/ngtcp2_crypto_quictls.h>
 
 // OpenSSL headers (from vendored quictls build).
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
@@ -1158,8 +1159,65 @@ static int build_handshake(const pigeon_ngtcp2_transport *t,
     return n;
 }
 
+// Length of the 4-byte big-endian frame header (matches Go writeMessage).
+#define FRAME_HEADER_LEN 4
+
+// Write one length-prefixed message on the primary stream and flush it.
+static int send_frame(pigeon_ngtcp2_transport *t,
+                      const uint8_t *payload, size_t payload_len)
+{
+    uint8_t frame[FRAME_HEADER_LEN + 256];
+    if (payload_len > sizeof(frame) - FRAME_HEADER_LEN) {
+        set_error(t, "frame too long");
+        return -1;
+    }
+    frame[0] = (uint8_t)(payload_len >> 24);
+    frame[1] = (uint8_t)(payload_len >> 16);
+    frame[2] = (uint8_t)(payload_len >>  8);
+    frame[3] = (uint8_t)(payload_len);
+    memcpy(frame + FRAME_HEADER_LEN, payload, payload_len);
+    if (write_stream(t, t->stream_id, frame, FRAME_HEADER_LEN + payload_len, 0) != 0) {
+        return -1;
+    }
+    return write_quic(t);
+}
+
+// Read one length-prefixed message from the primary stream (still the
+// legacy t->recv_buf — must run before the primary is promoted to a
+// multi-channel slot). Fails if the payload exceeds cap.
+static int read_frame(pigeon_ngtcp2_transport *t,
+                      uint8_t *buf, size_t cap, size_t *out_len,
+                      const char *what)
+{
+    char msg[96];
+    uint8_t hdr[FRAME_HEADER_LEN];
+    size_t got = 0;
+    if (raw_recv_stream(t, hdr, FRAME_HEADER_LEN, &got) != 0 ||
+        got != FRAME_HEADER_LEN) {
+        snprintf(msg, sizeof(msg), "read %s length", what);
+        set_error(t, msg);
+        return -1;
+    }
+    uint32_t plen = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16)
+                  | ((uint32_t)hdr[2] << 8)  |  (uint32_t)hdr[3];
+    if (plen > cap) {
+        snprintf(msg, sizeof(msg), "%s too long", what);
+        set_error(t, msg);
+        return -1;
+    }
+    got = 0;
+    if (plen > 0 &&
+        (raw_recv_stream(t, buf, plen, &got) != 0 || got != plen)) {
+        snprintf(msg, sizeof(msg), "read %s payload", what);
+        set_error(t, msg);
+        return -1;
+    }
+    *out_len = plen;
+    return 0;
+}
+
 // Send the pigeon handshake as a length-prefixed message on the established
-// bidi stream. Frame: 4-byte BE length + payload (matches Go writeMessage).
+// bidi stream.
 static int send_pigeon_handshake(pigeon_ngtcp2_transport *t)
 {
     char msg[256];
@@ -1168,51 +1226,81 @@ static int send_pigeon_handshake(pigeon_ngtcp2_transport *t)
         set_error(t, "handshake too long");
         return -1;
     }
-
-    uint8_t frame[4 + sizeof(msg)];
-    size_t payload_len = (size_t)msg_len;
-    frame[0] = (uint8_t)(payload_len >> 24);
-    frame[1] = (uint8_t)(payload_len >> 16);
-    frame[2] = (uint8_t)(payload_len >>  8);
-    frame[3] = (uint8_t)(payload_len);
-    memcpy(frame + 4, msg, payload_len);
-
-    return write_stream(t, t->stream_id, frame, 4 + payload_len, 0);
+    return send_frame(t, (const uint8_t *)msg, (size_t)msg_len);
 }
 
-// Read the relay's framed greeting ack from the primary stream (still
-// the legacy t->recv_buf — must run before the primary is promoted to
-// a multi-channel slot). Under T45 every role gets a reply:
+// Answer the relay's ownership challenge (🎯T73.10) for a REGISTER with
+// a requested instance ID or any LISTEN. Reads the relay's ephemeral
+// public key and replies with the listen capability (LISTEN on a
+// relay-assigned ID) or a key proof from cfg->identity.
+static int answer_relay_challenge(pigeon_ngtcp2_transport *t,
+                                  const pigeon_ngtcp2_config *cfg)
+{
+    uint8_t challenge[PIGEON_RELAY_AUTH_CHALLENGE_LEN];
+    size_t len = 0;
+    if (read_frame(t, challenge, sizeof(challenge), &len, "relay challenge") != 0) {
+        return -1;
+    }
+    if (len != sizeof(challenge)) {
+        set_error(t, "relay challenge has the wrong length");
+        return -1;
+    }
+
+    if (t->role == PIGEON_ROLE_LISTEN && cfg->listen_capability != NULL) {
+        return send_frame(t, cfg->listen_capability, PIGEON_LISTEN_CAPABILITY_LEN);
+    }
+    if (cfg->identity == NULL) {
+        set_error(t, "relay challenge needs an identity or listen capability");
+        return -1;
+    }
+    uint8_t role = (t->role == PIGEON_ROLE_REGISTER)
+                 ? PIGEON_RELAY_AUTH_ROLE_REGISTER
+                 : PIGEON_RELAY_AUTH_ROLE_LISTEN;
+    uint8_t proof[PIGEON_RELAY_AUTH_PROOF_LEN];
+    if (pigeon_relay_auth_proof(cfg->identity, role,
+                                t->instance_id, strlen(t->instance_id),
+                                challenge, proof) != 0) {
+        set_error(t, "relay auth proof failed");
+        return -1;
+    }
+    return send_frame(t, proof, sizeof(proof));
+}
+
+// Read the relay's framed greeting ack. Under T45 every role gets a reply:
 //   REGISTER → the assigned instance ID (stored into t->instance_id),
+//              followed by the listen capability when the relay
+//              assigned the ID (stored into t->listen_capability),
 //   LISTEN   → the instance-ID ack (consumed),
 //   CONNECT  → an "ok" ack confirming the end-to-end bridge (consumed).
 // Returns 0 on success, -1 on overflow / transport error.
 static int read_greeting_ack(pigeon_ngtcp2_transport *t)
 {
-    uint8_t hdr[4];
-    size_t got = 0;
-    if (raw_recv_stream(t, hdr, 4, &got) != 0 || got != 4) {
-        set_error(t, "read greeting ack length");
-        return -1;
-    }
-    uint32_t plen = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16)
-                  | ((uint32_t)hdr[2] << 8)  |  (uint32_t)hdr[3];
-    if (plen >= sizeof(t->instance_id)) {
-        set_error(t, "greeting ack too long");
-        return -1;
-    }
-    uint8_t payload[64];
-    got = 0;
-    if (plen > 0 &&
-        (raw_recv_stream(t, payload, plen, &got) != 0 || got != plen)) {
-        set_error(t, "read greeting ack payload");
+    uint8_t payload[sizeof(t->instance_id) + PIGEON_LISTEN_CAPABILITY_LEN];
+    size_t plen = 0;
+    if (read_frame(t, payload, sizeof(payload), &plen, "greeting ack") != 0) {
         return -1;
     }
     if (t->role == PIGEON_ROLE_REGISTER) {
         // The relay assigns (or echoes) the instance ID; adopt it so
-        // the listener and listen dials use the canonical value.
-        memcpy(t->instance_id, payload, plen);
-        t->instance_id[plen] = '\0';
+        // the listener and listen dials use the canonical value. A
+        // relay-assigned ID carries the listen capability after it.
+        size_t id_len = plen;
+        if (t->instance_id[0] == '\0') {
+            if (plen <= PIGEON_LISTEN_CAPABILITY_LEN) {
+                set_error(t, "register ack lacks a listen capability");
+                return -1;
+            }
+            id_len = plen - PIGEON_LISTEN_CAPABILITY_LEN;
+            memcpy(t->listen_capability, payload + id_len,
+                   PIGEON_LISTEN_CAPABILITY_LEN);
+            t->has_listen_capability = true;
+        }
+        if (id_len >= sizeof(t->instance_id)) {
+            set_error(t, "greeting ack too long");
+            return -1;
+        }
+        memcpy(t->instance_id, payload, id_len);
+        t->instance_id[id_len] = '\0';
     }
     // LISTEN / CONNECT acks are consumed for their gating effect only.
     return 0;
@@ -1419,11 +1507,16 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
         pigeon_ngtcp2_transport_close(t);
         return -1;
     }
-    if (write_quic(t) != 0) {
+    t->handshake_done = 1;
+
+    // 6a. Ownership proof (🎯T73.10): REGISTER with a requested ID and
+    //     every LISTEN answer the relay's challenge before the ack.
+    bool needs_proof = t->role == PIGEON_ROLE_LISTEN ||
+        (t->role == PIGEON_ROLE_REGISTER && t->instance_id[0] != '\0');
+    if (needs_proof && answer_relay_challenge(t, cfg) != 0) {
         pigeon_ngtcp2_transport_close(t);
         return -1;
     }
-    t->handshake_done = 1;
 
     // 6b. Read the relay's framed greeting ack on the primary (T45):
     //     REGISTER → assigned instance ID, LISTEN/CONNECT → ack. Must
@@ -1508,6 +1601,8 @@ void pigeon_ngtcp2_transport_close(pigeon_ngtcp2_transport *t)
         t->dgram_data[idx] = NULL;
     }
     t->dgram_count = 0;
+    OPENSSL_cleanse(t->listen_capability, sizeof(t->listen_capability));
+    t->has_listen_capability = false;
     if (t->io_ready) pthread_mutex_unlock(&t->io_mu);
 }
 

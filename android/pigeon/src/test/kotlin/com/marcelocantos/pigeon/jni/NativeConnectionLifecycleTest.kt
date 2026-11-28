@@ -131,7 +131,7 @@ class NativeConnectionLifecycleTest {
             repeat(8) {
                 assertThrows(RuntimeException::class.java) {
                     PigeonNative.connectionOpen("127.0.0.1", unused.toString(),
-                        record.peerInstanceID, 0, null, false, null, 250)
+                        record.peerInstanceID, 0, null, false, null, 250, null, null)
                 }
             }
             val afterFailedDials = File("/dev/fd").list()?.size
@@ -139,7 +139,7 @@ class NativeConnectionLifecycleTest {
             assertTrue(afterFailedDials <= beforeFailedDials + 3,
                 "failed native connects leaked descriptors: $beforeFailedDials -> $afterFailedDials")
             val conn = PigeonNative.connectionOpen("127.0.0.1", udp.toString(),
-                record.peerInstanceID, 0, null, false, null, 5_000)
+                record.peerInstanceID, 0, null, false, null, 5_000, null, null)
             assertTrue(conn != 0L)
             val session = try {
                 PigeonNative.connectionActivate(conn, deviceID, record.toNativeBytes(), null, null)
