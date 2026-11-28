@@ -558,10 +558,10 @@ verifies. Step API `pigeon_session_handshake_*` plus `pigeon_session_connect` /
 `pigeon_listener_init` takes `pigeon_listener_args` (static key + lookup) and
 serves `InstanceID(identity)`; `pigeon_register` takes `pigeon_register_args`
 (identity required) and `pigeon_connect` takes `pigeon_connect_args` (identity
-key pair, v2 record, route). The core has no clock: the transport must bound
-the handshake (`PIGEON_SESSION_DEADLINE_MS`); the ngtcp2 transport has no
-per-read deadline yet, so `pigeon_listener_accept` relies on QUIC idle
-timeouts. Removed: the v1 `auth_request` / `auth_ok` activation
+key pair, v2 record, route). The core has no clock: it arms the
+transport's `set_read_deadline` for the handshake (`PIGEON_SESSION_DEADLINE_MS`;
+🎯T73.12) and fails with `PIGEON_ERR_TIMEOUT`; the ngtcp2 transport implements
+it, so `pigeon_listener_accept` and `pigeon_connect` are bounded. Removed: the v1 `auth_request` / `auth_ok` activation
 (`pigeon/activation.h`: `pigeon_encode_auth_*`, `pigeon_decode_auth_*`,
 `pigeon_run_backend_activation`, `pigeon_run_client_activation`,
 `PIGEON_AUTH_*`), `pigeon_connect_on_transport`, `pigeon_resolve_device_fn`,
@@ -606,6 +606,20 @@ truncation error; datagrams carry an explicit sequence checked against a
 ciphertext. Status codes are `PIGEON_OK` / `PIGEON_ERR_*`, and
 `recv_on_stream` may return `PIGEON_TRANSPORT_STREAM_END` for a clean FIN.
 
+**Connection control (🎯T73.12):** `pigeon_transport` gained three optional
+trailing callbacks (a zeroed vtable keeps working): `set_read_deadline` (the
+core arms the 10 s handshake deadline with it and reports
+`PIGEON_ERR_TIMEOUT`), `abort` (called with `PIGEON_ABORT_ERROR_CODE` 0x1 on
+every session, session-handshake and pairing abort) and `release_stream`
+(`pigeon_stream_free` now releases its handle, so on a transport with that
+hook streams must be freed before the transport is freed).
+`pigeon_stream_reset` no longer waits for a sender blocked in the transport.
+Fuzzing builds (`c/fuzz/`, `make fuzz`) define
+`PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG`, an identity AEAD that accepts any tag; it
+refuses to compile without `FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION`, no
+shipped build defines it (`scripts/check-fuzz-flag.sh`), and the default-build
+test `record: tags are verified` fails if it is on.
+
 Removed from the public headers (`c/include`, `dist/pigeon.h`,
 `Sources/CPigeon/include`), because they take raw keys or allow a plaintext
 session (🎯T73 decision 7): `pigeon_channel`, `pigeon_channel_mode`,
@@ -646,12 +660,20 @@ typedef struct {
     int (*open_stream)(void *userdata, pigeon_stream_handle **out_handle);
     int (*accept_stream)(void *userdata, pigeon_stream_handle **out_handle);
     int (*send_on_stream)(void *userdata, pigeon_stream_handle *handle, const uint8_t *data, size_t len);
-    // 0, PIGEON_TRANSPORT_STREAM_END (clean FIN at a message boundary), or -1
+    // 0, PIGEON_TRANSPORT_STREAM_END (clean FIN at a message boundary),
+    // PIGEON_TRANSPORT_TIMEOUT (read deadline passed), or -1
     int (*recv_on_stream)(void *userdata, pigeon_stream_handle *handle, uint8_t *buf, size_t buf_len, size_t *out_len);
     int (*close_stream)(void *userdata, pigeon_stream_handle *handle);
     int (*reset_stream)(void *userdata, pigeon_stream_handle *handle);
+    // Optional connection control (🎯T73.12); NULL = unsupported.
+    int  (*set_read_deadline)(void *userdata, uint32_t timeout_ms, unsigned flags); // 0 clears
+    void (*abort)(void *userdata, uint64_t app_error_code);   // core calls it with 0x1 on every abort
+    void (*release_stream)(void *userdata, pigeon_stream_handle *handle); // pigeon_stream_free calls it
 } pigeon_transport;
 #define PIGEON_TRANSPORT_STREAM_END 1
+#define PIGEON_TRANSPORT_TIMEOUT 2
+#define PIGEON_TRANSPORT_DEADLINE_FROM_FIRST_BYTE 0x1u
+#define PIGEON_ABORT_ERROR_CODE 0x1
 
 // Status codes
 #define PIGEON_OK 0
@@ -674,6 +696,7 @@ typedef struct {
 #define PIGEON_ERR_MALFORMED (-17)      // bad token or stored record
 #define PIGEON_ERR_STATE (-18)          // call out of order
 #define PIGEON_ERR_UNKNOWN_PEER (-19)   // session handshake: no record for the initiator's key
+#define PIGEON_ERR_TIMEOUT (-20)        // handshake deadline passed (🎯T73.12)
 
 // v2 session types (🎯T73.3)
 #define PIGEON_MAX_DATAGRAM_CHANNELS 16
@@ -871,10 +894,20 @@ under `c/`, vendoring ngtcp2 and OpenSSL as submodules under `c/vendor/`.
 Provides the `pigeon_transport` callbacks the session API runs on, so C apps can connect over raw QUIC without implementing the
 QUIC stack themselves.
 
-Extended in v0.21.0 (T32 step 3) with multi-stream support:
-`pigeon_ngtcp2_transport` now tracks up to `PIGEON_NGTCP2_MAX_EXTRA_STREAMS`
-(16) concurrent extra streams in `pigeon_ngtcp2_stream_slot` slots, alongside
-the primary stream. The public init/close API is unchanged:
+Extended in v0.21.0 (T32 step 3) with multi-stream support, and reworked in
+🎯T73.12: one slot table (`PIGEON_NGTCP2_MAX_SLOTS` = primary +
+`PIGEON_NGTCP2_MAX_PEER_STREAMS` (16, exactly what the peer is advertised and
+topped up as slots free) + `PIGEON_NGTCP2_MAX_LOCAL_STREAMS` (16)); handles
+carry a generation; receive buffers grow on demand to
+`PIGEON_NGTCP2_STREAM_WINDOW` (256 KiB) and credit returns as the application
+reads; sent frames are retained until acknowledged; `poll()` replaces
+`select()`; the transport implements `set_read_deadline`, `abort` and
+`release_stream`. Removed: `PIGEON_NGTCP2_MAX_EXTRA_STREAMS`,
+`PIGEON_NGTCP2_STREAM_BUF`, `PIGEON_NGTCP2_RECV_BUF`, the legacy
+`recv_buf` / `primary_slot_idx` / `extra_streams` fields (the struct is under
+5 KiB, from about 1.1 MiB). `accept_stream` still returns -1 after 5 s with no
+stream (callers retry); `recv_datagram` now blocks until a datagram, a close,
+an abort or the deadline. The public init/close API is unchanged:
 
 ```c
 int  pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t, const pigeon_ngtcp2_config *cfg);
@@ -891,6 +924,9 @@ pigeon_loopback_endpoint *pigeon_loopback_new(void);
 void pigeon_loopback_pair(pigeon_loopback_endpoint *a, pigeon_loopback_endpoint *b);
 void pigeon_loopback_fill_transport(pigeon_transport *t, pigeon_loopback_endpoint *e);
 void pigeon_loopback_free(pigeon_loopback_endpoint *e);
+// 🎯T73.12: the abort hook closes both endpoints; the deadline is recorded.
+bool     pigeon_loopback_aborted(const pigeon_loopback_endpoint *e, uint64_t *app_error_code);
+uint32_t pigeon_loopback_read_deadline(const pigeon_loopback_endpoint *e, unsigned *flags);
 // TEST ONLY (🎯T73.3): a full in-memory Noise session handshake between two
 // connected transports, yielding both v2 sessions. No caller supplies keys.
 typedef struct { const pigeon_transport *initiator, *responder;
@@ -1177,10 +1213,11 @@ public final class PigeonDatagram: @unchecked Sendable {
 longer calls `pigeon_pairing_pipe_*` or `pigeon_derive_confirmation_code`).
 
 **Residue.** The handshake deadline (`PIGEON_PAIRING_DEADLINE_MS`,
-`PIGEON_SESSION_DEADLINE_MS`) is the transport's to enforce, and
-`Ngtcp2Transport` has no read deadline yet, so a silent peer stalls
-`PigeonPairing.initiate`, `PigeonPairingResponder.accept` after message 1
-began, and `PigeonSession.connect` until the QUIC idle timeout. TLS
+`PIGEON_SESSION_DEADLINE_MS`) is now armed by the C core on the ngtcp2
+transport (🎯T73.12), so a silent peer fails `PigeonPairing.initiate`,
+`PigeonPairingResponder.accept` and `PigeonSession.connect` with
+`handshakeFailed` / `connectFailed(-20)` after 10 s; there is no Swift-level
+test of it yet (the C and csdke2e tests cover the core and transport). TLS
 verification of the relay stays as it was (`verifyPeer` defaults to false;
 🎯T72.2).
 
