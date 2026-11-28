@@ -3,7 +3,8 @@
 //
 // Transport bridging — Swift code provides a `PigeonTransport`
 // implementation, the bindings hand its underlying `pigeon_transport`
-// struct to `pigeon_session_init`. There are two flavours today:
+// struct to the session or pairing-pipe calls. There are two flavours
+// today:
 //
 //   * `LoopbackTransport` — wraps the in-process loopback transport
 //     in CPigeon. Used by the unit tests so we can exercise
@@ -79,34 +80,4 @@ public final class LoopbackTransport: PigeonTransport, @unchecked Sendable {
     }
 
     public var box: AnyObject { self }
-
-    /// Accept the next inbound stream and read its first message
-    /// (the unencrypted name-binding header). Returns the opaque
-    /// stream handle plus the header bytes the peer wrote. Throws
-    /// if no stream is pending.
-    ///
-    /// `pigeon_stream_handle*` is an incomplete struct in the public
-    /// header so Swift sees it as `OpaquePointer`; we round-trip
-    /// through that type.
-    public func acceptWithHeader() throws -> (handle: OpaquePointer, header: Data) {
-        var handle: OpaquePointer? = nil
-        // Matches PIGEON_MAX_STREAM_HEADER from pigeon.h: 4-byte tag
-        // + max varint (10) + max name (256). Hand-encoded because
-        // C macros don't translate through Swift's importer.
-        let bufLen = 4 + 10 + 256
-        let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: bufLen)
-        defer { buf.deallocate() }
-        var hdrLen: Int = 0
-        let rc = pigeon_loopback_accept_with_header(
-            endpoint,
-            &handle,
-            buf, bufLen,
-            &hdrLen
-        )
-        if rc != 0 || handle == nil {
-            throw PigeonSessionError.openStream(rc)
-        }
-        let data = Data(bytes: buf, count: hdrLen)
-        return (handle: handle!, header: data)
-    }
 }

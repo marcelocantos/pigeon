@@ -187,17 +187,15 @@ final class RelayE2ETests: XCTestCase {
     ///
     ///   * Ngtcp2Transport.init → pigeon_ngtcp2_transport_init → real
     ///     QUIC handshake + relay greeting (connect:<id>).
-    ///   * PigeonSession.pairingConnect → pigeon_connect_on_transport
-    ///     (record == NULL → pairing mode, writes empty-name primary
-    ///     header, leaves AEAD channel unestablished).
-    ///   * PigeonSession.primaryStream → pigeon_session_primary →
-    ///     pigeon_stream_send / pigeon_stream_recv (plaintext path
-    ///     because !channel.established).
+    ///   * PigeonPairingPipe → pigeon_pairing_pipe_connect (writes the
+    ///     empty arrival marker) → pigeon_pairing_pipe_send / _recv on
+    ///     the primary stream. The pairing pipe is not a session: the
+    ///     v1 ceremony does its own crypto (🎯T73.5 replaces it).
     func testCrossLanguageConfirmationCode() async throws {
         // T45: the C Ngtcp2Transport (dist/pigeon.c) is ported to the
         // remote-Listen wire — its `connect` greeting consumes the relay's
-        // "ok" ack, and pigeon_connect_on_transport pairing mode writes the
-        // empty arrival marker the Go backend's accept worker waits for. So
+        // "ok" ack, and the pairing pipe writes the empty arrival marker
+        // the Go backend's accept worker waits for. So
         // the first primary read here is the peer's 32-byte public key.
 
         // Build the crypto-peer binary.
@@ -300,24 +298,14 @@ final class RelayE2ETests: XCTestCase {
         defer { transport.close() }
 
         // Promote the primary stream into the multi-channel slot table
-        // and run pigeon_connect_on_transport in pairing mode. Result:
-        // a PigeonSession whose primary stream is bound and ready to
-        // exchange plaintext messages over send_on_stream / recv_on_stream.
+        // and bind a pairing pipe to it. Each pipe message is one
+        // length-prefixed frame on the QUIC stream, matching the framing
+        // the Go peer-library Stream.Send/Recv produces on the other side.
         let primary = try transport.primaryHandle()
-        let session = try PigeonSession.pairingConnect(
+        let primaryStream = try PigeonPairingPipe(
             transport: transport,
-            primaryHandle: primary,
-            peerInstanceID: instanceID
+            primaryHandle: primary
         )
-
-        // Drive the key exchange + confirmation-code receipt over the
-        // primary stream. Use PigeonStream.send / .recv — in pairing
-        // mode (!channel.established) these short-circuit to
-        // transport_send_on_stream / transport_recv_on_stream, which
-        // wrap each call in a 4-byte BE length prefix and forward to
-        // the QUIC stream. Matches the framing the Go peer-library
-        // Stream.Send/Recv produces on the other side.
-        let primaryStream = try session.primaryStream()
 
         // 1. Receive crypto-peer's 32-byte public key.
         let peerPublicKey = try await primaryStream.recv()
@@ -342,7 +330,7 @@ final class RelayE2ETests: XCTestCase {
         // relied on connection cancellation for the same effect; here
         // the PigeonSession close+ Ngtcp2Transport.close in the defers
         // tear everything down.
-        try? primaryStream.close()
+        primaryStream.close()
     }
 
     /// Reads one length-prefixed message from `c`, cancelling `c` after

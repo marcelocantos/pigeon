@@ -104,36 +104,33 @@ final class SessionTests: XCTestCase {
         }
     }
 
-    // MARK: - Session: stream round-trip via loopback
+    // MARK: - Session pairs
+    //
+    // Every session comes from a real in-memory Noise handshake
+    // (PigeonSession.handshakePair over two paired loopbacks): no test
+    // supplies key material.
 
-    func testStreamRoundTripViaLoopback() async throws {
-        // Two endpoints share the same symmetric AEAD key; we treat
-        // them as is_backend=false on both sides for direct loopback
-        // (the C reference test does the same, since the relay-tag
-        // prefix is normally stripped by the relay before forwarding).
-        let key = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
-
+    private func loopbackSessions(
+        _ chans: [DatagramChannelDef] = []
+    ) throws -> (PigeonSession, PigeonSession) {
         let ta = LoopbackTransport()
         let tb = LoopbackTransport()
         LoopbackTransport.pair(ta, tb)
+        let pair = try PigeonSession.handshakePair(
+            initiator: ta, responder: tb, datagramChannels: chans)
+        return (pair.initiator, pair.responder)
+    }
 
-        let sa = try PigeonSession(
-            masterKey: key, isBackend: false,
-            datagramChannels: [], transport: ta
-        )
-        let sb = try PigeonSession(
-            masterKey: key, isBackend: false,
-            datagramChannels: [], transport: tb
-        )
+    // MARK: - Session: stream round-trip via loopback
 
-        // A opens a "chat" stream; the loopback queues an inbound
-        // stream on B with the unencrypted name-binding header as
-        // its first message. We accept it and adopt it on B.
+    func testStreamRoundTripViaLoopback() async throws {
+        let (sa, sb) = try loopbackSessions()
+
+        // A opens "chat"; B accepts it by name. The name travels only
+        // inside the stream's first sealed record.
         let aChat = try await sa.openStream(name: "chat")
-        let accepted = try tb.acceptWithHeader()
-        let decoded = try PigeonWire.decodeStreamHeader(accepted.header)
-        XCTAssertEqual(decoded.name, "chat")
-        let bChat = sb.adoptAcceptedStream(name: "chat", handle: accepted.handle)
+        let bChat = try await sb.acceptStream(name: "chat")
+        XCTAssertEqual(bChat.name, "chat")
 
         // A → B
         try await aChat.send(Data("hello".utf8))
@@ -145,33 +142,25 @@ final class SessionTests: XCTestCase {
         let m2 = try await aChat.recv()
         XCTAssertEqual(String(decoding: m2, as: UTF8.self), "world")
 
+        // A's close record is a clean end for B.
         try aChat.close()
+        do {
+            _ = try await bChat.recv()
+            XCTFail("recv after the peer's close should end the stream")
+        } catch PigeonSessionError.endOfStream {
+        }
     }
 
     // MARK: - Session: datagram round-trip via loopback
 
     func testDatagramRoundTripViaLoopback() async throws {
-        let key = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
-
-        let ta = LoopbackTransport()
-        let tb = LoopbackTransport()
-        LoopbackTransport.pair(ta, tb)
-
         // Pre-declared datagram channels (must be identical on both
         // peers).
         let chans = [
             DatagramChannelDef(name: "ping", channelID: 1),
             DatagramChannelDef(name: "metric", channelID: 2),
         ]
-
-        let sa = try PigeonSession(
-            masterKey: key, isBackend: false,
-            datagramChannels: chans, transport: ta
-        )
-        let sb = try PigeonSession(
-            masterKey: key, isBackend: false,
-            datagramChannels: chans, transport: tb
-        )
+        let (sa, sb) = try loopbackSessions(chans)
 
         let aPing = try sa.datagram(named: "ping")
         let bPing = try sb.datagram(named: "ping")
@@ -184,48 +173,26 @@ final class SessionTests: XCTestCase {
     }
 
     func testUnknownDatagramChannelThrows() throws {
-        let key = Data(repeating: 0xAB, count: 32)
-        let t = LoopbackTransport()
-        let s = try PigeonSession(
-            masterKey: key, isBackend: false,
-            datagramChannels: [
-                DatagramChannelDef(name: "ping", channelID: 1),
-            ],
-            transport: t
-        )
+        let (s, _) = try loopbackSessions([DatagramChannelDef(name: "ping", channelID: 1)])
         XCTAssertThrowsError(try s.datagram(named: "absent"))
     }
 
     // MARK: - Async sequence of stream messages
 
     func testStreamAsyncSequence() async throws {
-        let key = Data(repeating: 0xCD, count: 32)
-        let ta = LoopbackTransport()
-        let tb = LoopbackTransport()
-        LoopbackTransport.pair(ta, tb)
-
-        let sa = try PigeonSession(
-            masterKey: key, isBackend: false,
-            datagramChannels: [], transport: ta
-        )
-        let sb = try PigeonSession(
-            masterKey: key, isBackend: false,
-            datagramChannels: [], transport: tb
-        )
+        let (sa, sb) = try loopbackSessions()
 
         let aChat = try await sa.openStream(name: "chat")
-        let accepted = try tb.acceptWithHeader()
-        let bChat = sb.adoptAcceptedStream(name: "chat", handle: accepted.handle)
+        let bChat = try await sb.acceptStream(name: "chat")
 
-        // Push three messages.
+        // Push three messages, then close: the sequence ends cleanly.
         try await aChat.send(Data("one".utf8))
         try await aChat.send(Data("two".utf8))
         try await aChat.send(Data("three".utf8))
+        try aChat.close()
 
         var seen: [String] = []
-        var iter = bChat.messages.makeAsyncIterator()
-        for _ in 0..<3 {
-            guard let m = try await iter.next() else { break }
+        for try await m in bChat.messages {
             seen.append(String(decoding: m, as: UTF8.self))
         }
         XCTAssertEqual(seen, ["one", "two", "three"])
