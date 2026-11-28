@@ -269,7 +269,7 @@ test-c-ngtcp2: build-vendor-deps amalgamate
 
 # --- Standing invariants (for bullseye_convergence) ---
 
-# Bullseye runs the SDK suites and TLC concurrently. Each step writes
+# Bullseye runs the SDK suites, TLC and ProVerif concurrently. Each step writes
 # its own log and a tiny status file (.ok or .fail-<step>); the main
 # target waits, then renders the per-step pass/fail summary in stable
 # order. Total wall-clock drops from ~serial-sum to roughly the slowest
@@ -289,7 +289,15 @@ bullseye-strict: bullseye test-c-asan test-go-race
 # against itself if multiple bullseye-style targets reach it.
 bullseye-prereq: $(SODIUM_SENTINEL)
 	@bash scripts/formal-fetch-tla2tools.sh
+	@bash scripts/formal-fetch-proverif.sh >/dev/null
 	@$(MAKE) -s amalgamate >/dev/null
+
+# Symbolic models of the v2 handshake (formal/proverif/): every lemma
+# proved on the base models and falsified on its mutant. Needs OCaml to
+# build the pinned ProVerif on first use.
+.PHONY: formal-proverif
+formal-proverif:
+	bash scripts/formal-proverif.sh
 
 bullseye: bullseye-prereq
 	@rm -rf /tmp/bullseye && mkdir -p /tmp/bullseye
@@ -328,6 +336,9 @@ bullseye: bullseye-prereq
 	   else \
 	     echo fail > /tmp/bullseye/tlc.status; \
 	   fi ) & \
+	 ( bash scripts/formal-proverif.sh > /tmp/bullseye/proverif.log 2>&1 \
+	   && echo ok > /tmp/bullseye/proverif.status \
+	   || echo fail > /tmp/bullseye/proverif.status ) & \
 	 ( if [ -f "$(VENDOR_SENTINEL)" ]; then \
 	     go test -tags csdke2e -count=1 -timeout=180s ./c/test/csdke2e/ > /tmp/bullseye/interop.log 2>&1 \
 	       && echo ok > /tmp/bullseye/interop.status \
@@ -338,7 +349,7 @@ bullseye: bullseye-prereq
 	   fi ) & \
 	 wait
 	@fail=0; \
-	 for step in gofmt govet gobuild gotest swift-test kotlin web test-c tlc interop; do \
+	 for step in gofmt govet gobuild gotest swift-test kotlin web test-c tlc proverif interop; do \
 	   status=$$(cat /tmp/bullseye/$$step.status 2>/dev/null); \
 	   case "$$status" in \
 	     ok)         printf "✓ %s\n" "$$step" ;; \

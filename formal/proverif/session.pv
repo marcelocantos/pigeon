@@ -1,0 +1,146 @@
+(* Copyright 2026 Marcelo Cantos
+   SPDX-License-Identifier: Apache-2.0
+
+   Pigeon v2 session (reconnect) handshake, docs/protocol-v2.md sections
+   6, 7 and 10. Run: proverif -lib pigeon-v2.pvl session.pv
+
+   Records. A and B share pairing records: each is a fresh pairing secret
+   known only to them (pairing.pv shows the pairing handshake gives them
+   such a secret, keeps it secret and agrees on it). A also holds records
+   for devices the attacker controls, and so does B; the attacker knows
+   those devices' private keys and pairing secrets.
+
+   Phase 0 is the protocol. Phase 1 is total compromise: skA, skB and
+   every pairing secret go to the attacker, and no honest process runs
+   after that. Forward secrecy is secrecy in phase 1 of keys agreed in
+   phase 0.
+
+   The route is a fresh unguessable name, so L4 shows only that the route
+   never leaves the encryption. Real routes are guessable strings; secrecy
+   against guessing would need an equivalence query, which is not here.
+   Composition with pairing is argued, not checked: this model starts
+   from the records pairing.pv shows pairing produces. *)
+
+table pairingSecrets(key).    (* only so phase 1 can reveal them *)
+
+(* ---- Lemmas ---------------------------------------------------------- *)
+
+(* L1: the transport master keys of A-B sessions are secret. *)
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @L1a *)
+  event(InitDone(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)) && attacker(k1) phase 0.
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @L1b *)
+  event(InitDone(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)) && attacker(k2) phase 0.
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @L1c *)
+  event(RespAccept(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)) && attacker(k2) phase 0.
+
+(* L2: replay resistance, stated where B hands the session to its
+   application (after the confirm record). Each such acceptance of a
+   session from A matches a distinct run of A with the same pairing
+   secret, static keys, route and master keys. *)
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @L2 *)
+  inj-event(RespAccept(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2))
+  ==> inj-event(InitDone(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)).
+
+(* L3: when A completes a session with B's static key, B ran a distinct
+   matching responder run. *)
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @L3 *)
+  inj-event(InitDone(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2))
+  ==> inj-event(RespSent(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)).
+
+(* L4: the route of a session A opens to B is secret. *)
+query psk: key, r: bitstring;    (* @L4 *)
+  event(InitStart(session, psk, exp(g, skA), exp(g, skB), r)) && attacker(r) phase 0.
+
+(* L5: forward secrecy. Master keys of A-B sessions completed in phase 0
+   stay secret after skA, skB and every pairing secret leak. *)
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @L5a *)
+  event(InitDone(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)) && attacker(k1) phase 1.
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @L5b *)
+  event(InitDone(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)) && attacker(k2) phase 1.
+
+(* C1, expected FALSE: the route is not forward-secret. Message 1 is keyed
+   by es and ss only, so a later leak of skB reveals it. This is the IK
+   pattern's known message-1 property; psk2 adds the psk in message 2. *)
+query psk: key, r: bitstring;    (* @C1 *)
+  event(InitStart(session, psk, exp(g, skA), exp(g, skB), r)) && attacker(r) phase 1.
+
+(* S1, S2, expected FALSE (reachable), so L1-L5 do not hold for want of
+   traces: A completes a session with B, and B accepts one from A. *)
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @S1 *)
+  event(InitDone(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)).
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @S2 *)
+  event(RespAccept(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)).
+
+(* ---- Processes ------------------------------------------------------- *)
+(* "new x[...]" sets what a name is indexed by in ProVerif's abstraction.
+   By default a name is indexed by every message received before it, and
+   because those messages contain other names, saturation diverges. Each
+   name here is indexed by its replication indices plus the listed
+   values: enough to tell runs with different peers apart, which the
+   proofs need. *)
+
+(* Initiator: one session over the record (rs, ps). *)
+let InitSession(si: privkey, rs: G, ps: key) =
+  new route[]: bitstring;
+  new ei[]: privkey;
+  event InitStart(session, ps, exp(g, si), rs, route);
+  let e_i = exp(g, ei) in
+  let (ck3: key, k3: key, h2: bitstring) = msg1_es(session, instid(rs), rs, e_i, exp(rs, ei)) in
+  let c_s = aead(k3, n0, h2, G2b(exp(g, si))) in
+  let (ck4: key, k4: key, h3: bitstring) = msg1_ss(ck3, h2, c_s, exp(rs, si)) in
+  let c_p1 = aead(k4, n0, h3, route) in
+  out(c, (e_i, c_s, c_p1));
+  (*only:M4 out(c, route); *)
+  in(c, (e_r: G, c_p2: bitstring));
+  let (k8: key, h6: bitstring, k1: key, k2: key) =
+    msg2_keys(ck4, mix_hash(h3, c_p1), e_r, exp(e_r, ei), exp(e_r, si), ps) in
+  let (=empty) = adec(k8, n0, h6, c_p2) in                    (* not:M3 *)
+  event InitDone(session, ps, exp(g, si), rs, route, empty, k1, k2);
+  out(c, aead(stream_key(k1), n0, rec_data, empty)).          (* confirm record, section 7 *)
+
+(* Responder: sessions over its record (rs_rec, ps). The attacker may
+   deliver any message 1 to any record's process; only one whose
+   authenticated rs is rs_rec goes on (section 10 step 3). *)
+let RespSession(sr: privkey, rs_rec: G, ps: key) =
+  in(c, (e_i: G, c_s: bitstring, c_p1: bitstring));
+  let (ck3: key, k3: key, h2: bitstring) =
+    msg1_es(session, instid(exp(g, sr)), exp(g, sr), e_i, exp(e_i, sr)) in
+  let G2b(rs) = adec(k3, n0, h2, c_s) in
+  if rs = rs_rec then
+  let (ck4: key, k4: key, h3: bitstring) = msg1_ss(ck3, h2, c_s, exp(rs, sr)) in
+  let route = adec(k4, n0, h3, c_p1) in
+  new er[e_i, rs]: privkey;
+  let e_r = exp(g, er) in
+  let (k8: key, h6: bitstring, k1: key, k2: key) =
+    msg2_keys(ck4, mix_hash(h3, c_p1), e_r, exp(e_i, er), exp(rs, er), ps) in
+  event RespSent(session, ps, rs, exp(g, sr), route, empty, k1, k2);
+  (*only:M2 event RespAccept(session, ps, rs, exp(g, sr), route, empty, k1, k2); *)
+  out(c, (e_r, aead(k8, n0, h6, empty)));
+  in(c, confirm: bitstring);
+  let (=empty) = adec(stream_key(k1), n0, rec_data, confirm) in   (* section 7 *)
+  event RespAccept(session, ps, rs, exp(g, sr), route, empty, k1, k2);   (* not:M2 *)
+  0.
+
+process
+  out(c, exp(g, skA));
+  out(c, exp(g, skB));
+  (
+    (* A and B paired, any number of times. *)
+    (! new ps: key;
+       insert pairingSecrets(ps);
+       ((! InitSession(skA, exp(g, skB), ps)) | (! RespSession(skB, exp(g, skA), ps))))
+    (* A paired with a device the attacker controls. *)
+  | (! in(c, x: privkey);
+       new ps[]: key;
+       out(c, ps);
+       ! InitSession(skA, exp(g, x), ps))
+    (* B paired with a device the attacker controls. *)
+  | (! in(c, x: privkey);
+       new ps[]: key;
+       out(c, ps);
+       ! RespSession(skB, exp(g, x), ps))
+    (* Phase 1: everything long-term leaks. *)
+  | (phase 1;
+       out(c, (skA, skB));
+       ! get pairingSecrets(p) in out(c, p))
+  )

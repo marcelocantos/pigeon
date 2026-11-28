@@ -44,3 +44,6 @@ c/test/test_ngtcp2
 c/test/test_noise
 c/test/test_noise_asan
 c/test/test_noise_asan.dSYM/
+
+# ProVerif built by scripts/formal-fetch-proverif.sh
+formal/.tools/
