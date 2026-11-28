@@ -79,15 +79,17 @@ object PigeonNative {
 
     // --- Channel ---
 
-    /** Returns an opaque pigeon_channel pointer. mode = 0 strict, 1 datagrams. */
+    /**
+     * Returns an opaque protocol-v1 pigeon_channel pointer (mode = 0
+     * strict, 1 datagrams). A v1 AEAD primitive for the Kotlin Channel and
+     * the cross-language vectors; no session can be built from it.
+     * Removed by 🎯T73.8.
+     */
     @JvmStatic external fun channelInit(
         sendKey: ByteArray,
         recvKey: ByteArray,
         mode: Int,
     ): Long
-
-    /** Unestablished channel handle for native CONNECT pairing mode. */
-    @JvmStatic external fun channelInitPairing(): Long
 
     @JvmStatic external fun channelFree(handle: Long)
 
@@ -98,26 +100,17 @@ object PigeonNative {
     // --- Sessions (loopback test transport) ---
 
     /**
-     * Create two paired sessions wired up over an in-process loopback
-     * transport. Returns `[handleA, handleB]`. Each handle owns its
-     * pigeon_session and a shared loopback_pair (refcounted).
-     *
-     * The two channels are typically created from the same shared key
-     * (symmetric AEAD) so each side's send key matches the other's
-     * recv key. The caller still owns the channel handles and must
-     * free them after both sessions are closed.
-     *
-     * Post-T45 the two sessions are symmetric — there is no backend /
-     * client tag, because each session rides its own end-to-end QUIC
-     * connection rather than a tag-multiplexed shared one.
+     * TEST ONLY. Create two sessions over an in-process loopback
+     * transport by running a real in-memory Noise session handshake
+     * (fresh static keys and psk). Returns `[initiator, responder]`.
+     * Each handle owns its pigeon_session and a shared loopback pair
+     * (refcounted). No key material is supplied.
      *
      * `dgChannelNames` and `dgChannelIds` declare the agreed-upon
-     * datagram channel table; both peers must declare the same list.
-     * Pass null/empty to skip datagram channels.
+     * datagram channel table; both peers get the same list. Pass
+     * null/empty to skip datagram channels.
      */
     @JvmStatic external fun newLoopbackPair(
-        channelA: Long,
-        channelB: Long,
         dgChannelNames: Array<String>?,
         dgChannelIds: LongArray?,
     ): LongArray
@@ -128,13 +121,9 @@ object PigeonNative {
     @JvmStatic external fun sessionOpenStream(sessionHandle: Long, name: String): Long
 
     /**
-     * Pop the next inbound stream off the loopback transport, decode
-     * its header, and return a pigeon_stream*. `nameOut[0]` is set to
-     * the decoded stream name. Returns 0 if no stream is pending.
-     *
-     * This is a loopback-only convenience. A real ngtcp2 transport
-     * provides accept_stream natively; that path is the future
-     * Java-callback-transport (deferred — see T30 commit notes).
+     * Accept the next peer-opened stream (its name comes from its sealed
+     * open record) and return a pigeon_stream*. `nameOut[0]` is set to
+     * the stream name. Returns 0 if no stream is pending.
      */
     @JvmStatic external fun sessionAcceptStream(
         sessionHandle: Long,
@@ -163,9 +152,12 @@ object PigeonNative {
     // --- JVM-callback transport (T36) ---
 
     /**
-     * Build a pigeon_session over a JVM-callback transport.
+     * TEST ONLY. Run the in-memory Noise session handshake over two
+     * connected JVM-callback transports and return
+     * `[initiatorSession, responderSession]`. The initiator opens the
+     * primary stream; the responder accepts it.
      *
-     * `transport` must be a JVM object exposing the seven methods the
+     * Each transport must be a JVM object exposing the seven methods the
      * C side resolves by name and signature:
      *
      *   - `openStream(): Long`                — `()J`
@@ -187,27 +179,20 @@ object PigeonNative {
      * `RuntimeException` to the Kotlin caller at the next API
      * boundary.
      *
-     * The session retains a global ref to `transport` until
-     * [sessionFree]; the caller can drop its local reference safely
+     * Each session retains a global ref to its transport until
+     * [sessionFree]; the caller can drop its local references safely
      * once this method returns.
-     *
-     * Post-T45 the session is symmetric — there is no backend / client
-     * tag, because each session rides its own end-to-end QUIC connection.
      */
-    @JvmStatic external fun sessionInitWithJniTransport(
-        channelHandle: Long,
-        transport: Any,
+    @JvmStatic external fun jniTransportSessionPair(
+        initiator: Any,
+        responder: Any,
         dgChannelNames: Array<String>?,
         dgChannelIds: LongArray?,
-    ): Long
+    ): LongArray
 
     /**
-     * Generic accept-and-decode for sessions backed by any transport
-     * with `accept_stream` and `recv_on_stream` populated (e.g. the
-     * JVM-callback transport). Drives `accept_stream`, reads the
-     * first framed message (the unencrypted name-binding header),
-     * decodes it according to the session's role, and returns a
-     * fully-attached `pigeon_stream*`.
+     * Accept for sessions backed by the JVM-callback transport; same
+     * contract as [sessionAcceptStream].
      *
      * Returns 0 if no stream is currently pending. `nameOut[0]` is
      * populated with the decoded stream name on success.
@@ -236,25 +221,27 @@ object PigeonNative {
         identityPrivateKey: ByteArray?, listenCapability: ByteArray?,
     ): Long
 
-    /** channel must be a live channelInit handle; pairing CONNECT requires an
-     * unestablished channel. No PairingRecord activation is inferred here. */
-    @JvmStatic external fun connectionSessionInit(
-        connection: Long, channel: Long,
-        dgNames: Array<String>?, dgIds: LongArray?,
-    ): Long
+    /** Pairing pipe on a CONNECT connection's primary stream: sends the v1
+     * arrival marker, then carries ceremony messages verbatim. Not a
+     * session (no record layer); free with [pairingPipeFree] before
+     * [connectionClose]. */
+    @JvmStatic external fun connectionPairingPipe(connection: Long): Long
+
+    @JvmStatic external fun pairingPipeSend(pipe: Long, msg: ByteArray)
+
+    @JvmStatic external fun pairingPipeRecv(pipe: Long): ByteArray
+
+    @JvmStatic external fun pairingPipeFree(pipe: Long)
 
     /** Activated CONNECT over the C 420-byte PGR v1 PairingRecord wire format.
-     * Runs C auth_request/auth_ok before returning; unlike pairing mode this
-     * does not send the plaintext arrival marker. Requires nonempty deviceId. */
+     * Runs C auth_request/auth_ok, then builds the v2 session (sending its
+     * confirm record) before returning. Requires nonempty deviceId. */
     @JvmStatic external fun connectionActivate(
         connection: Long, deviceId: String, pairingRecord: ByteArray,
         dgNames: Array<String>?, dgIds: LongArray?,
     ): Long
 
-    /** Primary pairing ceremony stream; caller owns/free stream wrapper. */
-    @JvmStatic external fun sessionPrimary(session: Long): Long
-
-    /** Throws IllegalStateException if a session still borrows the transport. */
+    /** Throws IllegalStateException if a session or pipe still borrows the transport. */
     @JvmStatic external fun connectionClose(connection: Long)
 
 }

@@ -9,10 +9,13 @@ import org.junit.jupiter.api.Test
 
 /** JNI boundary checks that fail before any network dial. */
 class NativeConnectionContractTest {
-    @Test fun pairingChannelIsDistinctFromEstablishedChannel() {
-        val pairing = PigeonNative.channelInitPairing()
-        assertTrue(pairing != 0L)
-        PigeonNative.channelFree(pairing)
+    @Test fun pairingPipeNeedsALiveConnectConnection() {
+        // There is no key-less session: pairing uses a pairing pipe,
+        // which only a CONNECT connection can provide.
+        assertThrows(IllegalArgumentException::class.java) {
+            PigeonNative.connectionPairingPipe(0)
+        }
+        PigeonNative.pairingPipeFree(0)
     }
 
     @Test fun connectTokenIsRejectedRatherThanIgnored() {
@@ -29,10 +32,10 @@ class NativeConnectionContractTest {
                 null, true, null, 100, null, null)
         }
         assertThrows(IllegalArgumentException::class.java) {
-            PigeonNative.connectionSessionInit(0, 0, null, null)
+            PigeonNative.pairingPipeSend(0, ByteArray(1))
         }
         assertThrows(IllegalArgumentException::class.java) {
-            PigeonNative.sessionPrimary(0)
+            PigeonNative.pairingPipeRecv(0)
         }
         PigeonNative.connectionClose(0)
     }

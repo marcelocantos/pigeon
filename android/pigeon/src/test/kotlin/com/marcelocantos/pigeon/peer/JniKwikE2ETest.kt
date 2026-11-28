@@ -38,8 +38,8 @@ class JniKwikE2ETest {
     /**
      * Spin up a Kwik server on an ephemeral UDP port, register the
      * "pigeon" ALPN, and connect a Kwik client to it. Build server-side
-     * and client-side [Session]s over [JniKwikTransport] using the supplied
-     * channels. Inbound streams and datagrams are routed into each
+     * and client-side [Session]s over [JniKwikTransport] with an in-memory
+     * Noise handshake. Inbound streams and datagrams are routed into each
      * transport via the explicit hook methods.
      */
     private class Harness(
@@ -61,8 +61,6 @@ class JniKwikE2ETest {
     }
 
     private fun startHarness(
-        clientChannel: Channel,
-        serverChannel: Channel,
         datagramChannels: List<DatagramChannelDef> = emptyList(),
     ): Harness {
         // Bind a UDP socket explicitly so we can read the bound port —
@@ -74,7 +72,6 @@ class JniKwikE2ETest {
         data class ServerSide(
             val conn: QuicConnection,
             val transport: JniKwikTransport,
-            val session: Session,
         )
         val serverReady = CompletableFuture<ServerSide>()
         val factory = object : ApplicationProtocolConnectionFactory {
@@ -96,11 +93,7 @@ class JniKwikE2ETest {
                 // Kwik-recommended path on the server). Datagrams go
                 // through the connection-level handler.
                 conn.setDatagramHandler { data -> transport.acceptIncomingDatagram(data) }
-                val session = Session.fromTransport(
-                    serverChannel, transport,
-                    datagramChannels = datagramChannels,
-                )
-                serverReady.complete(ServerSide(conn, transport, session))
+                serverReady.complete(ServerSide(conn, transport))
                 return object : ApplicationProtocolConnection {
                     override fun acceptPeerInitiatedStream(stream: QuicStream) {
                         transport.acceptIncomingStream(stream)
@@ -150,12 +143,14 @@ class JniKwikE2ETest {
             clientTransport.acceptIncomingDatagram(data)
         }
 
-        val clientSession = Session.fromTransport(
-            clientChannel, clientTransport,
+        val s = serverReady.get(10, TimeUnit.SECONDS)
+        // The client is the initiator: the in-memory Noise handshake
+        // opens the primary stream on the client and the server accepts
+        // it, over the live Kwik connection.
+        val (clientSession, serverSession) = Session.handshakePair(
+            clientTransport, s.transport,
             datagramChannels = datagramChannels,
         )
-
-        val s = serverReady.get(10, TimeUnit.SECONDS)
         return Harness(
             server = server,
             clientConn = clientConn,
@@ -163,19 +158,13 @@ class JniKwikE2ETest {
             clientTransport = clientTransport,
             serverTransport = s.transport,
             clientSession = clientSession,
-            serverSession = s.session,
+            serverSession = serverSession,
         )
     }
 
     @Test
     fun streamRoundTripChat() {
-        val key = ByteArray(32) { (it + 11).toByte() }
-        val chClient = Channel.shared(key)
-        val chServer = Channel.shared(key)
-        val h = startHarness(
-            clientChannel = chClient,
-            serverChannel = chServer,
-        )
+        val h = startHarness()
         h.use {
             val cChat = h.clientSession.openStreamBlocking("chat")
             val sChat = h.serverSession.acceptStreamBlocking()
@@ -195,13 +184,7 @@ class JniKwikE2ETest {
 
     @Test
     fun multipleStreamsRoundTrip() {
-        val key = ByteArray(32) { (it - 9).toByte() }
-        val chClient = Channel.shared(key)
-        val chServer = Channel.shared(key)
-        val h = startHarness(
-            clientChannel = chClient,
-            serverChannel = chServer,
-        )
+        val h = startHarness()
         h.use {
             val names = listOf("control", "data", "diagnostics")
             val pairs = names.map { name ->
@@ -222,18 +205,11 @@ class JniKwikE2ETest {
 
     @Test
     fun datagramRoundTripPing() {
-        val key = ByteArray(32) { (it * 5 + 2).toByte() }
-        val chClient = Channel.shared(key, mode = Channel.MODE_DATAGRAMS)
-        val chServer = Channel.shared(key, mode = Channel.MODE_DATAGRAMS)
         val chans = listOf(
             DatagramChannelDef("ping", 1L),
             DatagramChannelDef("metric", 2L),
         )
-        val h = startHarness(
-            clientChannel = chClient,
-            serverChannel = chServer,
-            datagramChannels = chans,
-        )
+        val h = startHarness(datagramChannels = chans)
         h.use {
             val cPing = h.clientSession.getDatagram("ping")
             val sPing = h.serverSession.getDatagram("ping")

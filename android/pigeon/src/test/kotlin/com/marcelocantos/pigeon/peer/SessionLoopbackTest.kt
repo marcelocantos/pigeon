@@ -12,7 +12,9 @@ import kotlin.test.assertNull
 
 /**
  * Integration tests for the high-level Kotlin peer API ([Session],
- * [Stream], [Datagram]) wired over the C-side loopback transport.
+ * [Stream], [Datagram]) wired over the C-side loopback transport. Every
+ * session pair comes from a real in-memory Noise handshake; no test
+ * supplies key material.
  *
  * These mirror c/test/test_pigeon.c::test_session_stream_roundtrip and
  * test_session_datagram_roundtrip, exercising the same code path
@@ -22,10 +24,7 @@ class SessionLoopbackTest {
 
     @Test
     fun streamRoundTripChat() = runBlocking {
-        val key = ByteArray(32) { it.toByte() }
-        val chA = Channel.shared(key)
-        val chB = Channel.shared(key)
-        val (a, b) = Session.loopbackPair(chA, chB)
+        val (a, b) = Session.loopbackPair()
         try {
             // A opens "chat"; B accepts the next inbound stream.
             val aChat = a.openStream("chat")
@@ -53,10 +52,7 @@ class SessionLoopbackTest {
 
     @Test
     fun emptyAcceptReturnsNull() = runBlocking {
-        val key = ByteArray(32) { (it + 7).toByte() }
-        val chA = Channel.shared(key)
-        val chB = Channel.shared(key)
-        val (a, b) = Session.loopbackPair(chA, chB)
+        val (a, b) = Session.loopbackPair()
         try {
             // Nothing was opened: accept must yield null without blocking.
             assertNull(b.acceptStream())
@@ -68,16 +64,13 @@ class SessionLoopbackTest {
 
     @Test
     fun datagramRoundTripPing() = runBlocking {
-        val key = ByteArray(32) { (it * 3 + 1).toByte() }
-        val chA = Channel.shared(key, mode = Channel.MODE_DATAGRAMS)
-        val chB = Channel.shared(key, mode = Channel.MODE_DATAGRAMS)
         val chans = listOf(
             DatagramChannelDef("ping", 1L),
             DatagramChannelDef("metric", 2L),
         )
         // Post-T45 sessions are symmetric — each rides its own end-to-end
         // connection, so there is no backend / client tag to set.
-        val (a, b) = Session.loopbackPair(chA, chB, datagramChannels = chans)
+        val (a, b) = Session.loopbackPair(datagramChannels = chans)
         try {
             val aPing = a.getDatagram("ping")
             val bPing = b.getDatagram("ping")
@@ -97,10 +90,7 @@ class SessionLoopbackTest {
 
     @Test
     fun blockingApiAlsoWorks() {
-        val key = ByteArray(32) { (it - 4).toByte() }
-        val chA = Channel.shared(key)
-        val chB = Channel.shared(key)
-        val (a, b) = Session.loopbackPair(chA, chB)
+        val (a, b) = Session.loopbackPair()
         try {
             val aS = a.openStreamBlocking("control")
             val bS = b.acceptStreamBlocking()

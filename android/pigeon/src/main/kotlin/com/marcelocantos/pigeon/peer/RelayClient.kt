@@ -45,7 +45,7 @@ class RelayClientSession internal constructor(
     private val streams = mutableSetOf<RelayClientStream>()
     private var closed = false
 
-    /** Plaintext ceremony stream; only available on a pairing-mode connection. */
+    /** The pairing pipe (ceremony messages verbatim); only on a pairing connection. */
     suspend fun primaryStream(): RelayClientStream = withContext(Dispatchers.IO) {
         synchronized(lock) {
             check(!closed) { "session closed" }
@@ -165,10 +165,16 @@ internal suspend fun connectRelayClient(
     }
 }
 
-/** Native JNI owner: stream → session → connection; no native handle escapes. */
+/**
+ * Native JNI owner: stream → session (or pairing pipe) → connection; no
+ * native handle escapes. A pairing connection has no session: its
+ * primary stream is a pairing pipe (no record layer), and named streams
+ * on it are refused until the v2 pairing handshake lands (🎯T73.5/🎯T73.8).
+ */
 internal object NativeRelayClientDriver : RelayClientDriver {
-    private data class Owned(val session: Long, val channel: Long)
+    private data class Owned(val session: Long, val pipe: Long)
     private val owned = mutableMapOf<Long, Owned>()
+    private val pipes = mutableSetOf<Long>()
 
     override fun connect(endpoint: RelayEndpoint, instanceID: String, token: String?, record: ByteArray?, deviceID: String?, tls: RelayTLS): Long {
         // The CONNECT greeting cannot carry a bearer token; never discard it.
@@ -176,41 +182,58 @@ internal object NativeRelayClientDriver : RelayClientDriver {
         val connection = PigeonNative.connectionOpen(endpoint.host, endpoint.port, instanceID,
             0, null, tls.verifyPeer, tls.caCertFile, tls.timeoutMs, null, null)
         check(connection != 0L) { "native relay connection failed" }
-        var channel = 0L
         try {
-            val session = if (record == null) {
-                channel = PigeonNative.channelInitPairing()
-                PigeonNative.connectionSessionInit(connection, channel, null, null)
+            val owner = if (record == null) {
+                val pipe = PigeonNative.connectionPairingPipe(connection)
+                check(pipe != 0L) { "native pairing pipe failed" }
+                synchronized(owned) { pipes.add(pipe) }
+                Owned(0L, pipe)
             } else {
-                PigeonNative.connectionActivate(connection, requireNotNull(deviceID), record, null, null)
+                val session = PigeonNative.connectionActivate(connection, requireNotNull(deviceID), record, null, null)
+                check(session != 0L) { "native relay session failed" }
+                Owned(session, 0L)
             }
-            check(session != 0L) { "native relay session failed" }
-            synchronized(owned) { owned[connection] = Owned(session, channel) }
+            synchronized(owned) { owned[connection] = owner }
             return connection
         } catch (e: Throwable) {
-            try { if (channel != 0L) PigeonNative.channelFree(channel) } finally {
-                PigeonNative.connectionClose(connection)
-            }
+            PigeonNative.connectionClose(connection)
             throw e
         }
     }
 
-    private fun session(connection: Long): Long = synchronized(owned) {
-        owned[connection]?.session ?: error("connection closed")
+    private fun owner(connection: Long): Owned = synchronized(owned) {
+        owned[connection] ?: error("connection closed")
     }
-    override fun primaryStream(connection: Long): Long = PigeonNative.sessionPrimary(session(connection))
-    override fun openStream(connection: Long, name: String): Long = PigeonNative.sessionOpenStream(session(connection), name)
-    override fun send(stream: Long, data: ByteArray) = PigeonNative.streamSend(stream, data)
-    override fun recv(stream: Long): ByteArray = PigeonNative.streamRecv(stream)
+    private fun isPipe(handle: Long): Boolean = synchronized(owned) { handle in pipes }
+
+    override fun primaryStream(connection: Long): Long {
+        val pipe = owner(connection).pipe
+        check(pipe != 0L) { "the primary stream is a pairing pipe only on a pairing connection" }
+        return pipe
+    }
+    override fun openStream(connection: Long, name: String): Long {
+        val session = owner(connection).session
+        check(session != 0L) { "a pairing connection has no session: named plaintext streams are removed" }
+        return PigeonNative.sessionOpenStream(session, name)
+    }
+    override fun send(stream: Long, data: ByteArray) =
+        if (isPipe(stream)) PigeonNative.pairingPipeSend(stream, data) else PigeonNative.streamSend(stream, data)
+    override fun recv(stream: Long): ByteArray =
+        if (isPipe(stream)) PigeonNative.pairingPipeRecv(stream) else PigeonNative.streamRecv(stream)
     override fun closeStream(stream: Long) {
+        if (isPipe(stream)) return // the pipe lives until its connection closes
         try { PigeonNative.streamClose(stream) } finally { PigeonNative.streamFree(stream) }
     }
     override fun closeConnection(connection: Long) {
         val owner = synchronized(owned) { owned.remove(connection) } ?: return
-        try { PigeonNative.sessionFree(owner.session) } finally {
-            try { if (owner.channel != 0L) PigeonNative.channelFree(owner.channel) } finally {
-                PigeonNative.connectionClose(connection)
+        try {
+            if (owner.session != 0L) PigeonNative.sessionFree(owner.session)
+            if (owner.pipe != 0L) {
+                synchronized(owned) { pipes.remove(owner.pipe) }
+                PigeonNative.pairingPipeFree(owner.pipe)
             }
+        } finally {
+            PigeonNative.connectionClose(connection)
         }
     }
 }

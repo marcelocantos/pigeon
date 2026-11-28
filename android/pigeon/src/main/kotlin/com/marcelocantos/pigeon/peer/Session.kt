@@ -34,12 +34,10 @@ import java.util.concurrent.atomic.AtomicLong
 data class DatagramChannelDef(val name: String, val id: Long)
 
 /**
- * Symmetric AEAD channel created from a shared secret. The session
- * holds an owned [Channel] and frees it when the session is closed.
- *
- * Construct directly when you have an explicit key (e.g. derived from
- * a [com.marcelocantos.pigeon.crypto.PairingArtifact]); use [Channel.shared]
- * for the symmetric (same-key-both-sides) case.
+ * Protocol-v1 AEAD channel over the C core's v1 AES-GCM primitive. It
+ * is a standalone crypto primitive: no [Session] can be built from it
+ * (sessions come only from a completed handshake). Kept for the
+ * cross-language v1 vectors until 🎯T73.8 removes it.
  */
 class Channel internal constructor(internal val handle: Long) : AutoCloseable {
 
@@ -81,38 +79,31 @@ class Channel internal constructor(internal val handle: Long) : AutoCloseable {
 
 /**
  * A peer-to-peer association: backend ↔ one paired client (or vice
- * versa from the client side). Wraps a `pigeon_session*` and the
- * underlying transport.
+ * versa from the client side). Wraps a v2 `pigeon_session*`, which
+ * exists only after a completed handshake — no constructor takes key
+ * material (🎯T73 decision 7).
  *
- * Two transport flavours are supported:
+ * Two transport flavours are supported in tests:
  *
- *   - The in-process C loopback (built via [Session.loopbackPair]).
- *     Used by SDK tests; not for production.
- *   - A JVM-callback transport (built via [Session.fromTransport]).
- *     Each vtable slot thunks through JNI back into a Kotlin object
- *     that implements [JniQuicTransport]. This is the production
- *     path — desktop JVM (Kwik) and Android (Cronet / native ngtcp2)
- *     plug a [JniQuicTransport] in here.
+ *   - The in-process C loopback ([Session.loopbackPair]).
+ *   - A JVM-callback transport pair ([Session.handshakePair]): each
+ *     vtable slot thunks through JNI back into a Kotlin object that
+ *     implements [JniQuicTransport] (Kwik on desktop JVM).
  *
- * The session takes ownership of the supplied [Channel] objects and
- * closes them on [close]. The JNI-callback transport object's
- * [JniQuicTransport.close] is *not* called automatically — the
- * application owns the transport's lifetime, since the transport
- * usually outlives any single session (e.g. a relay-side transport
- * accepts many client sessions).
+ * Both run a real in-memory Noise handshake. The JNI-callback transport
+ * object's [JniQuicTransport.close] is *not* called automatically — the
+ * application owns the transport's lifetime.
  */
 class Session internal constructor(
     private val handleRef: AtomicLong,
-    private val channel: Channel,
     private val useGenericAccept: Boolean = false,
 ) : AutoCloseable {
 
     val handle: Long get() = handleRef.get()
 
     /**
-     * Open a new outbound stream with the given name. The C library
-     * writes the unencrypted name-binding header as the first message
-     * on the stream; subsequent messages are AEAD-encrypted.
+     * Open a new outbound stream with the given name. The name travels
+     * only inside the stream's first sealed record.
      */
     suspend fun openStream(name: String): Stream = withIO {
         require(name.length <= 63) { "stream name too long" }
@@ -129,10 +120,9 @@ class Session internal constructor(
     }
 
     /**
-     * Accept the next inbound stream and decode its header. Returns
-     * null if no stream is currently pending (loopback transport
-     * never blocks; a future ngtcp2-backed implementation will
-     * suspend here).
+     * Accept the next inbound stream (its name is read from its sealed
+     * open record). Returns null if no stream is currently pending
+     * (the loopback transport never blocks).
      */
     suspend fun acceptStream(): Stream? = withIO { acceptStreamBlocking() }
 
@@ -159,77 +149,55 @@ class Session internal constructor(
     override fun close() {
         val h = handleRef.getAndSet(0L)
         if (h != 0L) PigeonNative.sessionFree(h)
-        channel.close()
     }
 
     companion object {
+        private fun dgNames(chans: List<DatagramChannelDef>): Array<String>? =
+            if (chans.isEmpty()) null else chans.map { it.name }.toTypedArray()
+
+        private fun dgIds(chans: List<DatagramChannelDef>): LongArray? =
+            if (chans.isEmpty()) null else LongArray(chans.size) { chans[it].id }
+
         /**
-         * Build a session over a JVM-callback transport (T36).
-         *
-         * `transport` must implement [JniQuicTransport]; libpigeon
-         * resolves the seven vtable methods by name + signature and
-         * thunks through JNI on each call. The session retains a
-         * global ref to `transport` until [close], so the caller can
-         * drop their local reference safely.
-         *
-         * `channel` is consumed by the session — closing the session
-         * closes the channel. The transport's lifetime is the
-         * application's responsibility (closing the session does NOT
-         * call `transport.close()`).
-         *
-         * Post-T45 the session is symmetric — there is no backend /
-         * client tag, because each session rides its own end-to-end
-         * QUIC connection. Stream-header framing is `[uvarint name-len]
-         * [name]` on both sides.
+         * TEST ONLY. Run a full in-memory Noise session handshake (fresh
+         * static keys and psk) over two connected JVM-callback
+         * transports and return the (initiator, responder) sessions.
+         * The initiator opens the primary stream; the responder accepts
+         * it. Each session keeps a global ref to its transport until
+         * [close]; the transports' own lifetimes stay with the caller.
          */
-        fun fromTransport(
-            channel: Channel,
-            transport: JniQuicTransport,
+        fun handshakePair(
+            initiator: JniQuicTransport,
+            responder: JniQuicTransport,
             datagramChannels: List<DatagramChannelDef> = emptyList(),
-        ): Session {
-            val names = if (datagramChannels.isEmpty()) null
-                else datagramChannels.map { it.name }.toTypedArray()
-            val ids = if (datagramChannels.isEmpty()) null
-                else LongArray(datagramChannels.size) { datagramChannels[it].id }
-            val handle = PigeonNative.sessionInitWithJniTransport(
-                channel.handle, transport,
-                names, ids,
+        ): Pair<Session, Session> {
+            val handles = PigeonNative.jniTransportSessionPair(
+                initiator, responder,
+                dgNames(datagramChannels), dgIds(datagramChannels),
             )
-            return Session(AtomicLong(handle), channel, useGenericAccept = true)
+            return Session(AtomicLong(handles[0]), useGenericAccept = true) to
+                Session(AtomicLong(handles[1]), useGenericAccept = true)
         }
 
         /**
-         * Create two sessions wired together over an in-process loopback
-         * transport. Returns the (a, b) pair. Convenient for tests; not
-         * for production.
-         *
-         * Post-T45 the two sessions are symmetric — there is no backend /
-         * client tag, because each session rides its own end-to-end QUIC
-         * connection. Both sessions get the same datagram-channel
+         * TEST ONLY. Create two sessions over an in-process loopback by
+         * running a full in-memory Noise session handshake. Returns the
+         * (initiator, responder) pair; both get the same datagram
          * declarations.
          */
         fun loopbackPair(
-            channelA: Channel,
-            channelB: Channel,
             datagramChannels: List<DatagramChannelDef> = emptyList(),
         ): Pair<Session, Session> {
-            val names = if (datagramChannels.isEmpty()) null
-                else datagramChannels.map { it.name }.toTypedArray()
-            val ids = if (datagramChannels.isEmpty()) null
-                else LongArray(datagramChannels.size) { datagramChannels[it].id }
             val handles = PigeonNative.newLoopbackPair(
-                channelA.handle, channelB.handle,
-                names, ids,
+                dgNames(datagramChannels), dgIds(datagramChannels),
             )
-            val a = Session(AtomicLong(handles[0]), channelA)
-            val b = Session(AtomicLong(handles[1]), channelB)
-            return a to b
+            return Session(AtomicLong(handles[0])) to Session(AtomicLong(handles[1]))
         }
     }
 }
 
 /**
- * A bidirectional, named, AEAD-encrypted stream. Read with [recv] /
+ * A bidirectional, named stream of sealed records. Read with [recv] /
  * [incoming]; write with [send].
  *
  * Streams are not goroutine-safe in C; do not call [send] from two
@@ -284,10 +252,9 @@ class Stream internal constructor(
 }
 
 /**
- * A pre-declared, AEAD-encrypted datagram channel multiplexed onto
- * the connection's single datagram pipe (QUIC has no per-stream
- * datagrams; the 1-byte-or-two channel id is part of the AEAD
- * plaintext).
+ * A pre-declared datagram channel multiplexed onto the connection's
+ * single datagram pipe (QUIC has no per-stream datagrams; the channel ID
+ * and fragment header are inside the ciphertext).
  */
 class Datagram internal constructor(
     private val handleRef: AtomicLong,

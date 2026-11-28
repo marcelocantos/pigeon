@@ -22,6 +22,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Disabled
 import org.junit.jupiter.api.Test
 
 /** A real desktop JNI ngtcp2 connection against a private Go relay/one-shot backend.
@@ -92,6 +93,11 @@ class NativeConnectionLifecycleTest {
         error("fixture control port unavailable: ${text(log)}")
     }
 
+    // The Go fixture's pairing ceremony runs on a named plaintext stream
+    // and its Session frames v1 records, while the native client now speaks
+    // the v2 record layer with no key-less session. Re-enabled by 🎯T73.4
+    // (Go on the v2 record layer and handshake) with 🎯T73.8 (Kotlin pairing).
+    @Disabled("C sessions speak the v2 record layer; the Go fixture still speaks v1 — re-enabled by T73.4 (with T73.8 for Kotlin pairing)")
     @Test fun failedConnectLiveOwnershipAndRecvFirstReply() = runBlocking {
         val repo = root()
         val tmp = Files.createTempDirectory("pigeon-jni-lifecycle-")

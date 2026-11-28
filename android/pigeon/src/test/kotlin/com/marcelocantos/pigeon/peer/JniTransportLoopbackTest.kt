@@ -117,12 +117,8 @@ class JniTransportLoopbackTest {
 
     @Test
     fun streamRoundTripChat() {
-        val key = ByteArray(32) { it.toByte() }
-        val chA = Channel.shared(key)
-        val chB = Channel.shared(key)
         val (tA, tB) = LoopbackJvmTransport.pair()
-        val a = Session.fromTransport(chA, tA)
-        val b = Session.fromTransport(chB, tB)
+        val (a, b) = Session.handshakePair(tA, tB)
         try {
             // A opens "chat"; B accepts the new inbound stream. The C
             // side wrote the unencrypted name-binding header through
@@ -154,12 +150,8 @@ class JniTransportLoopbackTest {
 
     @Test
     fun emptyAcceptReturnsNull() {
-        val key = ByteArray(32) { (it + 7).toByte() }
-        val chA = Channel.shared(key)
-        val chB = Channel.shared(key)
         val (tA, tB) = LoopbackJvmTransport.pair()
-        val a = Session.fromTransport(chA, tA)
-        val b = Session.fromTransport(chB, tB)
+        val (a, b) = Session.handshakePair(tA, tB)
         try {
             // Nothing opened — acceptStreamBlocking sees the empty
             // accept-queue and returns 0 from acceptStream(), which
@@ -175,9 +167,6 @@ class JniTransportLoopbackTest {
 
     @Test
     fun datagramRoundTripPing() {
-        val key = ByteArray(32) { (it * 3 + 1).toByte() }
-        val chA = Channel.shared(key, mode = Channel.MODE_DATAGRAMS)
-        val chB = Channel.shared(key, mode = Channel.MODE_DATAGRAMS)
         val chans = listOf(
             DatagramChannelDef("ping", 1L),
             DatagramChannelDef("metric", 2L),
@@ -185,8 +174,7 @@ class JniTransportLoopbackTest {
         val (tA, tB) = LoopbackJvmTransport.pair()
         // Post-T45 sessions are symmetric — each rides its own end-to-end
         // connection, so there is no backend / client tag to set.
-        val a = Session.fromTransport(chA, tA, datagramChannels = chans)
-        val b = Session.fromTransport(chB, tB, datagramChannels = chans)
+        val (a, b) = Session.handshakePair(tA, tB, datagramChannels = chans)
         try {
             val aPing = a.getDatagram("ping")
             val bPing = b.getDatagram("ping")
@@ -210,12 +198,8 @@ class JniTransportLoopbackTest {
 
     @Test
     fun multipleStreamsRoundTrip() {
-        val key = ByteArray(32) { (it - 4).toByte() }
-        val chA = Channel.shared(key)
-        val chB = Channel.shared(key)
         val (tA, tB) = LoopbackJvmTransport.pair()
-        val a = Session.fromTransport(chA, tA)
-        val b = Session.fromTransport(chB, tB)
+        val (a, b) = Session.handshakePair(tA, tB)
         try {
             // Open three independent streams, accept each, and round-
             // trip a tagged payload through each. Exercises the

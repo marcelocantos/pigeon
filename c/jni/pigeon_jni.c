@@ -11,18 +11,22 @@
 //
 // Two transport flavours are supported:
 //
-//   1. An in-process C loopback transport, mirroring
-//      c/test/test_pigeon.c::loopback_make_transport. Used by the JNI
-//      unit tests to exercise the full multi-stream wire end-to-end
-//      without a live ngtcp2 stack. See pigeonNewLoopbackPair below.
+//   1. The library's in-process loopback transport (loopback.h). Used
+//      by the JNI unit tests to exercise the full multi-stream wire end
+//      to end without a live ngtcp2 stack. See newLoopbackPair below.
 //
 //   2. A JVM-callback transport (T36): each pigeon_transport vtable
 //      entry thunks through JNI back into a Kotlin object that
 //      implements com.marcelocantos.pigeon.peer.JniQuicTransport. This
 //      lets the Kotlin side own the underlying QUIC stack (Kwik on
 //      desktop JVM, Cronet / native ngtcp2 on Android) while libpigeon
-//      drives all AEAD / wire framing. See sessionInitWithJniTransport
+//      drives all AEAD / wire framing. See jniTransportSessionPair
 //      and the jni_transport_* helpers below.
+//
+// Sessions exist only after a handshake: the loopback and JVM-transport
+// pairs run a real in-memory Noise handshake (pigeon_test_session_pair),
+// and connectionActivate runs v1 activation. No JNI call builds a
+// session from key material.
 //
 // Build:
 //   clang -shared -fPIC \
@@ -43,7 +47,13 @@
 #include <string.h>
 
 #include "pigeon.h"
+#include "loopback.h"
 #include "pigeon/ngtcp2_transport.h"
+
+// Protocol v1 AEAD (pigeon_channel_*, pigeon_derive_session_key) for the
+// Kotlin v1 Channel and crypto vectors. Internal to libpigeon: it is not
+// in the public headers, and 🎯T73.8 removes this use.
+#include "../src/v1_internal.h"
 
 // ----------------------------------------------------------------------------
 // JavaVM* cache (T36).
@@ -96,159 +106,6 @@ static void jni_env_release(bool attached)
     if (attached && g_jvm) {
         (*g_jvm)->DetachCurrentThread(g_jvm);
     }
-}
-
-// ----------------------------------------------------------------------------
-// Loopback transport (mirrors c/test/test_pigeon.c).
-// ----------------------------------------------------------------------------
-
-#define LOOP_MAX_STREAMS 8
-#define LOOP_MAX_PENDING 32
-
-typedef struct loop_stream {
-    int      id;
-    uint8_t  msgs[LOOP_MAX_PENDING][PIGEON_MAX_MSG];
-    size_t   msg_lens[LOOP_MAX_PENDING];
-    int      msg_head, msg_tail, msg_count;
-    bool     in_use;
-    bool     accepted;
-} loop_stream;
-
-typedef struct loop_endpoint {
-    loop_stream streams[LOOP_MAX_STREAMS];
-
-    uint8_t dgrams[LOOP_MAX_PENDING][PIGEON_MAX_MSG + 64];
-    size_t  dgram_lens[LOOP_MAX_PENDING];
-    int     dgram_head, dgram_tail, dgram_count;
-
-    int accept_queue[LOOP_MAX_STREAMS];
-    int accept_head, accept_tail, accept_count;
-
-    struct loop_endpoint *peer;
-} loop_endpoint;
-
-static loop_stream *loop_alloc_stream(loop_endpoint *e)
-{
-    for (int i = 0; i < LOOP_MAX_STREAMS; i++) {
-        if (!e->streams[i].in_use) {
-            memset(&e->streams[i], 0, sizeof(e->streams[i]));
-            e->streams[i].in_use = true;
-            e->streams[i].id = i;
-            return &e->streams[i];
-        }
-    }
-    return NULL;
-}
-
-static int loop_open_stream(void *ud, pigeon_stream_handle **out)
-{
-    loop_endpoint *e = (loop_endpoint *)ud;
-    loop_stream *me = loop_alloc_stream(e);
-    if (!me) return -1;
-    loop_endpoint *p = e->peer;
-    if (p->streams[me->id].in_use) return -1;
-    memset(&p->streams[me->id], 0, sizeof(p->streams[me->id]));
-    p->streams[me->id].in_use = true;
-    p->streams[me->id].id = me->id;
-    p->accept_queue[p->accept_tail] = me->id;
-    p->accept_tail = (p->accept_tail + 1) % LOOP_MAX_STREAMS;
-    p->accept_count++;
-    *out = (pigeon_stream_handle *)me;
-    return 0;
-}
-
-static int loop_accept_stream(void *ud, pigeon_stream_handle **out)
-{
-    loop_endpoint *e = (loop_endpoint *)ud;
-    if (e->accept_count == 0) return -1;
-    int id = e->accept_queue[e->accept_head];
-    e->accept_head = (e->accept_head + 1) % LOOP_MAX_STREAMS;
-    e->accept_count--;
-    if (id < 0 || id >= LOOP_MAX_STREAMS) return -1;
-    if (!e->streams[id].in_use) return -1;
-    e->streams[id].accepted = true;
-    *out = (pigeon_stream_handle *)&e->streams[id];
-    return 0;
-}
-
-static int loop_send_on_stream(void *ud, pigeon_stream_handle *h,
-                               const uint8_t *data, size_t len)
-{
-    loop_endpoint *e = (loop_endpoint *)ud;
-    loop_stream *me = (loop_stream *)h;
-    if (!me->in_use) return -1;
-    loop_stream *peer = &e->peer->streams[me->id];
-    if (!peer->in_use) return -1;
-    if (peer->msg_count >= LOOP_MAX_PENDING) return -1;
-    if (len > PIGEON_MAX_MSG) return -1;
-    memcpy(peer->msgs[peer->msg_tail], data, len);
-    peer->msg_lens[peer->msg_tail] = len;
-    peer->msg_tail = (peer->msg_tail + 1) % LOOP_MAX_PENDING;
-    peer->msg_count++;
-    return 0;
-}
-
-static int loop_recv_on_stream(void *ud, pigeon_stream_handle *h,
-                               uint8_t *buf, size_t buf_len, size_t *out_len)
-{
-    (void)ud;
-    loop_stream *me = (loop_stream *)h;
-    if (!me->in_use) return -1;
-    if (me->msg_count == 0) return -1;
-    size_t n = me->msg_lens[me->msg_head];
-    if (n > buf_len) return -1;
-    memcpy(buf, me->msgs[me->msg_head], n);
-    me->msg_head = (me->msg_head + 1) % LOOP_MAX_PENDING;
-    me->msg_count--;
-    *out_len = n;
-    return 0;
-}
-
-static int loop_close_stream(void *ud, pigeon_stream_handle *h)
-{
-    (void)ud;
-    loop_stream *me = (loop_stream *)h;
-    me->in_use = false;
-    return 0;
-}
-
-static int loop_send_datagram(void *ud, const uint8_t *data, size_t len)
-{
-    loop_endpoint *e = (loop_endpoint *)ud;
-    loop_endpoint *p = e->peer;
-    if (p->dgram_count >= LOOP_MAX_PENDING) return -1;
-    if (len > sizeof(p->dgrams[0])) return -1;
-    memcpy(p->dgrams[p->dgram_tail], data, len);
-    p->dgram_lens[p->dgram_tail] = len;
-    p->dgram_tail = (p->dgram_tail + 1) % LOOP_MAX_PENDING;
-    p->dgram_count++;
-    return 0;
-}
-
-static int loop_recv_datagram(void *ud, uint8_t *buf, size_t buf_len, size_t *out_len)
-{
-    loop_endpoint *e = (loop_endpoint *)ud;
-    if (e->dgram_count == 0) return -1;
-    size_t n = e->dgram_lens[e->dgram_head];
-    if (n > buf_len) return -1;
-    memcpy(buf, e->dgrams[e->dgram_head], n);
-    e->dgram_head = (e->dgram_head + 1) % LOOP_MAX_PENDING;
-    e->dgram_count--;
-    *out_len = n;
-    return 0;
-}
-
-static void loop_make_transport(pigeon_transport *t, loop_endpoint *e)
-{
-    memset(t, 0, sizeof(*t));
-    t->userdata        = e;
-    t->open_stream     = loop_open_stream;
-    t->accept_stream   = loop_accept_stream;
-    t->send_on_stream  = loop_send_on_stream;
-    t->recv_on_stream  = loop_recv_on_stream;
-    t->close_stream    = loop_close_stream;
-    t->send_datagram   = loop_send_datagram;
-    t->recv_datagram   = loop_recv_datagram;
 }
 
 // ----------------------------------------------------------------------------
@@ -416,18 +273,6 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_channelInit(
     return (jlong)(intptr_t)ch;
 }
 
-// Unestablished channel for pairing mode. Normal channelInit always sets
-// established=true and therefore cannot be used for the arrival-marker seam.
-JNIEXPORT jlong JNICALL
-Java_com_marcelocantos_pigeon_jni_PigeonNative_channelInitPairing(
-    JNIEnv *env, jclass cls)
-{
-    (void)cls;
-    pigeon_channel *ch = calloc(1, sizeof(*ch));
-    if (!ch) { throw_runtime(env, "alloc failed"); return 0; }
-    return (jlong)(intptr_t)ch;
-}
-
 JNIEXPORT void JNICALL
 Java_com_marcelocantos_pigeon_jni_PigeonNative_channelFree(
     JNIEnv *env, jclass cls, jlong handle)
@@ -499,15 +344,12 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_channelDecrypt(
 // Loopback session pair.
 // ----------------------------------------------------------------------------
 //
-// The loopback transports own a heap-allocated pair of endpoints. The
-// session itself is *also* heap-allocated; the JNI wrapper owns the
-// session pointer and frees it on close. Both endpoints (a, b) live
-// alongside the A-side session — freeing A frees both endpoints; B
-// must be freed first because it references A's endpoints' peer.
+// The two loopback endpoints are shared by both sessions of a pair
+// (refcounted); the last sessionFree releases them.
 
 typedef struct loopback_pair {
-    loop_endpoint a;
-    loop_endpoint b;
+    pigeon_loopback_endpoint *a;
+    pigeon_loopback_endpoint *b;
     int ref_count;  // sessions that reference this pair (0..2)
 } loopback_pair;
 
@@ -518,29 +360,19 @@ static void jni_transport_udata_free(jni_transport_udata *u);
 
 typedef struct native_connection {
     pigeon_ngtcp2_transport transport;
-    unsigned int sessions; // connectionClose refuses while a session borrows the transport
+    unsigned int sessions; // connectionClose refuses while a session or pipe borrows the transport
 } native_connection;
 
 typedef struct session_holder {
-    pigeon_session  session;  // owned
+    pigeon_session *session;  // owned
     // For loopback-pair sessions: shared loopback transport.
     loopback_pair  *pair;     // shared with the peer holder, or NULL
-    bool            is_a;     // which endpoint we used (loopback only)
     // For JNI-callback sessions: heap-allocated bridge to the Kotlin
     // transport object. NULL for loopback sessions. Owned by this
     // holder — released by sessionFree.
     jni_transport_udata *jni_transport;
     native_connection *connection; // borrowed; Session does not close the transport
 } session_holder;
-
-static loopback_pair *new_loopback_pair(void)
-{
-    loopback_pair *lp = calloc(1, sizeof(loopback_pair));
-    if (!lp) return NULL;
-    lp->a.peer = &lp->b;
-    lp->b.peer = &lp->a;
-    return lp;
-}
 
 static jobject new_long_array_pair(JNIEnv *env, jlong a, jlong b)
 {
@@ -551,74 +383,90 @@ static jobject new_long_array_pair(JNIEnv *env, jlong a, jlong b)
     return arr;
 }
 
+// Reads the (names, ids) datagram declaration. Returns -1 with an
+// exception pending on a malformed declaration.
+static int jni_datagrams(JNIEnv *env, jobjectArray dgnames, jlongArray dgids,
+                         pigeon_dgchannel_def chans[PIGEON_MAX_DATAGRAM_CHANNELS],
+                         size_t *out_n)
+{
+    *out_n = 0;
+    if (!dgnames || !dgids) return 0;
+    jsize n = (*env)->GetArrayLength(env, dgnames);
+    if ((*env)->GetArrayLength(env, dgids) != n) {
+        throw_runtime(env, "dgnames / dgids length mismatch");
+        return -1;
+    }
+    if (n > PIGEON_MAX_DATAGRAM_CHANNELS) {
+        throw_runtime(env, "too many datagram channels");
+        return -1;
+    }
+    jlong *ids = (*env)->GetLongArrayElements(env, dgids, NULL);
+    if (!ids) return -1;
+    for (jsize i = 0; i < n; i++) {
+        jstring jn = (jstring)(*env)->GetObjectArrayElement(env, dgnames, i);
+        const char *cn = (*env)->GetStringUTFChars(env, jn, NULL);
+        memset(&chans[i], 0, sizeof(chans[i]));
+        strncpy(chans[i].name, cn, PIGEON_MAX_NAME_LEN - 1);
+        chans[i].channel_id = (uint64_t)ids[i];
+        (*env)->ReleaseStringUTFChars(env, jn, cn);
+        (*env)->DeleteLocalRef(env, jn);
+    }
+    (*env)->ReleaseLongArrayElements(env, dgids, ids, JNI_ABORT);
+    *out_n = (size_t)n;
+    return 0;
+}
+
+// Runs the in-memory session handshake over two connected transports.
+static int jni_session_pair(const pigeon_transport *ti, const pigeon_transport *tr,
+                            const pigeon_dgchannel_def *chans, size_t n,
+                            pigeon_session **si, pigeon_session **sr)
+{
+    pigeon_test_session_pair_args args = {
+        .initiator = ti,
+        .responder = tr,
+        .datagrams = n ? chans : NULL,
+        .datagram_count = n,
+    };
+    return pigeon_test_session_pair(&args, si, sr);
+}
+
+// Kotlin: newLoopbackPair(dgNames, dgIds): LongArray(initiator, responder).
 JNIEXPORT jlongArray JNICALL
 Java_com_marcelocantos_pigeon_jni_PigeonNative_newLoopbackPair(
     JNIEnv *env, jclass cls,
-    jlong channelA, jlong channelB,
     jobjectArray dgnames, jlongArray dgids)
 {
     (void)cls;
-    pigeon_channel *cha = (pigeon_channel *)(intptr_t)channelA;
-    pigeon_channel *chb = (pigeon_channel *)(intptr_t)channelB;
-    if (!cha || !chb) { throw_runtime(env, "null channel"); return NULL; }
-
     pigeon_dgchannel_def chans[PIGEON_MAX_DATAGRAM_CHANNELS];
     size_t nchans = 0;
-    if (dgnames && dgids) {
-        jsize n = (*env)->GetArrayLength(env, dgnames);
-        if ((*env)->GetArrayLength(env, dgids) != n) {
-            throw_runtime(env, "dgnames / dgids length mismatch");
-            return NULL;
-        }
-        if (n > PIGEON_MAX_DATAGRAM_CHANNELS) {
-            throw_runtime(env, "too many datagram channels");
-            return NULL;
-        }
-        nchans = (size_t)n;
-        jlong *ids = (*env)->GetLongArrayElements(env, dgids, NULL);
-        for (jsize i = 0; i < n; i++) {
-            jstring jn = (jstring)(*env)->GetObjectArrayElement(env, dgnames, i);
-            const char *cn = (*env)->GetStringUTFChars(env, jn, NULL);
-            memset(&chans[i], 0, sizeof(chans[i]));
-            strncpy(chans[i].name, cn, PIGEON_MAX_NAME_LEN - 1);
-            chans[i].channel_id = (uint64_t)ids[i];
-            (*env)->ReleaseStringUTFChars(env, jn, cn);
-            (*env)->DeleteLocalRef(env, jn);
-        }
-        (*env)->ReleaseLongArrayElements(env, dgids, ids, JNI_ABORT);
-    }
+    if (jni_datagrams(env, dgnames, dgids, chans, &nchans) != 0) return NULL;
 
-    loopback_pair *lp = new_loopback_pair();
-    if (!lp) { throw_runtime(env, "alloc failed"); return NULL; }
-
+    loopback_pair *lp = calloc(1, sizeof(loopback_pair));
     session_holder *ha = calloc(1, sizeof(session_holder));
     session_holder *hb = calloc(1, sizeof(session_holder));
-    if (!ha || !hb) {
+    if (lp) {
+        lp->a = pigeon_loopback_new();
+        lp->b = pigeon_loopback_new();
+    }
+    if (!lp || !lp->a || !lp->b || !ha || !hb) {
+        if (lp) { pigeon_loopback_free(lp->a); pigeon_loopback_free(lp->b); }
         free(ha); free(hb); free(lp);
         throw_runtime(env, "alloc failed");
         return NULL;
     }
-    ha->pair = lp; ha->is_a = true;
-    hb->pair = lp; hb->is_a = false;
-    lp->ref_count = 2;
-
+    pigeon_loopback_pair(lp->a, lp->b);
     pigeon_transport ta, tb;
-    loop_make_transport(&ta, &lp->a);
-    loop_make_transport(&tb, &lp->b);
-
-    if (pigeon_session_init(&ha->session, &ta, cha,
-                            nchans ? chans : NULL, nchans) != 0) {
+    pigeon_loopback_fill_transport(&ta, lp->a);
+    pigeon_loopback_fill_transport(&tb, lp->b);
+    if (jni_session_pair(&ta, &tb, chans, nchans, &ha->session, &hb->session) != 0) {
+        pigeon_loopback_free(lp->a); pigeon_loopback_free(lp->b);
         free(ha); free(hb); free(lp);
-        throw_runtime(env, "pigeon_session_init A failed");
+        throw_runtime(env, "in-memory session handshake failed");
         return NULL;
     }
-    if (pigeon_session_init(&hb->session, &tb, chb,
-                            nchans ? chans : NULL, nchans) != 0) {
-        free(ha); free(hb); free(lp);
-        throw_runtime(env, "pigeon_session_init B failed");
-        return NULL;
-    }
-
+    ha->pair = lp;
+    hb->pair = lp;
+    lp->ref_count = 2;
     return new_long_array_pair(env,
         (jlong)(intptr_t)ha, (jlong)(intptr_t)hb);
 }
@@ -630,9 +478,12 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_sessionFree(
     (void)env; (void)cls;
     session_holder *h = (session_holder *)(intptr_t)handle;
     if (!h) return;
-    pigeon_session_close(&h->session);
+    pigeon_session_free(h->session);
+    h->session = NULL;
     if (h->connection) h->connection->sessions--;
     if (h->pair && --h->pair->ref_count == 0) {
+        pigeon_loopback_free(h->pair->a);
+        pigeon_loopback_free(h->pair->b);
         free(h->pair);
     }
     if (h->jni_transport) {
@@ -646,8 +497,7 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_sessionFree(
 // Stream.
 // ----------------------------------------------------------------------------
 //
-// pigeon_stream is a value type; we heap-allocate one and hand out the
-// pointer.
+// Stream handles are pigeon_stream pointers; streamFree frees them.
 
 JNIEXPORT jlong JNICALL
 Java_com_marcelocantos_pigeon_jni_PigeonNative_sessionOpenStream(
@@ -657,28 +507,35 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_sessionOpenStream(
     session_holder *h = (session_holder *)(intptr_t)sessionHandle;
     if (!h) { throw_runtime(env, "null session"); return 0; }
     const char *name = (*env)->GetStringUTFChars(env, jname, NULL);
-    pigeon_stream *s = calloc(1, sizeof(pigeon_stream));
-    if (!s) {
-        (*env)->ReleaseStringUTFChars(env, jname, name);
-        throw_runtime(env, "alloc failed");
-        return 0;
-    }
-    int rc = pigeon_session_open_stream(&h->session, name, s);
+    pigeon_stream *s = NULL;
+    int rc = pigeon_session_open_stream(h->session, name, &s);
     (*env)->ReleaseStringUTFChars(env, jname, name);
     if (rc != 0) {
-        free(s);
         throw_runtime(env, "pigeon_session_open_stream failed");
         return 0;
     }
     return (jlong)(intptr_t)s;
 }
 
-// Accept the next inbound stream on the loopback transport. Returns 0
-// if no stream is pending. Reads the [varint name-len][name] header off
-// it, decodes the name, and returns a pigeon_stream* already bound to
-// the session.
-//
-// out_name is filled in via a String[] passed by the caller (size 1).
+// Accept the next peer-opened stream, whatever its name (the name is in
+// its sealed open record). Returns 0 with no exception when the transport
+// has no stream to accept; throws if the stream was refused because the
+// session aborted. out_name is filled in via a String[] (size 1).
+static jlong jni_accept_next(JNIEnv *env, session_holder *h, jobjectArray nameOut)
+{
+    pigeon_stream *ps = NULL;
+    int rc = pigeon_session_accept_next_stream(h->session, &ps);
+    if (rc == PIGEON_ERR) return 0;
+    if (rc != PIGEON_OK) {
+        throw_runtime(env, "accept stream failed (session aborted)");
+        return 0;
+    }
+    if (nameOut && (*env)->GetArrayLength(env, nameOut) > 0) {
+        (*env)->SetObjectArrayElement(env, nameOut, 0,
+            (*env)->NewStringUTF(env, pigeon_stream_name(ps)));
+    }
+    return (jlong)(intptr_t)ps;
+}
 
 JNIEXPORT jlong JNICALL
 Java_com_marcelocantos_pigeon_jni_PigeonNative_sessionAcceptStream(
@@ -686,53 +543,8 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_sessionAcceptStream(
 {
     (void)cls;
     session_holder *h = (session_holder *)(intptr_t)sessionHandle;
-    if (!h || !h->pair) { throw_runtime(env, "null session"); return 0; }
-
-    loop_endpoint *ep = h->is_a ? &h->pair->a : &h->pair->b;
-    pigeon_stream_handle *sh = NULL;
-    if (loop_accept_stream(ep, &sh) != 0) {
-        return 0;
-    }
-
-    uint8_t hdr[PIGEON_MAX_STREAM_HEADER];
-    size_t hn = 0;
-    if (loop_recv_on_stream(ep, sh, hdr, sizeof(hdr), &hn) != 0) {
-        throw_runtime(env, "loopback recv header failed");
-        return 0;
-    }
-
-    // Under T45 the header is just [varint name-len][name] — both peers
-    // are symmetric, no clientTag.
-    char name[PIGEON_MAX_NAME_LEN] = {0};
-    size_t name_len = 0;
-    if (pigeon_wire_stream_header_decode(hdr, hn,
-            name, sizeof(name), &name_len) < 0) {
-        throw_runtime(env, "decode_stream_header failed");
-        return 0;
-    }
-
-    pigeon_stream *ps = calloc(1, sizeof(pigeon_stream));
-    if (!ps) { throw_runtime(env, "alloc failed"); return 0; }
-    ps->session = &h->session;
-    ps->handle = sh;
-    memcpy(ps->name, name, name_len);
-
-    // 🎯T53: per-stream ModeStrict AEAD — open_stream binds on the
-    // opener; accept paths must bind here (mirrors cwire AcceptStreamFromGo
-    // and Swift adoptAcceptedStream). Without this, the opener encrypts
-    // and the acceptor returns ciphertext as "plaintext".
-    if (pigeon_stream_bind_aead(ps) != 0) {
-        free(ps);
-        throw_runtime(env, "pigeon_stream_bind_aead failed");
-        return 0;
-    }
-
-    if (nameOut && (*env)->GetArrayLength(env, nameOut) > 0) {
-        (*env)->SetObjectArrayElement(env, nameOut, 0,
-            (*env)->NewStringUTF(env, name));
-    }
-
-    return (jlong)(intptr_t)ps;
+    if (!h) { throw_runtime(env, "null session"); return 0; }
+    return jni_accept_next(env, h, nameOut);
 }
 
 JNIEXPORT void JNICALL
@@ -740,7 +552,7 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_streamFree(
     JNIEnv *env, jclass cls, jlong handle)
 {
     (void)env; (void)cls;
-    if (handle) free((void *)(intptr_t)handle);
+    pigeon_stream_free((pigeon_stream *)(intptr_t)handle);
 }
 
 JNIEXPORT void JNICALL
@@ -769,7 +581,9 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_streamRecv(
     int n = pigeon_stream_recv(s, buf, PIGEON_MAX_MSG);
     if (n < 0) {
         free(buf);
-        throw_runtime(env, "pigeon_stream_recv failed");
+        throw_runtime(env, n == PIGEON_ERR_EOF ? "end of stream"
+                         : n == PIGEON_ERR_TRUNCATED ? "stream truncated"
+                         : "pigeon_stream_recv failed");
         return NULL;
     }
     jbyteArray res = bytes_to_jba(env, buf, (size_t)n);
@@ -804,7 +618,7 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_sessionGetDatagram(
         throw_runtime(env, "alloc failed");
         return 0;
     }
-    int rc = pigeon_session_get_datagram(&h->session, name, d);
+    int rc = pigeon_session_get_datagram(h->session, name, d);
     (*env)->ReleaseStringUTFChars(env, jname, name);
     if (rc != 0) {
         free(d);
@@ -852,8 +666,8 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_datagramRecv(
         throw_runtime(env, "pigeon_datagram_recv failed");
         return NULL;
     }
-    // n == -2 is wrong-channel; other negatives already failed above.
-    // Meta (msg_id/index/total) is not yet exposed through JNI — each
+    // Wrong-channel (PIGEON_ERR_WRONG_CHANNEL) is negative and failed
+    // above. Meta (msg_id/index/total) is not yet exposed through JNI — each
     // part's payload is returned; multi-part messages surface as
     // multiple recv calls (🎯T59).
     jbyteArray res = bytes_to_jba(env, buf, (size_t)n);
@@ -1141,88 +955,53 @@ static void jni_make_transport(pigeon_transport *t, jni_transport_udata *u)
     t->recv_datagram   = jni_tr_recv_datagram;
 }
 
-// Construct a pigeon_session over a JVM-callback transport. The
-// session takes ownership of the JNI transport bridge (a global ref
-// to `transport` plus cached jmethodIDs); sessionFree releases both
-// when the Kotlin Session is closed.
-//
-// The caller still owns the `channel` handle and the `transport`
-// Kotlin reference. The session adds its own global ref to keep the
-// transport alive for the session's lifetime — Kotlin code can drop
-// its local reference to `transport` as soon as this call returns
-// without the C side dangling.
-JNIEXPORT jlong JNICALL
-Java_com_marcelocantos_pigeon_jni_PigeonNative_sessionInitWithJniTransport(
+// Kotlin: jniTransportSessionPair(initiator, responder, dgNames, dgIds):
+// LongArray. TEST ONLY: runs the in-memory Noise session handshake over
+// two connected JVM-callback transports (the initiator opens the
+// primary stream, the responder accepts it) and returns both sessions.
+// Each session takes ownership of its JNI transport bridge (a global ref
+// plus cached jmethodIDs); sessionFree releases it. The transports'
+// own lifetimes stay with the application.
+JNIEXPORT jlongArray JNICALL
+Java_com_marcelocantos_pigeon_jni_PigeonNative_jniTransportSessionPair(
     JNIEnv *env, jclass cls,
-    jlong channelHandle, jobject transport,
+    jobject initiator, jobject responder,
     jobjectArray dgnames, jlongArray dgids)
 {
     (void)cls;
-    pigeon_channel *ch = (pigeon_channel *)(intptr_t)channelHandle;
-    if (!ch || !transport) { throw_runtime(env, "null channel or transport"); return 0; }
-
+    if (!initiator || !responder) { throw_runtime(env, "null transport"); return NULL; }
     pigeon_dgchannel_def chans[PIGEON_MAX_DATAGRAM_CHANNELS];
     size_t nchans = 0;
-    if (dgnames && dgids) {
-        jsize n = (*env)->GetArrayLength(env, dgnames);
-        if ((*env)->GetArrayLength(env, dgids) != n) {
-            throw_runtime(env, "dgnames / dgids length mismatch");
-            return 0;
-        }
-        if (n > PIGEON_MAX_DATAGRAM_CHANNELS) {
-            throw_runtime(env, "too many datagram channels");
-            return 0;
-        }
-        nchans = (size_t)n;
-        jlong *ids = (*env)->GetLongArrayElements(env, dgids, NULL);
-        for (jsize i = 0; i < n; i++) {
-            jstring jn = (jstring)(*env)->GetObjectArrayElement(env, dgnames, i);
-            const char *cn = (*env)->GetStringUTFChars(env, jn, NULL);
-            memset(&chans[i], 0, sizeof(chans[i]));
-            strncpy(chans[i].name, cn, PIGEON_MAX_NAME_LEN - 1);
-            chans[i].channel_id = (uint64_t)ids[i];
-            (*env)->ReleaseStringUTFChars(env, jn, cn);
-            (*env)->DeleteLocalRef(env, jn);
-        }
-        (*env)->ReleaseLongArrayElements(env, dgids, ids, JNI_ABORT);
+    if (jni_datagrams(env, dgnames, dgids, chans, &nchans) != 0) return NULL;
+
+    jni_transport_udata *ui = jni_transport_udata_new(env, initiator);
+    if (!ui) return NULL;  // exception already pending
+    jni_transport_udata *ur = jni_transport_udata_new(env, responder);
+    if (!ur) { jni_transport_udata_free(ui); return NULL; }
+
+    session_holder *hi = calloc(1, sizeof(session_holder));
+    session_holder *hr = calloc(1, sizeof(session_holder));
+    pigeon_transport ti, tr;
+    jni_make_transport(&ti, ui);
+    jni_make_transport(&tr, ur);
+    if (!hi || !hr ||
+        jni_session_pair(&ti, &tr, chans, nchans, &hi->session, &hr->session) != 0) {
+        jni_transport_udata_free(ui);
+        jni_transport_udata_free(ur);
+        free(hi); free(hr);
+        if (!(*env)->ExceptionCheck(env)) throw_runtime(env, "in-memory session handshake failed");
+        return NULL;
     }
-
-    jni_transport_udata *u = jni_transport_udata_new(env, transport);
-    if (!u) return 0;  // exception already pending
-
-    session_holder *h = calloc(1, sizeof(session_holder));
-    if (!h) {
-        jni_transport_udata_free(u);
-        throw_runtime(env, "alloc failed");
-        return 0;
-    }
-    h->jni_transport = u;
-
-    pigeon_transport t;
-    jni_make_transport(&t, u);
-
-    if (pigeon_session_init(&h->session, &t, ch,
-                            nchans ? chans : NULL, nchans) != 0) {
-        jni_transport_udata_free(u);
-        h->jni_transport = NULL;
-        free(h);
-        throw_runtime(env, "pigeon_session_init failed");
-        return 0;
-    }
-
-    return (jlong)(intptr_t)h;
+    hi->jni_transport = ui;
+    hr->jni_transport = ur;
+    return new_long_array_pair(env, (jlong)(intptr_t)hi, (jlong)(intptr_t)hr);
 }
 
-// Accept the next inbound stream by driving the session's transport
-// vtable (which thunks through JNI back to the Kotlin transport).
-// Reads the first framed message off the new stream — the unencrypted
-// name-binding header — decodes it according to the session's role,
-// and returns a fully-attached pigeon_stream*.
-//
-// Returns 0 (no exception) if accept_stream signals "no stream
-// available" — the Kotlin layer translates this to acceptStream() ==
-// null. Returns nonzero on header-decode error or transport hard
-// failure (Java exception thrown).
+// Accept the next inbound stream over a JVM-callback transport. Same as
+// sessionAcceptStream: the session reads and verifies the stream's
+// sealed open record. Returns 0 (no exception) if accept_stream signals
+// "no stream available" — the Kotlin layer translates this to
+// acceptStream() == null.
 JNIEXPORT jlong JNICALL
 Java_com_marcelocantos_pigeon_jni_PigeonNative_sessionAcceptStreamGeneric(
     JNIEnv *env, jclass cls, jlong sessionHandle, jobjectArray nameOut)
@@ -1230,65 +1009,15 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_sessionAcceptStreamGeneric(
     (void)cls;
     session_holder *h = (session_holder *)(intptr_t)sessionHandle;
     if (!h) { throw_runtime(env, "null session"); return 0; }
-
-    pigeon_transport *tr = &h->session.transport;
-    if (!tr->accept_stream || !tr->recv_on_stream) {
-        throw_runtime(env, "transport lacks accept_stream / recv_on_stream");
-        return 0;
-    }
-
-    pigeon_stream_handle *sh = NULL;
-    if (tr->accept_stream(tr->userdata, &sh) != 0) {
-        // No stream pending (or transport hiccup the Kotlin side already
-        // surfaced as an exception). If an exception is pending leave it
-        // for the JVM to observe; otherwise this is the "null" path.
-        return 0;
-    }
-
-    uint8_t hdr[PIGEON_MAX_STREAM_HEADER];
-    size_t hn = 0;
-    if (tr->recv_on_stream(tr->userdata, sh, hdr, sizeof(hdr), &hn) != 0) {
-        throw_runtime(env, "transport recv_on_stream(header) failed");
-        return 0;
-    }
-
-    // Under T45 the header is just [varint name-len][name] — both peers
-    // are symmetric, no clientTag.
-    char name[PIGEON_MAX_NAME_LEN] = {0};
-    size_t name_len = 0;
-    if (pigeon_wire_stream_header_decode(hdr, hn,
-            name, sizeof(name), &name_len) < 0) {
-        throw_runtime(env, "decode_stream_header failed");
-        return 0;
-    }
-
-    pigeon_stream *ps = calloc(1, sizeof(pigeon_stream));
-    if (!ps) { throw_runtime(env, "alloc failed"); return 0; }
-    ps->session = &h->session;
-    ps->handle  = sh;
-    memcpy(ps->name, name, name_len);
-
-    // 🎯T53: per-stream ModeStrict AEAD on the acceptor (see loopback
-    // sessionAcceptStream above).
-    if (pigeon_stream_bind_aead(ps) != 0) {
-        free(ps);
-        throw_runtime(env, "pigeon_stream_bind_aead failed");
-        return 0;
-    }
-
-    if (nameOut && (*env)->GetArrayLength(env, nameOut) > 0) {
-        (*env)->SetObjectArrayElement(env, nameOut, 0,
-            (*env)->NewStringUTF(env, name));
-    }
-
-    return (jlong)(intptr_t)ps;
+    if ((*env)->ExceptionCheck(env)) return 0;
+    return jni_accept_next(env, h, nameOut);
 }
 
 // ----------------------------------------------------------------------------
 // Native ngtcp2 connection (T66.2). A connection owns the QUIC socket/TLS;
-// a Session owns its own pigeon_session and borrows the connection. Close
-// streams/datagrams, then Session, then Connection. Neither sessionFree nor
-// pigeon_session_close destroys this transport. Calls are single-threaded.
+// a Session (or pairing pipe) borrows the connection. Close streams/datagrams,
+// then Session, then Connection. Neither sessionFree nor pigeon_session_free
+// destroys this transport. Calls are single-threaded.
 // ----------------------------------------------------------------------------
 
 static void throw_argument(JNIEnv *env, const char *msg)
@@ -1451,86 +1180,87 @@ static int native_datagrams(JNIEnv *env, jobjectArray dgnames, jlongArray dgids,
     return 0;
 }
 
-// Kotlin: connectionSessionInit(Long connection, Long channel,
-//     Array<String>? dgNames, LongArray? dgIds): Long.
-// channel is a previously initialized channelInit handle. The session
-// copies its keys; caller retains and later closes the channel. CONNECT
-// pairing mode sends the empty arrival marker and exposes primary() for
-// ceremony traffic. Activation/PairingRecord derivation is NOT performed.
+// Kotlin: connectionPairingPipe(Long connection): Long. Binds a pairing
+// pipe to a CONNECT connection's primary stream and sends the v1 arrival
+// marker. The pipe is not a session and has no record layer: it carries
+// the pairing ceremony, which does its own crypto. Free it with
+// pairingPipeFree before connectionClose.
 JNIEXPORT jlong JNICALL
-Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionSessionInit(
-    JNIEnv *env, jclass cls, jlong connHandle, jlong channelHandle,
-    jobjectArray dgnames, jlongArray dgids)
+Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionPairingPipe(
+    JNIEnv *env, jclass cls, jlong connHandle)
 {
     (void)cls;
     native_connection *c = (native_connection *)(intptr_t)connHandle;
-    pigeon_channel *channel = (pigeon_channel *)(intptr_t)channelHandle;
-    if (!c || !channel) {
-        throw_argument(env, "connection and initialized channel are required");
+    if (!c || c->transport.role != PIGEON_ROLE_CONNECT) {
+        throw_argument(env, "a pairing pipe needs a CONNECT connection");
         return 0;
     }
-    pigeon_dgchannel_def chans[PIGEON_MAX_DATAGRAM_CHANNELS] = {0};
-    size_t n = 0;
-    if (native_datagrams(env, dgnames, dgids, chans, &n) != 0) return 0;
     if (c->sessions) {
-        throw_state(env, "connection already has a session");
+        throw_state(env, "connection already has a session or pipe");
         return 0;
     }
-    session_holder *s = calloc(1, sizeof(*s));
-    if (!s) { throw_runtime(env, "alloc failed"); return 0; }
     pigeon_stream_handle *primary = pigeon_ngtcp2_transport_primary_handle(&c->transport);
     if (!primary) {
-        free(s);
         throw_runtime(env, "ngtcp2 primary stream unavailable");
         return 0;
     }
-    if (c->transport.role == PIGEON_ROLE_CONNECT) {
-        // The pairing arrival marker must precede any primary ceremony bytes.
-        // For an established channel, activation is a separate explicit seam;
-        // never send the pairing marker as though activation had run.
-        if (channel->established) {
-            free(s);
-            throw_argument(env, "CONNECT session requires pairing-mode channel (use connectionActivate for activation)");
-            return 0;
-        }
-        if (pigeon_connect_on_transport(pigeon_ngtcp2_as_transport(&c->transport),
-                primary, c->transport.instance_id, NULL, NULL,
-                n ? chans : NULL, n, &s->session) != 0) {
-            free(s);
-            throw_runtime(env, "pairing arrival marker or session initialization failed");
-            return 0;
-        }
-    } else {
-        if (pigeon_session_init(&s->session, pigeon_ngtcp2_as_transport(&c->transport),
-                channel, n ? chans : NULL, n) != 0) {
-            free(s);
-            throw_argument(env, "invalid datagram channel definitions");
-            return 0;
-        }
-        s->session.primary = primary;
-    }
-    s->connection = c;
-    c->sessions++;
-    return (jlong)(intptr_t)s;
-}
-
-// Kotlin: sessionPrimary(Long session): Long. Returns an owned stream wrapper
-// over the borrowed QUIC primary handle; free it before sessionFree.
-JNIEXPORT jlong JNICALL
-Java_com_marcelocantos_pigeon_jni_PigeonNative_sessionPrimary(
-    JNIEnv *env, jclass cls, jlong sessionHandle)
-{
-    (void)cls;
-    session_holder *s = (session_holder *)(intptr_t)sessionHandle;
-    if (!s) { throw_argument(env, "null session"); return 0; }
-    pigeon_stream *stream = calloc(1, sizeof(*stream));
-    if (!stream) { throw_runtime(env, "alloc failed"); return 0; }
-    if (pigeon_session_primary(&s->session, stream) != 0) {
-        free(stream);
-        throw_state(env, "session has no primary stream");
+    pigeon_pairing_pipe *pipe = calloc(1, sizeof(*pipe));
+    if (!pipe) { throw_runtime(env, "alloc failed"); return 0; }
+    if (pigeon_pairing_pipe_connect(pipe, pigeon_ngtcp2_as_transport(&c->transport), primary) != 0) {
+        free(pipe);
+        throw_runtime(env, "pairing arrival marker failed");
         return 0;
     }
-    return (jlong)(intptr_t)stream;
+    c->sessions++;
+    return (jlong)(intptr_t)pipe;
+}
+
+JNIEXPORT void JNICALL
+Java_com_marcelocantos_pigeon_jni_PigeonNative_pairingPipeSend(
+    JNIEnv *env, jclass cls, jlong handle, jbyteArray msg)
+{
+    (void)cls;
+    pigeon_pairing_pipe *p = (pigeon_pairing_pipe *)(intptr_t)handle;
+    if (!p) { throw_argument(env, "null pairing pipe"); return; }
+    jsize n = (*env)->GetArrayLength(env, msg);
+    jbyte *b = (*env)->GetByteArrayElements(env, msg, NULL);
+    int rc = pigeon_pairing_pipe_send(p, (const uint8_t *)b, (size_t)n);
+    (*env)->ReleaseByteArrayElements(env, msg, b, JNI_ABORT);
+    if (rc != 0) throw_runtime(env, "pairing pipe send failed");
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_marcelocantos_pigeon_jni_PigeonNative_pairingPipeRecv(
+    JNIEnv *env, jclass cls, jlong handle)
+{
+    (void)cls;
+    pigeon_pairing_pipe *p = (pigeon_pairing_pipe *)(intptr_t)handle;
+    if (!p) { throw_argument(env, "null pairing pipe"); return NULL; }
+    uint8_t *buf = malloc(PIGEON_MAX_MSG);
+    if (!buf) { throw_runtime(env, "alloc failed"); return NULL; }
+    int n = pigeon_pairing_pipe_recv(p, buf, PIGEON_MAX_MSG);
+    if (n < 0) {
+        free(buf);
+        throw_runtime(env, "pairing pipe recv failed");
+        return NULL;
+    }
+    jbyteArray res = bytes_to_jba(env, buf, (size_t)n);
+    free(buf);
+    return res;
+}
+
+JNIEXPORT void JNICALL
+Java_com_marcelocantos_pigeon_jni_PigeonNative_pairingPipeFree(
+    JNIEnv *env, jclass cls, jlong handle)
+{
+    (void)env; (void)cls;
+    pigeon_pairing_pipe *p = (pigeon_pairing_pipe *)(intptr_t)handle;
+    if (!p) return;
+    // The ngtcp2 vtable's userdata is the transport itself, which is the
+    // first member of its native_connection.
+    native_connection *c = (native_connection *)p->transport.userdata;
+    if (c && c->sessions) c->sessions--;
+    free(p);
 }
 
 // Kotlin: connectionClose(Long connection): Unit. Refuses while a Session
@@ -1554,9 +1284,10 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionClose(
 //     ByteArray pairingRecord, Array<String>? dgNames, LongArray? dgIds): Long.
 // C PairingRecord wire format is exactly 420 bytes: P,G,R,version=1,
 // ID[64], relayURL[256], localPrivate[32], localPublic[32], peerPublic[32].
-// This runs auth_request/auth_ok and derives per-stream keys in C; no
-// plaintext arrival marker is sent. Caller must not initialize a pairing
-// session on the same connection first.
+// This runs v1 auth_request/auth_ok (🎯T73.4 replaces it), then builds the
+// v2 session, whose record layer derives per-stream keys in C; no
+// plaintext arrival marker is sent. Caller must not open a pairing pipe
+// on the same connection first.
 JNIEXPORT jlong JNICALL
 Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionActivate(
     JNIEnv *env, jclass cls, jlong connHandle, jstring deviceId,
@@ -1604,10 +1335,11 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionActivate(
         return 0;
     }
     pigeon_stream_handle *primary = pigeon_ngtcp2_transport_primary_handle(&c->transport);
-    if (!primary || pigeon_connect_on_transport(pigeon_ngtcp2_as_transport(&c->transport),
+    int rc = primary ? pigeon_connect_on_transport(pigeon_ngtcp2_as_transport(&c->transport),
             primary, c->transport.instance_id, id, &rec,
-            n ? chans : NULL, n, &s->session) != 0) {
-        pigeon_session_close(&s->session);
+            n ? chans : NULL, n, &s->session) : -1;
+    pigeon_secure_zero(&rec, sizeof(rec));
+    if (rc != 0) {
         free(s);
         (*env)->ReleaseStringUTFChars(env, deviceId, id);
         throw_runtime(env, "client activation or session initialization failed");
