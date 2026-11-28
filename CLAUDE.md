@@ -4,7 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Pigeon is a WebTransport relay library and server (Go + Swift) that enables
+Pigeon is a WebTransport relay library and server (Go + C + Swift + Kotlin +
+TypeScript) that enables
 connections between devices where the backend is on a private network
 with no ingress. It establishes a virtual WebTransport session over QUIC
 such that the relay itself cannot inspect the traffic.
@@ -15,20 +16,22 @@ relay/pairing/crypto logic themselves.
 ## Build, Test & Run
 
 ```bash
-make bullseye                     # one-button validation: every SDK + TLC
+make bullseye                     # one-button validation: every SDK + TLC + ProVerif + journey
+make journey                      # v2 journey: every SDK through the relay binary
 go build -o pigeon ./cmd/pigeon   # build relay server
 go test ./...                     # all Go tests (relay, crypto, protocol, E2E)
 go test -run TestE2E              # E2E integration test only
-swift test                        # Swift crypto + state machine tests
+swift test                        # Swift: C core via CPigeon, relay E2E
 JAVA_HOME=<jdk21> android/gradlew -p android test  # Kotlin tests
-go run ./cmd/protogen protocol/pairing.yaml  # regenerate from YAML spec
+make generate && make amalgamate  # regenerate from YAML specs, then dist/
 make demo                         # in-process relay + N clients + web UI
 ```
 
 `make bullseye` is the durable green signal: gofmt, go vet, go build, go test
-(all packages), swift build, swift test, kotlin :pigeon:test, web (tsx
---test), TLC PairingCeremony. If anything goes red across SDKs, this is
-the first thing to run.
+(all packages), swift test, kotlin :pigeon:test, web (npm test), the C
+suites, TLC (PairingCeremony, SessionMachine, PathSwitch), ProVerif, the C
+SDK E2E (csdke2e) and the journey. If anything goes red across SDKs, this
+is the first thing to run.
 
 ## Package Structure
 
@@ -47,39 +50,58 @@ Client-side connectivity and server library. Backends call
 `pigeon.Register(ctx, &pigeon.RegisterArgs{...})` and receive a
 `*Listener` plus instance ID; clients call
 `pigeon.Connect(ctx, &pigeon.ConnectArgs{...})` and receive a
-`*Session` with named `Stream` and `Datagram` channels (AEAD
-encrypted). Bearer token, relay URL, and TLS live on the struct args
-(`Token`, `Relay`, `TLS`), not functional options.
+`*Session` with named `Stream` and `Datagram` channels, every record
+sealed by the C core's v2 record layer (no unencrypted mode).
+`Session.Done` / `Session.Err` report how a session ended (the peer's
+close record, lost, aborted, or closed locally). Bearer token, relay
+URL, and TLS live on the struct args (`Token`, `Relay`, `TLS`), not
+functional options.
 
-Legacy single-stream relay use (`DialRelayAcceptor` / `DialRelayInitiator`
-→ `*Conn`) remains for pairing ceremony and similar paths; see
-`STABILITY.md`.
+Pairing runs on a `PairingPipe` (the bridged primary stream of a pairing
+connection) driven by package `pairing` (`Register` / `Accept` on the
+responder, `Initiate` on the initiator).
 
 `WebTransportServer` and `QUICServer` are the relay server libraries
 used by `cmd/pigeon` (WebTransport for browsers, raw QUIC for native
 clients).
 
-### E2E Crypto (`crypto/`)
+### Keys and records (`crypto/`), and the C core (`c/`, `dist/`, `cwire/`)
 
-Application-level encryption so the relay sees only ciphertext:
-- **Key exchange:** X25519 ECDH
-- **Symmetric encryption:** AES-256-GCM with monotonic counter nonce
-- **Key derivation:** HKDF-SHA256
-- **Confirmation codes:** 6-digit order-independent code from both ECDH pubkeys (MitM detection)
+`crypto/` holds long-term key handling only: the `Identity` interface
+(an endpoint's X25519 static key), instance IDs derived from it, the v2
+stored `PairingRecord`, and the relay-auth KDF. It has no handshake and
+no AEAD.
+
+End-to-end encryption is protocol v2 (`docs/protocol-v2.md`), implemented
+once in the C core and reached from Go through `cwire/` (cgo), from Swift
+through `CPigeon`, from Kotlin through JNI and from TypeScript as
+WebAssembly:
+- **Handshake:** `Noise_IKpsk2_25519_ChaChaPoly_SHA256` for both pairing
+  (psk and responder static key from the QR token) and reconnect (psk =
+  the stored pairing secret); key confirmation before a session exists.
+- **Record layer:** ChaCha20-Poly1305 with per-stream keys, sealed stream
+  names, authenticated close records, and datagrams under their own key
+  with a 64-entry replay window.
+- **Confirmation code:** 6 digits from the final handshake hash.
 
 ### Protocol Framework (`protocol/`)
 
 Declarative state machine framework. Protocols are defined in YAML
-(`protocol/pairing.yaml`) and serve as the single source of truth for:
+(`protocol/pairing.yaml`, `session.yaml`, `pathswitch.yaml`) and serve as
+the single source of truth for:
 - Go runtime executor (`machine.go`)
-- Go code generator (`gogen.go`)
-- Swift code generator (`swift.go`)
+- Go, Swift, Kotlin and C code generators (`gogen.go`, `swift.go`,
+  `kotlin.go`, `cgen.go`)
 - TLA+ spec generator (`tla.go`)
 - PlantUML diagram generator (`plantuml.go`)
 
+`protocol/wireformats.yaml` (the relay greeting) generates wire helpers
+for Go, C, Swift, Kotlin and TypeScript.
+
 ### Code Generator (`cmd/protogen/`)
 
-Reads YAML, validates, and generates Go/Swift/TLA+/PlantUML outputs.
+Reads YAML, validates, and generates Go/Swift/Kotlin/C/TLA+/PlantUML
+outputs (`make generate`, then `make amalgamate` for `dist/`).
 
 ### QR Helper (`qr/`)
 
@@ -87,23 +109,35 @@ Terminal QR code rendering and LAN IP detection for device pairing flows.
 
 ### Formal Model (`formal/`)
 
-TLA+ specification (`PairingCeremony.tla`) with adversary model verifying:
-no token reuse, MitM detection via code mismatch, device secret secrecy,
-auth requires completed pairing, no nonce reuse.
+Security of the v2 handshakes is checked symbolically by ProVerif in
+`formal/proverif/` (`bash scripts/formal-proverif.sh`): key and pairing
+secret secrecy, injective agreement (replay resistance), route secrecy,
+and pairing only with the token's psk, each lemma also falsified on its
+mutant, within the abstractions the models list (perfect crypto, one role
+per party, compromise after the honest runs, record layer reduced to the
+confirm record; the confirmation code and verdicts are not modelled).
 
-Run with `./formal/tlc PairingCeremony`.
+TLA+ covers lifecycle only, with no attacker: honest-run invariants of
+the pairing flow (`PairingCeremony.tla`), the session transport and path
+lifecycle (`SessionMachine.tla`) and path switching (`PathSwitch.tla`).
+Run with `cd formal && ./tlc PairingCeremony` (and the other two).
 
 ### Swift Package (`Package.swift`, `Sources/PigeonCore/`, `Sources/Pigeon/`)
 
-SPM targets **`PigeonCore`** (pure Swift: pairing artifacts, generated
-machines) and **`Pigeon`** (full stack: PigeonCore + CPigeon + ngtcp2).
-iOS apps can depend on PigeonCore alone; macOS host tools link Pigeon.
+SPM targets **`PigeonCore`** (pure Swift, no key handling: opaque
+pairing record and artifact types, credential stores, generated machines
+and wire helpers, and the deprecated unencrypted `PigeonConn` relay pipe)
+and **`Pigeon`** (full stack: PigeonCore + CPigeon + ngtcp2: identities,
+`PigeonPairing` / `PigeonPairingResponder`, `PigeonSession` /
+`PigeonListener`; every handshake and record runs in the C core). iOS
+apps can depend on PigeonCore alone; macOS host tools link Pigeon.
 
 ### Android/Kotlin Library (`android/pigeon/`)
 
-Android Library (AAR, AGP `com.android.library`) containing `E2EKeyPair`,
-`E2EChannel`, `Hkdf`, `PigeonConn`, and the generated
-`PairingCeremonyMachine.kt`. The packaged AAR includes
+Android Library (AAR, AGP `com.android.library`) containing `Identity`,
+`PairingRecord` / `PairingArtifact`, credential stores, `pair()` and
+`connectPaired()`, `Session` / `Stream` / `Datagram` over the C core
+through JNI (`PigeonNative`), and the generated machines. The packaged AAR includes
 `libpigeon-jni.so` for `arm64-v8a` and `x86_64`, each statically linked
 against a vendored libsodium built per-ABI by `c/vendor/build-android.sh`.
 Consumed via JitPack (`com.github.marcelocantos:pigeon:<tag>`).

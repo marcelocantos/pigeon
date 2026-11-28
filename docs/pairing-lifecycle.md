@@ -1,359 +1,151 @@
 # Pigeon — Pairing Artifact Lifecycle
 
-This guide walks through the full credential lifecycle that pigeon
-exposes for application-level pairing: a server mints a
-`PairingArtifact`, the artifact reaches the client device through one
-of two delivery channels (QR scan or developer-deploy via `xcrun`),
-the client persists it via a `CredentialStore`, reconnects through it
-on every launch, and re-pairs when the artifact expires.
+How an application pairs a device once, keeps what pairing produced, and
+reconnects on every launch, under protocol v2 (`docs/protocol-v2.md`
+sections 8–10). The byte formats are normative there; this guide is the
+integration view.
 
-The primitives are wire-compatible across Go, Swift, and Kotlin: an
-artifact minted in any SDK can be decoded by the other two. This guide
-shows side-by-side code in all three.
+> **History.** Before protocol v2 (🎯T73) a server could mint a complete
+> artifact for a client, holding the client's private key, and deliver it
+> by QR or `xcrun` (`PairingHost`, the `pigeon pair` subcommand,
+> `ConnectWithArtifact`). None of that exists any more: in v2 every
+> device generates its own static key, which never leaves it, and a
+> pairing record can only come out of a pairing handshake between the two
+> devices. The old guide is in git history.
 
-## Concepts at a glance
+## What each side keeps
 
-- **`PairingRecord`** — the cryptographic core of a paired peer:
-  the peer's instance ID, the relay URL, and three 32-byte X25519 keys
-  (local private + public, peer public). This is what makes a session
-  end-to-end-encrypted and was the only persistence primitive before
-  v0.19.0.
-- **`PairingArtifact`** — a persistable+expirable envelope around a
-  `PairingRecord`. Adds a bearer token, an issued-at timestamp, and an
-  expires-at timestamp. The artifact is what gets transported (QR
-  payload, xcrun env var, file in the app container) and what gets
-  stored on the device.
-- **`CredentialStore`** — a uniform interface (`Save` / `Load` /
-  `Delete` / `IsExpired`) that a client uses to persist the artifact
-  across launches. Reference implementations: file (Go/Swift/Kotlin),
-  Keychain (Swift, iOS/macOS).
-- **`PairingHost`** — server-side artifact minter. Wraps the same
-  in-process keypair generation as `IssueCredential`, plus a TTL
-  (default 30 days) and an optional bearer-token issuer.
-- **Expiry routing** — `ConnectWithArtifact` (Go),
-  `PigeonConn.connect(artifact:)` (Swift), `connectWithArtifact`
-  (Kotlin) all check `IsExpired` up front and surface a typed error
-  the application can branch on for re-pair.
+- **Identity** — the device's long-term X25519 static key. Its instance
+  ID is derived from the public key. Generated on the device and stored
+  under OS protection (`crypto.Identity` / `crypto.NewFileIdentity` in
+  Go, `PigeonIdentity` in Swift, `Identity` in Kotlin, `Identity` in
+  TypeScript). It is never sent anywhere.
+- **Pairing record** — what a successful pairing stores on each side
+  (section 9): the local role, both static public keys, the peer's
+  instance ID, the 32-byte pairing secret, and the relay URL. It holds no
+  private key, but the pairing secret is the psk of every reconnect, so
+  store it under OS protection too. Re-pairing overwrites it; un-pairing
+  deletes it.
+- **Pairing artifact** (Swift and Kotlin) — a persistable envelope around
+  the record with an issued-at and an optional expires-at
+  (`defaultPairingTTL` / `DEFAULT_PAIRING_TTL`, 30 days). It carries no
+  private key and no token. Expiry is an application policy: the
+  artifact refuses to be used after it, and the user pairs again.
+- **Credential store** — persistence for the identity and the artifact:
+  `FileCredentialStore` (Swift, Kotlin; a 0600 file),
+  `KeychainCredentialStore` (Swift), `AndroidKeystoreCredentialStore`
+  (Kotlin). In Go, store `record.Marshal()` yourself, for example in a
+  0600 file, and reload it with `crypto.UnmarshalPairingRecord`.
 
-## TTL — why 30 days
+## Step 1 — the responder shows a token
 
-The default `DefaultPairingTTL` is 30 days. The choice is a balance
-between two failure modes:
-
-- **Too short**: legitimate users hit re-pair friction often. Re-pair
-  is a multi-step ceremony — for an iOS app deployed via xcrun it
-  means redeploying; for a QR-scan flow it means scanning again.
-- **Too long**: a leaked artifact stays useful for the attacker for
-  too long. (The relay never sees plaintext, and the application
-  layer can revoke a server-side `PairingRecord` independently of TTL,
-  but the artifact itself is what gets stolen, and TTL is the
-  defence-in-depth bound.)
-
-30 days places re-pair friction inside a typical "I'll dig out my
-phone every few weeks" cadence. Override per-host if you have stronger
-opinions; values below 1 day are usually a smell. Negative TTL
-(`PairingHost.TTL = -1`) produces non-expiring artifacts — use only
-in development.
-
-## Two delivery flows
-
-The artifact is transport-agnostic. Two flows are first-class:
-
-### Flow 1 — QR scan (paired-screen UX)
-
-The pairing initiator (the laptop, or a CLI on the same machine as
-the server) renders the artifact's text encoding as a QR code. The
-client device scans it. Suitable for end-user pairing where there's
-no privileged access to the device.
-
-### Flow 2 — Developer-deploy via xcrun
-
-The deploy script mints the artifact on the laptop and injects it
-into the app's launch environment via `xcrun` during install. Suitable
-for development, beta builds where the operator has device-level
-access, and CI pipelines.
-
-Both flows produce the same artifact bytes; only the transport
-differs. The library doesn't care which one you used, and a single
-client can support both (e.g. xcrun for dev builds, QR for production).
-
----
-
-## Lifecycle — step by step
-
-### Step 1: Server mints an artifact
-
-A server-side process produces a fresh artifact for a peer instance
-ID. The companion server-side `PairingRecord` must be persisted by
-the application before the client tries to reconnect — otherwise the
-auth handshake will be rejected.
-
-#### Go (in-process)
+The responder is the device that shows the QR code, usually the backend.
+It registers at the relay, gets a relay-assigned instance ID, and mints a
+single-use token: its static public key, a one-time psk, an expiry, the
+instance ID and the relay URL (section 8.2). The token is a bearer secret
+while it is valid: show it, never log or store it.
 
 ```go
-host := pigeon.NewPairingHost("https://relay.example.com")
-artifact, serverRecord, err := host.Mint("device-pippa")
-if err != nil { ... }
-// Persist serverRecord in your application's per-device credential map.
-// Transport `artifact` to the client via QR or xcrun.
+pairer, _ := pairing.Register(ctx, &pairing.Args{Relay: relayURL, Identity: identity})
+cer, _ := pairer.Accept(ctx)   // one ceremony, one fresh token
+showQR(cer.Token)
 ```
 
-#### CLI (`pigeon pair`) — for deploy scripts
+## Step 2 — the initiator scans it and both sides compare a code
 
-```bash
-pigeon pair --relay=https://relay.example.com --instance=device-pippa --format=text
-```
-
-- Stdout: the artifact in canonical text encoding (base64url JSON, no
-  padding).
-- Stderr: the server-side `PairingRecord` JSON. Capture with
-  `--server-record-out=path/to/server.json` or `2>server.json`.
-
-### Step 2: Deliver the artifact
-
-#### QR scan
+The initiator decodes the token, checks its expiry before any network
+I/O, dials the responder through the relay and runs the "pair"
+handshake. Both sides then show a 6-digit code derived from the final
+handshake hash; each user accepts only if the codes match.
 
 ```go
-// Server-side: render the artifact as a QR payload.
-text, _ := artifact.MarshalText()
-qr.Print(os.Stdout, string(text))   // or rasterise as an image for a screen
+// Go initiator
+cer, _ := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: tokenText, Identity: identity})
+code, _ := cer.Code(ctx)
+record, _ := cer.Confirm(ctx) // after the user accepted the code
 ```
-
-The client scans, decodes via `ParsePairingArtifactText` /
-`PairingArtifact.fromText` / `PairingArtifact.fromText`, and proceeds
-to Step 3.
-
-#### Developer-deploy via xcrun
-
-A single-liner deploys the app and launches it with the artifact in
-its environment:
-
-```bash
-xcrun devicectl device install app --device <UDID> MyApp.app && \
-xcrun devicectl device process launch --device <UDID> com.example.MyApp \
-  --environment-variables PIGEON_PAIRING_ARTIFACT="$(pigeon pair \
-      --relay=https://relay.example.com --instance=device-pippa --format=text \
-      2>/tmp/pigeon-server.json)"
-```
-
-The `2>/tmp/pigeon-server.json` redirect captures the server-side
-record for your backend to load (see the **Server-side acceptance
-pattern** section below).
-
-### Step 3: Client persists the artifact
-
-On first launch the app saves the artifact to a `CredentialStore`.
-Subsequent launches load it from the store instead of looking at the
-delivery channel.
-
-#### Go
-
-```go
-store := pigeon.NewFileCredentialStore("/var/lib/myapp/pigeon-artifact.json")
-
-if envText := os.Getenv("PIGEON_PAIRING_ARTIFACT"); envText != "" {
-    a, err := pigeon.ParsePairingArtifactText([]byte(envText))
-    if err != nil { ... }
-    if err := store.Save(a); err != nil { ... }
-}
-artifact, err := store.Load()
-if errors.Is(err, pigeon.ErrNoCredential) {
-    // Prompt for re-pair / first-time pairing.
-}
-```
-
-#### Swift
 
 ```swift
-let store = KeychainCredentialStore(service: "MyApp")
-
-if let envText = ProcessInfo.processInfo.environment["PIGEON_PAIRING_ARTIFACT"],
-   !envText.isEmpty {
-    let fresh = try PairingArtifact.fromText(envText)
-    try store.save(fresh)
-}
-let artifact: PairingArtifact
-do {
-    artifact = try store.load()
-} catch CredentialStoreError.noCredential {
-    // Prompt for re-pair / first-time pairing.
-    return
-}
+// Swift initiator
+let pairing = try await PigeonPairing.initiate(token: tokenText, identity: identity)
+show(try pairing.code())
+let record = try await pairing.confirm()
+try store.save(PairingArtifact(record: record))
 ```
-
-#### Kotlin
 
 ```kotlin
-val store = FileCredentialStore(File(context.filesDir, "pigeon-artifact.json"))
-
-System.getenv("PIGEON_PAIRING_ARTIFACT")?.takeIf { it.isNotEmpty() }?.let {
-    store.save(PairingArtifact.fromText(it))
-}
-val artifact = try {
-    store.load()
-} catch (e: NoCredentialException) {
-    // Prompt for re-pair / first-time pairing.
-    return
-}
+// Kotlin initiator
+val record = pair(token, identity, confirm = { code -> userAccepts(code) })
+store.save(PairingArtifact.mint(record))
 ```
 
-### Step 4: Connect using the artifact
+The responder calls `Code` and then `Confirm` (or `Reject`) on its own
+ceremony. A record is stored on a side only if both users accepted
+(section 8.6).
 
-The artifact-driven `connect` helpers check expiry up front and dial
-in one call. Expiry surfaces as a typed error so the application can
-route to a re-pair flow uniformly.
+## Step 3 — reconnect on every launch
 
-#### Go
+The initiator reloads its identity and record and runs the "session"
+handshake (section 10). Each reconnect derives fresh keys from both
+sides' ephemerals; the route, if any, travels encrypted.
 
-> **Note:** The `ConnectWithArtifact` helper (and the surrounding
-> `PairingArtifact` / `CredentialStore` / `PairingHost` API) is not yet
-> implemented in Go. Use `pigeon.Connect` with a `*crypto.PairingRecord`
-> loaded from your own store. See the root `api.go` for the current API.
-
-#### Swift
+```go
+session, _ := pigeon.Connect(ctx, &pigeon.ConnectArgs{Record: record, Identity: identity})
+defer session.Close()
+```
 
 ```swift
-do {
-    let (conn, channel) = try await PigeonConn.connect(artifact: artifact)
-    // Swift's PigeonConn doesn't have a setChannel method — you wrap
-    // E2EChannel.encrypt/decrypt around send/recv manually.
-    let ciphertext = try channel.encrypt(Data("hello".utf8))
-    try await conn.send(ciphertext)
-    let response = try channel.decrypt(try await conn.recv())
-} catch PairingError.expired {
-    try store.delete()
-    // route to re-pair UI
-}
+let session = try await PigeonSession.connect(record: try store.load().record, identity: identity)
 ```
-
-> **Swift API shape note.** Unlike Go and Kotlin (which return a
-> `PigeonConn` with the channel already wired), Swift's
-> `PigeonConn.connect(artifact:)` returns `(PigeonConn, E2EChannel)`.
-> The Swift `PigeonConn` doesn't currently have a `setChannel`
-> method, so the caller wraps `channel.encrypt` / `channel.decrypt`
-> around `conn.send` / `conn.recv` themselves.
-
-#### Kotlin
 
 ```kotlin
-val transport = KwikQuicTransport.connect(host, port)  // your QUIC transport
-val conn = try {
-    connectWithArtifact(transport, artifact)
-} catch (e: PairingExpiredException) {
-    store.delete()
-    // route to re-pair UI
-    return
-}
-conn.send("hello".toByteArray())
+store.load().checkNotExpired()
+val session = connectPaired(store.load().record, identity)
 ```
 
-### Step 5: Server-side acceptance
+## Step 4 — the backend accepts paired clients
 
-When the device reconnects, the server-side application must look up
-the matching `PairingRecord` (saved at Step 1) and attach it to the
-inbound connection so per-channel encryption derives correctly.
-
-```go
-// Your application's per-device PairingRecord map. Back it with
-// whatever you already use (Postgres, BoltDB, file).
-type CredentialStore struct {
-    mu sync.RWMutex
-    m  map[string]*crypto.PairingRecord
-}
-
-// Loading the stderr capture from `pigeon pair`:
-data, err := os.ReadFile("/tmp/pigeon-server.json")
-rec, err := crypto.UnmarshalPairingRecord(data)
-store.Save(rec)
-```
-
-Inside your `pigeon.Register` accept loop, pass the record lookup as the `Pairing` function so activation resolves it per-client:
+The backend registers with its identity and a record lookup. The lookup
+receives the instance ID of the client's authenticated static key; the
+backend returns that client's responder record or refuses it.
 
 ```go
-listener, instanceID, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
+listener, _, _ := pigeon.Register(ctx, &pigeon.RegisterArgs{
     Identity: identity,
-    Pairing: func(clientID string) (*crypto.PairingRecord, error) {
-        rec, ok := store.Load(clientID)
-        if !ok {
-            return nil, fmt.Errorf("unknown device %q — re-pair required", clientID)
-        }
-        return rec, nil
+    Relay:    relayURL,
+    Pairing: func(peerInstanceID string) (*crypto.PairingRecord, error) {
+        return records.Lookup(peerInstanceID) // your store
     },
-    Relay: relayURL,
-    Token: bearerToken,
 })
-defer listener.Close()
-// Each Accept call returns a fully-activated *Session with AEAD derived
-// from the matching PairingRecord. No SetPairingRecord call needed.
-session, err := listener.Accept(ctx)
+for {
+    session, err := listener.Accept(ctx) // only after the client's confirm record verified
+    ...
+}
 ```
 
-### Step 6: Expiry triggers re-pair
+A client with no record is refused silently: the backend aborts the
+handshake and reveals nothing (section 14).
 
-When the artifact passes its `ExpiresAt`, the next call to
-`ConnectWithArtifact` (or its Swift/Kotlin equivalent) returns
-`ErrPairingExpired` / `PairingError.expired` /
-`PairingExpiredException` *before any network IO*. The application
-deletes the stale credential and routes to whichever re-pair flow
-fits the deployment:
+## Step 5 — expiry and re-pairing
 
-- **xcrun-deployed apps**: re-run the deploy single-liner. The new
-  `PIGEON_PAIRING_ARTIFACT` env var is picked up by the bootstrap
-  code at Step 3 and saved over the deleted credential.
-- **QR-paired apps**: surface the QR scan UI again; the user re-runs
-  the pairing ceremony.
-
-Pigeon doesn't decide which flow you use — it surfaces the typed
-error and steps out of the way.
-
----
+When an artifact expires, or a reconnect fails because the backend no
+longer has a record for this device, pair again from Step 1. Re-pairing
+with the same peer replaces both records.
 
 ## Security notes
 
-- **The artifact carries `local_private_key`.** A client device that
-  loses control of its artifact loses control of its identity for
-  whatever's left of the TTL. The relay still can't read the
-  device's traffic (it doesn't have the server-side `PairingRecord`),
-  but an attacker with the artifact can impersonate the device until
-  the artifact expires or the application revokes the server-side
-  record.
-- **Keychain on iOS, EncryptedSharedPreferences on Android, file with
-  `0600` on desktop.** All three reference `CredentialStore`
-  implementations apply the platform's strongest at-rest protection.
-  Don't bypass the store and write the artifact to a normal file in a
-  shared directory.
-- **Don't log the artifact.** The text encoding is short (~500 bytes
-  base64url) and looks innocuous; treat it like a password.
-- **`pigeon pair` writes the server-side `PairingRecord` to stderr by
-  default.** Capture it explicitly with `2>path/to/server.json` so it
-  doesn't leak into terminal scrollback or CI logs. The server-side
-  record contains the server's private key for that device — losing
-  it is equivalent to losing the device's identity from the server's
-  perspective.
-- **`PIGEON_PAIRING_ARTIFACT` env var leakage.** If an attacker reads
-  the env block of your app process (e.g. via `/proc/<pid>/environ`
-  on a rooted device, or shell history on the laptop), they get the
-  artifact. Save to the credential store on first launch and clear
-  the env var if your runtime allows; on iOS the env var is scoped to
-  the launched process and goes away when the app exits.
-
-## Cross-SDK wire compatibility
-
-The artifact's canonical encoding is the same on all three SDKs:
-
-- JSON, snake_case keys, ISO-8601 timestamps, base64-encoded byte fields.
-- Text encoding: base64url of the JSON bytes, no padding.
-
-A Go-minted artifact decodes in Swift via `PairingArtifact.fromText`
-or `PairingArtifact.fromJSON`; a Swift-minted artifact decodes in
-Kotlin via `PairingArtifact.fromText` / `PairingArtifact.fromJson`.
-The only thing that varies between SDKs is the API surface around
-the artifact — the bytes are universal.
+- The token is the only secret that crosses out of band. Anyone who
+  holds it before it is used or expires can pair as themselves; the
+  confirmation code lets the users notice.
+- The relay never sees the psk, the pairing secret or any key; it sees
+  metadata (section 18).
+- Neither the record nor the artifact holds a private key, but both hold
+  the pairing secret. An attacker needs a device's static private key and
+  its record to impersonate it.
 
 ## Reference
 
-- [`STABILITY.md`](../STABILITY.md) — full type signatures for all
-  three SDKs.
-- [`agents-guide.md`](../agents-guide.md) — top-level pigeon
-  reference for coding agents.
-- v0.19.0 release notes — the release that introduced this surface.
+- `docs/protocol-v2.md` — the normative protocol.
+- `STABILITY.md` — the per-SDK API surface.
+- `make journey` — every SDK pairs, stores, reconnects and closes through
+  the relay binary (`cmd/pigeon-journey`).

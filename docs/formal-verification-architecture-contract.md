@@ -7,6 +7,17 @@ is **🎯T55.2** — not claimed here.
 **Audience:** protogen maintainers, TLC operators, and anyone arguing session
 security from a green `make bullseye`.
 
+> **Status under protocol v2 (🎯T73).** Nothing in this contract is a security
+> claim about the shipped protocol. The v2 handshakes' security (key and
+> pairing-secret secrecy, forward secrecy, injective agreement, route secrecy,
+> pairing only with the token's psk) is checked by the ProVerif models in
+> `formal/proverif` (`scripts/formal-proverif.sh`, a `make bullseye` step),
+> within the abstractions those models list. TLC checks lifecycle only, with
+> no attacker: honest-run invariants of the pairing flow
+> (`PairingCeremony.tla`), the transport phase (`SessionMachine.tla`) and path
+> switching (`PathSwitch.tla`). `SessionEnrollment.tla` (§2.2) does not exist,
+> and the §5 invariants are not model-checked by TLC.
+
 **Related:** [`formal-state-machines.md`](formal-state-machines.md),
 [`session-protocol.md`](session-protocol.md), [`DESIGN.md`](DESIGN.md) §4,
 [`audit/fable-2026-07.md`](audit/fable-2026-07.md) F7, bullseye 🎯T39.2 (achieved),
@@ -44,7 +55,9 @@ composed pairing+session+transport spec in TLC.
 ### 2.1 `formal/PairingCeremony.tla`
 
 - **Source:** `protocol/pairing.yaml` via `cmd/protogen`.
-- **Scope:** Ephemeral hello / welcome / confirm ceremony (acceptor / initiator).
+- **Scope:** The v2 pairing flow (responder / initiator): handshake, code,
+  verdicts and record (docs/protocol-v2.md section 8). Honest runs only;
+  `protocol/tla.go` emits no adversary actions for it.
 - **Role:** Proves ceremony-level properties and **`PairingProducesValidRecord`**
   (postcondition form of `ValidPairingRecord` on the implicit record at `Paired`).
 - **CI:** `./tlc PairingCeremony` (existing `PairingCeremony.cfg`).

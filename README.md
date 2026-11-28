@@ -11,17 +11,32 @@ in the project context.
 
 ## Trust Model
 
-All application traffic is end-to-end encrypted:
+All application traffic is end-to-end encrypted (protocol v2,
+[`docs/protocol-v2.md`](docs/protocol-v2.md)):
 
-- **Key exchange:** X25519 ECDH — each side generates an ephemeral key pair
-  and derives a shared secret.
-- **Symmetric encryption:** AES-256-GCM with monotonic counter nonces and
-  directional key derivation via HKDF-SHA256.
-- **MitM detection:** A 6-digit confirmation code derived from both public
-  keys is displayed on each device. Users verify the codes match during
-  the pairing ceremony.
+- **Handshake:** pairing and every reconnect run one handshake,
+  `Noise_IKpsk2_25519_ChaChaPoly_SHA256` (the WireGuard pattern). Each
+  endpoint has one long-term X25519 static key. Pairing takes its psk and
+  the responder's static key from the QR token; a reconnect uses the
+  pairing secret both sides stored. Every session's keys mix fresh
+  ephemerals from both sides.
+- **Record layer:** ChaCha20-Poly1305, with per-stream keys derived from
+  the handshake, a sealed stream name, authenticated close records, and
+  datagrams under their own key with a replay window.
+- **Key confirmation:** a backend delivers a session only after the
+  client's first record verifies, so a replayed handshake is never
+  accepted.
+- **Confirmation code:** a 6-digit code from the final handshake hash is
+  shown on both devices during pairing, so the user can tell the device in
+  their hand is the one that paired.
+- **One implementation:** the handshake and record layer exist once, in
+  the C core; Go (cgo), Swift, Kotlin (JNI) and TypeScript (WebAssembly)
+  all run it.
 
-The relay server handles only ciphertext and has no access to session keys.
+The relay handles only ciphertext and has no access to session keys. It
+does see metadata (instance IDs, addresses, timing and sizes) and can
+drop or delay traffic; section 18 of the protocol spec lists what v2 does
+not protect. To report a vulnerability, see [`SECURITY.md`](SECURITY.md).
 
 ## How It Works
 
@@ -33,8 +48,8 @@ The relay server handles only ciphertext and has no access to session keys.
    the backend's parked listen connections and bridges the two QUIC
    connections end-to-end, so every client gets its own opaque pipe to the
    backend — reliable streams and unreliable datagrams alike.
-3. Pairing and encryption happen above the relay layer, in the
-   application, using pigeon's crypto and protocol packages.
+3. Pairing and encryption happen end to end, above the relay layer, in
+   pigeon's SDKs: the relay bridges bytes it cannot read.
 
 ## Go Library
 
@@ -62,9 +77,11 @@ import (
 
 | Package    | Purpose                                                     |
 |------------|-------------------------------------------------------------|
-| root       | Client-side relay connectivity (register, connect, send/recv)|
+| root       | Relay server and client sessions (register, connect, streams, datagrams) |
+| `pairing/` | The pairing ceremony: responder (`Register`/`Accept`) and initiator (`Initiate`) |
 | `crypto/`  | Long-term identity keys and the v2 stored pairing record     |
-| `protocol/`| Declarative state machine framework and pairing ceremony     |
+| `cwire/`   | The cgo binding to the C core (handshake and record layer)   |
+| `protocol/`| Declarative state machine framework and code generators      |
 | `qr/`      | Terminal QR code rendering and LAN IP detection              |
 
 **Quick integration — relay + encrypted channel:**
@@ -117,20 +134,31 @@ https://github.com/marcelocantos/pigeon
 
 The package provides two libraries (iOS 16+, macOS 13+):
 
-- **PigeonCore** — pure Swift (pairing artifacts, generated machines).
+- **PigeonCore** — pure Swift, no key handling: opaque pairing-record
+  and artifact types, credential stores, generated machines and wire
+  helpers, and the deprecated, unencrypted `PigeonConn` relay pipe.
   Links on iOS without host-only vendor `.a` files.
 - **Pigeon** — full stack (`PigeonCore` + `CPigeon` + ngtcp2):
-  `E2ECrypto`, `PigeonRelay`, and the generated pairing machine.
+  identities, pairing (`PigeonPairing`, `PigeonPairingResponder`),
+  sessions (`PigeonSession`, `PigeonListener`). Every handshake and
+  record runs in the C core.
 
 ```swift
-// Both sides exchange public key bytes through the relay.
-let kp = E2EKeyPair()
-// ... send kp.publicKeyData; receive peerPubBytes ...
-let sessionKey = try kp.deriveSessionKey(peerPublicKey: peerPubBytes,
-                                         info: Data("client-to-server".utf8))
-let channel = E2EChannel(sharedKey: sessionKey, isServer: false)
-let encrypted = try channel.encrypt(plaintext)
-let plaintext  = try channel.decrypt(ciphertext)
+// Pair once: scan the token, show the code, store the record.
+let store = FileCredentialStore(url: dir.appendingPathComponent("pairing.json"))
+let identity = try PigeonIdentity.loadOrCreate(in: store)
+let pairing = try await PigeonPairing.initiate(token: tokenText, identity: identity)
+show(try pairing.code())                       // the user compares it
+try store.save(PairingArtifact(record: try await pairing.confirm()))
+
+// Reconnect later from what the store holds.
+let session = try await PigeonSession.connect(
+    record: try store.load().record, identity: identity,
+    datagramChannels: [DatagramChannelDef(name: "dg", channelID: 1)])
+let chat = try await session.openStream(name: "chat")
+try await chat.send(Data("hello".utf8))
+let reply = try await chat.recv()
+try await session.close()
 ```
 
 ## Android/Kotlin Library
@@ -159,15 +187,19 @@ dependencies {
 Requires JDK 17+ / Android API 33+ (for X25519).
 
 ```kotlin
-// Key exchange
-val kp = E2EKeyPair()
-// ... send kp.publicKeyData (32 bytes); receive peerPubBytes ...
-val sessionKey = kp.deriveSessionKey(peerPubBytes, "client-to-server".toByteArray())
+// Pair once: scan the token, show the code, store the record.
+val identity = Identity.generate()
+val record = pair(token, identity, confirm = { code -> userAccepts(code) })
+credentialStore.save(PairingArtifact.mint(record))
+credentialStore.saveIdentity(identity)
 
-// Encrypted channel from shared key
-val channel = E2EChannel(sharedKey, isServer = false)
-val encrypted = channel.encrypt(plaintext)
-val plaintext = channel.decrypt(ciphertext)
+// Reconnect later. Every handshake and record runs in the C core (JNI).
+connectPaired(record, identity, datagramChannels = listOf(DatagramChannelDef("dg", 1))).use { session ->
+    session.openStream("chat").use { chat ->
+        chat.send("hello".toByteArray())
+        val reply = chat.recv()
+    }
+}
 ```
 
 ## C Client Library
@@ -201,21 +233,22 @@ build-time knob.
 
 ## Pairing Ceremony
 
-The full ceremony involves three actors — **server** (backend daemon),
-**mobile** (iOS client), and **CLI** (initiator):
+Pairing is the v2 "pair" handshake (`docs/protocol-v2.md` section 8):
 
-1. CLI sends `pair_begin` to server; server generates a one-time token,
-   registers with the relay, and receives an instance ID.
-2. Server displays a QR code encoding the relay URL, token, and instance ID.
-3. Mobile scans the QR, connects to the relay by instance ID, generates an
-   X25519 key pair, and sends `{token, pubkey}` to the server through the relay.
-4. Server verifies the token, performs ECDH, derives the session key, and sends
-   `pair_hello_ack {pubkey}` back. Mobile performs ECDH and derives the same key.
-5. Both sides independently compute the 6-digit confirmation code from the two
-   public keys. The server signals CLI to show the code; mobile shows it on screen.
-   The user verifies the codes match — a mismatch means a MitM is present.
-6. CLI submits the code the user entered. If correct, the server sends
-   `pair_complete {secret, key}` to mobile and `pair_status` to CLI. Pairing done.
+1. The responder (the device that shows the QR code, usually the backend)
+   registers at the relay and gets a relay-assigned instance ID. It mints
+   a token holding its static public key, a one-time 32-byte psk, an
+   expiry, the instance ID and the relay URL, and shows it as a QR code.
+2. The initiator (the device that scans it) dials that instance through
+   the relay and runs `Noise_IKpsk2` with the token's psk and static key.
+   Message 2 carries a fresh pairing secret from the responder.
+3. Both sides show a 6-digit code derived from the final handshake hash;
+   each user accepts or rejects, and each side sends a sealed verdict.
+4. Only if both accepted does each side store a pairing record: the
+   peer's static key and the pairing secret. The token is single use.
+
+In Go the responder is `pairing.Register` / `Pairer.Accept` and the
+initiator is `pairing.Initiate`; the other SDKs have the same two roles.
 
 ![Pairing ceremony state machines](docs/PairingCeremony.svg)
 
@@ -246,11 +279,8 @@ which is the psk of every reconnect handshake. Each reconnect derives fresh
 keys from both sides' ephemerals (`docs/protocol-v2.md` section 10).
 
 For the consumer-app integration path — pairing once, persisting via a
-`CredentialStore`, reconnecting through `ConnectWithArtifact`-equivalents,
-and re-pairing on expiry — see the **[Pairing Artifact Lifecycle
-guide](docs/pairing-lifecycle.md)**. It walks through both delivery flows
-(QR scan and developer-deploy via `xcrun`) with side-by-side Go, Swift,
-and Kotlin samples.
+`CredentialStore`, reconnecting, and re-pairing on expiry — see the
+**[Pairing Artifact Lifecycle guide](docs/pairing-lifecycle.md)**.
 
 ## Channels
 
@@ -316,8 +346,9 @@ game, _ := pigeon.Connect(ctx, &pigeon.ConnectArgs{
 })
 ```
 
-The route rides the end-to-end activation handshake, so the relay never
-learns which service a client reached; route metadata is opaque
+The route travels inside the encrypted payload of handshake message 1
+(`docs/protocol-v2.md` section 6.7), so the relay never learns which
+service a client reached; route metadata is opaque
 application bytes. Design and deployment shapes (in-process dispatch vs
 cascading relay): [docs/multiplexing.md](docs/multiplexing.md).
 
@@ -527,17 +558,24 @@ dependencies).
 ## Running Tests
 
 ```bash
-# Go — relay, crypto, protocol, and E2E integration tests
-go test ./...
-
-# Swift — crypto and state machine tests
-swift test
+make bullseye   # every SDK's suite, TLC, ProVerif, the C SDK E2E and the journey
+make journey    # the v2 journey: every SDK through the relay binary
+go test ./...   # Go: relay, cwire, pairing, protocol and E2E tests
+swift test      # Swift: the C core through CPigeon, and relay E2E
 ```
+
+`make journey` starts the relay binary and a Go backend, and for each of
+Go, C, Swift, Kotlin (JVM) and TypeScript (node + WebAssembly) pairs,
+reconnects, exchanges a stream message and a datagram each way and closes
+cleanly; then, at the relay position, it replays a recorded session and
+flips one byte of each handshake message, which must all be rejected.
 
 ## Protocol Code Generation
 
-Protocols are defined in YAML (`protocol/pairing.yaml`) and used to
-generate Go, Swift, Kotlin, C, TypeScript, TLA+, and PlantUML outputs:
+Protocol state machines are defined in YAML (`protocol/pairing.yaml`,
+`protocol/session.yaml`, `protocol/pathswitch.yaml`) and used to
+generate Go, Swift, Kotlin, C, TLA+ and PlantUML outputs, and the wire
+helpers (`protocol/wireformats.yaml`) for every SDK including TypeScript:
 
 ```bash
 go run ./cmd/protogen protocol/pairing.yaml
@@ -545,19 +583,32 @@ go run ./cmd/protogen protocol/pairing.yaml
 
 ## Formal Model
 
-A TLA+ specification (`formal/PairingCeremony.tla`) models the pairing
-ceremony with an active adversary. Verified security properties include:
+Two kinds of model, with different jobs:
 
-- No token reuse
-- MitM detection via confirmation code mismatch
-- Device secret secrecy
-- Authentication requires completed pairing
-- No nonce reuse
-
-Run the model checker:
+- **Security: ProVerif.** The pairing and session handshakes
+  (`Noise_IKpsk2`, docs/protocol-v2.md sections 6-10) are modelled
+  symbolically in [`formal/proverif`](formal/proverif) against a
+  Dolev-Yao attacker that controls the relay and the network. Its lemmas
+  cover secrecy of the session master keys and the pairing secret
+  (forward secrecy included), injective agreement where the backend
+  accepts a session (so a replayed handshake is never accepted), secrecy
+  of the route, and that without the token's psk nobody can pair with the
+  responder; each lemma is also run against a mutant of the model that
+  must falsify it. The models state their limits: perfect cryptography,
+  one role per party, compromise only after the honest runs, a record
+  layer reduced to the confirm record (streams, close records, datagrams
+  and relay authentication are not modelled), the confirmation code,
+  verdicts and token expiry not modelled, and composition of pairing with
+  reconnect argued rather than checked.
+- **Lifecycle: TLA+.** TLC checks honest-run invariants of the pairing
+  flow (`formal/PairingCeremony.tla`), the session transport and path
+  lifecycle (`formal/SessionMachine.tla`) and path switching
+  (`formal/PathSwitch.tla`). These models have no attacker; they make no
+  security claim.
 
 ```bash
-./formal/tlc PairingCeremony
+bash scripts/formal-proverif.sh   # ProVerif lemmas and their mutants
+cd formal && ./tlc PairingCeremony && ./tlc SessionMachine && ./tlc PathSwitch
 ```
 
 ## Licence

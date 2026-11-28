@@ -211,16 +211,17 @@ Shipped (Go), verified by `make bullseye` (incl. C↔Go interop) and the
 `e2e_test.go` oracles `TestE2ERoutedSessions`, `TestE2EDiscovery`, and
 `TestE2EMultiServiceNode`:
 
-- **Per-session keys (T44.1)** — a fresh 16-byte client nonce rides
-  `auth_request` and is folded into the HKDF `info` on both sides
-  (`c/src/activation.c`, `cwire`, C SDK). Landed across the activation
-  ecosystem (C + Go + Swift `PigeonSession`, which routes through the C path).
+- **Per-session keys (T44.1)** — every session's keys come from the v2
+  handshake's fresh ephemerals on both sides (`docs/protocol-v2.md`
+  section 10), in the C core that every SDK runs. (The v1 mechanism, a
+  client nonce in the plaintext activation folded into HKDF, is gone.)
 - **Sub-addressing (T44.2)** — `ConnectArgs.Route` / `Session.Route()`.
 
 Two deviations from the sketch above, made during implementation:
 
-- **The route rides the end-to-end `auth_request`, not the relay greeting
-  or a `wireformats.yaml` entry** (§3 left the wire unspecified; this is the
+- **The route rides the encrypted payload of handshake message 1
+  (`docs/protocol-v2.md` section 6.7), not the relay greeting or a
+  `wireformats.yaml` entry** (§3 left the wire unspecified; this is the
   concrete choice). The relay never sees the route — better privacy, and it
   serves the in-process-dispatch model directly. Cascading relay-level
   routing (where a local relay *does* need the route in a greeting to pick a

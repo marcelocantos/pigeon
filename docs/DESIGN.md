@@ -5,6 +5,12 @@ short: deep specifications live in the per-topic documents under `docs/`.
 Read this first to get the conceptual map; then follow the links into the
 detailed specs.
 
+**Protocol v2 (🎯T73).** The cryptographic layer (L2 below and the record
+layer under L4) is specified byte for byte in
+[`protocol-v2.md`](protocol-v2.md): one `Noise_IKpsk2_25519_ChaChaPoly_SHA256`
+handshake for pairing and reconnect, implemented once in the C core. Where
+this document's layer descriptions and that spec disagree, the spec wins.
+
 If you change the architecture, change this document. If you change a wire
 format or state machine, change the relevant deep spec (and the protogen
 YAML it derives from). Both should stay in sync — drift is a defect.
@@ -80,12 +86,13 @@ What the relay does **not** see:
 - Application payloads. Every stream message and every datagram payload
   is AEAD-encrypted with a per-session key derived from the
   PairingRecord; the relay sees only ciphertext.
-- The contents of the pairing ceremony beyond the ephemeral public keys
-  exchanged. (The pairing ceremony itself happens out-of-band — the
-  relay is not involved.)
-- The peers' long-term identity private keys. Pairing exchanges *public*
-  keys; the AEAD channel derives from a fresh ECDH per session. A
-  compromised relay cannot decrypt past or future sessions.
+- The contents of the pairing ceremony beyond the two ephemeral public
+  keys in the handshake. (The token travels out of band; the relay
+  carries only the handshake and sealed records.)
+- The peers' long-term identity private keys. Each session's keys come
+  from fresh ephemerals on both sides mixed with the pairing secret
+  (protocol-v2.md section 10). A compromised relay cannot decrypt past
+  or future sessions.
 
 **Trusted parties.** The two paired peers trust each other (that's what
 pairing means). They do not trust the relay with payload data, nor any
@@ -152,12 +159,13 @@ the contract. Each layer has a single sharp responsibility.
   │                          ...) above an established session, │
   │                          monitors, promotes, demotes        │
   ├─────────────────────────────────────────────────────────────┤
-  │ L2. Session             Per-pipe handshake (auth_request /  │
-  │                          auth_ok) that turns a raw pipe     │
-  │                          into an AEAD-keyed session.        │
-  │                          Pairing is the no-PairingRecord    │
-  │                          mode of the same handshake — same  │
-  │                          layer, different mode              │
+  │ L2. Session             Per-pipe Noise_IKpsk2 handshake     │
+  │                          that turns a raw pipe into an      │
+  │                          AEAD-keyed session. Pairing is the │
+  │                          "pair" purpose of the same         │
+  │                          handshake (psk from the QR token); │
+  │                          reconnect is "session" (psk = the  │
+  │                          stored pairing secret)             │
   ├─────────────────────────────────────────────────────────────┤
   │ L1. Relay transport     Remote net.Listen / Accept over     │
   │                          QUIC. Backend registers, calls     │
@@ -196,12 +204,13 @@ the contract. Each layer has a single sharp responsibility.
   means L1's contract is small and provable, and pairing — which has
   no `PairingRecord` and therefore can't authenticate alternative
   paths — uses identical L1 plumbing as a fully-paired session does.
-- **L2 stays a single layer with two modes** rather than splitting
-  pairing and activation into separate layers. Pairing is "L2 with no
-  `PairingRecord`, runs the pairing ceremony, produces a record."
-  Activation is "L2 with a `PairingRecord`, runs auth_request/auth_ok,
-  produces an AEAD context." Both consume an L1 pipe and emit an
-  L2-established session. One layer, two entry conditions.
+- **L2 stays a single layer with two purposes** rather than splitting
+  pairing and reconnect into separate layers. Pairing is "the handshake
+  with the token's psk, then verdicts, produces a record." Reconnect is
+  "the handshake with the record's pairing secret, then the confirm
+  record, produces a session." Both consume an L1 pipe and run the same
+  C-core handshake (protocol-v2.md sections 6–10). One layer, two
+  entry conditions.
 - **L3 is the upgrade engine, not a chooser.** L3 never decides "start
   on LAN"; the session is already running on relay (L1+L2). L3
   discovers candidate alternatives (the relay pipe is the signalling
@@ -250,16 +259,15 @@ L1. **Relay transport.** Single bridging code path on the relay: an
    announces its identity), `listen` (backend opens a slot), `connect`
    (client requests bridging to a known backend identity).
 
-L2. **Session establishment.** Per-pipe handshake. Two modes
-   distinguished by whether the caller supplies a `PairingRecord`:
-   - *Activation mode* (record supplied): runs the auth_request /
-     auth_ok exchange specified in `protocol/session.yaml`; on success
-     hands the layer above an AEAD-keyed session.
-   - *Pairing mode* (no record): runs the pairing ceremony specified
-     in `protocol/pairing.yaml`; on success produces a fresh
-     `PairingRecord` for both sides to persist. The session layer
-     above either tears down (pairing-only ceremony) or proceeds to
-     activation on a subsequent pipe.
+L2. **Session establishment.** Per-pipe `Noise_IKpsk2` handshake in the
+   C core, with two purposes (protocol-v2.md sections 8 and 10):
+   - *Session* (record supplied): the reconnect handshake with the
+     stored pairing secret as psk; the backend hands the layer above a
+     session only after the client's confirm record verifies.
+   - *Pairing* (token supplied): the "pair" handshake with the token's
+     psk, then sealed verdicts; on success both sides store a fresh
+     pairing record. The pairing connection then closes; sessions run
+     on later pipes.
 
 L3. **Path management.** The upgrade engine. Owns the relay pipe
    (always) plus zero-or-more alternative pipes (LAN candidates from
@@ -396,8 +404,9 @@ operational or model-checking fusion.
 
 Both shapes go through the same pipeline: `protocol/*.yaml` →
 `cmd/protogen` → `protocol/*_gen.go`, `Sources/PigeonCore/*Machine.swift`,
-`android/pigeon/.../*Machine.kt`, `c/src/*_gen.c`, `web/src/*Machine.ts`,
-`formal/*.tla`, `docs/*.puml`.
+`android/pigeon/.../*Machine.kt`, `c/src/*_gen.c`, `formal/*.tla`,
+`docs/*.puml` (no TypeScript machines: the web SDK runs the C core as
+WebAssembly).
 
 **Catalogue of wire interactions** (some specified, some pending spec).
 Items belonging to the *session machine* are folded into one row; their
@@ -407,13 +416,12 @@ sub-states are listed for clarity but they are not separate FSMs.
 |------------------------------|--------------------------------|
 | **Pairing machine**          | `protocol/pairing.yaml` ✓; verified by `formal/PairingCeremony.tla` ✓ |
 | **Session machine** (whole)  | `protocol/session.yaml` ✓; verified by `formal/SessionMachine.tla` (Transport phase, 🎯T39, 🎯T39.7) — runtime consumption is partial; `api.go` still drives the per-pipe I/O directly while the YAML spec is the source of truth for protogen-emitted machines in every SDK |
-| &nbsp;&nbsp;⊢ session-open hello/ack | Sub-state — currently hand-rolled JSON (`api.go::connectHello/connectAck`); folding onto the YAML machine is tracked under 🎯T39 sub-targets |
+| &nbsp;&nbsp;⊢ session handshake | Sub-states `LookupRecord → AwaitConfirm → SessionActive` model the v2 reconnect; the bytes are protocol-v2.md sections 6, 7 and 10, implemented once in the C core |
 | &nbsp;&nbsp;⊢ path selection / candidate exchange | Sub-state ✓ — generic `Candidate` / `candidates` / `pair_check` / `pair_check_ack` FSM in `session.yaml` Phase 2 (🎯T39.7); LAN-direct is candidate kind `host`, STUN `srflx` plugs in additively (🎯T43) |
 | &nbsp;&nbsp;⊢ health monitor ping/pong | Sub-state ✓ — `path_ping` / `path_pong` + degraded/backoff states in `session.yaml` Phase 2 |
 | Cross-machine properties     | Interface contract (`ValidPairingRecord`) + local proofs in each spec; **no composed TLA+ spec** (state space explodes) |
 | Relay greeting variants      | `protocol/wireformats.yaml::relay_greeting` ✓ (protogen-generated encoder/decoder in every SDK; T40) |
-| Stream-name binding header   | `protocol/wireformats.yaml::stream_header` ✓ (protogen-generated; T40) |
-| Datagram channel-id framing  | `protocol/wireformats.yaml::datagram_plaintext` ✓ (protogen-generated plaintext; AEAD wrapping stays hand-rolled per language — see §5) |
+| Stream open, records, datagrams | protocol-v2.md sections 11–13; built and checked only by the C core's record layer (the v1 cleartext stream header and datagram prefix are gone) |
 
 **Current state vs. target.** The pairing ceremony is the only wire
 interaction currently flowing through protogen. Everything else is
@@ -498,16 +506,10 @@ Same conceptual surface across languages, idiomatic per language.
   construction; unreliable, unordered, message-framed, AEAD-encrypted.
 
 **Pairing API.** Detailed in `docs/pairing-lifecycle.md`. A
-`PairingArtifact` packages a `PairingRecord` + bearer token + expiry;
-`CredentialStore` provides the per-platform persistence boundary
-(Keychain on iOS, etc.); `ConnectWithArtifact` checks expiry before any
-network I/O and surfaces a typed `ErrPairingExpired`.
-
-**Known asymmetries.**
-
-- Swift's `ConnectWithArtifact` returns `(PigeonConn, E2EChannel)`
-  rather than wiring the channel into the conn the way Go and Kotlin do.
-  See `docs/pairing-lifecycle.md`.
+`PairingArtifact` (Swift, Kotlin) packages a v2 `PairingRecord` + expiry
+(no private key, no token); `CredentialStore` provides the per-platform
+persistence boundary (Keychain on iOS, Keystore-wrapped storage on
+Android, a 0600 file). Go stores the record's bytes itself.
 
 **Current state vs. target.** The Application API is the most stable
 layer in shipping pigeon. The named-stream / named-datagram shape is
@@ -642,12 +644,10 @@ than running ad-hoc Go code.
    prefix, the dual greeting parser, and the per-client demux
    dispatcher are deleted across every SDK (Go, Swift, Kotlin, C, TS).
    The legacy `pigeon.Conn` type was retired earlier under T39.6.
-2. **L2 doesn't yet support pairing-mode.** Today's `Register` /
-   `Connect` always force the auth_request / auth_ok handshake, which
-   needs a `PairingRecord`. Pairing therefore can't use the modern
-   API and stays on `pigeon.Conn`. Making L2 skippable when no
-   `PairingRecord` is supplied collapses the pairing-vs-session
-   distinction and is a precondition for `Conn` deletion.
+2. ~~**L2 doesn't yet support pairing-mode.**~~ Closed under 🎯T73:
+   pairing and reconnect are two purposes of the one v2 handshake, both
+   in the C core; pairing runs on a `PairingPipe` (package `pairing`),
+   and `pigeon.Conn` is gone.
 3. **L3 unimplemented as a clean layer.** The path-management *spec*
    is complete — the generic candidate-pair FSM (`Candidate` records,
    `candidates` / `pair_check` / `pair_check_ack` exchange, nomination

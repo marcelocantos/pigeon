@@ -164,7 +164,8 @@ position; do not conflate them.
 **Position:** controls or sits on channels between honest parties
 (relay, WAN, compromised proxy).
 
-**Typical actions (pigeon pairing lineage):**
+**Typical actions (pigeon's v1 pairing lineage — history; protocol v2's
+attacker is the Dolev-Yao network of `formal/proverif`):**
 
 | Action (illustrative) | Modality |
 |-----------------------|----------|
@@ -175,7 +176,7 @@ position; do not conflate them.
 | Re-encrypt secrets under MitM keys | Pivot after key substitution |
 | Concurrent pair with shoulder-surfed token | Race using out-of-band leak |
 | Fabricated token | Brute / guess enrollment secret |
-| Session replay of `auth_request` | Stale authenticator |
+| Session replay of the v1 plaintext activation | Stale authenticator |
 
 **Properties that answer residual power:**
 
@@ -185,9 +186,12 @@ position; do not conflate them.
 - Enrollment hygiene: `NoTokenReuse`
 - Auth binding: `AuthRequiresCompletedPairing`, `NoNonceReuse` (session phase)
 
-Pigeon’s **current** `protocol/pairing.yaml` concentrates on **MitM
-pubkey substitution** on hello/welcome (the load-bearing active attack
-for SAS). A **richer historical model** (session/pairing lineage
+Under protocol v2, `protocol/pairing.yaml` models only the honest
+pairing flow: TLC checks no attacker, and the handshake's security
+against an active relay is checked symbolically by ProVerif
+(`formal/proverif`, `docs/protocol-v2.md`). The v1 model concentrated on
+**MitM pubkey substitution** on hello/welcome (the load-bearing active
+attack for SAS). A **richer historical model** (session/pairing lineage
 documented in `docs/session-protocol.md` and residual tables in
 generated session artefacts) enumerated on the order of **eight**
 attack capabilities including observation, re-encryption, concurrent

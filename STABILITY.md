@@ -64,8 +64,9 @@ CORS: `Access-Control-Allow-Origin: *` on `/health` and `/status` (browser Alt-S
 ### CLI interface (the `pigeon` binary)
 
 The v1 test helpers `cmd/crypto-peer` and `cmd/pigeon-bridge` (byte pipes over
-the plaintext pairing-mode session) are removed (🎯T73.6); their Swift and
-Kotlin tests skip until 🎯T73.7 / 🎯T73.8.
+the plaintext pairing-mode session) are removed (🎯T73.6); the Swift and Kotlin
+SDKs now pair and reconnect through the C core against Go peers directly
+(🎯T73.7 / 🎯T73.8), and `make journey` covers every SDK (🎯T73.13).
 
 
 | Flag | Type | Default | Description |
@@ -81,17 +82,14 @@ Kotlin tests skip until 🎯T73.7 / 🎯T73.8.
 | `--version` | bool | `false` | Print version and exit |
 | `--help-agent` | bool | `false` | Print usage + agents-guide.md and exit |
 
-Subcommands:
-
-| Subcommand | Description |
-|------------|-------------|
-| `pair` | Mint a `PairingArtifact` for a peer instance ID and emit it (default to stdout); writes companion server-side `PairingRecord` to stderr. Flags: `--relay`, `--instance`, `--ttl`, `--token`, `--format=json|text`, `--out`, `--server-record-out`. |
+No subcommands: the v0.19 `pair` subcommand (server-minted artifacts) was
+removed in v0.21.0, and protocol v2 has no server-minted credentials.
 
 Environment variables: `PORT` (default `443`).
 
 Build-time version injection: `-ldflags "-X main.version=<version> -X github.com/marcelocantos/pigeon.Commit=<sha>"`.
 
-*Stability: Stable. The `pair` subcommand is Needs Review — added in v0.19.0; flag set may settle further as deploy-script use cases land.*
+*Stability: Stable.*
 
 ### Wire format (protocol v2 session records)
 
@@ -1558,10 +1556,10 @@ func (*Proxy) Close() error
 
 ## Gaps and Prerequisites for 1.0
 
-- **Root Go package API restructuring (T34)**: The v0.21.0 rename of
-  `Register`/`Connect` (from relayURL+Config to RegisterArgs/ConnectArgs) is
-  breaking. The Go peer library is mid-migration to a cgo wrapper over libpigeon
-  (🎯T34); the API shape is not yet stable. Must settle before 1.0.
+- **Root Go package API (protocol v2)**: `Register`/`Connect` take
+  `RegisterArgs`/`ConnectArgs` and run the v2 handshake in the C core through
+  cwire (🎯T73.4–🎯T73.6); the shape changed again with v2 and must settle
+  before 1.0.
 - **Actor names in pairing.yaml**: The acceptor/initiator rename (v0.21.0) from
   `server/app/cli` decomposition is breaking for generated code consumers. The
   generated Swift/Kotlin/C machine names changed accordingly. Must verify no
@@ -1579,13 +1577,10 @@ func (*Proxy) Close() error
   `PIGEON_PR_VERSION`).
 - **C QUIC transport (ngtcp2) stabilisation**: Multi-stream callback slots added in
   v0.21.0; transport callback contracts and CMake build layout still settling.
-- **Swift multi-channel transport**: `PigeonSession` and `PigeonStream` are backed
-  by the loopback transport only; ngtcp2 transport not yet wired into Swift (T29
-  part 2 pending). Until the real QUIC transport lands, PigeonSession cannot replace
-  PigeonConn in production.
-- **Kotlin JNI production transport**: `Session`/`Stream` backed by loopback only;
-  ngtcp2 Java-callback transport bridge pending (T30). Until it lands, the peer
-  session API is test-only.
+- **Swift and Kotlin v2 surfaces**: both run the C core over the ngtcp2
+  transport (🎯T73.7, 🎯T73.8) and pass `make journey`; the APIs are new and
+  have no production consumer yet. The deprecated, unencrypted Swift
+  `PigeonConn` relay pipe remains and should be removed before 1.0.
 - **TypeScript/web package**: Module layout and npm publication still being shaped.
   The v2 SDK (WASM core, 🎯T73.9) has no browser end-to-end test yet: the
   Playwright suite exercises the relay only, and SDK interop runs in node over
@@ -1616,9 +1611,9 @@ package renamed `Register`/`Connect` (old form removed), removed `PairingArtifac
 restructured the C pairing-ceremony FSM actor names (server/app/cli → acceptor/
 initiator). These resets the settling clock to 2026-05-01.
 
-Additionally, the Go peer library (🎯T34) is mid-migration to a cgo wrapper over
-libpigeon; the Swift (T29 part 2) and Kotlin (T30) production QUIC transports are
-not yet wired in. Several surfaces are Fluid with no production consumer yet.
+Protocol v2 (🎯T73, unreleased) is a breaking wire and API change in every SDK
+and restarts the settling clock when it ships. Several surfaces are Fluid with
+no production consumer yet.
 
 With a 2-month minimum settling period after the last breaking change, earliest
 1.0 eligibility is 2026-07-01, provided all gaps above are resolved.

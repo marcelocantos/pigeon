@@ -6,7 +6,7 @@ Pigeon is a Go + Swift + Kotlin + C + TypeScript library for opaque authenticate
 
 - A relay server that bridges WebTransport sessions without seeing plaintext
 - E2E encryption (protocol v2: Noise_IKpsk2 + ChaCha20-Poly1305, implemented once in the C core) with a pairing ceremony
-- A declarative protocol state machine framework with code generation (Go, Swift, Kotlin, C, TypeScript, TLA+, PlantUML)
+- A declarative protocol state machine framework with code generation (Go, Swift, Kotlin, C, TLA+, PlantUML; wire helpers also in TypeScript)
 - A Swift package (`Pigeon`) for iOS 16+/macOS 13+
 - A pure C client library (`dist/pigeon.h` + `dist/pigeon.c`) with zero heap allocations
 
@@ -14,6 +14,7 @@ Pigeon is a Go + Swift + Kotlin + C + TypeScript library for opaque authenticate
 
 | Package | Import | Purpose |
 |---------|--------|---------|
+| `pairing` | `github.com/marcelocantos/pigeon/pairing` | The pairing ceremony: responder (`Register`, `Accept`) and initiator (`Initiate`) |
 | `crypto` | `github.com/marcelocantos/pigeon/crypto` | Long-term identity keys, the v2 stored pairing record |
 | `protocol` | `github.com/marcelocantos/pigeon/protocol` | State machine framework + pairing ceremony |
 | `qr` | `github.com/marcelocantos/pigeon/qr` | Terminal QR rendering, LAN IP detection |
@@ -205,14 +206,21 @@ serve many peers concurrently — each over its own opaque pipe.
 https://github.com/marcelocantos/pigeon
 ```
 
-Product: `Pigeon`. Platforms: iOS 16+, macOS 13+.
+Products: `Pigeon` (full stack) and `PigeonCore` (pure Swift, no key
+handling). Platforms: iOS 16+, macOS 13+. Every handshake and record runs
+in the C core through `CPigeon`; there is no Swift crypto.
 
 ```swift
-let kp = E2EKeyPair()
-let sessionKey = try kp.deriveSessionKey(peerPublicKey: peerPubBytes, info: info)
-let channel = E2EChannel(sharedKey: sessionKey, isServer: false)
-let encrypted = try channel.encrypt(plaintext)
-let plaintext = try channel.decrypt(ciphertext)
+// Pair: scan the token, show the code, store the record.
+let identity = try PigeonIdentity.loadOrCreate(in: store)
+let pairing = try await PigeonPairing.initiate(token: tokenText, identity: identity)
+show(try pairing.code())
+try store.save(PairingArtifact(record: try await pairing.confirm()))
+
+// Reconnect from the stored record.
+let session = try await PigeonSession.connect(record: try store.load().record, identity: identity)
+let chat = try await session.openStream(name: "chat")
+try await chat.send(Data("hello".utf8))
 ```
 
 ## C Client Library
@@ -244,36 +252,36 @@ generated pairing state machines are included.
 
 ## Pairing Ceremony Flow
 
-The three actors are **server** (backend daemon), **mobile** (iOS client), and **CLI** (initiator):
+Protocol v2 pairing (`docs/protocol-v2.md` section 8) is one
+`Noise_IKpsk2_25519_ChaChaPoly_SHA256` handshake with purpose `pair`:
 
 ```
-CLI               Server              Relay              Mobile
----               ------              -----              ------
-cli --init
-  └─ pair_begin ─→
-                  generate token
-                  register ────────────────────────────→ relay
-                  ←──────────────────────────────── instance_id
-                  show QR(url+token+id)
-                                                     scan QR
-                                                     connect ──→ relay (by id)
-                                                     send {token, pubkey}
-                  ←────────────────────────────────────────────
-                  verify token
-                  ECDH → session key
-                  send pair_hello_ack ─────────────────────────→
-                                                     ECDH → session key
-                  ←── send waiting_for_code ──→
-  show code (6d)  show code (6d)                     show code (6d)
-user verifies codes match on both devices
-  enter code ──→ code_submit ─→
-                  code correct?
-                  send pair_complete ──────────────────────────→
-                                                     store device secret
-  ← pair_status ←
+Responder (shows QR)          Relay                  Initiator (scans QR)
+--------------------          -----                  --------------------
+register (relay assigns P) ──→
+park listens on P ──────────→
+show QR: static key, psk,
+  expiry, P, relay URL
+                                                     decode token, check expiry
+                                       ←── connect:P
+                              bridge
+           ←──────────────── message 1 (e, es, s, ss) ────
+           ─── message 2 (e, ee, se, psk; pairing secret) ──→
+           ←──────────────── confirm record ──────────────
+show code (6 digits)                                 show code (6 digits)
+user accepts                                         user accepts
+           ←────────── sealed verdicts, both ways ─────────→
+store record {peer static key, pairing secret}       store record
+           ←────────── close records, both ways ───────────→
 ```
 
-MitM detection: the 6-digit confirmation code is `HKDF(min(a,b) || max(a,b), "pairing-confirmation")`. An adversary who substituted their own public key gets a different code — both devices show mismatched codes and the user aborts.
+The relay forwards bytes it cannot read. The psk and the responder's
+static key from the QR authenticate the pairing; the confirmation code
+(from the final handshake hash) tells the user the device in their hand
+is the one that paired. The token is single use and expires.
+
+In Go: `pairing.Register` + `Pairer.Accept` (responder, `Ceremony.Token`,
+`Code`, `Confirm` / `Reject`) and `pairing.Initiate` (initiator).
 
 ## Persistent Pairing
 
@@ -298,47 +306,30 @@ The record holds no private key; each reconnect derives fresh keys from
 both sides' ephemerals and the pairing secret (`docs/protocol-v2.md`
 section 10).
 
-## Pairing Artifact Lifecycle (v0.19.0+)
+## Pairing Artifact Lifecycle
 
-For the consumer-app integration path — pairing once, persisting the
-credential across launches, reconnecting via a one-call helper, and
-re-pairing on expiry — pigeon ships a higher-level set of primitives:
-
-- **`PairingArtifact`** wraps a `PairingRecord` with a token, an
-  issued-at timestamp, and an expires-at timestamp. Canonical JSON
-  encoding (snake_case keys, ISO-8601 timestamps) and a single-line
-  base64url text encoding interoperate across Go, Swift, and Kotlin.
-- **`CredentialStore`** is a uniform persistence interface with
-  reference implementations: `FileCredentialStore` (Go/Swift/Kotlin)
-  and `KeychainCredentialStore` (Swift, iOS/macOS).
-- **`PairingHost`** is the server-side artifact minter. Configurable
-  TTL (default 30 days) and optional bearer-token issuer.
-- **`pigeon pair`** is a CLI subcommand for deploy scripts. Mints an
-  artifact and emits it on stdout (`--out=-`, default); writes the
-  companion server-side `PairingRecord` to stderr.
-- **`ConnectWithArtifact`** (Go), **`PigeonConn.connect(artifact:)`**
-  (Swift), **`connectWithArtifact`** (Kotlin) check expiry up front
-  and route through typed errors (`ErrPairingExpired`,
-  `PairingError.expired`, `PairingExpiredException`).
-
-Two delivery flows are first-class: QR scan from a paired-screen UX
-(the artifact's text encoding fits in a scannable QR payload) and
-developer-deploy via `xcrun` (mint on the laptop, inject into the
-iOS app's launch environment as `PIGEON_PAIRING_ARTIFACT`).
-
-The full step-by-step guide — server-side acceptance pattern,
-side-by-side Go/Swift/Kotlin samples, security notes — lives in
-**[docs/pairing-lifecycle.md](docs/pairing-lifecycle.md)**. Read it
-before integrating pigeon into a new application.
+Each device generates its own static key, which never leaves it; a
+pairing record comes only out of a pairing handshake between the two
+devices. Swift and Kotlin wrap the record in a `PairingArtifact` (an
+expirable envelope, default TTL 30 days, no private key and no token)
+and persist it with a `CredentialStore` (`FileCredentialStore`,
+`KeychainCredentialStore` in Swift, `AndroidKeystoreCredentialStore` in
+Kotlin); Go stores `record.Marshal()` itself. The v1 server-minted
+artifacts (`PairingHost`, `pigeon pair`, `ConnectWithArtifact`) are gone.
+The integration guide is
+**[docs/pairing-lifecycle.md](docs/pairing-lifecycle.md)**.
 
 ## Common Commands
 
 ```bash
-go test ./...                             # all Go tests (relay, crypto, protocol, qr, E2E)
+make bullseye                             # every SDK, TLC, ProVerif, C E2E and the journey
+make journey                              # every SDK pairs, reconnects and closes through the relay binary
+go test ./...                             # all Go tests (relay, cwire, pairing, protocol, qr, E2E)
 swift test                                # Swift tests
 go build -o pigeon ./cmd/pigeon               # build relay binary
-go run ./cmd/protogen protocol/pairing.yaml   # regenerate state machine code
-./formal/tlc PairingCeremony              # run TLA+ model checker
+make generate && make amalgamate          # regenerate state machine code, then dist/
+bash scripts/formal-proverif.sh           # ProVerif: v2 handshake security lemmas and mutants
+cd formal && ./tlc PairingCeremony        # TLA+ lifecycle model (no attacker)
 PORT=443 ./pigeon                           # run relay server (self-signed cert)
 ./pigeon --cert cert.pem --key key.pem      # run with real TLS certificate
 ```
@@ -347,7 +338,6 @@ PORT=443 ./pigeon                           # run relay server (self-signed cert
 
 | Flag/Env | Default | Description |
 |----------|---------|-------------|
-| `pair` (subcommand) | — | Mint a `PairingArtifact` for a peer instance ID and emit it. See [docs/pairing-lifecycle.md](docs/pairing-lifecycle.md). |
 | `--port` / `PORT` | `443` | WebTransport listening port (UDP) |
 | `--quic-port` / `QUIC_PORT` | `4433` | Raw QUIC listening port (native clients) |
 | `--domain` | — | Domain for automatic Let's Encrypt TLS |
