@@ -985,11 +985,12 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_jniTransportSessionPair(
 // ----------------------------------------------------------------------------
 
 // Kotlin: connectionOpen(String host, String port, String instanceId,
-//     int role, String? token, boolean verifyPeer, String? caCertFile,
-//     int timeoutMs, ByteArray? identityPrivateKey,
-//     ByteArray? listenCapability): Long. Production callers pass
-// verifyPeer=true; disabling verification is an explicit
-// test/development decision.
+//     int role, String? token, boolean insecureSkipVerify,
+//     String? caCertFile, String? caCertPem, int timeoutMs,
+//     ByteArray? identityPrivateKey, ByteArray? listenCapability): Long.
+// The relay's certificate is verified (🎯T72.2) against caCertFile /
+// caCertPem when either is given, else the platform's roots;
+// insecureSkipVerify=true is the explicit development opt-out.
 //
 // Ownership proof (🎯T73.10): REGISTER with a non-empty instanceId and
 // LISTEN on a key-derived ID need identityPrivateKey, the 32-byte X25519
@@ -999,8 +1000,9 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_jniTransportSessionPair(
 JNIEXPORT jlong JNICALL
 Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionOpen(
     JNIEnv *env, jclass cls, jstring host, jstring port, jstring instanceId,
-    jint role, jstring token, jboolean verifyPeer, jstring caCertFile,
-    jint timeoutMs, jbyteArray identityPrivateKey, jbyteArray listenCapability)
+    jint role, jstring token, jboolean insecureSkipVerify, jstring caCertFile,
+    jstring caCertPem, jint timeoutMs, jbyteArray identityPrivateKey,
+    jbyteArray listenCapability)
 {
     (void)cls;
     if (!host || !port || !instanceId || role < PIGEON_ROLE_CONNECT ||
@@ -1033,8 +1035,9 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionOpen(
     const char *id = p ? (*env)->GetStringUTFChars(env, instanceId, NULL) : NULL;
     const char *tok = (id && token) ? (*env)->GetStringUTFChars(env, token, NULL) : NULL;
     const char *ca = (id && caCertFile) ? (*env)->GetStringUTFChars(env, caCertFile, NULL) : NULL;
+    const char *pem = (id && caCertPem) ? (*env)->GetStringUTFChars(env, caCertPem, NULL) : NULL;
     jlong result = 0;
-    if (!h || !p || !id || (token && !tok) || (caCertFile && !ca)) goto done; // OOM pending
+    if (!h || !p || !id || (token && !tok) || (caCertFile && !ca) || (caCertPem && !pem)) goto done; // OOM pending
     if (!*h || !*p || ((role == PIGEON_ROLE_CONNECT || role == PIGEON_ROLE_LISTEN) && !*id)) {
         throw_argument(env, "host, port and CONNECT/LISTEN instanceId must not be empty");
         goto done;
@@ -1050,7 +1053,10 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionOpen(
     pigeon_ngtcp2_config cfg = {
         .host = h, .port = p, .instance_id = id,
         .role = (pigeon_role)role, .token = tok,
-        .verify_peer = verifyPeer == JNI_TRUE, .ca_cert_file = ca,
+        .tls = {
+            .ca_file = ca, .ca_pem = pem,
+            .insecure_skip_verify = insecureSkipVerify == JNI_TRUE,
+        },
         .timeout_ms = timeoutMs,
         .identity = have_identity ? &identity : NULL,
         .listen_capability = listenCapability ? capability : NULL,
@@ -1066,6 +1072,7 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionOpen(
 done:
     pigeon_secure_zero(&identity, sizeof(identity));
     pigeon_secure_zero(capability, sizeof(capability));
+    if (pem) (*env)->ReleaseStringUTFChars(env, caCertPem, pem);
     if (ca) (*env)->ReleaseStringUTFChars(env, caCertFile, ca);
     if (tok) (*env)->ReleaseStringUTFChars(env, token, tok);
     if (id) (*env)->ReleaseStringUTFChars(env, instanceId, id);

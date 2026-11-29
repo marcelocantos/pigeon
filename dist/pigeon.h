@@ -161,6 +161,30 @@ typedef struct {
     uint8_t public_key[32];
 } pigeon_keypair;
 
+// --- Relay TLS ---
+
+// How a native client checks the relay's TLS certificate (🎯T72.2). The
+// zero value verifies: the relay's chain must reach a trusted root and
+// its certificate must name the host dialled (a DNS name, or an IP
+// address SAN for an IP literal), or the QUIC handshake fails and
+// nothing, the bearer token included, is sent.
+//
+// Trusted roots: ca_file and/or ca_pem when either is set, and then only
+// those (a private or self-signed relay: a certificate given here is a
+// trust anchor even when it is not a CA). Otherwise the platform's: the
+// Security framework's trust evaluation on Apple platforms, the system
+// CA directory on Android, and the system CA bundle elsewhere
+// (docs/protocol-v2.md section 4.1).
+typedef struct {
+    const char *ca_file; // path to a PEM bundle of trusted certificates, or NULL
+    const char *ca_pem;  // NUL-terminated PEM bundle in memory, or NULL
+
+    // Accept any certificate for any host. Anyone on the path to the
+    // relay can then impersonate it and read the bearer token. For
+    // throwaway development relays only.
+    bool insecure_skip_verify;
+} pigeon_tls_config;
+
 // --- Transport abstraction ---
 // User provides these callbacks to connect pigeon to their QUIC stack.
 
@@ -1552,6 +1576,10 @@ typedef struct {
     // Copied; the listener wipes its copy on close.
     const pigeon_keypair *identity;
     const char           *token; // bearer token; may be NULL
+    // Relay certificate checks for the register and every listen dial
+    // (zero = verify against the platform's roots; see pigeon_tls_config).
+    // The strings are copied.
+    pigeon_tls_config     tls;
 
     pigeon_pairing_lookup_fn lookup;
     void                    *lookup_userdata;
@@ -1577,6 +1605,7 @@ typedef struct {
     const pigeon_keypair        *identity; // this client's static key pair; copied
     const pigeon_pairing_record *record;   // dials connect:<record peer instance ID>
     const char                  *route;    // NULL or "" = default service
+    pigeon_tls_config            tls;      // relay certificate checks (zero = verify)
 
     const pigeon_dgchannel_def  *datagrams;
     size_t                       datagram_count;

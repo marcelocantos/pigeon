@@ -118,7 +118,9 @@ static void test_integration_connect(void)
         .host        = "127.0.0.1",
         .port        = "4433",
         .instance_id = "test-instance-does-not-exist",
-        .verify_peer = 0,
+        // A local development relay's self-signed certificate: an
+        // explicit opt-out (verification is covered by csdke2e).
+        .tls         = { .insecure_skip_verify = true },
         .timeout_ms  = 2000,  // 2 s — fail fast if relay is absent
     };
 

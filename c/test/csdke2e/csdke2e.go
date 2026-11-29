@@ -35,6 +35,7 @@ package csdke2e
 // #cgo LDFLAGS: ${SRCDIR}/../../../c/vendor/build/lib/libcrypto.a
 // #cgo LDFLAGS: ${SRCDIR}/../../../c/vendor/build/lib/libsodium.a
 // #cgo LDFLAGS: -lpthread
+// #cgo darwin LDFLAGS: -framework Security -framework CoreFoundation
 //
 // // The record-lookup trampoline (csdke2eLookupTrampoline below) is
 // // exported from Go; the C lookup function pointer needs a stable name.
@@ -43,6 +44,13 @@ package csdke2e
 // #include <stddef.h>
 // #include "pigeon.h"
 // #include "pigeon/ngtcp2_transport.h"
+//
+// // csdke2e_pigeon.c: the relay certificate C dials trust (🎯T72.2).
+// extern const char *csdke2e_ca_pem;
+// extern void csdke2e_set_ca_pem(const char *pem);
+// extern int csdke2e_dial(const char *host, const char *port, int role, const char *instance_id,
+//                         const char *token, const char *ca_pem, int insecure,
+//                         char *err, size_t err_cap);
 //
 // extern int csdke2eLookupTrampoline(void *userdata, uint8_t *peer_static, pigeon_pairing_record *out);
 //
@@ -54,13 +62,14 @@ package csdke2e
 //
 // // Args built on the C stack: a Go-allocated struct would hold Go
 // // pointers, which cgo forbids.
+// // ca_pem NULL leaves pigeon_register's default: the platform's roots.
 // static int csdke2e_register(const char *host, const char *port, const char *instance_id,
 //                             const pigeon_keypair *identity, void *lookup_udata,
-//                             const pigeon_dgchannel_def *dgs, size_t n,
+//                             const pigeon_dgchannel_def *dgs, size_t n, const char *ca_pem,
 //                             pigeon_listener **out, char *out_id, size_t out_id_cap) {
 //     pigeon_register_args a = {
 //         .relay_host = host, .relay_port = port, .instance_id = instance_id,
-//         .identity = identity,
+//         .identity = identity, .tls = { .ca_pem = ca_pem },
 //         .lookup = (pigeon_pairing_lookup_fn)csdke2eLookupTrampoline,
 //         .lookup_userdata = lookup_udata,
 //         .datagrams = dgs, .datagram_count = n,
@@ -70,10 +79,12 @@ package csdke2e
 //
 // static int csdke2e_connect(const char *host, const char *port, const pigeon_keypair *identity,
 //                            const pigeon_pairing_record *record, const char *route,
-//                            const pigeon_dgchannel_def *dgs, size_t n, pigeon_connection **out) {
+//                            const pigeon_dgchannel_def *dgs, size_t n, const char *ca_pem,
+//                            pigeon_connection **out) {
 //     pigeon_connect_args a = {
 //         .relay_host = host, .relay_port = port, .identity = identity,
 //         .record = record, .route = route, .datagrams = dgs, .datagram_count = n,
+//         .tls = { .ca_pem = ca_pem },
 //     };
 //     return pigeon_connect(&a, out);
 // }
@@ -92,6 +103,60 @@ import (
 
 	"github.com/marcelocantos/pigeon/crypto"
 )
+
+// --- relay certificate trust (🎯T72.2) ---
+
+// trustedRelayPEM is the certificate every C dial here trusts by default:
+// the shared test relay certificate (testRelayCert), set by
+// trustRelayCert before the first dial.
+var trustedRelayPEM string
+
+// trustRelayCert makes pem the certificate the C dials trust, for the
+// csdke2e_pigeon.c helpers as well as registerBackend / connectClient.
+func trustRelayCert(pem string) {
+	trustedRelayPEM = pem
+	c := C.CString(pem)
+	defer C.free(unsafe.Pointer(c))
+	C.csdke2e_set_ca_pem(c)
+}
+
+// cStringOrNil is C.CString, or NULL for "". C.free(NULL) is a no-op.
+func cStringOrNil(s string) *C.char {
+	if s == "" {
+		return nil
+	}
+	return C.CString(s)
+}
+
+// Transport roles for dialC.
+const (
+	roleConnect  = int(C.PIGEON_ROLE_CONNECT)
+	roleRegister = int(C.PIGEON_ROLE_REGISTER)
+)
+
+// dialC dials one raw C transport (REGISTER with a relay-assigned ID, or
+// CONNECT to instanceID) trusting caPEM ("" = the platform's roots, the
+// default), or with verification off if insecure. It returns nil once
+// the dial completed, greeting and ack included, or the transport's
+// last_error.
+func dialC(host, port string, role int, instanceID, token, caPEM string, insecure bool) error {
+	cHost, cPort := C.CString(host), C.CString(port)
+	defer C.free(unsafe.Pointer(cHost))
+	defer C.free(unsafe.Pointer(cPort))
+	cID, cTok, cCA := cStringOrNil(instanceID), cStringOrNil(token), cStringOrNil(caPEM)
+	defer C.free(unsafe.Pointer(cID))
+	defer C.free(unsafe.Pointer(cTok))
+	defer C.free(unsafe.Pointer(cCA))
+	ins := C.int(0)
+	if insecure {
+		ins = 1
+	}
+	var msg [256]C.char
+	if C.csdke2e_dial(cHost, cPort, C.int(role), cID, cTok, cCA, ins, &msg[0], C.size_t(len(msg))) != 0 {
+		return errors.New(C.GoString(&msg[0]))
+	}
+	return nil
+}
 
 // --- identities (🎯T73.10, 🎯T73.4) ---
 
@@ -177,6 +242,17 @@ func registerBackendAs(host, port, selfInstanceID, keyOwnerID string,
 	datagrams map[string]uint64,
 	resolver func(peerInstanceID string) (*PairingRecord, bool),
 ) (*listenerHandle, error) {
+	return registerBackendTrusting(host, port, selfInstanceID, keyOwnerID, trustedRelayPEM, datagrams, resolver)
+}
+
+// registerBackendTrusting is registerBackendAs with pigeon_register's
+// tls.ca_pem set to caPEM ("" leaves the default: the platform's roots).
+func registerBackendTrusting(host, port, selfInstanceID, keyOwnerID, caPEM string,
+	datagrams map[string]uint64,
+	resolver func(peerInstanceID string) (*PairingRecord, bool),
+) (*listenerHandle, error) {
+	cCA := cStringOrNil(caPEM)
+	defer C.free(unsafe.Pointer(cCA))
 	v, ok := identityKeys.Load(keyOwnerID)
 	if !ok {
 		return nil, fmt.Errorf("no keypair recorded for %s", keyOwnerID)
@@ -205,7 +281,7 @@ func registerBackendAs(host, port, selfInstanceID, keyOwnerID string,
 	var l *C.pigeon_listener
 	var assigned [128]C.char
 	rv := C.csdke2e_register(cHost, cPort, cID, &kp, unsafe.Pointer(box),
-		defsPtr, C.size_t(n), &l, &assigned[0], C.size_t(len(assigned)))
+		defsPtr, C.size_t(n), cCA, &l, &assigned[0], C.size_t(len(assigned)))
 	C.pigeon_secure_zero(unsafe.Pointer(&kp), C.sizeof_pigeon_keypair)
 	if rv != 0 {
 		rh.Delete()
@@ -322,6 +398,15 @@ func connectClient(host, port, peerInstanceID, clientInstanceID string,
 
 func connectClientRoute(host, port, peerInstanceID, clientInstanceID string,
 	rec *PairingRecord, route string, datagrams map[string]uint64) (*connectionHandle, error) {
+	return connectClientTrusting(host, port, peerInstanceID, clientInstanceID, rec, route, trustedRelayPEM, datagrams)
+}
+
+// connectClientTrusting is connectClientRoute with pigeon_connect's
+// tls.ca_pem set to caPEM ("" leaves the default: the platform's roots).
+func connectClientTrusting(host, port, peerInstanceID, clientInstanceID string,
+	rec *PairingRecord, route, caPEM string, datagrams map[string]uint64) (*connectionHandle, error) {
+	cCA := cStringOrNil(caPEM)
+	defer C.free(unsafe.Pointer(cCA))
 	if rec == nil || rec.PeerInstanceID != peerInstanceID {
 		return nil, errors.New("connectClient: record does not name the peer")
 	}
@@ -351,7 +436,7 @@ func connectClientRoute(host, port, peerInstanceID, clientInstanceID string,
 	}()
 	recordToC(rec, cRec)
 	var conn *C.pigeon_connection
-	if rv := C.csdke2e_connect(cHost, cPort, &kp, cRec, cRoute, defsPtr, C.size_t(n), &conn); rv != 0 {
+	if rv := C.csdke2e_connect(cHost, cPort, &kp, cRec, cRoute, defsPtr, C.size_t(n), cCA, &conn); rv != 0 {
 		return nil, fmt.Errorf("pigeon_connect failed (%d)", int(rv))
 	}
 	return &connectionHandle{c: conn}, nil

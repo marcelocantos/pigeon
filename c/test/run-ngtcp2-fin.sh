@@ -11,10 +11,16 @@ else
   make build-vendor-deps
 fi
 make amalgamate
+# The transport's Apple trust path needs the Security framework.
+platform_libs=()
+if [[ "$(uname -s)" == Darwin ]]; then
+  platform_libs=(-framework Security -framework CoreFoundation)
+fi
 clang -Ic/vendor/build/include -Ic/include -Idist \
   c/test/test_ngtcp2_fin.c dist/pigeon.c -DPIGEON_CRYPTO_LIBSODIUM \
   c/vendor/build/lib/libngtcp2_crypto_quictls.a \
   c/vendor/build/lib/libngtcp2.a c/vendor/build/lib/libssl.a \
   c/vendor/build/lib/libcrypto.a c/vendor/build/lib/libsodium.a \
+  ${platform_libs[@]+"${platform_libs[@]}"} \
   -lpthread -ldl -o c/test/test_ngtcp2_fin
 ./c/test/test_ngtcp2_fin

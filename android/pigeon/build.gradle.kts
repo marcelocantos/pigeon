@@ -217,6 +217,9 @@ val compileNativeLibrary = tasks.register<Exec>("compileNativeLibrary") {
     inputs.file(hostQuicLib)
     inputs.file("$repoRoot/c/src/ngtcp2_transport.c")
     inputs.file("$repoRoot/c/src/listener_ngtcp2.c")
+    inputs.file("$repoRoot/c/src/tls_trust_apple.c")
+    inputs.file("$repoRoot/c/src/tls_trust_android.c")
+    inputs.file("$repoRoot/c/src/tls_trust_openssl.c")
     inputs.file("$repoRoot/c/include/pigeon/ngtcp2_transport.h")
     outputs.file(nativeLibFile)
 
@@ -254,6 +257,10 @@ val compileNativeLibrary = tasks.register<Exec>("compileNativeLibrary") {
             "$vendorBuildDir/lib/libcrypto.a",
         )
         cmd += sodiumStaticLib.absolutePath
+        // 🎯T72.2: the transport's Apple trust path (c/src/tls_trust_apple.c).
+        if (OperatingSystem.current().isMacOsX) {
+            cmd += listOf("-framework", "Security", "-framework", "CoreFoundation")
+        }
         cmd += "-o"
         cmd += nativeLibFile.absolutePath
         commandLine = cmd

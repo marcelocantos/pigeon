@@ -78,13 +78,45 @@ typedef struct {
     // handshake's static key. Wiped by listen_dial_ctx_free.
     pigeon_keypair identity;
     bool           have_identity;
+
+    // The register's relay certificate checks, for every listen dial
+    // (🎯T72.2). The strings are heap copies owned by this context.
+    pigeon_tls_config tls;
 } listen_dial_ctx;
 
 static void listen_dial_ctx_free(void *p)
 {
     if (!p) return;
+    listen_dial_ctx *ctx = p;
+    free((char *)ctx->tls.ca_file);
+    free((char *)ctx->tls.ca_pem);
     sodium_memzero(p, sizeof(listen_dial_ctx));
     free(p);
+}
+
+// strdup, which strict C11 builds do not declare.
+static char *dup_cstr(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *d = malloc(n);
+    if (d) memcpy(d, s, n);
+    return d;
+}
+
+// Copies src into *dst with its strings duplicated. Returns 0, or -1 on
+// allocation failure (leaving *dst's strings NULL).
+static int tls_config_copy(pigeon_tls_config *dst, const pigeon_tls_config *src)
+{
+    dst->insecure_skip_verify = src->insecure_skip_verify;
+    dst->ca_file = src->ca_file ? dup_cstr(src->ca_file) : NULL;
+    dst->ca_pem = src->ca_pem ? dup_cstr(src->ca_pem) : NULL;
+    if ((src->ca_file && !dst->ca_file) || (src->ca_pem && !dst->ca_pem)) {
+        free((char *)dst->ca_file);
+        free((char *)dst->ca_pem);
+        dst->ca_file = dst->ca_pem = NULL;
+        return -1;
+    }
+    return 0;
 }
 
 // pigeon_listen_dialer implementation: dial one fresh listen
@@ -106,8 +138,7 @@ static int ngtcp2_dial_listen(void *userdata,
         .host         = ctx->host,
         .port         = ctx->port,
         .instance_id  = ctx->instance_id,
-        .verify_peer  = 0,
-        .ca_cert_file = NULL,
+        .tls          = ctx->tls,
         .timeout_ms   = 0,
         .role         = PIGEON_ROLE_LISTEN,
         .token        = ctx->have_token ? ctx->token : NULL,
@@ -159,8 +190,7 @@ int pigeon_register(const pigeon_register_args *a,
         .host        = a->relay_host,
         .port        = a->relay_port,
         .instance_id = instance_id,
-        .verify_peer = 0,
-        .ca_cert_file = NULL,
+        .tls         = a->tls,
         .timeout_ms  = 0,
         .role        = PIGEON_ROLE_REGISTER,
         .token       = a->token,
@@ -195,6 +225,12 @@ int pigeon_register(const pigeon_register_args *a,
     }
     dctx->identity = *a->identity;
     dctx->have_identity = true;
+    if (tls_config_copy(&dctx->tls, &a->tls) != 0) {
+        listen_dial_ctx_free(dctx);
+        pigeon_ngtcp2_transport_close(ctrl);
+        free(ctrl);
+        return -1;
+    }
 
     // 3. The listener around the control transport and listen-dialer.
     pigeon_noise_static_key key;
@@ -264,8 +300,7 @@ int pigeon_connect(const pigeon_connect_args *a, pigeon_connection **out_conn)
         .host         = a->relay_host,
         .port         = a->relay_port,
         .instance_id  = a->record->peer_instance_id,
-        .verify_peer  = 0,
-        .ca_cert_file = NULL,
+        .tls          = a->tls,
         .timeout_ms   = 0,
         .role         = PIGEON_ROLE_CONNECT,
         .token        = a->token,

@@ -372,6 +372,12 @@ NGTCP2_LDFLAGS = \
 	$(VENDOR_BUILD)/lib/libcrypto.a \
 	-lpthread -ldl
 
+# 🎯T72.2: on Apple platforms the transport verifies the relay's
+# certificate with the Security framework (c/src/tls_trust_apple.c).
+ifeq ($(shell uname -s),Darwin)
+  NGTCP2_LDFLAGS += -framework Security -framework CoreFoundation
+endif
+
 test-c-ngtcp2: build-vendor-deps amalgamate
 	clang $(NGTCP2_CFLAGS) $(SODIUM_CFLAGS) \
 		c/src/ngtcp2_transport.c \

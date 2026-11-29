@@ -68,7 +68,7 @@ func TestPairingCResponderGoInitiator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cer, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: r.token(), Identity: cid})
+	cer, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: r.token(), Identity: cid, TLS: clientTLS(t)})
 	if err != nil {
 		t.Fatalf("Go initiator: %v", err)
 	}
@@ -106,7 +106,7 @@ func TestPairingGoResponderCInitiator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pairer, err := pairing.Register(ctx, &pairing.Args{Relay: relay.url, Identity: bid})
+	pairer, err := pairing.Register(ctx, &pairing.Args{Relay: relay.url, Identity: bid, TLS: clientTLS(t)})
 	if err != nil {
 		t.Fatal(err)
 	}

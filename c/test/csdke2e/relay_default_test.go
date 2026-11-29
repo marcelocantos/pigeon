@@ -48,7 +48,15 @@ func TestRelayRecvFirstRequestReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	tlsServer := &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{certDER}, PrivateKey: key}}}
-	tlsClient := &tls.Config{InsecureSkipVerify: true} // ephemeral, self-signed test relay
+	// The ephemeral self-signed relay certificate is the only root: the
+	// clients verify it (🎯T72.2).
+	leaf, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	tlsClient := &tls.Config{RootCAs: roots}
 	wt, err := pigeon.NewWebTransportServer("127.0.0.1:0", tlsServer, pigeon.Auth{})
 	if err != nil {
 		t.Fatal(err)

@@ -30,6 +30,52 @@
 #include "ngtcp2_transport.c"
 #include "listener_ngtcp2.c"
 
+// --- Relay certificate trust (🎯T72.2) ---
+//
+// Every C dial in these tests verifies the relay's certificate against
+// the package's shared test relay certificate (testRelayCert in Go),
+// handed over once by csdke2e_set_ca_pem, rather than opting out.
+
+const char *csdke2e_ca_pem = NULL;
+
+void csdke2e_set_ca_pem(const char *pem)
+{
+    size_t n = strlen(pem) + 1;
+    char *copy = malloc(n);
+    if (!copy) return;
+    memcpy(copy, pem, n);
+    free((char *)csdke2e_ca_pem);
+    csdke2e_ca_pem = copy;
+}
+
+static pigeon_tls_config csdke2e_tls(void)
+{
+    pigeon_tls_config tls = { .ca_pem = csdke2e_ca_pem };
+    return tls;
+}
+
+// Dials one raw transport (REGISTER with a relay-assigned ID, or CONNECT
+// to instance_id) with the given relay certificate checks, then closes
+// it. Returns 0 if the dial completed (greeting and ack included), or -1
+// with the transport's last_error in err.
+int csdke2e_dial(const char *host, const char *port, int role, const char *instance_id,
+                 const char *token, const char *ca_pem, int insecure,
+                 char *err, size_t err_cap)
+{
+    pigeon_ngtcp2_transport *t = calloc(1, sizeof(*t));
+    if (!t) return -1;
+    pigeon_ngtcp2_config cfg = {
+        .host = host, .port = port, .instance_id = instance_id,
+        .role = (pigeon_role)role, .token = token, .timeout_ms = 5000,
+        .tls = { .ca_pem = ca_pem, .insecure_skip_verify = insecure != 0 },
+    };
+    int rv = pigeon_ngtcp2_transport_init(t, &cfg);
+    snprintf(err, err_cap, "%s", rv == 0 ? "" : t->last_error);
+    if (rv == 0) pigeon_ngtcp2_transport_close(t);
+    free(t);
+    return rv;
+}
+
 // --- v2 pairing over the native C stack (🎯T73.5) ---
 //
 // The C side of the C <-> Go cross-implementation pairing tests: the
@@ -61,6 +107,7 @@ int csdke2e_pair_responder_new(const char *host, const char *port, const char *r
     pigeon_ngtcp2_config cfg = {
         .host = host, .port = port, .instance_id = NULL,
         .role = PIGEON_ROLE_REGISTER,
+        .tls = csdke2e_tls(),
     };
     if (pigeon_ngtcp2_transport_init(&r->ctrl, &cfg) != 0 || !r->ctrl.has_listen_capability) {
         free(r);
@@ -109,6 +156,7 @@ int csdke2e_pair_responder_run(csdke2e_pair_responder *r, int accept,
         .host = r->ctrl.host, .port = r->ctrl.port,
         .instance_id = r->ctrl.instance_id,
         .role = PIGEON_ROLE_LISTEN,
+        .tls = csdke2e_tls(),
         .listen_capability = r->ctrl.listen_capability,
     };
     if (pigeon_ngtcp2_transport_init(listen, &cfg) != 0) {
@@ -160,6 +208,7 @@ int csdke2e_pair_initiate(const char *host, const char *port, const char *token_
         .host = host, .port = port,
         .instance_id = pigeon_pairing_token_relay_instance_id(token),
         .role = PIGEON_ROLE_CONNECT,
+        .tls = csdke2e_tls(),
     };
     if (pigeon_ngtcp2_transport_init(conn, &cfg) != 0) {
         free(conn);
@@ -199,6 +248,7 @@ pigeon_ngtcp2_transport *csdke2e_connect_silent(const char *host, const char *po
         .host = host, .port = port,
         .instance_id = rec->peer_instance_id,
         .role = PIGEON_ROLE_CONNECT,
+        .tls = csdke2e_tls(),
     };
     if (pigeon_ngtcp2_transport_init(t, &cfg) != 0) {
         free(t);

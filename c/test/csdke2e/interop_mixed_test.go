@@ -35,7 +35,6 @@ package csdke2e
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -194,7 +193,7 @@ func TestInteropCBackendGoClient(t *testing.T) {
 	// can match the sequence without per-channel concurrency.
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	tlsCfg := &tls.Config{InsecureSkipVerify: true}
+	tlsCfg := clientTLS(t)
 
 	sess, err := pigeon.Connect(ctx, &pigeon.ConnectArgs{
 
@@ -288,7 +287,7 @@ func TestInteropGoBackendCClient(t *testing.T) {
 	// per-channel completion so the test can detect missing replies.
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	tlsCfg := &tls.Config{InsecureSkipVerify: true}
+	tlsCfg := clientTLS(t)
 
 	pairings := map[string]*crypto.PairingRecord{
 		bond.clientID.InstanceID(): bond.backendGo,
@@ -497,7 +496,7 @@ func TestInteropGoBackendTwoCClients(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	tlsCfg := &tls.Config{InsecureSkipVerify: true}
+	tlsCfg := clientTLS(t)
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: bid,
@@ -676,7 +675,7 @@ func TestInteropCBackendTwoGoClients(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	tlsCfg := &tls.Config{InsecureSkipVerify: true}
+	tlsCfg := clientTLS(t)
 
 	// Two Go clients connect concurrently. Each opens a "chat"
 	// stream, sends a unique tag, expects the C backend's

@@ -48,8 +48,11 @@
 // OpenSSL headers (from vendored quictls build).
 #include <openssl/crypto.h>
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 // libsodium's CSPRNG for ngtcp2's rand callback, which cannot fail.
 #include <sodium.h>
@@ -1095,6 +1098,122 @@ static int make_udp_socket(pigeon_ngtcp2_transport *t,
     return 0;
 }
 
+// ---- Relay certificate verification (🎯T72.2) ----
+//
+// Unless cfg->tls.insecure_skip_verify, the client requires the relay's
+// certificate (SSL_VERIFY_PEER): its chain must reach a trusted root and
+// it must name the host dialled. OpenSSL aborts the QUIC handshake when
+// either check fails, and run_handshake confirms the result once more
+// before the greeting (which carries the bearer token) can be written.
+// Trusted roots come from cfg->tls.ca_file / ca_pem when either is set,
+// otherwise from the platform (platform_trust_configure, in one of the
+// tls_trust_*.c files below).
+
+// Adds every certificate in a PEM stream to store. Returns how many were
+// added, or -1 on a parse error.
+static int store_add_pem(X509_STORE *store, BIO *bio)
+{
+    int added = 0;
+    for (;;) {
+        X509 *x = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+        if (!x) break;
+        int ok = X509_STORE_add_cert(store, x);
+        X509_free(x);
+        // A duplicate is not an error: bundles repeat roots.
+        if (!ok) {
+            unsigned long e = ERR_peek_last_error();
+            if (ERR_GET_REASON(e) != X509_R_CERT_ALREADY_IN_HASH_TABLE) {
+                ERR_clear_error();
+                return -1;
+            }
+        }
+        added++;
+        ERR_clear_error();
+    }
+    // The loop ends at the stream's end (PEM_R_NO_START_LINE) or on a
+    // malformed block.
+    unsigned long e = ERR_peek_last_error();
+    ERR_clear_error();
+    if (e != 0 && !(ERR_GET_LIB(e) == ERR_LIB_PEM && ERR_GET_REASON(e) == PEM_R_NO_START_LINE)) {
+        return -1;
+    }
+    return added;
+}
+
+// Adds every certificate in the PEM file at path. Returns how many, or
+// -1 if the file cannot be read or parsed.
+static int store_add_pem_file(X509_STORE *store, const char *path)
+{
+    BIO *bio = BIO_new_file(path, "r");
+    if (!bio) {
+        ERR_clear_error();
+        return -1;
+    }
+    int n = store_add_pem(store, bio);
+    BIO_free(bio);
+    return n;
+}
+
+// Whether host is an IPv4 or IPv6 literal (checked against an IP
+// address SAN, and sent without SNI).
+static bool host_is_ip(const char *host)
+{
+    struct in_addr a4;
+    struct in6_addr a6;
+    return inet_pton(AF_INET, host, &a4) == 1 || inet_pton(AF_INET6, host, &a6) == 1;
+}
+
+// The caller's trust anchors replace the platform's. A certificate given
+// here is trusted as an anchor even if it is not a CA (a self-signed
+// development relay, or a pinned intermediate): X509_V_FLAG_PARTIAL_CHAIN.
+static int configure_explicit_trust(pigeon_ngtcp2_transport *t, SSL_CTX *ctx,
+                                    const pigeon_tls_config *tls)
+{
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    int total = 0;
+    if (tls->ca_file) {
+        int n = store_add_pem_file(store, tls->ca_file);
+        if (n < 0) {
+            set_error(t, "relay TLS: cannot read the CA file");
+            return -1;
+        }
+        total += n;
+    }
+    if (tls->ca_pem) {
+        BIO *bio = BIO_new_mem_buf(tls->ca_pem, -1);
+        int n = bio ? store_add_pem(store, bio) : -1;
+        BIO_free(bio);
+        if (n < 0) {
+            set_error(t, "relay TLS: cannot parse the CA PEM");
+            return -1;
+        }
+        total += n;
+    }
+    if (total == 0) {
+        set_error(t, "relay TLS: the CA file / PEM holds no certificate");
+        return -1;
+    }
+    X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(ctx), X509_V_FLAG_PARTIAL_CHAIN);
+    return 0;
+}
+
+static int platform_trust_configure(pigeon_ngtcp2_transport *t, SSL_CTX *ctx);
+
+// The platform's root store, one implementation per platform, each in
+// its own file (#included here so every build unit that compiles this
+// transport gets the right one with no build change).
+// PIGEON_TLS_TRUST_OPENSSL forces the generic OpenSSL bundle search on
+// any platform (it is how the generic path is exercised on macOS).
+#if defined(PIGEON_TLS_TRUST_OPENSSL)
+#include "tls_trust_openssl.c"
+#elif defined(__APPLE__)
+#include "tls_trust_apple.c"
+#elif defined(__ANDROID__)
+#include "tls_trust_android.c"
+#else
+#include "tls_trust_openssl.c"
+#endif
+
 static int init_ssl(pigeon_ngtcp2_transport *t, const pigeon_ngtcp2_config *cfg)
 {
     SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_client_method());
@@ -1109,12 +1228,17 @@ static int init_ssl(pigeon_ngtcp2_transport *t, const pigeon_ngtcp2_config *cfg)
         return -1;
     }
 
-    if (!cfg->verify_peer) {
+    const pigeon_tls_config *tls = &cfg->tls;
+    bool ip_host = host_is_ip(cfg->host);
+    if (tls->insecure_skip_verify) {
         SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
-    } else if (cfg->ca_cert_file) {
-        if (SSL_CTX_load_verify_locations(ssl_ctx, cfg->ca_cert_file, NULL) != 1) {
+    } else {
+        SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER, NULL);
+        int rv = (tls->ca_file || tls->ca_pem)
+            ? configure_explicit_trust(t, ssl_ctx, tls)
+            : platform_trust_configure(t, ssl_ctx);
+        if (rv != 0) {
             SSL_CTX_free(ssl_ctx);
-            set_error(t, "SSL_CTX_load_verify_locations failed");
             return -1;
         }
     }
@@ -1124,6 +1248,26 @@ static int init_ssl(pigeon_ngtcp2_transport *t, const pigeon_ngtcp2_config *cfg)
         SSL_CTX_free(ssl_ctx);
         set_error(t, "SSL_new failed");
         return -1;
+    }
+
+    // The certificate must name the host dialled: a DNS name (no partial
+    // wildcards), or an IP address SAN for an IP literal. A platform
+    // verifier (Apple) checks the name itself as well.
+    if (!tls->insecure_skip_verify) {
+        X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+        int ok;
+        if (ip_host) {
+            ok = X509_VERIFY_PARAM_set1_ip_asc(param, cfg->host);
+        } else {
+            X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+            ok = X509_VERIFY_PARAM_set1_host(param, cfg->host, 0);
+        }
+        if (ok != 1) {
+            SSL_free(ssl);
+            SSL_CTX_free(ssl_ctx);
+            set_error(t, "relay TLS: cannot set the host to verify");
+            return -1;
+        }
     }
 
     // Wire up the ngtcp2 conn_ref so TLS callbacks can reach our conn.
@@ -1137,15 +1281,41 @@ static int init_ssl(pigeon_ngtcp2_transport *t, const pigeon_ngtcp2_config *cfg)
     // Set ALPN: 1-byte length prefix + "pigeon".
     SSL_set_alpn_protos(ssl, PIGEON_ALPN, sizeof(PIGEON_ALPN) - 1);
 
-    // SNI hostname (required for TLS even with IP addresses in non-strict mode).
-    // Only set for non-numeric hosts.
-    if (cfg->host &&
-        inet_addr(cfg->host) == (in_addr_t)-1) {  // crude non-IP check
+    // SNI for DNS names only (RFC 6066 forbids IP literals).
+    if (!ip_host) {
         SSL_set_tlsext_host_name(ssl, cfg->host);
     }
 
     t->ssl_ctx = ssl_ctx;
     t->ssl     = ssl;
+    return 0;
+}
+
+// Names a refused relay certificate in last_error. Returns -1 if the
+// certificate was refused, 0 otherwise (verification off, passed, or
+// not reached).
+static int note_cert_refused(pigeon_ngtcp2_transport *t)
+{
+    if (t->insecure_skip_verify || !t->ssl) return 0;
+    long vr = SSL_get_verify_result((SSL *)t->ssl);
+    if (vr == X509_V_OK) return 0;
+    snprintf(t->last_error, sizeof(t->last_error),
+             "relay certificate verification failed: %s",
+             X509_verify_cert_error_string(vr));
+    return -1;
+}
+
+// The verdict on the relay's certificate once the handshake completed.
+// Returns 0 when verification is off or passed, -1 with last_error
+// naming the failure otherwise.
+static int check_peer_verified(pigeon_ngtcp2_transport *t)
+{
+    if (t->insecure_skip_verify || !t->ssl) return 0;
+    if (note_cert_refused(t) != 0) return -1;
+    if (!SSL_get0_peer_certificate((SSL *)t->ssl)) {
+        set_error(t, "relay certificate verification failed: no certificate");
+        return -1;
+    }
     return 0;
 }
 
@@ -1246,7 +1416,17 @@ static int run_handshake(pigeon_ngtcp2_transport *t, int timeout_ms)
             set_error(t, "QUIC handshake timeout");
             return -1;
         }
-        if (pump(t, deadline) != 0) return -1;
+        if (pump(t, deadline) != 0) {
+            // A refused certificate surfaces as a TLS alert; name it.
+            (void)note_cert_refused(t);
+            return -1;
+        }
+    }
+    // Belt and braces: never write the greeting on an unverified
+    // connection (🎯T72.2).
+    if (check_peer_verified(t) != 0) {
+        set_broken(t, NULL);
+        return -1;
     }
     uint64_t open_deadline = now_ns() + STREAM_OPEN_WAIT_MS * NS_PER_MS;
     while (t->stream_id == -1) {
@@ -1630,7 +1810,7 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
     if (cfg->token) {
         snprintf(t->token, sizeof(t->token), "%s", cfg->token);
     }
-    t->verify_peer = cfg->verify_peer;
+    t->insecure_skip_verify = cfg->tls.insecure_skip_verify;
     t->role        = cfg->role;
 
     // 1. UDP socket, 2. TLS, 3. the QUIC connection object.

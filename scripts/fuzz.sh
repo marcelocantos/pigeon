@@ -62,6 +62,10 @@ ngtcp2_libs=(
     "$vendor/lib/libngtcp2_crypto_quictls.a" "$vendor/lib/libngtcp2.a"
     "$vendor/lib/libssl.a" "$vendor/lib/libcrypto.a"
 )
+# The transport's Apple trust path (🎯T72.2) needs the Security framework.
+if [[ "$(uname -s)" == Darwin ]]; then
+    ngtcp2_libs+=(-framework Security -framework CoreFoundation)
+fi
 
 bin="$FUZZ_WORK/bin"
 mkdir -p "$bin"

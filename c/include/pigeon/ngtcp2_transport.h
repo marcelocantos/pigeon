@@ -56,10 +56,13 @@
 //
 // TLS certificate validation
 // --------------------------
-// By default, server certificate verification is disabled so that the
-// development relay's self-signed certificate is accepted.  Pass
-// verify_peer=true and set ca_cert_pem_path to a CA bundle to enable
-// verification in production.
+// Verified by default (🎯T72.2): cfg.tls is a pigeon_tls_config, whose
+// zero value checks the relay's chain against the platform's roots (or
+// tls.ca_file / tls.ca_pem) and its certificate against cfg.host. A
+// failure ends init in the QUIC handshake, before the greeting (which
+// carries the bearer token) is written; last_error then starts with
+// "relay certificate verification failed". tls.insecure_skip_verify is
+// the explicit opt-out.
 
 #ifndef PIGEON_NGTCP2_TRANSPORT_H
 #define PIGEON_NGTCP2_TRANSPORT_H
@@ -135,8 +138,7 @@ typedef struct {
     const char *port;           // relay UDP port, e.g. "4433" (required)
     const char *instance_id;    // pigeon instance ID — required for CONNECT and
                                 // LISTEN; optional self-assigned ID for REGISTER
-    int         verify_peer;    // 1 = verify server cert, 0 = skip (default 0)
-    const char *ca_cert_file;   // path to CA bundle PEM (NULL = system default)
+    pigeon_tls_config tls;      // relay certificate checks (zero = verify)
     int         timeout_ms;     // overall connect+handshake timeout in ms (0 = 10 000)
     pigeon_role role;           // CONNECT (default), REGISTER, or LISTEN
     const char *token;          // optional bearer token for REGISTER/LISTEN (NULL/"" = none)
@@ -252,7 +254,7 @@ typedef struct pigeon_ngtcp2_transport {
     char        host[256];
     char        port[16];
     char        instance_id[64];
-    int         verify_peer;
+    bool        insecure_skip_verify;
     pigeon_role role;
     char        token[128];
 

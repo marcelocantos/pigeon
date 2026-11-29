@@ -12,6 +12,8 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
 	"math/big"
 	"net"
@@ -44,9 +46,18 @@ type relayFixture struct {
 	stop func()
 }
 
+// startRelay serves the shared test relay certificate, which every C
+// dial trusts explicitly (🎯T72.2): verification stays on.
 func startRelay(t *testing.T) *relayFixture {
 	t.Helper()
-	cert := selfSignedCert(t)
+	cert, pem := testRelayCert(t)
+	trustRelayCert(pem)
+	return startRelayWithCert(t, cert)
+}
+
+// startRelayWithCert brings up a raw QUIC relay on 127.0.0.1 serving cert.
+func startRelayWithCert(t *testing.T, cert tls.Certificate) *relayFixture {
+	t.Helper()
 	tlsCfg := &tls.Config{Certificates: []tls.Certificate{cert}}
 
 	wtSrv, err := pigeon.NewWebTransportServer("127.0.0.1:0", tlsCfg, pigeon.Auth{})
@@ -80,28 +91,99 @@ func startRelay(t *testing.T) *relayFixture {
 	}
 }
 
-func selfSignedCert(t *testing.T) tls.Certificate {
+var (
+	sharedRelayCertOnce sync.Once
+	sharedRelayCert     tls.Certificate
+	sharedRelayCertPEM  string
+)
+
+// testRelayCert is the package's one self-signed relay certificate
+// (localhost, 127.0.0.1, ::1) and its PEM.
+func testRelayCert(t *testing.T) (tls.Certificate, string) {
 	t.Helper()
+	sharedRelayCertOnce.Do(func() {
+		c, err := newCert(certSpec{dns: []string{"localhost"}, ips: []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback}})
+		if err != nil {
+			panic(err)
+		}
+		sharedRelayCert, sharedRelayCertPEM = c.tls, c.pem
+	})
+	return sharedRelayCert, sharedRelayCertPEM
+}
+
+// clientTLS is the Go clients' config for the shared test relay: its
+// certificate as the only root, so verification stays on.
+func clientTLS(t *testing.T) *tls.Config {
+	t.Helper()
+	_, pem := testRelayCert(t)
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM([]byte(pem))
+	return &tls.Config{RootCAs: pool}
+}
+
+// certSpec describes a test certificate: its names, and the CA that
+// signs it (nil = self-signed). isCA makes it a CA.
+type certSpec struct {
+	dns    []string
+	ips    []net.IP
+	isCA   bool
+	parent *testCert
+}
+
+type testCert struct {
+	tls  tls.Certificate
+	x509 *x509.Certificate
+	key  *ecdsa.PrivateKey
+	pem  string
+}
+
+func newCert(spec certSpec) (*testCert, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		t.Fatalf("generate key: %v", err)
+		return nil, err
 	}
 	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	notBefore := time.Now().Add(-time.Hour)
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
-		DNSNames:     []string{"localhost"},
-		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
+		Subject:      pkix.Name{CommonName: "pigeon csdke2e test"},
+		DNSNames:     spec.dns,
+		IPAddresses:  spec.ips,
 		NotBefore:    notBefore,
 		NotAfter:     notBefore.Add(24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatalf("create cert: %v", err)
+	if spec.isCA {
+		tmpl.Subject.CommonName = "pigeon csdke2e test CA"
+		tmpl.IsCA = true
+		tmpl.BasicConstraintsValid = true
+		tmpl.KeyUsage = x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature
+		tmpl.ExtKeyUsage = nil
 	}
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	parent, signer := tmpl, key
+	chain := [][]byte{}
+	if spec.parent != nil {
+		parent, signer = spec.parent.x509, spec.parent.key
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, &key.PublicKey, signer)
+	if err != nil {
+		return nil, err
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, err
+	}
+	chain = append(chain, der)
+	if spec.parent != nil {
+		chain = append(chain, spec.parent.x509.Raw)
+	}
+	return &testCert{
+		tls:  tls.Certificate{Certificate: chain, PrivateKey: key},
+		x509: cert,
+		key:  key,
+		pem:  string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
+	}, nil
 }
 
 type bond struct {
@@ -872,7 +954,7 @@ func TestCSDKCloseWriteIsStreamFIN(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	tlsCfg := &tls.Config{InsecureSkipVerify: true}
+	tlsCfg := clientTLS(t)
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: p.backendID,
@@ -971,7 +1053,7 @@ func TestCSDKResetIsRESETSTREAM(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	tlsCfg := &tls.Config{InsecureSkipVerify: true}
+	tlsCfg := clientTLS(t)
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: p.backendID,

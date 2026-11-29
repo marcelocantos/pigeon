@@ -227,6 +227,10 @@ typedef struct {
     // Copied; the listener wipes its copy on close.
     const pigeon_keypair *identity;
     const char           *token; // bearer token; may be NULL
+    // Relay certificate checks for the register and every listen dial
+    // (zero = verify against the platform's roots; see pigeon_tls_config).
+    // The strings are copied.
+    pigeon_tls_config     tls;
 
     pigeon_pairing_lookup_fn lookup;
     void                    *lookup_userdata;
@@ -252,6 +256,7 @@ typedef struct {
     const pigeon_keypair        *identity; // this client's static key pair; copied
     const pigeon_pairing_record *record;   // dials connect:<record peer instance ID>
     const char                  *route;    // NULL or "" = default service
+    pigeon_tls_config            tls;      // relay certificate checks (zero = verify)
 
     const pigeon_dgchannel_def  *datagrams;
     size_t                       datagram_count;

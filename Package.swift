@@ -62,6 +62,10 @@ let cpigeonLinkerSettings: [LinkerSetting] = [
         vendorLibDir + "/libcrypto.a",
         vendorLibDir + "/libsodium.a",
     ]),
+    // 🎯T72.2: the transport verifies the relay's certificate with the
+    // Security framework (c/src/tls_trust_apple.c).
+    .linkedFramework("Security"),
+    .linkedFramework("CoreFoundation"),
 ]
 
 let package = Package(
