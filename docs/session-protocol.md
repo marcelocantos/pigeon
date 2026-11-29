@@ -358,7 +358,11 @@ jitter, capped at level 5 (~16s). The backoff level:
 - Increments on `candidates_timeout` or max-failure fallback
 - Never exceeds `max_backoff_level`
 
-### Transport Properties (verified by TLA+)
+### Transport Properties (checked by TLC; lifecycle only, no attacker)
+
+These are the invariants `formal/SessionMachine.cfg` lists. The run is
+paired with a mutant that must violate `BackoffResetsOnSuccess`
+(`scripts/ci-run-tlc.sh`).
 
 - **PathConsistency**: active path is always "relay" or "alt"
 - **BackoffBounded**: backoff level never exceeds cap
@@ -371,7 +375,10 @@ jitter, capped at level 5 (~16s). The backoff level:
 - **MonitorOnlyWhenAlt**: health monitor only pings when an
   alt-pair is active or degraded
 
-### Leads-to Properties
+### Leads-to Properties (not checked)
+
+`SessionMachine.cfg` declares no temporal properties, so TLC does not
+check these; they are design intent.
 
 - **FallbackLeadsToReadvertise**: after fallback, the backend
   eventually re-advertises candidates
@@ -443,8 +450,9 @@ YAML line.
 **Architecture contract (four independent modules, enrollment gap, 🎯T55):**
 [`formal-verification-architecture-contract.md`](formal-verification-architecture-contract.md).
 
-The generated TLA+ is verified by TLC (the TLA+ model checker) in
-under 1 second:
+TLC (the TLA+ model checker) checks the generated TLA+ in under a
+second per model, and `scripts/ci-run-tlc.sh` pairs each run with a
+mutant that must fail:
 
 - **Transport phase** (`SessionMachine.tla`): lifecycle invariants, no
   attacker

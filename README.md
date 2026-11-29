@@ -347,9 +347,11 @@ game, _ := pigeon.Connect(ctx, &pigeon.ConnectArgs{
 ```
 
 The route travels inside the encrypted payload of handshake message 1
-(`docs/protocol-v2.md` section 6.7), so the relay never learns which
-service a client reached; route metadata is opaque
-application bytes. Design and deployment shapes (in-process dispatch vs
+(`docs/protocol-v2.md` section 6.7), so the relay cannot read which
+service a client asked for (ProVerif's route-secrecy lemma;
+`TestV2NoPlaintextIdentityRouteOrNameOnTheWire`), though traffic
+metadata may still hint at it; route metadata is opaque application
+bytes. Design and deployment shapes (in-process dispatch vs
 cascading relay): [docs/multiplexing.md](docs/multiplexing.md).
 
 ## LAN Upgrade
@@ -610,12 +612,13 @@ Two kinds of model, with different jobs:
 - **Lifecycle: TLA+.** TLC checks honest-run invariants of the pairing
   flow (`formal/PairingCeremony.tla`), the session transport and path
   lifecycle (`formal/SessionMachine.tla`) and path switching
-  (`formal/PathSwitch.tla`). These models have no attacker; they make no
-  security claim.
+  (`formal/PathSwitch.tla`). Each run is paired with a mutant of its
+  model, made fresh from the generated spec, that TLC must reject. These
+  models have no attacker; they make no security claim.
 
 ```bash
 bash scripts/formal-proverif.sh   # ProVerif lemmas and their mutants
-cd formal && ./tlc PairingCeremony && ./tlc SessionMachine && ./tlc PathSwitch
+bash scripts/ci-run-tlc.sh        # TLC models and their mutants
 ```
 
 ## Licence

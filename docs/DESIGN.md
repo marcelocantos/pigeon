@@ -320,15 +320,17 @@ Why, in order of importance:
 
 1. **Formal verification.** A protocol can only be model-checked if it
    has a formal specification. Protogen emits TLA+ alongside every
-   language target, so every state machine in pigeon is verifiable by
-   TLC against properties expressed in the same source: no token reuse,
-   MitM detection via code mismatch, path consistency, backoff bounded,
-   and so on (see `docs/session-protocol.md` for the full property
-   list). Verification catches whole classes of protocol bugs that
-   testing cannot reach — race conditions, adversary-driven state
-   sequences, liveness violations under message reordering. This is the
+   language target, so every state machine in pigeon can be checked by
+   TLC against properties expressed in the same source. Today TLC checks
+   lifecycle invariants only, with no attacker (path consistency,
+   backoff bounded and reset, honest pairing codes agree; see
+   `docs/session-protocol.md` for the list), and each run is paired with
+   a mutant that must fail (`scripts/ci-run-tlc.sh`). Security against an
+   active attacker is ProVerif's (`formal/proverif`), not TLC's.
+   Checking catches whole classes of bugs that testing cannot reach,
+   such as race conditions and orderings no test produces. This is the
    primary motivation, and the one that demands rigour: a hand-rolled
-   per-language implementation cannot be verified, full stop.
+   per-language implementation cannot be checked, full stop.
 2. **Multi-language consistency.** As a corollary of (1), every SDK
    that consumes a generated executor speaks the same wire by
    construction. Each hand-rolled wire helper would be N×language
@@ -392,7 +394,7 @@ symmetry-reduce identical components, and treat the result as a
 sanity check rather than primary verification. Independent
 verification stays the default.
 
-**Formal verification contract v2 (🎯T55.1):** see [`formal-verification-architecture-contract.md`](formal-verification-architecture-contract.md) for the four-module TLC map (`PairingCeremony`, `SessionEnrollment`, `SessionMachine`, `PathSwitch`), interface contracts, and explicit non-claims while 🎯T55 security invariants remain unchecked.
+**Formal verification contract v2 (🎯T55.1):** see [`formal-verification-architecture-contract.md`](formal-verification-architecture-contract.md) for a proposed four-module TLC map (`PairingCeremony`, `SessionEnrollment`, `SessionMachine`, `PathSwitch`; `SessionEnrollment` does not exist), interface contracts, and explicit non-claims: TLC checks no security invariant.
 
 **Concretely for pigeon:** `formal/PairingCeremony.tla` exists today.
 A separate `formal/SessionMachine.tla` will exist when the session

@@ -120,7 +120,9 @@ confirm record; the confirmation code and verdicts are not modelled).
 TLA+ covers lifecycle only, with no attacker: honest-run invariants of
 the pairing flow (`PairingCeremony.tla`), the session transport and path
 lifecycle (`SessionMachine.tla`) and path switching (`PathSwitch.tla`).
-Run with `cd formal && ./tlc PairingCeremony` (and the other two).
+`bash scripts/ci-run-tlc.sh` runs all three and, for each, a mutant made
+from the generated spec that must violate a named invariant (so a run
+that cannot go red fails); one model alone: `cd formal && ./tlc PairingCeremony`.
 
 ### Swift Package (`Package.swift`, `Sources/PigeonCore/`, `Sources/Pigeon/`)
 

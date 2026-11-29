@@ -28,10 +28,18 @@ func TestT60_6MakefileBullseyeRunsPathSwitchTLC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := string(b)
-	for _, needle := range []string{"./tlc PathSwitch", `completed" = "3"`} {
-		if !strings.Contains(s, needle) {
-			t.Fatalf("Makefile bullseye TLC missing %q", needle)
+	// The bullseye tlc step runs scripts/ci-run-tlc.sh, which checks each
+	// model and its mutant (🎯T72.7).
+	if s := string(b); !strings.Contains(s, "bash scripts/ci-run-tlc.sh > /tmp/bullseye/tlc.log") {
+		t.Fatal("Makefile bullseye tlc step does not run scripts/ci-run-tlc.sh")
+	}
+	script, err := os.ReadFile(filepath.Join(root, "scripts", "ci-run-tlc.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, needle := range []string{"for mod in PairingCeremony SessionMachine PathSwitch", "check_mutant PathSwitch "} {
+		if !strings.Contains(string(script), needle) {
+			t.Fatalf("scripts/ci-run-tlc.sh missing %q", needle)
 		}
 	}
 }

@@ -494,15 +494,9 @@ bullseye: bullseye-prereq
 	 ( $(MAKE) test-c-only > /tmp/bullseye/test-c.log 2>&1 \
 	   && echo ok > /tmp/bullseye/test-c.status \
 	   || echo fail > /tmp/bullseye/test-c.status ) & \
-	 ( cd formal && ./tlc PairingCeremony > /tmp/bullseye/tlc.log 2>&1 \
-	     && ./tlc SessionMachine >> /tmp/bullseye/tlc.log 2>&1 \
-	     && ./tlc PathSwitch >> /tmp/bullseye/tlc.log 2>&1; \
-	   completed=$$(grep -c "Model checking completed. No error has been found" /tmp/bullseye/tlc.log); \
-	   if [ "$$completed" = "3" ]; then \
-	     echo ok > /tmp/bullseye/tlc.status; \
-	   else \
-	     echo fail > /tmp/bullseye/tlc.status; \
-	   fi ) & \
+	 ( bash scripts/ci-run-tlc.sh > /tmp/bullseye/tlc.log 2>&1 \
+	   && echo ok > /tmp/bullseye/tlc.status \
+	   || echo fail > /tmp/bullseye/tlc.status ) & \
 	 ( bash scripts/formal-proverif.sh > /tmp/bullseye/proverif.log 2>&1 \
 	   && echo ok > /tmp/bullseye/proverif.status \
 	   || echo fail > /tmp/bullseye/proverif.status ) & \
