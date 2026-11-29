@@ -30,7 +30,7 @@ class NativeConnectionLifecycleTest {
             val token = fx.http("/token").trim()
             check(token.isNotEmpty()) { "fixture returned empty pairing token" }
             val identity = Identity.generate()
-            val tls = RelayTLS(verifyPeer = false, timeoutMs = 5_000)
+            val tls = RelayTLS(caCertFile = fx.relayCertFile, timeoutMs = 5_000) // the private relay's certificate
             val record = pair(token, identity,
                 confirm = { code -> fx.http("/sas", code); true }, tls = tls)
             fx.http("/ready")
@@ -43,7 +43,7 @@ class NativeConnectionLifecycleTest {
             repeat(8) {
                 assertThrows(RuntimeException::class.java) {
                     PigeonNative.connectionOpen("127.0.0.1", unused.toString(),
-                        record.peerInstanceID, 0, null, false, null, 250, null, null)
+                        record.peerInstanceID, 0, null, false, fx.relayCertFile, null, 250, null, null)
                 }
             }
             val afterFailedDials = File("/dev/fd").list()?.size

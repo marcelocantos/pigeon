@@ -132,13 +132,16 @@ object PigeonNative {
     //
     // CONNECT has no token slot: a nonempty CONNECT token throws
     // IllegalArgumentException rather than being silently ignored.
-    // Production passes verifyPeer=true. Ownership proof (🎯T73.10):
+    // The relay's certificate is verified unless insecureSkipVerify
+    // (🎯T72.2): against caCertFile / caCertPem when either is given,
+    // else the platform's roots. Ownership proof (🎯T73.10):
     // REGISTER with a non-empty instanceId and LISTEN on a key-derived ID
     // pass identityPrivateKey; LISTEN on a relay-assigned ID passes the
     // listenCapability from its register ack; CONNECT passes null for both.
     @JvmStatic external fun connectionOpen(
         host: String, port: String, instanceId: String, role: Int,
-        token: String?, verifyPeer: Boolean, caCertFile: String?, timeoutMs: Int,
+        token: String?, insecureSkipVerify: Boolean, caCertFile: String?, caCertPem: String?,
+        timeoutMs: Int,
         identityPrivateKey: ByteArray?, listenCapability: ByteArray?,
     ): Long
 

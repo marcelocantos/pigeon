@@ -62,7 +62,7 @@ internal class NativeConnection private constructor(private val handle: Long) {
         /** Dial `connect:<instanceID>`; returns once the relay has bridged it to a parked listen. */
         fun connect(endpoint: RelayEndpoint, instanceID: String, tls: RelayTLS): NativeConnection {
             val h = PigeonNative.connectionOpen(endpoint.host, endpoint.port, instanceID, ROLE_CONNECT,
-                null, tls.verifyPeer, tls.caCertFile, tls.timeoutMs, null, null)
+                null, tls.insecureSkipVerify, tls.caCertFile, tls.caCertPem, tls.timeoutMs, null, null)
             check(h != 0L) { "native relay connection failed" }
             return NativeConnection(h)
         }

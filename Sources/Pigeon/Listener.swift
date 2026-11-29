@@ -24,13 +24,12 @@ public final class PigeonListener: @unchecked Sendable {
     private let host: String
     private let port: String
     private let relayToken: String?
-    private let verifyPeer: Bool
-    private let caCertFile: String?
+    private let tls: RelayTLS
     private let timeoutMs: Int32
 
     private init(identity: PigeonIdentity, control: Ngtcp2Transport, lookup: LookupBox,
                  datagramChannels: [DatagramChannelDef], host: String, port: String,
-                 relayToken: String?, verifyPeer: Bool, caCertFile: String?, timeoutMs: Int32) {
+                 relayToken: String?, tls: RelayTLS, timeoutMs: Int32) {
         self.instanceID = control.instanceID
         self.identity = identity
         self.control = control
@@ -39,8 +38,7 @@ public final class PigeonListener: @unchecked Sendable {
         self.host = host
         self.port = port
         self.relayToken = relayToken
-        self.verifyPeer = verifyPeer
-        self.caCertFile = caCertFile
+        self.tls = tls
         self.timeoutMs = timeoutMs
     }
 
@@ -53,8 +51,7 @@ public final class PigeonListener: @unchecked Sendable {
         identity: PigeonIdentity,
         relayToken: String? = nil,
         datagramChannels: [DatagramChannelDef] = [],
-        verifyPeer: Bool = false,
-        caCertFile: String? = nil,
+        tls: RelayTLS = RelayTLS(),
         timeoutMs: Int32 = 0,
         pairing: @escaping @Sendable (_ peerInstanceID: String) -> PairingRecord?
     ) async throws -> PigeonListener {
@@ -66,13 +63,13 @@ public final class PigeonListener: @unchecked Sendable {
                 let control = try Ngtcp2Transport(
                     host: host, port: port,
                     role: .register(selfInstanceID: identity.instanceID, token: relayToken),
-                    identity: identity, verifyPeer: verifyPeer, caCertFile: caCertFile,
+                    identity: identity, tls: tls,
                     timeoutMs: timeoutMs)
                 return PigeonListener(
                     identity: identity, control: control,
                     lookup: LookupBox(identity: identity, pairing: pairing),
                     datagramChannels: datagramChannels, host: host, port: port,
-                    relayToken: relayToken, verifyPeer: verifyPeer, caCertFile: caCertFile,
+                    relayToken: relayToken, tls: tls,
                     timeoutMs: timeoutMs)
             }
         }
@@ -91,8 +88,7 @@ public final class PigeonListener: @unchecked Sendable {
                 let transport = try Ngtcp2Transport(
                     host: self.host, port: self.port,
                     role: .listen(instanceID: self.instanceID, token: self.relayToken),
-                    identity: self.identity, verifyPeer: self.verifyPeer,
-                    caCertFile: self.caCertFile, timeoutMs: self.timeoutMs)
+                    identity: self.identity, tls: self.tls, timeoutMs: self.timeoutMs)
                 let primary: OpaquePointer
                 do {
                     primary = try transport.primaryHandle()

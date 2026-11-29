@@ -45,7 +45,9 @@ class DeviceEchoTest {
         val identity = Identity.generate()
         // A self-signed LAN relay is allowed ONLY by this explicit test parameter.
         // The public API and all production calls default to certificate verification.
-        val localTLS = RelayTLS(verifyPeer = false)
+        // The LAN relay's self-signed certificate is not on the device:
+        // an explicit opt-out (🎯T72.2 residue: on-device verification).
+        val localTLS = RelayTLS(insecureSkipVerify = true)
         val pairing = pair(token, identity,
             confirm = { sas -> control("$controlURL/sas", "POST", sas) == 204 }, tls = localTLS)
         assertEquals("fixture backend did not register after SAS", 204, control("$controlURL/ready", "GET"))

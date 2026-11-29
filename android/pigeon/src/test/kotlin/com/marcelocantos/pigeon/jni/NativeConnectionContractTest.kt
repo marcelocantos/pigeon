@@ -26,7 +26,7 @@ class NativeConnectionContractTest {
     @Test fun connectTokenIsRejectedRatherThanIgnored() {
         val error = assertThrows(IllegalArgumentException::class.java) {
             PigeonNative.connectionOpen("localhost", "4433", "peer", 0,
-                "secret", true, null, 100, null, null)
+                "secret", false, null, null, 100, null, null)
         }
         assertTrue(error.message!!.contains("token"))
     }
@@ -34,11 +34,11 @@ class NativeConnectionContractTest {
     @Test fun badConfigurationAndNullArgumentsFailBeforeDial() {
         assertThrows(IllegalArgumentException::class.java) {
             PigeonNative.connectionOpen("localhost", "4433", "peer", 3,
-                null, true, null, 100, null, null)
+                null, false, null, null, 100, null, null)
         }
         assertThrows(IllegalArgumentException::class.java) {
             PigeonNative.connectionOpen("localhost", "4433", "peer", 1,
-                null, true, null, 100, ByteArray(31), null)
+                null, false, null, null, 100, ByteArray(31), null)
         }
         assertThrows(IllegalArgumentException::class.java) { PigeonNative.streamRecv(0) }
         assertThrows(IllegalArgumentException::class.java) { PigeonNative.tokenRoute(0) }

@@ -300,10 +300,10 @@ public final class PigeonConn: @unchecked Sendable {
         }
 
         let options = quicOptions ?? {
-            let opts = NWProtocolQUIC.Options(alpn: ["pigeon"])
-            // For development: allow insecure connections by default.
-            // Callers should provide properly configured quicOptions for production.
-            return opts
+            // Network.framework's default: the relay's certificate is
+            // evaluated against the system's trust store for `host`.
+            // Pass quicOptions with a verify block to trust a private relay.
+            return NWProtocolQUIC.Options(alpn: ["pigeon"])
         }()
 
         // Ensure ALPN includes "pigeon" if using caller-provided options.

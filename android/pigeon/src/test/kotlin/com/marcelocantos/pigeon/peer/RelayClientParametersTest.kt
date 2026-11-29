@@ -18,7 +18,9 @@ class RelayClientParametersTest {
     }
 
     @Test fun localTLSOptOutMustBeExplicit() {
-        assertEquals(true, RelayTLS().verifyPeer)
+        assertEquals(false, RelayTLS().insecureSkipVerify)
+        assertEquals(null, RelayTLS().caCertFile)
+        assertEquals(null, RelayTLS().caCertPem)
         assertFailsWith<IllegalArgumentException> { RelayTLS(timeoutMs = -1) }
     }
 }

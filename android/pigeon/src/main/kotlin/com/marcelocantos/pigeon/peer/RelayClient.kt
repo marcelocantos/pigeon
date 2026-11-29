@@ -9,10 +9,27 @@ import com.marcelocantos.pigeon.jni.PigeonNative
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/** TLS is verified by default; disabling verification is only for a local fixture. */
+/**
+ * How the native client checks the relay's TLS certificate (🎯T72.2).
+ *
+ * The default verifies: the relay's chain must reach a trusted root and
+ * its certificate must name the relay host, or the connection fails
+ * before the greeting (which carries any bearer token) is sent. The
+ * trusted roots are [caCertFile] and/or [caCertPem] when either is set
+ * (a private or self-signed relay; a certificate given here is a trust
+ * anchor even if it is not a CA), otherwise the platform's: the system
+ * CA directory on Android, the Security framework on a macOS JVM.
+ *
+ * [insecureSkipVerify] accepts any certificate for any host, so anyone
+ * on the path can impersonate the relay and read the token. Throwaway
+ * development relays only.
+ */
 data class RelayTLS(
-    val verifyPeer: Boolean = true,
+    /** Path to a PEM bundle of trusted certificates. */
     val caCertFile: String? = null,
+    /** A PEM bundle of trusted certificates. */
+    val caCertPem: String? = null,
+    val insecureSkipVerify: Boolean = false,
     /** Connect and relay-bridge timeout; 0 = the native default (10 s). */
     val timeoutMs: Int = 0,
 ) {

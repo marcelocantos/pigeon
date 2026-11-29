@@ -146,8 +146,7 @@ public final class PigeonSession: @unchecked Sendable {
         route: String = "",
         relayURL: String? = nil,
         datagramChannels: [DatagramChannelDef] = [],
-        verifyPeer: Bool = false,
-        caCertFile: String? = nil,
+        tls: RelayTLS = RelayTLS(),
         timeoutMs: Int32 = 0
     ) async throws -> PigeonSession {
         let peer = try identity.peer(of: record)
@@ -159,7 +158,7 @@ public final class PigeonSession: @unchecked Sendable {
             Result {
                 let transport = try Ngtcp2Transport(
                     host: host, port: port, role: .connect(peerInstanceID: peer.peerInstanceID),
-                    verifyPeer: verifyPeer, caCertFile: caCertFile, timeoutMs: timeoutMs)
+                    tls: tls, timeoutMs: timeoutMs)
                 let primary: OpaquePointer
                 do {
                     primary = try transport.primaryHandle()

@@ -17,6 +17,10 @@ final class RelayE2ETests: XCTestCase {
 
     private var relayProcess: Process!
     private var relayPort: UInt16!
+    /// The relay's self-signed certificate (--cert-out), which the
+    /// clients trust explicitly: verification stays on (🎯T72.2).
+    private var relayCertFile: String!
+    private var relayTLS: RelayTLS { RelayTLS(caCertFile: relayCertFile) }
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -48,9 +52,11 @@ final class RelayE2ETests: XCTestCase {
         // Start the relay. Keep its stderr streaming to the test process's
         // stderr so CI logs capture relay-side events — useful for
         // diagnosing failures that only reproduce in CI.
+        relayCertFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pigeon-e2e-relay-\(UUID().uuidString).pem").path
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/tmp/pigeon-e2e-server")
-        proc.arguments = ["--quic-port", String(relayPort)]
+        proc.arguments = ["--quic-port", String(relayPort), "--cert-out", relayCertFile]
         proc.standardOutput = FileHandle.nullDevice
         let pipe = Pipe()
         proc.standardError = pipe
@@ -90,6 +96,7 @@ final class RelayE2ETests: XCTestCase {
         relayProcess?.terminate()
         relayProcess?.waitUntilExit()
         relayProcess = nil
+        if let f = relayCertFile { try? FileManager.default.removeItem(atPath: f) }
         super.tearDown()
     }
 
@@ -148,12 +155,12 @@ final class RelayE2ETests: XCTestCase {
     /// handshake; the codes they show must match, and each record names
     /// the other side by its key-derived instance ID.
     func testCrossLanguageConfirmationCode() async throws {
-        let peer = try GoPeer(relayURL: relayURL, mode: "pair")
+        let peer = try GoPeer(relayURL: relayURL, caFile: relayCertFile, mode: "pair")
         defer { peer.stop() }
         let token = try peer.expect("TOKEN")
 
         let identity = try PigeonIdentity.generate()
-        let pairing = try await PigeonPairing.initiate(token: token, identity: identity)
+        let pairing = try await PigeonPairing.initiate(token: token, identity: identity, tls: relayTLS)
         let swiftCode = try pairing.code()
         let record = try await pairing.confirm()
 
@@ -172,7 +179,7 @@ final class RelayE2ETests: XCTestCase {
     /// (session handshake in the C core) and exchanges a stream message
     /// each way and a datagram each way.
     func testPairThenReconnectToGoBackend() async throws {
-        let peer = try GoPeer(relayURL: relayURL, mode: "")
+        let peer = try GoPeer(relayURL: relayURL, caFile: relayCertFile, mode: "")
         defer { peer.stop() }
         let token = try peer.expect("TOKEN")
 
@@ -181,7 +188,7 @@ final class RelayE2ETests: XCTestCase {
         let store = FileCredentialStore(url: dir.appendingPathComponent("pairing.json"))
         do {
             let identity = try PigeonIdentity.loadOrCreate(in: store)
-            let pairing = try await PigeonPairing.initiate(token: token, identity: identity)
+            let pairing = try await PigeonPairing.initiate(token: token, identity: identity, tls: relayTLS)
             try store.save(PairingArtifact(record: try await pairing.confirm()))
             XCTAssertEqual(try peer.expect("PAIRED"), identity.instanceID)
         }
@@ -190,7 +197,7 @@ final class RelayE2ETests: XCTestCase {
         let identity = try PigeonIdentity(stored: try store.loadIdentity())
         let session = try await PigeonSession.connect(
             record: try store.load().record, identity: identity,
-            datagramChannels: [DatagramChannelDef(name: "dg", channelID: 1)])
+            datagramChannels: [DatagramChannelDef(name: "dg", channelID: 1)], tls: relayTLS)
         XCTAssertEqual(session.peerInstanceID,
                        try identity.peer(of: try store.load().record).peerInstanceID)
 
@@ -213,10 +220,10 @@ final class RelayE2ETests: XCTestCase {
         let backendID = try PigeonIdentity.generate()
         let clientID = try PigeonIdentity.generate()
 
-        let responder = try await PigeonPairingResponder.register(relayURL: relayURL, identity: backendID)
+        let responder = try await PigeonPairingResponder.register(relayURL: relayURL, identity: backendID, tls: relayTLS)
         defer { responder.close() }
         async let accepted = responder.accept()
-        let clientPairing = try await PigeonPairing.initiate(token: responder.tokenText, identity: clientID)
+        let clientPairing = try await PigeonPairing.initiate(token: responder.tokenText, identity: clientID, tls: relayTLS)
         let backendPairing = try await accepted
         XCTAssertEqual(try clientPairing.code(), try backendPairing.code())
         XCTAssertEqual(try clientPairing.peerStaticPublic(), backendID.publicKey)
@@ -235,14 +242,14 @@ final class RelayE2ETests: XCTestCase {
 
         let channels = [DatagramChannelDef(name: "dg", channelID: 7)]
         let listener = try await PigeonListener.register(
-            relayURL: relayURL, identity: backendID, datagramChannels: channels
+            relayURL: relayURL, identity: backendID, datagramChannels: channels, tls: relayTLS
         ) { peerID in peerID == clientID.instanceID ? backendRecord : nil }
         defer { listener.close() }
         XCTAssertEqual(listener.instanceID, backendID.instanceID)
 
         async let serverSession = listener.accept()
         let client = try await PigeonSession.connect(
-            record: clientRecord, identity: clientID, route: "svc", datagramChannels: channels)
+            record: clientRecord, identity: clientID, route: "svc", datagramChannels: channels, tls: relayTLS)
         let server = try await serverSession
         XCTAssertEqual(server.route, "svc")
         XCTAssertEqual(server.peerInstanceID, clientID.instanceID)
@@ -270,6 +277,49 @@ final class RelayE2ETests: XCTestCase {
         // not a lost session.
         try await client.close()
         try await server.awaitClose()
+    }
+
+    /// 🎯T72.2: with the default `RelayTLS` the client verifies the relay's
+    /// certificate against the system's roots, so a relay with a
+    /// self-signed certificate is refused, before the greeting: a backend
+    /// listener's and a pairing responder's register, and an initiator's
+    /// connect.
+    func testDefaultTLSRefusesUntrustedRelay() async throws {
+        let verifyFailed = "relay certificate verification failed"
+        do {
+            let l = try await PigeonListener.register(
+                relayURL: relayURL, identity: try PigeonIdentity.generate(), relayToken: "secret"
+            ) { _ in nil }
+            l.close()
+            XCTFail("default TLS registered a listener with an untrusted relay")
+        } catch Ngtcp2TransportError.initFailed(let message) {
+            XCTAssertTrue(message.contains(verifyFailed), message)
+        }
+        do {
+            let r = try await PigeonPairingResponder.register(
+                relayURL: relayURL, identity: try PigeonIdentity.generate())
+            r.close()
+            XCTFail("default TLS registered a pairing responder with an untrusted relay")
+        } catch Ngtcp2TransportError.initFailed(let message) {
+            XCTAssertTrue(message.contains(verifyFailed), message)
+        }
+        // A token from a responder that trusts the relay; the initiator
+        // with the default TLS must still refuse the relay.
+        let responder = try await PigeonPairingResponder.register(
+            relayURL: relayURL, identity: try PigeonIdentity.generate(), tls: relayTLS)
+        defer { responder.close() }
+        do {
+            _ = try await PigeonPairing.initiate(token: responder.tokenText,
+                                                 identity: try PigeonIdentity.generate())
+            XCTFail("default TLS connected to an untrusted relay")
+        } catch Ngtcp2TransportError.initFailed(let message) {
+            XCTAssertTrue(message.contains(verifyFailed), message)
+        }
+        // The explicit opt-out still connects.
+        let insecure = try await PigeonPairingResponder.register(
+            relayURL: relayURL, identity: try PigeonIdentity.generate(),
+            tls: RelayTLS(insecureSkipVerify: true))
+        insecure.close()
     }
 
     /// Datagrams are unreliable: send, and resend while no reply arrives.
@@ -464,11 +514,12 @@ final class GoPeer {
         }
     }()
 
-    init(relayURL: String, mode: String) throws {
+    init(relayURL: String, caFile: String, mode: String) throws {
         process = Process()
         process.executableURL = try Self.binary.get()
         process.environment = ProcessInfo.processInfo.environment.merging(
-            ["PIGEON_GO_PEER_RELAY": relayURL, "PIGEON_GO_PEER_MODE": mode]) { _, new in new }
+            ["PIGEON_GO_PEER_RELAY": relayURL, "PIGEON_GO_PEER_RELAY_CA": caFile,
+             "PIGEON_GO_PEER_MODE": mode]) { _, new in new }
         let stdout = Pipe()
         process.standardOutput = stdout
         let stderr = Pipe()

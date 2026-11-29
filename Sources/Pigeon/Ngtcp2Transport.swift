@@ -124,19 +124,15 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
     ///   - host: relay hostname or IP (required).
     ///   - port: relay UDP port (e.g. "4433").
     ///   - role: connect (client), register or listen (backend).
-    ///   - verifyPeer: enable server certificate verification.
-    ///     Defaults to false to accept the development relay's
-    ///     self-signed certificate.
-    ///   - caCertFile: path to a CA bundle PEM. Only consulted when
-    ///     `verifyPeer == true`.
+    ///   - tls: how the relay's certificate is checked. The default
+    ///     verifies it against the system's roots (see `RelayTLS`).
     ///   - timeoutMs: overall connect + handshake timeout. Pass 0 to
     ///     use the C-side default (10000 ms).
     public convenience init(
         host: String,
         port: String,
         role: Ngtcp2Role,
-        verifyPeer: Bool = false,
-        caCertFile: String? = nil,
+        tls: RelayTLS = RelayTLS(),
         timeoutMs: Int32 = 0
     ) throws {
         // Ownership proof inputs (🎯T73.10), validated before dialing.
@@ -165,7 +161,7 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
         }
         try self.init(host: host, port: port, role: role,
                       identityKeypair: privateKeyArg == nil ? nil : UnsafePointer(identity),
-                      verifyPeer: verifyPeer, caCertFile: caCertFile, timeoutMs: timeoutMs)
+                      tls: tls, timeoutMs: timeoutMs)
     }
 
     /// As the public initialiser, with the ownership proof computed from
@@ -175,13 +171,12 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
         port: String,
         role: Ngtcp2Role,
         identity: PigeonIdentity,
-        verifyPeer: Bool,
-        caCertFile: String?,
+        tls: RelayTLS,
         timeoutMs: Int32
     ) throws {
         try self.init(host: host, port: port, role: role,
                       identityKeypair: UnsafePointer(identity.keypair),
-                      verifyPeer: verifyPeer, caCertFile: caCertFile, timeoutMs: timeoutMs)
+                      tls: tls, timeoutMs: timeoutMs)
     }
 
     private init(
@@ -189,8 +184,7 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
         port: String,
         role: Ngtcp2Role,
         identityKeypair: UnsafePointer<pigeon_keypair>?,
-        verifyPeer: Bool,
-        caCertFile: String?,
+        tls: RelayTLS,
         timeoutMs: Int32
     ) throws {
         // Marshal the role enum into the C fields.
@@ -236,23 +230,26 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
             port.withCString { portC in
                 instanceArg.withCStringOrNull { instC in
                     tokenArg.withCStringOrNull { tokC in
-                        caCertFile.withCStringOrNull { caC in
-                            var cfg = pigeon_ngtcp2_config()
-                            cfg.host = hostC
-                            cfg.port = portC
-                            cfg.instance_id = instC
-                            cfg.verify_peer = verifyPeer ? 1 : 0
-                            cfg.ca_cert_file = caC
-                            cfg.timeout_ms = timeoutMs
-                            cfg.role = cRole
-                            cfg.token = tokC
-                            cfg.identity = identityKeypair
-                            guard let cap = capabilityBytes else {
-                                return pigeon_ngtcp2_transport_init(tPtr, &cfg)
-                            }
-                            return cap.withUnsafeBufferPointer { capPtr in
-                                cfg.listen_capability = capPtr.baseAddress
-                                return pigeon_ngtcp2_transport_init(tPtr, &cfg)
+                        tls.caCertFile.withCStringOrNull { caC in
+                            tls.caCertPEM.withCStringOrNull { pemC in
+                                var cfg = pigeon_ngtcp2_config()
+                                cfg.host = hostC
+                                cfg.port = portC
+                                cfg.instance_id = instC
+                                cfg.tls.ca_file = caC
+                                cfg.tls.ca_pem = pemC
+                                cfg.tls.insecure_skip_verify = tls.insecureSkipVerify
+                                cfg.timeout_ms = timeoutMs
+                                cfg.role = cRole
+                                cfg.token = tokC
+                                cfg.identity = identityKeypair
+                                guard let cap = capabilityBytes else {
+                                    return pigeon_ngtcp2_transport_init(tPtr, &cfg)
+                                }
+                                return cap.withUnsafeBufferPointer { capPtr in
+                                    cfg.listen_capability = capPtr.baseAddress
+                                    return pigeon_ngtcp2_transport_init(tPtr, &cfg)
+                                }
                             }
                         }
                     }

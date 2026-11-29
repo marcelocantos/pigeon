@@ -26,6 +26,10 @@ guard let relayPort = UInt16(ProcessInfo.processInfo.environment["PIGEON_RELAY_P
 }
 let relayToken = ProcessInfo.processInfo.environment["PIGEON_TOKEN"]
 let isLocal = relayHost == "127.0.0.1" || relayHost == "localhost"
+// The SDK verifies the relay's certificate (🎯T72.2): a live relay's
+// against the system roots, the local relay's against the certificate
+// it writes (--cert-out), or PIGEON_RELAY_CA's PEM file when set.
+var relayTLS = RelayTLS(caCertFile: ProcessInfo.processInfo.environment["PIGEON_RELAY_CA"])
 
 // MARK: - QUIC helpers
 
@@ -122,9 +126,11 @@ class LocalRelay {
         }
 
         let port = findFreePort()
+        let certFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pigeon-e2e-relay-\(getpid()).pem").path
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/tmp/pigeon-e2e-server")
-        proc.arguments = ["--quic-port", String(port)]
+        proc.arguments = ["--quic-port", String(port), "--cert-out", certFile]
         proc.standardOutput = FileHandle.nullDevice
         let pipe = Pipe()
         proc.standardError = pipe
@@ -140,10 +146,13 @@ class LocalRelay {
         pipe.fileHandleForReading.readabilityHandler = nil
         guard ready else { proc.terminate(); throw NSError(domain: "Server", code: 2, userInfo: [NSLocalizedDescriptionKey: "timeout"]) }
 
-        return LocalRelay(process: proc, quicPort: port)
+        return LocalRelay(process: proc, quicPort: port, certFile: certFile)
     }
 
-    private init(process: Process, quicPort: UInt16) { self.process = process; self.quicPort = quicPort }
+    let certFile: String
+    private init(process: Process, quicPort: UInt16, certFile: String) {
+        self.process = process; self.quicPort = quicPort; self.certFile = certFile
+    }
     func stop() { process.terminate(); process.waitUntilExit() }
 
     private static func findFreePort() -> UInt16 {
@@ -270,10 +279,10 @@ func runTests(_ host: String, _ port: UInt16) async {
         let clientID = try PigeonIdentity.generate()
 
         let responder = try await PigeonPairingResponder.register(
-            relayURL: relayURL, identity: backendID, relayToken: relayToken)
+            relayURL: relayURL, identity: backendID, relayToken: relayToken, tls: relayTLS)
         defer { responder.close() }
         async let accepted = responder.accept()
-        let clientPairing = try await PigeonPairing.initiate(token: responder.tokenText, identity: clientID)
+        let clientPairing = try await PigeonPairing.initiate(token: responder.tokenText, identity: clientID, tls: relayTLS)
         let backendPairing = try await accepted
         guard try clientPairing.code() == backendPairing.code() else {
             throw NSError(domain: "", code: 0, userInfo: [NSLocalizedDescriptionKey: "confirmation codes differ"])
@@ -283,11 +292,11 @@ func runTests(_ host: String, _ port: UInt16) async {
         let backendRecord = try await backendConfirm
 
         let listener = try await PigeonListener.register(
-            relayURL: relayURL, identity: backendID, relayToken: relayToken
+            relayURL: relayURL, identity: backendID, relayToken: relayToken, tls: relayTLS
         ) { peerID in peerID == clientID.instanceID ? backendRecord : nil }
         defer { listener.close() }
         async let serverSession = listener.accept()
-        let client = try await PigeonSession.connect(record: clientRecord, identity: clientID)
+        let client = try await PigeonSession.connect(record: clientRecord, identity: clientID, tls: relayTLS)
         let server = try await serverSession
 
         let up = try await client.openStream(name: "chat")
@@ -327,6 +336,7 @@ func main() {
             do {
                 let local = try LocalRelay.start()
                 relay = local
+                relayTLS = RelayTLS(caCertFile: local.certFile)
                 host = "127.0.0.1"
                 port = local.quicPort
                 print("Relay on port \(port)")

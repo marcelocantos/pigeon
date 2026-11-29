@@ -25,6 +25,8 @@ internal class GoFixture private constructor(
     private val fixture: Process,
     /** The relay's QUIC port on 127.0.0.1. */
     val relayPort: Int,
+    /** The relay's self-signed certificate (PEM), for RelayTLS(caCertFile = ...). */
+    val relayCertFile: String,
     /** The fixture's HTTP control base URL. */
     val control: String,
 ) : AutoCloseable {
@@ -114,21 +116,35 @@ internal class GoFixture private constructor(
             val tmp = Files.createTempDirectory("pigeon-go-fixture-")
             val udp = freePort(false)
             val tcp = freePort(true)
-            val relay = ProcessBuilder(relayBin.toString(), "-port", tcp.toString(), "-quic-port", udp.toString())
+            // The relay writes its self-signed certificate, which the Go
+            // fixture and the Kotlin clients trust explicitly (🎯T72.2).
+            val cert = tmp.resolve("relay-cert.pem")
+            val relay = ProcessBuilder(relayBin.toString(), "-port", tcp.toString(), "-quic-port", udp.toString(),
+                "-cert-out", cert.toString())
                 .redirectErrorStream(true).redirectOutput(tmp.resolve("relay.log").toFile())
                 .apply { environment()["PIGEON_TOKEN"] = "" }.start()
             var fixture: Process? = null
             try {
+                waitForFile(relay, cert, tmp.resolve("relay.log"))
                 val log = tmp.resolve("fixture.log")
                 fixture = ProcessBuilder(fixtureBin.toString(), "-relay", "https://127.0.0.1:$udp",
-                    "-control", "127.0.0.1:0", "-timeout", "150s")
+                    "-control", "127.0.0.1:0", "-timeout", "150s", "-relay-ca", cert.toString())
                     .redirectErrorStream(true).redirectOutput(log.toFile()).start()
                 val controlPort = waitForControl(fixture, log)
-                return GoFixture(tmp, relay, fixture, udp, "http://127.0.0.1:$controlPort")
+                return GoFixture(tmp, relay, fixture, udp, cert.toString(), "http://127.0.0.1:$controlPort")
             } catch (t: Throwable) {
                 fixture?.destroyForcibly()
                 relay.destroyForcibly()
                 throw t
+            }
+        }
+
+        private fun waitForFile(process: Process, path: Path, log: Path) {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(16)
+            while (!Files.exists(path)) {
+                check(process.isAlive) { "relay exited: ${text(log)}" }
+                check(System.nanoTime() < deadline) { "relay wrote no certificate: ${text(log)}" }
+                process.waitFor(50, TimeUnit.MILLISECONDS)
             }
         }
 

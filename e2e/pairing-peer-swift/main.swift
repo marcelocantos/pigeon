@@ -51,6 +51,10 @@ func cliArg(_ name: String) -> String {
 
 let tokenText = cliArg("token")
 let storeDir = URL(fileURLWithPath: cliArg("store"), isDirectory: true)
+// --ca=<PEM file>: the relay's certificate, trusted explicitly (🎯T72.2);
+// without it the system's roots apply.
+let relayTLS = RelayTLS(caCertFile: CommandLine.arguments
+    .first(where: { $0.hasPrefix("--ca=") }).map { String($0.dropFirst("--ca=".count)) })
 let datagramChannels = [DatagramChannelDef(name: "dg", channelID: 1)]
 
 func run() async throws {
@@ -60,7 +64,7 @@ func run() async throws {
     do {
         let identity = try PigeonIdentity.loadOrCreate(in: store)
         emit("IDENTITY \(identity.instanceID)")
-        let pairing = try await PigeonPairing.initiate(token: tokenText, identity: identity)
+        let pairing = try await PigeonPairing.initiate(token: tokenText, identity: identity, tls: relayTLS)
         emit("CODE \(try pairing.code())")
         let record = try await pairing.confirm()
         try store.save(PairingArtifact(record: record))
@@ -74,7 +78,7 @@ func run() async throws {
     let identity = try PigeonIdentity(stored: try store.loadIdentity())
     let artifact = try store.load()
     let session = try await PigeonSession.connect(
-        record: artifact.record, identity: identity, datagramChannels: datagramChannels)
+        record: artifact.record, identity: identity, datagramChannels: datagramChannels, tls: relayTLS)
 
     let stream = try await session.openStream(name: "echo")
     try await stream.send(Data("hello from swift".utf8))

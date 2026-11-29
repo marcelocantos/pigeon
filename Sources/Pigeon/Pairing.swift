@@ -161,7 +161,7 @@ public final class PigeonPairing: @unchecked Sendable {
     /// (before any network I/O), dial connect:P on the token's relay and
     /// run the handshake. Returns once the confirmation code exists.
     public static func initiate(token text: String, identity: PigeonIdentity,
-                                verifyPeer: Bool = false, caCertFile: String? = nil,
+                                tls: RelayTLS = RelayTLS(),
                                 timeoutMs: Int32 = 0) async throws -> PigeonPairing {
         let token = try PigeonPairingToken(text: text)
         if token.isExpired() { throw PigeonPairingError.tokenExpired }
@@ -173,7 +173,7 @@ public final class PigeonPairing: @unchecked Sendable {
             Result {
                 let transport = try Ngtcp2Transport(
                     host: host, port: port, role: .connect(peerInstanceID: peerID),
-                    verifyPeer: verifyPeer, caCertFile: caCertFile, timeoutMs: timeoutMs)
+                    tls: tls, timeoutMs: timeoutMs)
                 let pairing = try PigeonPairing(
                     isInitiator: true, token: token, identity: identity,
                     transport: transport, primary: try transport.primaryHandle(),
@@ -292,14 +292,13 @@ public final class PigeonPairingResponder: @unchecked Sendable {
     private let host: String
     private let port: String
     private let relayToken: String?
-    private let verifyPeer: Bool
-    private let caCertFile: String?
+    private let tls: RelayTLS
     private let timeoutMs: Int32
 
     private init(token: PigeonPairingToken, tokenText: String, identity: PigeonIdentity,
                  control: Ngtcp2Transport, listenCapability: Data,
                  host: String, port: String, relayToken: String?,
-                 verifyPeer: Bool, caCertFile: String?, timeoutMs: Int32) {
+                 tls: RelayTLS, timeoutMs: Int32) {
         self.token = token
         self.tokenText = tokenText
         self.instanceID = control.instanceID
@@ -309,8 +308,7 @@ public final class PigeonPairingResponder: @unchecked Sendable {
         self.host = host
         self.port = port
         self.relayToken = relayToken
-        self.verifyPeer = verifyPeer
-        self.caCertFile = caCertFile
+        self.tls = tls
         self.timeoutMs = timeoutMs
     }
 
@@ -318,7 +316,7 @@ public final class PigeonPairingResponder: @unchecked Sendable {
     /// for it that expires after `ttl`.
     public static func register(relayURL: String, identity: PigeonIdentity,
                                 ttl: TimeInterval = 5 * 60, relayToken: String? = nil,
-                                verifyPeer: Bool = false, caCertFile: String? = nil,
+                                tls: RelayTLS = RelayTLS(),
                                 timeoutMs: Int32 = 0) async throws -> PigeonPairingResponder {
         let (host, port) = try relayEndpoint(relayURL)
         let worker = BigStackWorker()
@@ -327,7 +325,7 @@ public final class PigeonPairingResponder: @unchecked Sendable {
                 let control = try Ngtcp2Transport(
                     host: host, port: port,
                     role: .register(selfInstanceID: nil, token: relayToken),
-                    verifyPeer: verifyPeer, caCertFile: caCertFile, timeoutMs: timeoutMs)
+                    tls: tls, timeoutMs: timeoutMs)
                 guard let capability = control.listenCapability else {
                     control.close()
                     throw Ngtcp2TransportError.initFailed(message: "relay register returned no listen capability")
@@ -339,7 +337,7 @@ public final class PigeonPairingResponder: @unchecked Sendable {
                     token: token, tokenText: try token.text(), identity: identity,
                     control: control, listenCapability: capability,
                     host: host, port: port, relayToken: relayToken,
-                    verifyPeer: verifyPeer, caCertFile: caCertFile, timeoutMs: timeoutMs)
+                    tls: tls, timeoutMs: timeoutMs)
             }
         }
         return try result.get()
@@ -359,7 +357,7 @@ public final class PigeonPairingResponder: @unchecked Sendable {
                     host: self.host, port: self.port,
                     role: .listen(instanceID: self.instanceID, token: self.relayToken,
                                   listenCapability: self.listenCapability),
-                    verifyPeer: self.verifyPeer, caCertFile: self.caCertFile,
+                    tls: self.tls,
                     timeoutMs: self.timeoutMs)
                 let pairing = try PigeonPairing(
                     isInitiator: false, token: self.token, identity: self.identity,
