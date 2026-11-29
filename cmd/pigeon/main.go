@@ -30,6 +30,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -85,6 +87,20 @@ func generateSelfSignedCert(validityDays int) (tls.Certificate, error) {
 	}, nil
 }
 
+// writeCertPEM writes cert's leaf as PEM to path, atomically (a temp
+// file renamed into place), so a reader never sees a partial file.
+func writeCertPEM(path string, cert tls.Certificate) error {
+	if len(cert.Certificate) == 0 {
+		return errors.New("no certificate")
+	}
+	tmp := path + ".tmp"
+	data := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 // certSHA256Hex returns the hex-encoded SHA-256 fingerprint of the first
 // certificate in the TLS certificate chain.
 func certSHA256Hex(cert tls.Certificate) string {
@@ -122,6 +138,7 @@ func main() {
 	maxWaiters := flag.Int("max-waiters", defLimits.MaxWaiters, "client connects allowed to wait for a listen across all instances")
 	maxWaitersPerInstance := flag.Int("max-waiters-per-instance", defLimits.MaxWaitersPerInstance, "client connects allowed to wait for a listen per instance")
 	maxBridges := flag.Int("max-bridges", defLimits.MaxBridges, "live client-to-backend bridges allowed")
+	certOut := flag.String("cert-out", "", "write the generated self-signed certificate (PEM) to this file, for clients to trust explicitly")
 	flag.Parse()
 
 	if *showVersion {
@@ -214,6 +231,15 @@ func main() {
 			"cert-hash", certSHA256Hex(tlsCert),
 			"cert-validity-days", *certValidity,
 		)
+		// Native clients verify the relay's certificate by default
+		// (🎯T72.2); a development client trusts this one by its PEM.
+		if *certOut != "" {
+			if err := writeCertPEM(*certOut, tlsCert); err != nil {
+				slog.Error("failed to write the certificate", "path", *certOut, "err", err)
+				os.Exit(1)
+			}
+			slog.Info("wrote the self-signed certificate", "path", *certOut)
+		}
 	}
 
 	auth := pigeon.BearerTokenAuth(token)

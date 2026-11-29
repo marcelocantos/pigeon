@@ -75,6 +75,7 @@ const (
 func main() {
 	timeout := flag.Duration("timeout", 90*time.Second, "hard deadline for the whole run")
 	bridgeTo := flag.String("bridge-to", "", "run only the bridge, toward this WebTransport relay URL")
+	relayCA := flag.String("relay-ca", "", "with -bridge-to: PEM file of the relay's CA; empty = the system roots")
 	flag.Parse()
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
@@ -88,7 +89,21 @@ func main() {
 			<-ctx.Done()
 			_ = ln.Close()
 		}()
-		serveBridge(ctx, ln, *bridgeTo)
+		// The bridge stands in for a browser, which verifies the
+		// relay's certificate (🎯T72.2); so does the bridge.
+		var tlsCfg *tls.Config
+		if *relayCA != "" {
+			pem, err := os.ReadFile(*relayCA)
+			if err != nil {
+				log.Fatal(err)
+			}
+			roots := x509.NewCertPool()
+			if !roots.AppendCertsFromPEM(pem) {
+				log.Fatalf("%s holds no PEM certificate", *relayCA)
+			}
+			tlsCfg = &tls.Config{RootCAs: roots}
+		}
+		serveBridge(ctx, ln, *bridgeTo, tlsCfg)
 		return
 	}
 	if err := run(ctx); err != nil {
@@ -99,7 +114,7 @@ func main() {
 }
 
 func run(ctx context.Context) error {
-	wtURL, quicURL, stopRelay, err := startRelay()
+	wtURL, quicURL, relayTLS, stopRelay, err := startRelay()
 	if err != nil {
 		return fmt.Errorf("relay: %w", err)
 	}
@@ -110,7 +125,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 	defer ln.Close()
-	go serveBridge(ctx, ln, wtURL)
+	go serveBridge(ctx, ln, wtURL, relayTLS)
 	fmt.Printf("BRIDGE=%s\n", ln.Addr())
 
 	dir, err := os.MkdirTemp("", "pigeon-web-fixture-*")
@@ -125,7 +140,7 @@ func run(ctx context.Context) error {
 	fmt.Printf("BACKEND=%s\n", identity.InstanceID())
 
 	stdin := bufio.NewScanner(os.Stdin)
-	record, err := pairOnce(ctx, quicURL, identity, stdin)
+	record, err := pairOnce(ctx, quicURL, relayTLS, identity, stdin)
 	if err != nil {
 		return err
 	}
@@ -133,7 +148,7 @@ func run(ctx context.Context) error {
 	listener, id, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: identity,
 		Relay:    quicURL,
-		TLS:      &tls.Config{InsecureSkipVerify: true},
+		TLS:      relayTLS,
 		Pairing: func(peer string) (*crypto.PairingRecord, error) {
 			if peer != record.PeerInstanceID {
 				return nil, fmt.Errorf("unpaired peer %q", peer)
@@ -207,8 +222,8 @@ func run(ctx context.Context) error {
 
 // pairOnce runs one pairing as the responder. It accepts only if the
 // code the test reports on stdin matches its own.
-func pairOnce(ctx context.Context, relay string, identity crypto.Identity, stdin *bufio.Scanner) (*crypto.PairingRecord, error) {
-	pairer, err := pairing.Register(ctx, &pairing.Args{Relay: relay, Identity: identity})
+func pairOnce(ctx context.Context, relay string, relayTLS *tls.Config, identity crypto.Identity, stdin *bufio.Scanner) (*crypto.PairingRecord, error) {
+	pairer, err := pairing.Register(ctx, &pairing.Args{Relay: relay, Identity: identity, TLS: relayTLS})
 	if err != nil {
 		return nil, err
 	}
@@ -292,26 +307,35 @@ func serveSession(ctx context.Context, n int, sess *pigeon.Session, record *cryp
 
 // --- Relay ---------------------------------------------------------------
 
-func startRelay() (wtURL, quicURL string, stop func(), err error) {
+// startRelay runs an in-process relay with a fresh self-signed
+// certificate; clientTLS trusts that certificate and nothing else.
+func startRelay() (wtURL, quicURL string, clientTLS *tls.Config, stop func(), err error) {
 	cert, err := selfSignedCert()
 	if err != nil {
-		return "", "", nil, err
+		return "", "", nil, nil, err
 	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return "", "", nil, nil, err
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	clientTLS = &tls.Config{RootCAs: roots}
 	tlsCfg := &tls.Config{Certificates: []tls.Certificate{cert}}
 	wtConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
-		return "", "", nil, err
+		return "", "", nil, nil, err
 	}
 	qConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		wtConn.Close()
-		return "", "", nil, err
+		return "", "", nil, nil, err
 	}
 	wtSrv, err := pigeon.NewWebTransportServer(wtConn.LocalAddr().String(), tlsCfg, pigeon.Auth{})
 	if err != nil {
 		wtConn.Close()
 		qConn.Close()
-		return "", "", nil, err
+		return "", "", nil, nil, err
 	}
 	qSrv := pigeon.NewQUICServer(qConn.LocalAddr().String(), tlsCfg, pigeon.Auth{}, wtSrv.Hub())
 	go func() { _ = wtSrv.Serve(wtConn) }()
@@ -320,7 +344,7 @@ func startRelay() (wtURL, quicURL string, stop func(), err error) {
 		_ = qSrv.Close()
 		_ = wtSrv.Close()
 	}
-	return "https://" + wtConn.LocalAddr().String(), "https://" + qConn.LocalAddr().String(), stop, nil
+	return "https://" + wtConn.LocalAddr().String(), "https://" + qConn.LocalAddr().String(), clientTLS, stop, nil
 }
 
 func selfSignedCert() (tls.Certificate, error) {
@@ -365,14 +389,14 @@ const (
 	resetCode = 1
 )
 
-func serveBridge(ctx context.Context, ln net.Listener, wtURL string) {
+func serveBridge(ctx context.Context, ln net.Listener, wtURL string, relayTLS *tls.Config) {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			return
 		}
 		go func() {
-			if err := bridgeConn(ctx, c, wtURL); err != nil && ctx.Err() == nil {
+			if err := bridgeConn(ctx, c, wtURL, relayTLS); err != nil && ctx.Err() == nil {
 				log.Printf("bridge: %v", err)
 			}
 		}()
@@ -390,10 +414,13 @@ type bridge struct {
 	nextID  uint32 // even: streams the relay side opened
 }
 
-func bridgeConn(ctx context.Context, tcp net.Conn, wtURL string) error {
+func bridgeConn(ctx context.Context, tcp net.Conn, wtURL string, relayTLS *tls.Config) error {
 	defer tcp.Close()
+	if relayTLS == nil {
+		relayTLS = &tls.Config{}
+	}
 	d := webtransport.Dialer{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		TLSClientConfig: relayTLS.Clone(),
 		DialAddr: func(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config) (*quic.Conn, error) {
 			return quicdial.DialAddr(ctx, addr, tlsConf, conf, true) // loopback bind: see package quicdial
 		},

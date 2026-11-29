@@ -9,6 +9,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -84,7 +85,26 @@ func encryptedChat(ctx context.Context, chat chatExchange) error {
 	return nil
 }
 
-func run(ctx context.Context, relay string, s *state, token chan<- string) error {
+// relayTLS is the fixture's TLS config for the relay (🎯T72.2): the
+// relay's certificate as the only root when caFile names one, otherwise
+// verification explicitly off (the on-device oracle's LAN relay, whose
+// self-signed certificate the fixture is not given).
+func relayTLS(caFile string) (*tls.Config, error) {
+	if caFile == "" {
+		return &tls.Config{InsecureSkipVerify: true}, nil
+	}
+	pem, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("%s holds no PEM certificate", caFile)
+	}
+	return &tls.Config{RootCAs: roots}, nil
+}
+
+func run(ctx context.Context, relay string, tlsCfg *tls.Config, s *state, token chan<- string) error {
 	identityPath, err := os.CreateTemp("", "pigeon-device-identity-*.json")
 	if err != nil {
 		return err
@@ -97,7 +117,7 @@ func run(ctx context.Context, relay string, s *state, token chan<- string) error
 	if err != nil {
 		return err
 	}
-	pairer, err := pairing.Register(ctx, &pairing.Args{Relay: relay, Identity: identity})
+	pairer, err := pairing.Register(ctx, &pairing.Args{Relay: relay, Identity: identity, TLS: tlsCfg})
 	if err != nil {
 		return err
 	}
@@ -128,7 +148,7 @@ func run(ctx context.Context, relay string, s *state, token chan<- string) error
 	// A fresh device must reconnect with its just-derived pairing record:
 	// the session handshake finds it by the device's authenticated key.
 	listener, id, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
-		Identity: identity, Relay: relay, TLS: &tls.Config{InsecureSkipVerify: true},
+		Identity: identity, Relay: relay, TLS: tlsCfg,
 		Streams: []string{"chat"}, Pairing: func(peer string) (*crypto.PairingRecord, error) {
 			if peer != record.PeerInstanceID {
 				return nil, fmt.Errorf("unpaired peer %q", peer)
@@ -166,7 +186,12 @@ func main() {
 	relay := flag.String("relay", "", "LAN relay URL (https://host:udp-port)")
 	control := flag.String("control", "127.0.0.1:0", "trusted-LAN HTTP control bind")
 	timeout := flag.Duration("timeout", 120*time.Second, "hard deadline for the oracle")
+	relayCA := flag.String("relay-ca", "", "PEM file of the relay's certificate to trust; empty skips verification (LAN device oracle only)")
 	flag.Parse()
+	tlsCfg, err := relayTLS(*relayCA)
+	if err != nil {
+		log.Fatalf("relay CA: %v", err)
+	}
 	if *relay == "" {
 		log.Fatal("-relay required")
 	}
@@ -174,7 +199,7 @@ func main() {
 	defer cancel()
 	s := &state{codeReady: make(chan struct{}), matched: make(chan struct{}), ready: make(chan struct{}), acked: make(chan struct{}), ackReported: make(chan struct{}), result: make(chan error, 1)}
 	tokens := make(chan string, 1)
-	go func() { s.result <- run(ctx, *relay, s, tokens) }()
+	go func() { s.result <- run(ctx, *relay, tlsCfg, s, tokens) }()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
