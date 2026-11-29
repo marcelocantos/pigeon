@@ -150,7 +150,7 @@ Desktop JVM unit tests still run on the host platform via
 
 ## Deployment
 
-Fly.io config in `fly.toml`. Multi-stage Dockerfile (`golang:1.25-alpine`
+Fly.io config in `fly.toml`. Multi-stage Dockerfile (`golang:1.27-alpine`
 -> `alpine:3.21`). WebTransport over QUIC on UDP port 443. Shared-cpu-1x,
 256MB.
 
