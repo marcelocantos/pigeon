@@ -190,15 +190,21 @@ func run(ctx context.Context, cfg *config) bool {
 		return false
 	}
 
-	relay, err := startRelay(ctx, cfg.relayBin, runDir)
+	pki, err := newJourneyPKI()
+	if err != nil {
+		v.failf("setup: CA: %v", err)
+		return false
+	}
+	relay, err := startRelay(ctx, cfg.relayBin, runDir, pki)
 	if err != nil {
 		v.failf("relay: %v", err)
 		return false
 	}
 	defer relay.stop()
 	fmt.Printf("relay: %s (pid %d), QUIC %s, WebTransport %s\n", cfg.relayBin, relay.cmd.Process.Pid, relay.quicURL, relay.wtURL)
+	fmt.Println("relay TLS: a certificate from the run's CA; every client verifies the chain and host (relay-ca.pem), none skips verification")
 
-	be, err := startBackend(ctx, relay.quicURL, runDir)
+	be, err := startBackend(ctx, relay.quicURL, runDir, pki)
 	if err != nil {
 		v.failf("backend: %v", err)
 		return false
@@ -229,6 +235,7 @@ func run(ctx context.Context, cfg *config) bool {
 // --- The relay process ------------------------------------------------
 
 type relayProc struct {
+	pki     *journeyPKI
 	cmd     *exec.Cmd
 	exited  chan struct{}
 	quicURL string
@@ -246,7 +253,7 @@ func freeUDPPort() (string, error) {
 	return port, err
 }
 
-func startRelay(ctx context.Context, bin, runDir string) (*relayProc, error) {
+func startRelay(ctx context.Context, bin, runDir string, pki *journeyPKI) (*relayProc, error) {
 	wtPort, err := freeUDPPort()
 	if err != nil {
 		return nil, err
@@ -255,11 +262,18 @@ func startRelay(ctx context.Context, bin, runDir string) (*relayProc, error) {
 	if err != nil {
 		return nil, err
 	}
+	certPath, keyPath := filepath.Join(runDir, "relay-cert.pem"), filepath.Join(runDir, "relay-key.pem")
+	if err := pki.writeLeaf(certPath, keyPath); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "relay-ca.pem"), pki.caPEM, 0o600); err != nil {
+		return nil, err
+	}
 	logf, err := os.Create(filepath.Join(runDir, "relay.log"))
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(bin, "-port", wtPort, "-quic-port", qPort)
+	cmd := exec.Command(bin, "-port", wtPort, "-quic-port", qPort, "-cert", certPath, "-key", keyPath)
 	cmd.Env = append(os.Environ(), "PIGEON_TOKEN=", "PORT=", "QUIC_PORT=")
 	cmd.Stdout, cmd.Stderr = logf, logf
 	if err := cmd.Start(); err != nil {
@@ -267,6 +281,7 @@ func startRelay(ctx context.Context, bin, runDir string) (*relayProc, error) {
 		return nil, err
 	}
 	r := &relayProc{
+		pki:     pki,
 		cmd:     cmd,
 		exited:  make(chan struct{}),
 		quicAdr: "127.0.0.1:" + qPort,
@@ -282,7 +297,9 @@ func startRelay(ctx context.Context, bin, runDir string) (*relayProc, error) {
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		dctx, cancel := context.WithTimeout(ctx, time.Second)
-		conn, err := quicdial.DialAddr(dctx, r.quicAdr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"pigeon"}}, nil, false)
+		probe := pki.clientTLS()
+		probe.NextProtos = []string{"pigeon"}
+		conn, err := quicdial.DialAddr(dctx, r.quicAdr, probe, nil, false)
 		cancel()
 		if err == nil {
 			_ = conn.CloseWithError(0, "")
@@ -315,6 +332,7 @@ type acceptOutcome struct {
 
 type backend struct {
 	id       crypto.Identity
+	tls      *tls.Config // the backend's relay TLS (the run's CA)
 	listener *pigeon.Listener
 	pairer   *pairing.Pairer
 	outcomes chan acceptOutcome
@@ -324,14 +342,14 @@ type backend struct {
 	records map[string]*crypto.PairingRecord
 }
 
-func startBackend(parent context.Context, relayURL, runDir string) (*backend, error) {
+func startBackend(parent context.Context, relayURL, runDir string, pki *journeyPKI) (*backend, error) {
 	id, err := crypto.NewFileIdentity(filepath.Join(runDir, "backend-identity.json"))
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	b := &backend{id: id, cancel: cancel, outcomes: make(chan acceptOutcome, 16), records: map[string]*crypto.PairingRecord{}}
-	tlsCfg := &tls.Config{InsecureSkipVerify: true} // the relay's self-signed development certificate
+	tlsCfg := pki.clientTLS() // the run's CA: the backend verifies the relay too
+	b := &backend{id: id, tls: tlsCfg, cancel: cancel, outcomes: make(chan acceptOutcome, 16), records: map[string]*crypto.PairingRecord{}}
 	b.listener, _, err = pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: id,
 		Relay:    relayURL,
@@ -544,7 +562,9 @@ func clientCommand(cfg *config, relay *relayProc, sdk, dir string) (*exec.Cmd, f
 // startBridge runs the web fixture in bridge-only mode and returns the
 // bridge's TCP address.
 func startBridge(bin, wtURL, dir string) (string, func(), error) {
-	cmd := exec.Command(bin, "-bridge-to", wtURL, "-timeout", "10m")
+	// The bridge stands in for the browser, which verifies the relay's
+	// certificate; it trusts the run's CA.
+	cmd := exec.Command(bin, "-bridge-to", wtURL, "-timeout", "10m", "-relay-ca", filepath.Join(dir, "relay-ca.pem"))
 	cmd.Stderr, _ = os.Create(filepath.Join(dir, "bridge.log"))
 	out, err := cmd.StdoutPipe()
 	if err != nil {
@@ -629,6 +649,11 @@ func runLeg(parent context.Context, cfg *config, relay *relayProc, be *backend, 
 			fmt.Printf("  %s client log (%s):\n%s\n", sdk, logPath, tail(logPath, 25))
 		}
 	}()
+
+	// The client trusts the run's CA (relay-ca.pem) and verifies the relay.
+	if err := os.WriteFile(filepath.Join(dir, "relay-ca.pem"), relay.pki.caPEM, 0o600); err != nil {
+		return err
+	}
 
 	// A fresh pairing ceremony and its token.
 	cer, err := be.pairer.Accept(ctx)

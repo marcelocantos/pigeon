@@ -32,13 +32,17 @@ func runGoClient(dir string) error {
 	if err != nil {
 		return err
 	}
+	tlsCfg, err := clientTLSFromDir(dir) // the run's CA: verification on
+	if err != nil {
+		return err
+	}
 	var code string
 	{
 		id, err := crypto.NewFileIdentity(identityPath)
 		if err != nil {
 			return err
 		}
-		cer, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: strings.TrimSpace(string(token)), Identity: id})
+		cer, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: strings.TrimSpace(string(token)), Identity: id, TLS: tlsCfg})
 		if err != nil {
 			return fmt.Errorf("pair: %w", err)
 		}
@@ -85,6 +89,7 @@ func runGoClient(dir string) error {
 	sess, err := pigeon.Connect(ctx, &pigeon.ConnectArgs{
 		Record:    rec,
 		Identity:  id,
+		TLS:       tlsCfg,
 		Datagrams: map[string]uint64{datagramName: datagramID},
 	})
 	if err != nil {

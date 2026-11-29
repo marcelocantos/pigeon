@@ -5,17 +5,11 @@ package main
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
-	"net"
 	"path/filepath"
 	"sync"
 	"time"
@@ -86,6 +80,7 @@ type tamper struct {
 type front struct {
 	ln       *quic.Listener
 	upstream string
+	pki      *journeyPKI
 	url      string
 
 	mu     sync.Mutex
@@ -95,8 +90,8 @@ type front struct {
 
 var upstreamQUIC = &quic.Config{EnableDatagrams: true, MaxIdleTimeout: 60 * time.Second, KeepAlivePeriod: 10 * time.Second}
 
-func startFront(upstream string) (*front, error) {
-	cert, err := selfSigned()
+func startFront(upstream string, pki *journeyPKI) (*front, error) {
+	cert, err := pki.leaf()
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +99,7 @@ func startFront(upstream string) (*front, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := &front{ln: ln, upstream: upstream, url: "https://" + ln.Addr().String(), recs: make(chan *recording, 8)}
+	f := &front{ln: ln, upstream: upstream, pki: pki, url: "https://" + ln.Addr().String(), recs: make(chan *recording, 8)}
 	go func() {
 		for {
 			conn, err := ln.Accept(context.Background())
@@ -145,8 +140,10 @@ func (f *front) rewrite(toBackend bool, n int, frame []byte) []byte {
 	return out
 }
 
-func dialUpstream(ctx context.Context, addr string) (*quic.Conn, *quic.Stream, error) {
-	conn, err := quicdial.DialAddr(ctx, addr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{pigeonALPN}}, upstreamQUIC, false)
+func dialUpstream(ctx context.Context, addr string, pki *journeyPKI) (*quic.Conn, *quic.Stream, error) {
+	tlsCfg := pki.clientTLS()
+	tlsCfg.NextProtos = []string{pigeonALPN}
+	conn, err := quicdial.DialAddr(ctx, addr, tlsCfg, upstreamQUIC, false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -170,7 +167,7 @@ func (f *front) handle(client *quic.Conn) {
 	if err != nil {
 		return
 	}
-	up, us, err := dialUpstream(ctx, f.upstream)
+	up, us, err := dialUpstream(ctx, f.upstream, f.pki)
 	if err != nil {
 		return
 	}
@@ -334,8 +331,8 @@ func copyStream(dst, src *quic.Stream, seen func([]byte)) {
 // replay sends a recording to the real relay as a fresh connection,
 // byte for byte, and returns how many primary frames came back before
 // the connection ended.
-func replay(ctx context.Context, upstream string, rec *recording) (int, error) {
-	conn, st, err := dialUpstream(ctx, upstream)
+func replay(ctx context.Context, upstream string, pki *journeyPKI, rec *recording) (int, error) {
+	conn, st, err := dialUpstream(ctx, upstream, pki)
 	if err != nil {
 		return 0, err
 	}
@@ -377,34 +374,10 @@ func replay(ctx context.Context, upstream string, rec *recording) (int, error) {
 	}
 }
 
-func selfSigned() (tls.Certificate, error) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return tls.Certificate{}, err
-	}
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-	if err != nil {
-		return tls.Certificate{}, err
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: serial,
-		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		return tls.Certificate{}, err
-	}
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
-}
-
 // runRelayPosition runs the recorded-session replay and the two
 // handshake tampers against the real relay.
 func runRelayPosition(ctx context.Context, relay *relayProc, be *backend, runDir string, v *verdicts) {
-	fr, err := startFront(relay.quicAdr)
+	fr, err := startFront(relay.quicAdr, relay.pki)
 	if err != nil {
 		v.failf("relay-position: front: %v", err)
 		return
@@ -420,7 +393,9 @@ func runRelayPosition(ctx context.Context, relay *relayProc, be *backend, runDir
 	}
 	dgs := map[string]uint64{datagramName: datagramID}
 	connect := func(ctx context.Context) (*pigeon.Session, error) {
-		return pigeon.Connect(ctx, &pigeon.ConnectArgs{Record: rec, Identity: id, Relay: fr.url, Datagrams: dgs})
+		// The client trusts the front: it holds the relay position
+		// (TLS to the relay is not what this phase tests).
+		return pigeon.Connect(ctx, &pigeon.ConnectArgs{Record: rec, Identity: id, Relay: fr.url, TLS: relay.pki.clientTLS(), Datagrams: dgs})
 	}
 
 	// 1. Record a complete genuine session through the front.
@@ -441,7 +416,7 @@ func runRelayPosition(ctx context.Context, relay *relayProc, be *backend, runDir
 
 	// 2. Replay it to the real relay as a fresh connection.
 	rctx, rcancel := context.WithTimeout(ctx, 30*time.Second)
-	back, rerr := replay(rctx, relay.quicAdr, rec1)
+	back, rerr := replay(rctx, relay.quicAdr, relay.pki, rec1)
 	rcancel()
 	o, err := be.nextOutcome(ctx, 3*pigeon.DefaultHandshakeDeadline)
 	switch {
@@ -503,7 +478,7 @@ func pairGoClient(ctx context.Context, be *backend, runDir string) (crypto.Ident
 		return nil, nil, err
 	}
 	defer cer.Close()
-	ini, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: cer.Token, Identity: id})
+	ini, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: cer.Token, Identity: id, TLS: be.tls})
 	if err != nil {
 		return nil, nil, err
 	}

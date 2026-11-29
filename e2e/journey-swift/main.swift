@@ -43,12 +43,14 @@ func run() async throws {
     let channels = [DatagramChannelDef(name: "dg", channelID: 1)]
     let token = try String(contentsOf: dir.appendingPathComponent("token"), encoding: .utf8)
         .trimmingCharacters(in: .whitespacesAndNewlines)
+    // The journey's relay CA, trusted explicitly: verification stays on.
+    let tls = RelayTLS(caCertFile: dir.appendingPathComponent("relay-ca.pem").path)
 
     // Pair, store, and drop everything.
     let code: String
     do {
         let identity = try PigeonIdentity.loadOrCreate(in: store)
-        let pairing = try await PigeonPairing.initiate(token: token, identity: identity)
+        let pairing = try await PigeonPairing.initiate(token: token, identity: identity, tls: tls)
         code = try pairing.code()
         try writeSecret("code", code)
         let record = try await pairing.confirm()
@@ -60,7 +62,7 @@ func run() async throws {
     // Reconnect from what the store holds.
     let identity = try PigeonIdentity(stored: try store.loadIdentity())
     let session = try await PigeonSession.connect(
-        record: try store.load().record, identity: identity, datagramChannels: channels)
+        record: try store.load().record, identity: identity, datagramChannels: channels, tls: tls)
 
     let stream = try await session.openStream(name: "echo")
     try await stream.send(Data("up from \(sdk)".utf8))

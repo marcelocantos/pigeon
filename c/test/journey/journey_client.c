@@ -33,6 +33,9 @@
 #define DATAGRAM_WAIT_MS 500
 
 static const char *dir;
+// <dir>/relay-ca.pem: the run's CA. Both dials verify the relay's
+// certificate against it (🎯T72.2).
+static char relay_ca[1024];
 
 static int fail(const char *fmt, ...)
 {
@@ -147,6 +150,7 @@ static int pair_and_store(char code[PIGEON_PAIRING_CODE_LEN + 1])
         .host = host, .port = port,
         .instance_id = pigeon_pairing_token_relay_instance_id(token),
         .role = PIGEON_ROLE_CONNECT,
+        .tls = { .ca_file = relay_ca },
     };
     if (pigeon_ngtcp2_transport_init(conn, &cfg) != 0) {
         int r = fail("pairing dial: %s", conn->last_error);
@@ -226,6 +230,7 @@ static int reconnect_and_talk(const char *code)
         .relay_host = host, .relay_port = port,
         .identity = &kp, .record = &rec,
         .datagrams = dgs, .datagram_count = 1,
+        .tls = { .ca_file = relay_ca },
     };
     pigeon_connection *conn = NULL;
     int rv = pigeon_connect(&ca, &conn);
@@ -295,6 +300,7 @@ int main(int argc, char **argv)
 {
     if (argc != 2) return fail("usage: journey_client <dir>");
     dir = argv[1];
+    path_of(relay_ca, sizeof(relay_ca), "relay-ca.pem");
     char code[PIGEON_PAIRING_CODE_LEN + 1];
     if (pair_and_store(code) != 0) return 1;
     if (wait_file("ready", READY_WAIT_MS) != 0) return fail("no ready file");
