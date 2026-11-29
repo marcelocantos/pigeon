@@ -24,7 +24,7 @@ import (
 
 // startRelay brings up a raw QUIC pigeon relay on a random port and
 // returns the relay URL plus a teardown function. The TLS config uses
-// a self-signed cert that the test clients accept via InsecureSkipVerify.
+// a self-signed cert that the test clients trust (relayClientTLS).
 func startRelay(t *testing.T) (relayURL string, teardown func()) {
 	t.Helper()
 	cert := selfSignedCert(t)
@@ -85,29 +85,51 @@ func startWebTransportRelay(t *testing.T) (relayURL string, teardown func()) {
 	return fmt.Sprintf("https://127.0.0.1:%d", port), teardown
 }
 
-// selfSignedCert creates a fresh self-signed TLS certificate.
+var (
+	selfSignedOnce sync.Once
+	selfSignedVal  tls.Certificate
+)
+
+// selfSignedCert is the package's one self-signed test relay
+// certificate; relayClientTLS trusts it.
 func selfSignedCert(t *testing.T) tls.Certificate {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	selfSignedOnce.Do(func() {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			panic(err)
+		}
+		serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+		notBefore := time.Now().Add(-time.Hour)
+		tmpl := &x509.Certificate{
+			SerialNumber: serial,
+			DNSNames:     []string{"localhost"},
+			IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
+			NotBefore:    notBefore,
+			NotAfter:     notBefore.Add(24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			panic(err)
+		}
+		selfSignedVal = tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	})
+	return selfSignedVal
+}
+
+// relayClientTLS trusts selfSignedCert and nothing else, so the clients
+// of startRelay's relays verify it (🎯T72.2).
+func relayClientTLS(t *testing.T) *tls.Config {
+	t.Helper()
+	leaf, err := x509.ParseCertificate(selfSignedCert(t).Certificate[0])
 	if err != nil {
-		t.Fatalf("generate key: %v", err)
+		t.Fatal(err)
 	}
-	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-	notBefore := time.Now().Add(-time.Hour)
-	tmpl := &x509.Certificate{
-		SerialNumber: serial,
-		DNSNames:     []string{"localhost"},
-		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
-		NotBefore:    notBefore,
-		NotAfter:     notBefore.Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatalf("create cert: %v", err)
-	}
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	return &tls.Config{RootCAs: roots}
 }
 
 // pairingPair generates a backend and a client identity and the two v2
@@ -169,7 +191,7 @@ func TestE2ESingleClientChat(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	tlsCfg := &tls.Config{InsecureSkipVerify: true}
+	tlsCfg := relayClientTLS(t)
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: bid,
@@ -280,7 +302,7 @@ func TestE2ERoutedSessions(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	tlsCfg := &tls.Config{InsecureSkipVerify: true}
+	tlsCfg := relayClientTLS(t)
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: bid,
@@ -383,7 +405,7 @@ func TestE2EDiscovery(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	tlsCfg := &tls.Config{InsecureSkipVerify: true}
+	tlsCfg := relayClientTLS(t)
 
 	// Discover advertises only "game-a" (with opaque metadata). "game-b"
 	// exists and is joinable but is hidden from discovery.
@@ -492,7 +514,7 @@ func TestE2EMultiServiceNode(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	tlsCfg := &tls.Config{InsecureSkipVerify: true}
+	tlsCfg := relayClientTLS(t)
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: bid,
@@ -616,7 +638,7 @@ func TestE2EMultiStreamMultiDatagram(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	tlsCfg := &tls.Config{InsecureSkipVerify: true}
+	tlsCfg := relayClientTLS(t)
 
 	dgChannels := map[string]uint64{"ping": 1, "metric": 2}
 
@@ -806,7 +828,7 @@ func TestE2EMultiClient(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	tlsCfg := &tls.Config{InsecureSkipVerify: true}
+	tlsCfg := relayClientTLS(t)
 
 	listener, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: bid,
@@ -912,7 +934,7 @@ func TestE2ELANUpgrade(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	tlsCfg := &tls.Config{InsecureSkipVerify: true}
+	tlsCfg := relayClientTLS(t)
 
 	// Bind LAN to loopback so both peers share a path without real LAN
 	// discovery; NewLANServer advertises 127.0.0.1:<port>.

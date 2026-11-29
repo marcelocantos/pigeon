@@ -40,7 +40,7 @@ func startCloseRelay(t *testing.T) (quicURL, wtURL string) {
 	quicURL = "https://" + qConn.LocalAddr().String()
 	ctx, cancel := context.WithTimeout(context.Background(), authTestDialTimeout)
 	defer cancel()
-	if err := ProbeRelayQUIC(ctx, quicURL, &tls.Config{InsecureSkipVerify: true}); err != nil {
+	if err := ProbeRelayQUIC(ctx, quicURL, authTestClientTLS()); err != nil {
 		t.Fatalf("probe relay: %v", err)
 	}
 	return quicURL, "https://" + wtConn.LocalAddr().String()
@@ -61,7 +61,7 @@ func closePair(t *testing.T, ctx context.Context, relay string, wt bool) (client
 			return brec, nil
 		},
 		Relay:        relay,
-		TLS:          &tls.Config{InsecureSkipVerify: true},
+		TLS:          authTestClientTLS(),
 		WebTransport: wt,
 	})
 	if err != nil {
@@ -75,7 +75,7 @@ func closePair(t *testing.T, ctx context.Context, relay string, wt bool) (client
 	}()
 	client, err = Connect(ctx, &ConnectArgs{
 		Record: crec, Identity: cid, Relay: relay,
-		TLS: &tls.Config{InsecureSkipVerify: true}, WebTransport: wt,
+		TLS: authTestClientTLS(), WebTransport: wt,
 	})
 	if err != nil {
 		t.Fatalf("connect: %v", err)

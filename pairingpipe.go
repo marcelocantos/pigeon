@@ -40,9 +40,11 @@ type PairingListenArgs struct {
 	// Relay is the relay URL (e.g. "https://relay.example.com").
 	Relay string
 
-	// TLS overrides the default TLS configuration. nil ⇒
-	// insecure-skip-verify (development default; production should pin
-	// or trust a CA), matching Register.
+	// TLS is the TLS configuration for the relay connection. nil ⇒ the
+	// system roots and a hostname check against the relay URL's host
+	// (🎯T72.2), checked before the greeting (and any bearer token) is
+	// sent. For a private or self-signed relay set RootCAs; skipping
+	// verification takes an explicit InsecureSkipVerify.
 	TLS *tls.Config
 
 	// Token is an optional bearer token presented to the relay.
@@ -80,11 +82,7 @@ func ListenPairing(ctx context.Context, args *PairingListenArgs) (*PairingListen
 	if args.Relay == "" {
 		return nil, errors.New("pigeon.ListenPairing: Relay is required")
 	}
-	tlsCfg := args.TLS
-	if tlsCfg == nil {
-		tlsCfg = &tls.Config{InsecureSkipVerify: true}
-	}
-	cfg := Config{TLS: tlsCfg, Token: args.Token, WebTransport: args.WebTransport}
+	cfg := Config{TLS: args.TLS, Token: args.Token, WebTransport: args.WebTransport}
 	control, err := dialRegister(ctx, args.Relay, cfg, nil)
 	if err != nil {
 		return nil, fmt.Errorf("relay register: %w", err)
@@ -191,8 +189,11 @@ type PairingDialArgs struct {
 	// InstanceID is the relay-assigned instance ID P from the token.
 	InstanceID string
 
-	// TLS overrides the default TLS configuration (nil ⇒
-	// insecure-skip-verify, matching Connect).
+	// TLS is the TLS configuration for the relay connection. nil ⇒ the
+	// system roots and a hostname check against the relay URL's host
+	// (🎯T72.2), checked before the greeting (and any bearer token) is
+	// sent. For a private or self-signed relay set RootCAs; skipping
+	// verification takes an explicit InsecureSkipVerify.
 	TLS *tls.Config
 
 	// Token is an optional bearer token presented to the relay.
@@ -211,11 +212,7 @@ func DialPairing(ctx context.Context, args *PairingDialArgs) (*PairingPipe, erro
 	if args.Relay == "" || args.InstanceID == "" {
 		return nil, errors.New("pigeon.DialPairing: Relay and InstanceID are required")
 	}
-	tlsCfg := args.TLS
-	if tlsCfg == nil {
-		tlsCfg = &tls.Config{InsecureSkipVerify: true}
-	}
-	cfg := Config{TLS: tlsCfg, Token: args.Token, WebTransport: args.WebTransport}
+	cfg := Config{TLS: args.TLS, Token: args.Token, WebTransport: args.WebTransport}
 	tr, err := dialInitiator(ctx, args.Relay, args.InstanceID, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("relay connect: %w", err)

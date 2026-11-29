@@ -40,7 +40,7 @@ func startTapRelay(t *testing.T) (string, *hub) {
 	url := "https://" + qConn.LocalAddr().String()
 	ctx, cancel := context.WithTimeout(context.Background(), authTestDialTimeout)
 	defer cancel()
-	if err := ProbeRelayQUIC(ctx, url, &tls.Config{InsecureSkipVerify: true}); err != nil {
+	if err := ProbeRelayQUIC(ctx, url, authTestClientTLS()); err != nil {
 		t.Fatalf("probe relay: %v", err)
 	}
 	return url, wtSrv.Hub()
@@ -223,7 +223,7 @@ func v2Backend(t *testing.T, relay string, backend crypto.Identity, records map[
 			return nil, fmt.Errorf("unknown client %s", peer)
 		},
 		Relay:     relay,
-		TLS:       &tls.Config{InsecureSkipVerify: true},
+		TLS:       authTestClientTLS(),
 		Datagrams: dgs,
 	})
 	if err != nil {
@@ -264,7 +264,7 @@ func connectV2(ctx context.Context, relay string, id crypto.Identity, rec *crypt
 		Identity:  id,
 		Route:     route,
 		Relay:     relay,
-		TLS:       &tls.Config{InsecureSkipVerify: true},
+		TLS:       authTestClientTLS(),
 		Datagrams: dgs,
 	})
 }
@@ -383,7 +383,7 @@ func TestV2ReplayedSessionNeverAccepted(t *testing.T) {
 	// Replay it, byte for byte, as a fresh client connection.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	tr, err := dialInitiator(ctx, relay, bid.InstanceID(), Config{TLS: &tls.Config{InsecureSkipVerify: true}})
+	tr, err := dialInitiator(ctx, relay, bid.InstanceID(), Config{TLS: authTestClientTLS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -561,7 +561,7 @@ func TestV2SilentConnectionDroppedAtDeadline(t *testing.T) {
 
 	var stalled []*transport
 	for range listenPoolSize {
-		tr, err := dialInitiator(ctx, relay, bid.InstanceID(), Config{TLS: &tls.Config{InsecureSkipVerify: true}})
+		tr, err := dialInitiator(ctx, relay, bid.InstanceID(), Config{TLS: authTestClientTLS()})
 		if err != nil {
 			t.Fatal(err)
 		}

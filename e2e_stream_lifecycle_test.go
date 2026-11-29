@@ -93,7 +93,7 @@ func pairedSessionCarrier(t *testing.T, streams []string, webTransport bool) (ba
 		relayURL, teardown = startRelay(t)
 	}
 	t.Cleanup(teardown)
-	tlsCfg := &tls.Config{InsecureSkipVerify: true}
+	tlsCfg := relayClientTLS(t)
 	if webTransport {
 		waitRelayWebTransport(t, relayURL, tlsCfg)
 	} else {

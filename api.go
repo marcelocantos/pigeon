@@ -122,8 +122,11 @@ type RegisterArgs struct {
 	// Relay is the relay URL (e.g. "https://relay.example.com").
 	Relay string
 
-	// TLS overrides the default TLS configuration. nil ⇒ insecure-skip-verify
-	// (development default; production should pin or trust a CA).
+	// TLS is the TLS configuration for the relay connection. nil ⇒ the
+	// system roots and a hostname check against the relay URL's host
+	// (🎯T72.2), checked before the greeting (and any bearer token) is
+	// sent. For a private or self-signed relay set RootCAs; skipping
+	// verification takes an explicit InsecureSkipVerify.
 	TLS *tls.Config
 
 	// Token is an optional bearer token presented to the relay.
@@ -179,7 +182,11 @@ type ConnectArgs struct {
 	// Relay is the relay URL. Empty ⇒ Record.RelayURL.
 	Relay string
 
-	// TLS overrides the default TLS configuration.
+	// TLS is the TLS configuration for the relay connection. nil ⇒ the
+	// system roots and a hostname check against the relay URL's host
+	// (🎯T72.2), checked before the greeting (and any bearer token) is
+	// sent. For a private or self-signed relay set RootCAs; skipping
+	// verification takes an explicit InsecureSkipVerify.
 	TLS *tls.Config
 
 	// Token is an optional bearer token presented to the relay.
@@ -260,12 +267,8 @@ func Register(ctx context.Context, args *RegisterArgs) (*Listener, string, error
 		return nil, "", fmt.Errorf("pigeon.Register: %w", err)
 	}
 
-	tlsCfg := args.TLS
-	if tlsCfg == nil {
-		tlsCfg = &tls.Config{InsecureSkipVerify: true}
-	}
 	cfg := Config{
-		TLS:          tlsCfg,
+		TLS:          args.TLS, // nil ⇒ system roots (quicTLSConfig)
 		Token:        args.Token,
 		WebTransport: args.WebTransport,
 		InstanceID:   args.Identity.InstanceID(),
@@ -569,11 +572,7 @@ func Connect(ctx context.Context, args *ConnectArgs) (*Session, error) {
 		return nil, fmt.Errorf("pigeon.Connect: Relay is required (the record has none)")
 	}
 
-	tlsCfg := args.TLS
-	if tlsCfg == nil {
-		tlsCfg = &tls.Config{InsecureSkipVerify: true}
-	}
-	cfg := Config{TLS: tlsCfg, Token: args.Token, WebTransport: args.WebTransport}
+	cfg := Config{TLS: args.TLS, Token: args.Token, WebTransport: args.WebTransport}
 	tr, err := dialInitiator(ctx, relay, rec.PeerInstanceID, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("relay connect: %w", err)

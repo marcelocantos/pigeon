@@ -6,6 +6,9 @@ package pairing_test
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -27,13 +30,14 @@ import (
 // binary as their Go peer: with swiftPeerRelayEnv set to a relay URL,
 // TestMain runs runGoPeerForSwift instead of the tests.
 const (
-	swiftPeerRelayEnv = "PIGEON_GO_PEER_RELAY"
-	swiftPeerModeEnv  = "PIGEON_GO_PEER_MODE" // "pair": stop after pairing
+	swiftPeerRelayEnv   = "PIGEON_GO_PEER_RELAY"
+	swiftPeerModeEnv    = "PIGEON_GO_PEER_MODE"     // "pair": stop after pairing
+	swiftPeerRelayCAEnv = "PIGEON_GO_PEER_RELAY_CA" // PEM file of the relay's certificate
 )
 
 func TestMain(m *testing.M) {
 	if relay := os.Getenv(swiftPeerRelayEnv); relay != "" {
-		os.Exit(runGoPeerForSwift(relay, os.Getenv(swiftPeerModeEnv)))
+		os.Exit(runGoPeerForSwift(relay, os.Getenv(swiftPeerModeEnv), os.Getenv(swiftPeerRelayCAEnv)))
 	}
 	os.Exit(m.Run())
 }
@@ -73,6 +77,12 @@ func TestCrossLanguagePairingGoAcceptorSwiftInitiator(t *testing.T) {
 	binPath := filepath.Join(repoRoot, ".build", "debug", "pairing-peer-swift")
 
 	relayURL := startTestRelay(t)
+	// The Swift client trusts the test relay's certificate (🎯T72.2).
+	caFile := filepath.Join(t.TempDir(), "relay-ca.pem")
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: selfSignedCert(t).Certificate[0]})
+	if err := os.WriteFile(caFile, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	goID := newTestIdentity(t, "go-backend")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -80,7 +90,7 @@ func TestCrossLanguagePairingGoAcceptorSwiftInitiator(t *testing.T) {
 	accCh := make(chan pairResult, 1)
 	go func() { accCh <- decide(ctx, cer, true) }()
 
-	cmd := exec.CommandContext(ctx, binPath, "--token="+cer.Token, "--store="+t.TempDir())
+	cmd := exec.CommandContext(ctx, binPath, "--token="+cer.Token, "--store="+t.TempDir(), "--ca="+caFile)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatalf("stdin pipe: %v", err)
@@ -126,7 +136,7 @@ func TestCrossLanguagePairingGoAcceptorSwiftInitiator(t *testing.T) {
 	}
 
 	// Reconnect: the Go backend accepts the Swift client's session.
-	listener, err := registerBackend(ctx, relayURL, goID, res.rec)
+	listener, err := registerBackend(ctx, relayURL, relayTLS(t), goID, res.rec)
 	if err != nil {
 		t.Fatalf("pigeon.Register: %v", err)
 	}
@@ -163,9 +173,10 @@ func TestCrossLanguagePairingGoAcceptorSwiftInitiator(t *testing.T) {
 
 // registerBackend publishes a Go backend that knows exactly one client,
 // the one rec was made with.
-func registerBackend(ctx context.Context, relayURL string, id crypto.Identity, rec *crypto.PairingRecord) (*pigeon.Listener, error) {
+func registerBackend(ctx context.Context, relayURL string, tlsCfg *tls.Config, id crypto.Identity, rec *crypto.PairingRecord) (*pigeon.Listener, error) {
 	l, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Relay:    relayURL,
+		TLS:      tlsCfg,
 		Identity: id,
 		Pairing: func(peerInstanceID string) (*crypto.PairingRecord, error) {
 			if peerInstanceID != rec.PeerInstanceID {
@@ -227,7 +238,7 @@ func serveSwiftClient(ctx context.Context, sess *pigeon.Session) (stream, dgram 
 // (READY), accepts its session and serves serveSwiftClient's exchange
 // (SERVED <stream> <datagram>). The Swift test kills the process when
 // it is done; it also exits after a minute.
-func runGoPeerForSwift(relay, mode string) int {
+func runGoPeerForSwift(relay, mode, caFile string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	fail := func(format string, args ...any) int {
@@ -243,7 +254,21 @@ func runGoPeerForSwift(relay, mode string) int {
 	if err != nil {
 		return fail("identity: %v", err)
 	}
-	pairer, err := pairing.Register(ctx, &pairing.Args{Relay: relay, Identity: id})
+	// The relay's certificate is the only root (🎯T72.2); with no CA file
+	// the system roots apply.
+	var tlsCfg *tls.Config
+	if caFile != "" {
+		caPEM, err := os.ReadFile(caFile)
+		if err != nil {
+			return fail("relay CA: %v", err)
+		}
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(caPEM) {
+			return fail("relay CA %s holds no certificate", caFile)
+		}
+		tlsCfg = &tls.Config{RootCAs: roots}
+	}
+	pairer, err := pairing.Register(ctx, &pairing.Args{Relay: relay, Identity: id, TLS: tlsCfg})
 	if err != nil {
 		return fail("pairing.Register: %v", err)
 	}
@@ -268,7 +293,7 @@ func runGoPeerForSwift(relay, mode string) int {
 		return 0
 	}
 
-	listener, err := registerBackend(ctx, relay, id, rec)
+	listener, err := registerBackend(ctx, relay, tlsCfg, id, rec)
 	if err != nil {
 		return fail("pigeon.Register: %v", err)
 	}

@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,7 +45,7 @@ func newTestIdentity(t *testing.T, name string) crypto.Identity {
 // acceptOne starts one responder ceremony and returns it with its token.
 func acceptOne(t *testing.T, ctx context.Context, relayURL string, id crypto.Identity, ttl time.Duration) (*pairing.Pairer, *pairing.Ceremony) {
 	t.Helper()
-	pairer, err := pairing.Register(ctx, &pairing.Args{Relay: relayURL, Identity: id, TokenTTL: ttl})
+	pairer, err := pairing.Register(ctx, &pairing.Args{Relay: relayURL, Identity: id, TokenTTL: ttl, TLS: relayTLS(t)})
 	if err != nil {
 		t.Fatalf("pairing.Register: %v", err)
 	}
@@ -100,7 +101,7 @@ func TestCeremonyEndToEnd(t *testing.T) {
 	accCh := make(chan pairResult, 1)
 	go func() { accCh <- decide(ctx, cer, true) }()
 
-	icer, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: cer.Token, Identity: cid})
+	icer, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: cer.Token, Identity: cid, TLS: relayTLS(t)})
 	if err != nil {
 		t.Fatalf("pairing.Initiate: %v", err)
 	}
@@ -146,7 +147,7 @@ func TestCeremonyEndToEnd(t *testing.T) {
 	}
 
 	// A second handshake with the used token fails.
-	again, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: cer.Token, Identity: newTestIdentity(t, "second")})
+	again, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: cer.Token, Identity: newTestIdentity(t, "second"), TLS: relayTLS(t)})
 	if err == nil {
 		defer again.Close()
 		shortCtx, shortCancel := context.WithTimeout(ctx, 12*time.Second)
@@ -171,7 +172,7 @@ func TestRejectVerdictStoresNothing(t *testing.T) {
 			_, cer := acceptOne(t, ctx, relayURL, bid, 0)
 			accCh := make(chan pairResult, 1)
 			go func() { accCh <- decide(ctx, cer, rejecter != "responder") }()
-			icer, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: cer.Token, Identity: cid})
+			icer, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: cer.Token, Identity: cid, TLS: relayTLS(t)})
 			if err != nil {
 				t.Fatalf("pairing.Initiate: %v", err)
 			}
@@ -221,7 +222,7 @@ func TestExpiredTokenFailsOnBothSides(t *testing.T) {
 	// URL is unroutable, so any dial would fail differently.
 	_, cer := acceptOne(t, ctx, relayURL, bid, time.Minute)
 	past := expireTokenText(t, cer.Token, time.Now().Add(-time.Minute))
-	if _, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: past, Identity: cid}); !errors.Is(err, pairing.ErrTokenExpired) {
+	if _, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: past, Identity: cid, TLS: relayTLS(t)}); !errors.Is(err, pairing.ErrTokenExpired) {
 		t.Fatalf("initiator with an expired token: got %v, want ErrTokenExpired", err)
 	}
 
@@ -234,7 +235,7 @@ func TestExpiredTokenFailsOnBothSides(t *testing.T) {
 	if _, err := short.Code(ctx); !errors.Is(err, pairing.ErrTokenExpired) {
 		t.Fatalf("responder after expiry: got %v, want ErrTokenExpired", err)
 	}
-	icer, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: later, Identity: cid})
+	icer, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: later, Identity: cid, TLS: relayTLS(t)})
 	if err == nil {
 		defer icer.Close()
 		if code, err := icer.Code(ctx); err == nil {
@@ -268,26 +269,73 @@ func startTestRelay(t *testing.T) string {
 	return fmt.Sprintf("https://127.0.0.1:%d", port)
 }
 
+var (
+	relayCertOnce sync.Once
+	relayCert     tls.Certificate
+)
+
+// selfSignedCert is the package's one self-signed test relay
+// certificate; relayTLS trusts it.
 func selfSignedCert(t *testing.T) tls.Certificate {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	relayCertOnce.Do(func() {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			panic(err)
+		}
+		serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+		notBefore := time.Now().Add(-time.Hour)
+		tmpl := &x509.Certificate{
+			SerialNumber: serial,
+			DNSNames:     []string{"localhost"},
+			IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
+			NotBefore:    notBefore,
+			NotAfter:     notBefore.Add(24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			panic(err)
+		}
+		relayCert = tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	})
+	return relayCert
+}
+
+// relayTLS trusts the test relay's certificate (and nothing else), so the
+// tests run with verification on (🎯T72.2).
+func relayTLS(t *testing.T) *tls.Config {
+	t.Helper()
+	leaf, err := x509.ParseCertificate(selfSignedCert(t).Certificate[0])
 	if err != nil {
-		t.Fatalf("gen key: %v", err)
+		t.Fatal(err)
 	}
-	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-	notBefore := time.Now().Add(-time.Hour)
-	tmpl := &x509.Certificate{
-		SerialNumber: serial,
-		DNSNames:     []string{"localhost"},
-		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
-		NotBefore:    notBefore,
-		NotAfter:     notBefore.Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	return &tls.Config{RootCAs: roots}
+}
+
+// 🎯T72.2: with a nil TLS config, a Pairer's Accept and pairing.Initiate
+// verify the relay's certificate against the system roots, so the
+// self-signed test relay is refused.
+func TestPairingDefaultTLSRefusesUntrustedRelay(t *testing.T) {
+	relayURL := startTestRelay(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	// Register only records the arguments; Accept dials the relay.
+	p, err := pairing.Register(ctx, &pairing.Args{Relay: relayURL, Identity: newTestIdentity(t, "b")})
 	if err != nil {
-		t.Fatalf("cert: %v", err)
+		t.Fatal(err)
 	}
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	defer p.Close()
+	if cer, err := p.Accept(ctx); err == nil {
+		_ = cer.Close()
+		t.Fatal("pairing Accept with nil TLS succeeded against an untrusted relay")
+	}
+	_, cer := acceptOne(t, ctx, relayURL, newTestIdentity(t, "responder"), 0)
+	if icer, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: cer.Token, Identity: newTestIdentity(t, "c")}); err == nil {
+		_ = icer.Close()
+		t.Fatal("pairing.Initiate with nil TLS succeeded against an untrusted relay")
+	}
 }

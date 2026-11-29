@@ -48,8 +48,9 @@ type Config struct {
 	// the relay uses this ID instead of generating a random one.
 	InstanceID string
 
-	// TLS is the TLS config for the QUIC connection. Use this to trust
-	// self-signed certificates (set RootCAs or InsecureSkipVerify).
+	// TLS is the TLS config for the QUIC connection. nil ⇒ the system
+	// roots and a hostname check (🎯T72.2). Set RootCAs to trust a
+	// private or self-signed relay.
 	TLS *tls.Config
 
 	// WebTransport forces WebTransport (HTTP/3) instead of raw QUIC.

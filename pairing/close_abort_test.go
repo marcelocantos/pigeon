@@ -61,7 +61,7 @@ func TestCeremonyCloseAbortsPendingConfirm(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	pairer, err := pairing.Register(ctx, &pairing.Args{Relay: relayURL, Identity: bid})
+	pairer, err := pairing.Register(ctx, &pairing.Args{Relay: relayURL, Identity: bid, TLS: relayTLS(t)})
 	if err != nil {
 		t.Fatalf("pairing.Register: %v", err)
 	}
@@ -91,7 +91,7 @@ func TestCeremonyCloseAbortsPendingConfirm(t *testing.T) {
 		t.Fatalf("timed out waiting for acceptor token")
 	}
 
-	icer, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: token, Identity: cid})
+	icer, err := pairing.Initiate(ctx, &pairing.InitiateArgs{Rendezvous: token, Identity: cid, TLS: relayTLS(t)})
 	if err != nil {
 		t.Fatalf("pairing.Initiate: %v", err)
 	}

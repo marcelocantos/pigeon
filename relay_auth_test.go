@@ -19,6 +19,7 @@ import (
 	"math/big"
 	"net"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -47,26 +48,52 @@ type authTestRelay struct {
 	hub          *hub
 }
 
+var (
+	authTestCertOnce sync.Once
+	authTestCertVal  tls.Certificate
+)
+
+// authTestCert is the package's one self-signed test relay certificate
+// (127.0.0.1); authTestClientTLS trusts it.
 func authTestCert(t *testing.T) tls.Certificate {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	return sharedAuthTestCert()
+}
+
+func sharedAuthTestCert() tls.Certificate {
+	authTestCertOnce.Do(func() {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			panic(err)
+		}
+		notBefore := time.Now().Add(-time.Hour)
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(1),
+			IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+			NotBefore:    notBefore,
+			NotAfter:     notBefore.Add(24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			panic(err)
+		}
+		authTestCertVal = tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	})
+	return authTestCertVal
+}
+
+// authTestClientTLS trusts authTestCert and nothing else, so clients of
+// the test relays verify them (🎯T72.2).
+func authTestClientTLS() *tls.Config {
+	leaf, err := x509.ParseCertificate(sharedAuthTestCert().Certificate[0])
 	if err != nil {
-		t.Fatalf("generate key: %v", err)
+		panic(err)
 	}
-	notBefore := time.Now().Add(-time.Hour)
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
-		NotBefore:    notBefore,
-		NotAfter:     notBefore.Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatalf("create cert: %v", err)
-	}
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	return &tls.Config{RootCAs: roots}
 }
 
 func listenUDP(t *testing.T) *net.UDPConn {
@@ -113,7 +140,7 @@ func startLimitedTestRelays(t *testing.T, auth Auth, limits RelayLimits) []authT
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), authTestDialTimeout)
 	defer cancel()
-	clientTLS := &tls.Config{InsecureSkipVerify: true}
+	clientTLS := authTestClientTLS()
 	if err := ProbeRelayQUIC(ctx, relays[0].url, clientTLS); err != nil {
 		t.Fatalf("probe quic relay: %v", err)
 	}
@@ -136,7 +163,7 @@ func authTestConfig(r authTestRelay, token, instanceID string) Config {
 	return Config{
 		Token:        token,
 		InstanceID:   instanceID,
-		TLS:          &tls.Config{InsecureSkipVerify: true},
+		TLS:          authTestClientTLS(),
 		WebTransport: r.webTransport,
 	}
 }

@@ -95,9 +95,9 @@ type Args struct {
 	Relay    string
 	Identity crypto.Identity
 
-	// TLS overrides the default TLS configuration for relay dials during
-	// the ceremony. nil ⇒ insecure-skip-verify (development default;
-	// production should pin or trust a CA), matching pigeon.Register.
+	// TLS is the TLS configuration for the relay dials during the
+	// ceremony, as pigeon.RegisterArgs.TLS: nil ⇒ the system roots and a
+	// hostname check (🎯T72.2).
 	TLS *tls.Config
 
 	// TokenTTL is how long each token stays valid; zero means
@@ -111,8 +111,9 @@ type InitiateArgs struct {
 	Rendezvous string
 	Identity   crypto.Identity
 
-	// TLS overrides the default TLS configuration for the relay dial.
-	// nil ⇒ insecure-skip-verify, matching pigeon.Connect.
+	// TLS is the TLS configuration for the relay dial, as
+	// pigeon.ConnectArgs.TLS: nil ⇒ the system roots and a hostname check
+	// (🎯T72.2).
 	TLS *tls.Config
 }
 

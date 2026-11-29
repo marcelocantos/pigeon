@@ -5,7 +5,6 @@ package pigeon
 
 import (
 	"context"
-	"crypto/tls"
 	"net"
 	"net/url"
 	"sync"
@@ -57,7 +56,7 @@ func TestWakeRelaySkipsLoopback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	start := time.Now()
-	tr, err := dialRegister(ctx, relay, Config{TLS: &tls.Config{InsecureSkipVerify: true}}, nil)
+	tr, err := dialRegister(ctx, relay, Config{TLS: authTestClientTLS()}, nil)
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}
