@@ -38,6 +38,25 @@ does see metadata (instance IDs, addresses, timing and sizes) and can
 drop or delay traffic; section 18 of the protocol spec lists what v2 does
 not protect. To report a vulnerability, see [`SECURITY.md`](SECURITY.md).
 
+### Relay TLS
+
+Every SDK verifies the relay's certificate and host by default, before
+the greeting (which carries the bearer token) is sent: the system roots
+in Go, the Security framework on Apple platforms, the system CA
+certificates on Android, and the system CA bundle elsewhere
+(`docs/protocol-v2.md` section 4.1). To use a private or self-signed
+relay, trust its certificate explicitly:
+
+| SDK | Trust a given certificate | Opt out (development only) |
+|---|---|---|
+| Go | `TLS: &tls.Config{RootCAs: pool}` | `TLS: &tls.Config{InsecureSkipVerify: true}` |
+| C | `.tls = { .ca_file = "relay.pem" }` or `.ca_pem` | `.tls = { .insecure_skip_verify = true }` |
+| Swift | `tls: RelayTLS(caCertFile: "relay.pem")` or `caCertPEM:` | `tls: RelayTLS(insecureSkipVerify: true)` |
+| Kotlin | `tls = RelayTLS(caCertFile = "relay.pem")` or `caCertPem =` | `tls = RelayTLS(insecureSkipVerify = true)` |
+
+A development relay writes its generated certificate for clients to
+trust: `./pigeon --cert-out relay.pem`.
+
 ## How It Works
 
 1. A **backend** registers with the relay over a single WebTransport
@@ -431,6 +450,7 @@ throttling, blackhole periods, sequence-aware drop (`DropAfter`,
 ```bash
 go build -o pigeon ./cmd/pigeon
 PORT=443 ./pigeon                           # self-signed cert (development)
+./pigeon --cert-out relay.pem               # ...written out for clients to trust
 ./pigeon --cert cert.pem --key key.pem      # production TLS certificate
 ```
 
@@ -461,6 +481,7 @@ WebTransport; the same greeting selects the role.
 | `--cert` | — | TLS certificate file (PEM); if `--domain` is not set |
 | `--key` | — | TLS private key file (PEM); used with `--cert` |
 | `--cert-validity` | `365` | Self-signed certificate validity in days (use ≤14 for WebTransport `serverCertificateHashes`) |
+| `--cert-out` | — | Write the generated self-signed certificate (PEM) to this file, for clients to trust explicitly ([Relay TLS](#relay-tls)) |
 | `--lan` | — | Start a LAN QUIC listener at this address (dev convenience). App backends pass `NewLANServer` via `RegisterArgs.LAN` for automatic upgrade (see [LAN Upgrade](#lan-upgrade)). |
 | `PIGEON_TOKEN` | — | Bearer token required for backend registration; open if unset. Wires through the default `BearerTokenAuth` verifier; replace with any custom `pigeon.Auth` for more complex admission policies. |
 | `--greeting-timeout` | `10s` | Time a new connection has to send its greeting (at most 4 KiB) |

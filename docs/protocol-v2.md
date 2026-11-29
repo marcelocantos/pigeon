@@ -180,6 +180,43 @@ frame length prefixes, the two ephemeral public keys in the handshake,
 stream numbers, record type bytes and datagram sequence numbers.
 Nothing else is ever sent unencrypted on a session.
 
+### 4.1 Relay TLS
+
+The connection to the relay is QUIC (TLS 1.3). The end-to-end protocol
+does not depend on it, but the greeting carries the bearer token and
+section 5's proofs, so a client MUST authenticate the relay before it
+writes the greeting (🎯T72.2). Every SDK does so by default:
+
+- the relay's certificate chain MUST reach a trusted root, and
+- the certificate MUST name the host the client dialled: a DNS name
+  (RFC 6125, no partial wildcards), or an IP address SAN when the host
+  is an IP literal.
+
+A failure ends the QUIC handshake; nothing is written on the primary
+stream. Disabling the checks is an explicit, named choice in every SDK
+(`InsecureSkipVerify` in Go's `tls.Config`, `insecure_skip_verify` in C,
+`insecureSkipVerify` in Swift and Kotlin), for throwaway development
+relays only.
+
+Trusted roots. A caller that names its own trust anchors (Go
+`tls.Config.RootCAs`; C `pigeon_tls_config.ca_file` / `ca_pem`; Swift and
+Kotlin `RelayTLS.caCertFile` / `caCertPEM`) trusts those and nothing
+else; a certificate given there is a trust anchor even when it is not a
+CA, which is how a self-signed relay is trusted (the relay writes its
+generated certificate with `--cert-out`). Otherwise the platform's roots
+apply:
+
+| SDK / platform | Roots |
+|---|---|
+| Go | `crypto/x509` system roots |
+| C, Swift, Kotlin on Apple platforms | the Security framework: `SecTrust` with an SSL policy for the host, so system and user trust settings apply (`c/src/tls_trust_apple.c`) |
+| C, Kotlin on Android | the system CA certificates: `/apex/com.android.conscrypt/cacerts` (Android 14 and later), else `/system/etc/security/cacerts`; every file is read, since their names use OpenSSL's pre-1.0 subject hash. User-added CAs and roots the user disabled are not consulted (`c/src/tls_trust_android.c`) |
+| C elsewhere (Linux, BSD) | `SSL_CERT_FILE` / `SSL_CERT_DIR`, then the first distribution bundle found (the list Go uses), then `/etc/ssl/certs` as a hashed directory (`c/src/tls_trust_openssl.c`) |
+| TypeScript (browser) | the browser's own WebTransport verification, or `serverCertificateHashes` for a development relay |
+
+The vendored OpenSSL's compiled-in default paths point at the build
+host and are not used.
+
 ---
 
 ## 5. Relay authentication of register and listen

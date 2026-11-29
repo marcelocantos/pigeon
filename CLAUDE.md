@@ -83,6 +83,13 @@ WebAssembly:
   names, authenticated close records, and datagrams under their own key
   with a 64-entry replay window.
 - **Confirmation code:** 6 digits from the final handshake hash.
+- **Relay TLS (🎯T72.2):** every SDK verifies the relay's certificate
+  chain and host by default, before the greeting (bearer token) is sent
+  (`docs/protocol-v2.md` section 4.1). C: `pigeon_tls_config` (zero =
+  verify; platform roots in `c/src/tls_trust_{apple,android,openssl}.c`);
+  Go: a nil `TLS` means system roots; Swift/Kotlin: `RelayTLS()`. Tests
+  trust the relay's certificate explicitly (`pigeon --cert-out`) rather
+  than opting out.
 
 ### Protocol Framework (`protocol/`)
 

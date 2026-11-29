@@ -56,6 +56,13 @@ under `examples/`, and test fixtures and harnesses (`cmd/pigeon-journey`,
   (`make fuzz`, and in CI).
 - `make journey` runs every SDK against a Go backend through the relay
   binary, and checks that a replayed session and a one-byte handshake
-  tamper at the relay position are rejected.
+  tamper at the relay position are rejected. Every client in it verifies
+  the relay's certificate (signed by the run's CA) and host.
+- Relay certificate verification (`docs/protocol-v2.md` section 4.1) has
+  live negative tests: a default-config client refuses a self-signed
+  relay and a trusted certificate for the wrong host, and sends no
+  greeting (C: `c/test/csdke2e/tls_verify_test.go`; Go:
+  `tls_verify_test.go`, `pairing/pairing_test.go`; Swift:
+  `RelayE2ETests.testDefaultTLSRefusesUntrustedRelay`).
 
 Past audits are in [`docs/audit/`](docs/audit/).

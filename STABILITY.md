@@ -904,13 +904,16 @@ int  pigeon_listener_accept(pigeon_listener *l, pigeon_session **out_session);
 void pigeon_listener_close(pigeon_listener *l);
 
 // ngtcp2 conveniences (listener_ngtcp2.c)
+// 🎯T72.2: relay certificate checks; the zero value verifies.
+typedef struct { const char *ca_file, *ca_pem; bool insecure_skip_verify; } pigeon_tls_config;
 typedef struct { const char *relay_host, *relay_port, *instance_id; const pigeon_keypair *identity;
-                 const char *token; pigeon_pairing_lookup_fn lookup; void *lookup_userdata;
-                 const pigeon_dgchannel_def *datagrams; size_t datagram_count; } pigeon_register_args;
+                 const char *token; pigeon_tls_config tls; pigeon_pairing_lookup_fn lookup;
+                 void *lookup_userdata; const pigeon_dgchannel_def *datagrams;
+                 size_t datagram_count; } pigeon_register_args;
 int  pigeon_register(const pigeon_register_args *a, pigeon_listener **out, char *out_id, size_t cap);
 typedef struct pigeon_connection pigeon_connection;   // opaque
 typedef struct { const char *relay_host, *relay_port, *token; const pigeon_keypair *identity;
-                 const pigeon_pairing_record *record; const char *route;
+                 const pigeon_pairing_record *record; const char *route; pigeon_tls_config tls;
                  const pigeon_dgchannel_def *datagrams; size_t datagram_count; } pigeon_connect_args;
 int  pigeon_connect(const pigeon_connect_args *a, pigeon_connection **out);
 pigeon_session *pigeon_connect_session(pigeon_connection *c);
@@ -945,7 +948,14 @@ reads; sent frames are retained until acknowledged; `poll()` replaces
 `recv_buf` / `primary_slot_idx` / `extra_streams` fields (the struct is under
 5 KiB, from about 1.1 MiB). `accept_stream` still returns -1 after 5 s with no
 stream (callers retry); `recv_datagram` now blocks until a datagram, a close,
-an abort or the deadline. The public init/close API is unchanged:
+an abort or the deadline. The public init/close API is unchanged.
+
+Relay TLS (🎯T72.2): `pigeon_ngtcp2_config`'s `int verify_peer` and
+`const char *ca_cert_file` are replaced by `pigeon_tls_config tls`, whose zero
+value verifies the relay's chain and host (Apple: Security framework; Android:
+the system CA directory; elsewhere: the system CA bundle) before the greeting.
+Apple builds link `-framework Security -framework CoreFoundation`.
+
 
 ```c
 int  pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t, const pigeon_ngtcp2_config *cfg);
@@ -1138,7 +1148,7 @@ public final class PigeonPairingToken: @unchecked Sendable {
 public final class PigeonPairing: @unchecked Sendable {
     // Initiator: decode, refuse expired before I/O, dial connect:P, handshake.
     public static func initiate(token: String, identity: PigeonIdentity,
-                                verifyPeer: Bool = false, caCertFile: String? = nil,
+                                tls: RelayTLS = RelayTLS(),
                                 timeoutMs: Int32 = 0) async throws -> PigeonPairing
     public func handshake() async throws
     public func code() throws -> String              // .outOfOrder before the handshake
@@ -1153,7 +1163,7 @@ public final class PigeonPairingResponder: @unchecked Sendable {
     public let instanceID: String                    // relay-assigned P
     public static func register(relayURL: String, identity: PigeonIdentity,
                                 ttl: TimeInterval = 300, relayToken: String? = nil,
-                                verifyPeer: Bool = false, caCertFile: String? = nil,
+                                tls: RelayTLS = RelayTLS(),
                                 timeoutMs: Int32 = 0) async throws -> PigeonPairingResponder
     public func accept() async throws -> PigeonPairing   // one attempt; retry until used/expired
     public func close()
@@ -1164,7 +1174,7 @@ public final class PigeonListener: @unchecked Sendable {
     public static func register(relayURL: String, identity: PigeonIdentity,
                                 relayToken: String? = nil,
                                 datagramChannels: [DatagramChannelDef] = [],
-                                verifyPeer: Bool = false, caCertFile: String? = nil,
+                                tls: RelayTLS = RelayTLS(),
                                 timeoutMs: Int32 = 0,
                                 pairing: @escaping @Sendable (String) -> PairingRecord?)
         async throws -> PigeonListener
@@ -1181,7 +1191,7 @@ public final class LoopbackTransport: PigeonTransport, @unchecked Sendable {
     public static func pair(_ a: LoopbackTransport, _ b: LoopbackTransport)
 }
 public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
-    public init(host:port:role:verifyPeer:caCertFile:timeoutMs:) throws   // unchanged
+    public init(host:port:role:tls:timeoutMs:) throws   // 🎯T72.2: tls replaced verifyPeer/caCertFile
     public let instanceID: String
     public let listenCapability: Data?
     public func primaryHandle() throws -> OpaquePointer
@@ -1207,7 +1217,7 @@ public final class PigeonSession: @unchecked Sendable {
     public static func connect(record: PairingRecord, identity: PigeonIdentity,
                                route: String = "", relayURL: String? = nil,
                                datagramChannels: [DatagramChannelDef] = [],
-                               verifyPeer: Bool = false, caCertFile: String? = nil,
+                               tls: RelayTLS = RelayTLS(),
                                timeoutMs: Int32 = 0) async throws -> PigeonSession
     // TEST ONLY: full in-memory Noise handshake (pigeon_test_session_pair).
     public static func handshakePair(initiator: PigeonTransport, responder: PigeonTransport,
@@ -1263,9 +1273,21 @@ longer calls `pigeon_pairing_pipe_*` or `pigeon_derive_confirmation_code`).
 transport (🎯T73.12), so a silent peer fails `PigeonPairing.initiate`,
 `PigeonPairingResponder.accept` and `PigeonSession.connect` with
 `handshakeFailed` / `connectFailed(-20)` after 10 s; there is no Swift-level
-test of it yet (the C and csdke2e tests cover the core and transport). TLS
-verification of the relay stays as it was (`verifyPeer` defaults to false;
-🎯T72.2).
+test of it yet (the C and csdke2e tests cover the core and transport).
+
+**Relay TLS (🎯T72.2, pre-1.0 breaking change).** Every relay dial takes
+`tls: RelayTLS` in place of `verifyPeer: Bool = false, caCertFile: String?`.
+The default verifies the relay's chain (Security framework, system trust
+settings) and host before the greeting is sent; `RelayTLS(caCertFile:)` /
+`RelayTLS(caCertPEM:)` trust a private relay's certificate instead;
+`RelayTLS(insecureSkipVerify: true)` is the explicit development opt-out.
+
+```swift
+public struct RelayTLS: Sendable, Equatable {
+    public var caCertFile: String?; public var caCertPEM: String?; public var insecureSkipVerify: Bool
+    public init(caCertFile: String? = nil, caCertPEM: String? = nil, insecureSkipVerify: Bool = false)
+}
+```
 
 *Stability: Fluid — the whole Swift surface changed in 🎯T73.7 (pre-1.0
 breaking change). Generated state machines are Needs Review — names track
@@ -1329,7 +1351,10 @@ class AndroidKeystoreCredentialStore(context: Context, name: String = "pigeon") 
 class FileCredentialStore(path: File, identityPath: File = File(path.path + ".identity")) : CredentialStore  // desktop JVM
 
 // --- com.marcelocantos.pigeon.peer ---
-data class RelayTLS(val verifyPeer: Boolean = true, val caCertFile: String? = null, val timeoutMs: Int = 0)
+// 🎯T72.2: verifies by default (system CA directory on Android); caCertFile / caCertPem
+// trust a private relay; insecureSkipVerify is the explicit opt-out. Replaced verifyPeer.
+data class RelayTLS(val caCertFile: String? = null, val caCertPem: String? = null,
+                    val insecureSkipVerify: Boolean = false, val timeoutMs: Int = 0)
 suspend fun pair(token: String, identity: Identity, confirm: suspend (code: String) -> Boolean,
                  tls: RelayTLS = RelayTLS()): PairingRecord          // v2 initiator
 suspend fun connectPaired(record: PairingRecord, identity: Identity, route: String = "",
