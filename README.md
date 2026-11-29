@@ -461,6 +461,13 @@ WebTransport; the same greeting selects the role.
 | `--cert-validity` | `365` | Self-signed certificate validity in days (use ≤14 for WebTransport `serverCertificateHashes`) |
 | `--lan` | — | Start a LAN QUIC listener at this address (dev convenience). App backends pass `NewLANServer` via `RegisterArgs.LAN` for automatic upgrade (see [LAN Upgrade](#lan-upgrade)). |
 | `PIGEON_TOKEN` | — | Bearer token required for backend registration; open if unset. Wires through the default `BearerTokenAuth` verifier; replace with any custom `pigeon.Auth` for more complex admission policies. |
+| `--greeting-timeout` | `10s` | Time a new connection has to send its greeting (at most 4 KiB) |
+| `--first-message-timeout` | `10s` | Time a client matched to a backend listen has to send its first message |
+| `--max-handshaking` | `256` | Connections allowed in the greeting or key-proof phase at once |
+| `--max-instances` | `1024` | Registered instances allowed |
+| `--max-listens` / `--max-listens-per-instance` | `4096` / `16` | Parked backend listens allowed in total / per instance |
+| `--max-waiters` / `--max-waiters-per-instance` | `1024` / `64` | Client connects allowed to wait for a listen in total / per instance |
+| `--max-bridges` | `1024` | Admitted client connects (waiting or bridged) allowed |
 | `--version` | — | Print version and exit |
 | `--help-agent` | — | Print usage + embedded [`agents-guide.md`](agents-guide.md) |
 

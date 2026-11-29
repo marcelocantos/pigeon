@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -54,7 +55,24 @@ type hub struct {
 	// relay position from which the protocol v2 tests record, replay and
 	// tamper with traffic.
 	tap func(client, backend relaySession) (relaySession, relaySession)
+
+	// limits bounds what peers can hold (RelayLimits); the gauges count
+	// the holders across all instances.
+	limits      atomic.Pointer[RelayLimits]
+	handshaking gauge
+	listens     gauge
+	waiters     gauge
+	bridges     gauge
 }
+
+// setLimits installs l, with zero fields taking their defaults.
+func (h *hub) setLimits(l RelayLimits) {
+	l = l.withDefaults()
+	h.limits.Store(&l)
+}
+
+// lim returns the hub's current limits.
+func (h *hub) lim() RelayLimits { return *h.limits.Load() }
 
 // tapped applies the test tap, if any, to a bridge's two ends.
 func (h *hub) tapped(client, backend relaySession) (relaySession, relaySession) {
@@ -85,10 +103,17 @@ type instance struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	listens chan relaySession
+
+	// parked and waiting count this instance's share of the hub's
+	// listens and waiters gauges.
+	parked  gauge
+	waiting gauge
 }
 
 func newHub() *hub {
-	return &hub{instances: make(map[string]*instance)}
+	h := &hub{instances: make(map[string]*instance)}
+	h.setLimits(RelayLimits{})
+	return h
 }
 
 // register claims the instance's ID for its owning connection. It
@@ -100,8 +125,12 @@ func newHub() *hub {
 func (h *hub) register(inst *instance) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if cur, ok := h.instances[inst.id]; ok && cur.ctx.Err() == nil {
+	cur, ok := h.instances[inst.id]
+	if ok && cur.ctx.Err() == nil {
 		return fmt.Errorf("instance %q already registered", inst.id)
+	}
+	if !ok && len(h.instances) >= h.lim().MaxInstances {
+		return fmt.Errorf("register: %w (%d instances)", errRelayBusy, len(h.instances))
 	}
 	h.instances[inst.id] = inst
 	return nil
@@ -121,6 +150,7 @@ func (h *hub) unregister(inst *instance) {
 	h.mu.Unlock()
 	if owns {
 		inst.cancel()
+		h.dropListens(inst)
 	}
 }
 
@@ -145,31 +175,88 @@ func newInstance(id string, control relaySession) *instance {
 	}
 }
 
-// parkListen blocks until the listen is matched to an arriving client
-// or the instance is torn down. Returns nil if matched (caller no
-// longer owns the session), or an error if the park was cancelled.
-func (inst *instance) parkListen(ctx context.Context, listen relaySession) error {
+// parkListen offers a listen to the instance's next arriving client. It
+// returns nil once the listen is queued (the caller no longer owns the
+// session; a client takes it, or the instance's teardown drops it), or an
+// error if the listen was refused or the park cancelled. The listen holds
+// a slot in the hub's and the instance's listen ceilings from here until
+// a client takes it or it is dropped.
+func (h *hub) parkListen(ctx context.Context, inst *instance, listen relaySession) error {
+	lim := h.lim()
+	if !h.listens.take(lim.MaxListens) {
+		return fmt.Errorf("listen: %w (relay listen ceiling)", errRelayBusy)
+	}
+	if !inst.parked.take(lim.MaxListensPerInstance) {
+		h.listens.release()
+		return fmt.Errorf("listen: %w (instance listen ceiling)", errRelayBusy)
+	}
 	select {
 	case inst.listens <- listen:
+		// A teardown that drained the queue before this send would
+		// leave the listen queued on a dead instance; drop it now.
+		if inst.ctx.Err() != nil {
+			h.dropListens(inst)
+		}
 		return nil
 	case <-inst.ctx.Done():
-		return errors.New("instance unregistered")
+		err := errors.New("instance unregistered")
+		h.releaseListen(inst)
+		return err
 	case <-ctx.Done():
+		h.releaseListen(inst)
 		return ctx.Err()
 	}
 }
 
-// matchListen blocks until the backend parks a listen for this
-// instance. Returns the parked relaySession (now owned by the caller)
-// or an error if the wait was cancelled.
-func (inst *instance) matchListen(ctx context.Context) (relaySession, error) {
-	select {
-	case listen := <-inst.listens:
-		return listen, nil
-	case <-inst.ctx.Done():
-		return nil, errors.New("instance unregistered")
-	case <-ctx.Done():
-		return nil, ctx.Err()
+// releaseListen frees one listen slot of inst.
+func (h *hub) releaseListen(inst *instance) {
+	inst.parked.release()
+	h.listens.release()
+}
+
+// dropListens closes every listen still queued on inst and frees its
+// slots. It runs at the instance's teardown.
+func (h *hub) dropListens(inst *instance) {
+	for {
+		select {
+		case listen := <-inst.listens:
+			_ = listen.Close()
+			h.releaseListen(inst)
+		default:
+			return
+		}
+	}
+}
+
+// matchListen blocks until the backend parks a listen for this instance.
+// It returns the parked relaySession (now owned by the caller), or an
+// error if the wait was refused or cancelled. A queued listen whose
+// connection has already gone is closed and skipped. The wait holds a
+// slot in the hub's and the instance's waiter ceilings.
+func (h *hub) matchListen(ctx context.Context, inst *instance) (relaySession, error) {
+	lim := h.lim()
+	if !h.waiters.take(lim.MaxWaiters) {
+		return nil, fmt.Errorf("connect: %w (relay waiter ceiling)", errRelayBusy)
+	}
+	defer h.waiters.release()
+	if !inst.waiting.take(lim.MaxWaitersPerInstance) {
+		return nil, fmt.Errorf("connect: %w (instance waiter ceiling)", errRelayBusy)
+	}
+	defer inst.waiting.release()
+	for {
+		select {
+		case listen := <-inst.listens:
+			h.releaseListen(inst)
+			if listen.Context().Err() != nil {
+				_ = listen.Close()
+				continue
+			}
+			return listen, nil
+		case <-inst.ctx.Done():
+			return nil, errors.New("instance unregistered")
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 }
 
@@ -197,7 +284,11 @@ const bridgeDrainTimeout = 2 * time.Second
 // end (nothing that peer sent is left unread, and the peer that left has
 // read what it waited for; the remaining peer is waiting for the relay
 // to close it); or bridgeDrainTimeout after the first end.
-func bridge(inst *instance, client, backend relaySession) {
+//
+// The client must send its first primary-stream message within
+// firstMessage, or the relay closes it and the bridge ends (see
+// RelayLimits.FirstMessageTimeout).
+func bridge(inst *instance, client, backend relaySession, firstMessage time.Duration) {
 	ctx, cancel := context.WithCancel(client.Context())
 	defer cancel()
 
@@ -211,11 +302,11 @@ func bridge(inst *instance, client, backend relaySession) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		toClient <- pumpPrimary(backend, client)
+		toClient <- pumpPrimary(backend, client, 0)
 	}()
 	go func() {
 		defer wg.Done()
-		toBackend <- pumpPrimary(client, backend)
+		toBackend <- pumpPrimary(client, backend, firstMessage)
 	}()
 
 	// backend datagrams → client datagrams
@@ -248,58 +339,48 @@ func bridge(inst *instance, client, backend relaySession) {
 		}
 	}()
 
-	// Streams opened by either side → forwarded to the other.
+	// Streams opened by either side → forwarded to the other. A pair
+	// leaves the tracker once both its directions have ended, so a long
+	// bridge does not accumulate finished streams (July F16). A stream
+	// accepted after teardown began is closed by the tracker at once
+	// (July F12).
+	forward := func(from, to relaySession) {
+		defer wg.Done()
+		for {
+			srcStream, err := from.AcceptStream(ctx)
+			if err != nil {
+				return
+			}
+			dstStream, err := to.OpenStream()
+			if err != nil {
+				_ = srcStream.Close()
+				return
+			}
+			if !tracker.add(srcStream, dstStream) {
+				return
+			}
+			var left atomic.Int32
+			left.Store(2)
+			done := func() {
+				if left.Add(-1) == 0 {
+					tracker.remove(srcStream, dstStream)
+				}
+				wg.Done()
+			}
+			wg.Add(2)
+			go func() {
+				defer done()
+				bridgeStream(srcStream, dstStream)
+			}()
+			go func() {
+				defer done()
+				bridgeStream(dstStream, srcStream)
+			}()
+		}
+	}
 	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		for {
-			srcStream, err := backend.AcceptStream(ctx)
-			if err != nil {
-				return
-			}
-			dstStream, err := client.OpenStream()
-			if err != nil {
-				_ = srcStream.Close()
-				return
-			}
-			tracker.add(srcStream)
-			tracker.add(dstStream)
-			wg.Add(2)
-			go func() {
-				defer wg.Done()
-				bridgeStream(srcStream, dstStream)
-			}()
-			go func() {
-				defer wg.Done()
-				bridgeStream(dstStream, srcStream)
-			}()
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		for {
-			srcStream, err := client.AcceptStream(ctx)
-			if err != nil {
-				return
-			}
-			dstStream, err := backend.OpenStream()
-			if err != nil {
-				_ = srcStream.Close()
-				return
-			}
-			tracker.add(srcStream)
-			tracker.add(dstStream)
-			wg.Add(2)
-			go func() {
-				defer wg.Done()
-				bridgeStream(srcStream, dstStream)
-			}()
-			go func() {
-				defer wg.Done()
-				bridgeStream(dstStream, srcStream)
-			}()
-		}
-	}()
+	go forward(backend, client)
+	go forward(client, backend)
 
 	// The first end. The primary pumps forward each FIN themselves and
 	// report on buffered channels, so they never wait on this loop.
@@ -350,10 +431,20 @@ func bridge(inst *instance, client, backend relaySession) {
 // pumpPrimary forwards primary-stream frames from src to dst. When src
 // ends, cleanly or because its connection went away, it ends dst's
 // primary stream with a FIN after the last forwarded frame, so the peer
-// reads everything src sent and then the end. It returns why it stopped.
-func pumpPrimary(src, dst relaySession) error {
+// reads everything src sent and then the end. A non-zero firstWithin
+// closes src unless its first message arrives within that time. It
+// returns why it stopped.
+func pumpPrimary(src, dst relaySession, firstWithin time.Duration) error {
+	var first *time.Timer
+	if firstWithin > 0 {
+		first = time.AfterFunc(firstWithin, func() { _ = src.Close() })
+	}
 	for {
 		msg, err := src.ReadMessage()
+		if first != nil {
+			first.Stop()
+			first = nil
+		}
 		if err != nil {
 			_ = dst.CloseWrite()
 			return fmt.Errorf("read primary: %w", err)
@@ -368,21 +459,49 @@ func pumpPrimary(src, dst relaySession) error {
 // externally, unblocking goroutines stuck in pending reads.
 type streamTracker struct {
 	mu      sync.Mutex
-	streams []readWriteCloserPair
+	closed  bool
+	streams map[readWriteCloserPair]struct{}
 }
 
-func (t *streamTracker) add(s readWriteCloserPair) {
+// add tracks the streams. After closeAll it closes them at once and
+// returns false, so a stream accepted in the teardown window cannot
+// escape the teardown.
+func (t *streamTracker) add(streams ...readWriteCloserPair) bool {
 	t.mu.Lock()
-	t.streams = append(t.streams, s)
+	if t.closed {
+		t.mu.Unlock()
+		for _, s := range streams {
+			_ = s.Close()
+		}
+		return false
+	}
+	if t.streams == nil {
+		t.streams = make(map[readWriteCloserPair]struct{})
+	}
+	for _, s := range streams {
+		t.streams[s] = struct{}{}
+	}
+	t.mu.Unlock()
+	return true
+}
+
+// remove stops tracking streams whose traffic has ended.
+func (t *streamTracker) remove(streams ...readWriteCloserPair) {
+	t.mu.Lock()
+	for _, s := range streams {
+		delete(t.streams, s)
+	}
 	t.mu.Unlock()
 }
 
+// closeAll closes every tracked stream and every stream added later.
 func (t *streamTracker) closeAll() {
 	t.mu.Lock()
 	streams := t.streams
 	t.streams = nil
+	t.closed = true
 	t.mu.Unlock()
-	for _, s := range streams {
+	for s := range streams {
 		_ = s.Close()
 	}
 }

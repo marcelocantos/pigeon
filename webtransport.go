@@ -228,21 +228,32 @@ func NewWebTransportServerWithHub(addr string, tlsConfig *tls.Config, auth Auth,
 // remote-Listen L1 model. The primary stream's greeting decides the
 // role: register / listen / connect.
 func (s *WebTransportServer) handlePigeon(w http.ResponseWriter, r *http.Request) {
+	// Until its greeting is read the peer is unauthenticated: it holds a
+	// handshaking slot and has GreetingTimeout to send at most
+	// MaxGreetingSize bytes.
+	lim := s.hub.lim()
+	if !s.hub.handshaking.take(lim.MaxHandshaking) {
+		slog.Warn("pigeon: refusing session", "err", errRelayBusy)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	session, err := s.wtServer.Upgrade(w, r)
 	if err != nil {
+		s.hub.handshaking.release()
 		slog.Error("pigeon: upgrade failed", "err", err)
 		return
 	}
-	stream, err := session.AcceptStream(session.Context())
-	if err != nil {
-		slog.Error("pigeon: accept primary stream failed", "err", err)
-		session.CloseWithError(0, "failed to accept stream")
-		return
+	ctx, cancel := context.WithTimeout(session.Context(), lim.GreetingTimeout)
+	stream, err := session.AcceptStream(ctx)
+	var handshake []byte
+	if err == nil {
+		handshake, err = readGreeting(ctx, stream, lim.MaxGreetingSize)
 	}
-	handshake, err := readMessage(stream)
+	cancel()
+	s.hub.handshaking.release()
 	if err != nil {
-		slog.Error("pigeon: read handshake failed", "err", err)
-		session.CloseWithError(0, "failed to read handshake")
+		slog.Warn("pigeon: read greeting failed", "err", err)
+		session.CloseWithError(0, "failed to read greeting")
 		return
 	}
 	dec, err := DecodeRelayGreeting(handshake)
@@ -304,8 +315,8 @@ func (s *WebTransportServer) handleRegister(r *http.Request, sess *wtSession, to
 }
 
 func (s *WebTransportServer) handleListen(r *http.Request, sess *wtSession, token, instanceID string) {
-	if instanceID == "" {
-		slog.Error("wt listen: missing instance ID")
+	if !validInstanceID(instanceID) {
+		slog.Warn("wt listen: invalid instance ID", "len", len(instanceID))
 		_ = sess.Close()
 		return
 	}
@@ -333,15 +344,15 @@ func (s *WebTransportServer) handleListen(r *http.Request, sess *wtSession, toke
 		_ = sess.Close()
 		return
 	}
-	if err := inst.parkListen(r.Context(), sess); err != nil {
+	if err := s.hub.parkListen(r.Context(), inst, sess); err != nil {
 		slog.Info("wt listen: park ended", "id", instanceID, "err", err)
 		_ = sess.Close()
 	}
 }
 
 func (s *WebTransportServer) handleConnect(r *http.Request, sess *wtSession, instanceID string) {
-	if instanceID == "" {
-		slog.Error("wt connect: missing instance ID")
+	if !validInstanceID(instanceID) {
+		slog.Warn("wt connect: invalid instance ID", "len", len(instanceID))
 		_ = sess.Close()
 		return
 	}
@@ -363,7 +374,13 @@ func (s *WebTransportServer) handleConnect(r *http.Request, sess *wtSession, ins
 		_ = sess.Close()
 		return
 	}
-	listen, err := inst.matchListen(r.Context())
+	if !s.hub.bridges.take(s.hub.lim().MaxBridges) {
+		slog.Warn("wt connect: refused", "id", instanceID, "err", errRelayBusy)
+		_ = sess.Close()
+		return
+	}
+	defer s.hub.bridges.release()
+	listen, err := s.hub.matchListen(r.Context(), inst)
 	if err != nil {
 		slog.Warn("wt connect: no listener", "id", instanceID, "err", err)
 		_ = sess.Close()
@@ -377,7 +394,14 @@ func (s *WebTransportServer) handleConnect(r *http.Request, sess *wtSession, ins
 	}
 	slog.Info("client connected", "instance", instanceID, "transport", "webtransport")
 	client, backend := s.hub.tapped(sess, listen)
-	bridge(inst, client, backend)
+	bridge(inst, client, backend, s.hub.lim().FirstMessageTimeout)
+}
+
+// SetLimits sets the relay's RelayLimits; zero fields take their
+// defaults. The limits live on the hub, so a QUICServer sharing this
+// server's hub obeys them too. Call it before Serve.
+func (s *WebTransportServer) SetLimits(l RelayLimits) {
+	s.hub.setLimits(l)
 }
 
 // Hub returns the shared hub for use by other server types.

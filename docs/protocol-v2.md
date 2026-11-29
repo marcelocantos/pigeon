@@ -1102,14 +1102,23 @@ against the relay and the network. It does not protect:
   metadata.
 - **Availability.** The relay or the network can drop, delay, reset
   or truncate anything. v2 turns that into errors (truncation, reset,
-  timeout, session lost); it cannot prevent it. Relay resource limits,
-  pre-auth deadlines and caps are separate work (audit H5 caps and
-  H6). Anyone who knows a responder's static public key, which includes
-  the relay, can make the responder do two DH operations and a record
-  lookup per message 1. A connection the relay matches to a listen and
-  that then sends nothing holds that listen until the relay's own
-  limits end it, because the handshake deadline starts at the first
-  byte.
+  timeout, session lost); it cannot prevent it. An honest relay bounds
+  what other peers can hold (`pigeon.RelayLimits`): a new connection
+  has `GreetingTimeout` (10 s) to send a greeting of at most
+  `MaxGreetingSize` (4 KiB), and at most `MaxHandshaking` connections
+  may be in the greeting or key-proof phase at once; instances, parked
+  listens (per instance and in total), connects waiting for a listen
+  (per instance and in total) and admitted connects each have a
+  ceiling, beyond which requests are refused rather than queued; every
+  role on both transports checks the instance ID (1 to 64 base64url
+  characters). Anyone who knows a responder's static public key, which
+  includes the relay, can make the responder do two DH operations and
+  a record lookup per message 1. The responder's handshake deadline
+  starts at the first byte, so a client the relay matches to a listen
+  must send message 1 within `FirstMessageTimeout` (10 s) or the relay
+  closes the bridge and the backend's listen with it. Connects are not
+  authenticated by the relay, so a stranger can still occupy a
+  backend's listens for up to that long per connect.
 - **The relay connection itself.** TLS verification of the relay
   (audit H2) protects the bearer token and relay authentication; v2's
   end-to-end guarantees do not depend on it, but relay admission does.

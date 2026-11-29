@@ -42,6 +42,7 @@ func (f *fakeRelaySession) ReceiveDatagram(context.Context) ([]byte, error) {
 // TestListenPoolCapacity allows every listenPoolSize park without a client.
 func TestListenPoolCapacity(t *testing.T) {
 	ctrl := newFakeRelaySession()
+	h := newHub()
 	inst := newInstance("backend", ctrl)
 	if cap(inst.listens) != listenPoolSize {
 		t.Fatalf("listens capacity = %d, want listenPoolSize=%d", cap(inst.listens), listenPoolSize)
@@ -55,7 +56,7 @@ func TestListenPoolCapacity(t *testing.T) {
 			sess := newFakeRelaySession()
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			err := inst.parkListen(ctx, sess)
+			err := h.parkListen(ctx, inst, sess)
 			if err != nil {
 				t.Error(err)
 				return

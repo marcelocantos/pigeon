@@ -297,8 +297,9 @@ func (s *LANServer) Close() error
 
 // Server library — WebTransport (browsers)
 type WebTransportServer struct { /* unexported fields */ }
-func NewWebTransportServer(addr string, tlsConfig *tls.Config, token string) (*WebTransportServer, error)
-func NewWebTransportServerWithHub(addr string, tlsConfig *tls.Config, token string, h *hub) (*WebTransportServer, error)
+func NewWebTransportServer(addr string, tlsConfig *tls.Config, auth Auth) (*WebTransportServer, error)
+func NewWebTransportServerWithHub(addr string, tlsConfig *tls.Config, auth Auth, h *hub) (*WebTransportServer, error)
+func (s *WebTransportServer) SetLimits(l RelayLimits) // shared hub: applies to a QUICServer on it too
 func (s *WebTransportServer) ListenAndServe() error
 func (s *WebTransportServer) Serve(conn net.PacketConn) error
 func (s *WebTransportServer) Close() error
@@ -307,18 +308,26 @@ func (s *WebTransportServer) Hub() *hub
 
 // Server library — raw QUIC (native clients)
 type QUICServer struct { /* unexported fields */ }
-func NewQUICServer(addr string, tlsConfig *tls.Config, token string, h *hub) *QUICServer
+func NewQUICServer(addr string, tlsConfig *tls.Config, auth Auth, h *hub) *QUICServer
 func (s *QUICServer) ListenAndServe(tlsConfig *tls.Config) error
 func (s *QUICServer) ServeWithTLS(conn net.PacketConn, tlsConfig *tls.Config) error
 func (s *QUICServer) Close() error
 func (s *QUICServer) Addr() net.Addr
+
+// Relay resource limits (🎯T72.5); a zero field takes its default
+type RelayLimits struct {
+    GreetingTimeout, FirstMessageTimeout time.Duration
+    MaxGreetingSize, MaxHandshaking, MaxInstances int
+    MaxListens, MaxListensPerInstance, MaxWaiters, MaxWaitersPerInstance, MaxBridges int
+}
+func DefaultRelayLimits() RelayLimits
 ```
 
 *Stability: The new multi-channel peer API (Register/Connect/Listener/Session/Stream/
 Datagram/RegisterArgs/ConnectArgs) is Fluid — new in v0.21.0 and actively evolving
 as T34 folds more of the Go peer library onto the C library; protocol v2 (🎯T73) is
 breaking and unreleased. Config is Needs Review. WebTransportServer, QUICServer,
-LANServer, and WakeRelay are Stable.*
+LANServer, and WakeRelay are Stable; RelayLimits and SetLimits are new (🎯T72.5) and Fluid.*
 
 ### `crypto/` Go package
 

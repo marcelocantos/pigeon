@@ -44,6 +44,7 @@ type authTestRelay struct {
 	name         string
 	url          string
 	webTransport bool
+	hub          *hub
 }
 
 func authTestCert(t *testing.T) tls.Certificate {
@@ -81,6 +82,12 @@ func listenUDP(t *testing.T) *net.UDPConn {
 // hub, both gated by auth.
 func startAuthTestRelays(t *testing.T, auth Auth) []authTestRelay {
 	t.Helper()
+	return startLimitedTestRelays(t, auth, RelayLimits{})
+}
+
+// startLimitedTestRelays is startAuthTestRelays with RelayLimits.
+func startLimitedTestRelays(t *testing.T, auth Auth, limits RelayLimits) []authTestRelay {
+	t.Helper()
 	tlsCfg := &tls.Config{Certificates: []tls.Certificate{authTestCert(t)}}
 
 	wtConn := listenUDP(t)
@@ -88,6 +95,7 @@ func startAuthTestRelays(t *testing.T, auth Auth) []authTestRelay {
 	if err != nil {
 		t.Fatalf("new wt server: %v", err)
 	}
+	wtSrv.SetLimits(limits)
 	go func() { _ = wtSrv.Serve(wtConn) }()
 
 	qConn := listenUDP(t)
@@ -100,8 +108,8 @@ func startAuthTestRelays(t *testing.T, auth Auth) []authTestRelay {
 	})
 
 	relays := []authTestRelay{
-		{name: "quic", url: "https://" + qConn.LocalAddr().String()},
-		{name: "webtransport", url: "https://" + wtConn.LocalAddr().String(), webTransport: true},
+		{name: "quic", url: "https://" + qConn.LocalAddr().String(), hub: wtSrv.Hub()},
+		{name: "webtransport", url: "https://" + wtConn.LocalAddr().String(), webTransport: true, hub: wtSrv.Hub()},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), authTestDialTimeout)
 	defer cancel()

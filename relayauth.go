@@ -145,8 +145,13 @@ func verifyRelayAuthProof(eph *ecdh.PrivateKey, role byte, instanceID string, pr
 // challengeRelayPeer sends a fresh ephemeral public key on the primary
 // stream and returns the ephemeral private key with the peer's reply.
 // If the round trip outlasts relayAuthTimeout the session is closed,
-// which unblocks the pending read.
-func challengeRelayPeer(sess relaySession) (*ecdh.PrivateKey, []byte, error) {
+// which unblocks the pending read. The peer is not yet authenticated, so
+// the round trip holds one of the hub's handshaking slots.
+func challengeRelayPeer(h *hub, sess relaySession) (*ecdh.PrivateKey, []byte, error) {
+	if !h.handshaking.take(h.lim().MaxHandshaking) {
+		return nil, nil, fmt.Errorf("relay auth: %w", errRelayBusy)
+	}
+	defer h.handshaking.release()
 	eph, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, nil, fmt.Errorf("relay auth: generate challenge: %w", err)
@@ -176,7 +181,10 @@ func registerOnHub(h *hub, sess relaySession, requestedID string) (*instance, []
 	id := requestedID
 	var capability []byte
 	if requestedID != "" {
-		eph, reply, err := challengeRelayPeer(sess)
+		if !validInstanceID(requestedID) {
+			return nil, nil, fmt.Errorf("register: invalid instance ID (%d bytes)", len(requestedID))
+		}
+		eph, reply, err := challengeRelayPeer(h, sess)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -204,11 +212,14 @@ func registerOnHub(h *hub, sess relaySession, requestedID string) (*instance, []
 // key proof for the instance ID, or, for a relay-assigned ID, with the
 // capability returned to the registrant.
 func listenOnHub(h *hub, sess relaySession, instanceID string) (*instance, error) {
+	if !validInstanceID(instanceID) {
+		return nil, fmt.Errorf("listen: invalid instance ID (%d bytes)", len(instanceID))
+	}
 	inst := h.get(instanceID)
 	if inst == nil {
 		return nil, fmt.Errorf("instance %q not found", instanceID)
 	}
-	eph, reply, err := challengeRelayPeer(sess)
+	eph, reply, err := challengeRelayPeer(h, sess)
 	if err != nil {
 		return nil, err
 	}

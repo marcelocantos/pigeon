@@ -112,6 +112,16 @@ func main() {
 	acmeEmail := flag.String("acme-email", "", "email for Let's Encrypt account (recommended)")
 	lanAddr := flag.String("lan", "", "start a LAN QUIC listener at this address (dev convenience; apps pass NewLANServer via RegisterArgs.LAN)")
 	certValidity := flag.Int("cert-validity", 365, "self-signed certificate validity in days (use ≤14 for WebTransport serverCertificateHashes)")
+	defLimits := pigeon.DefaultRelayLimits()
+	greetingTimeout := flag.Duration("greeting-timeout", defLimits.GreetingTimeout, "time a new connection has to send its greeting")
+	firstMessageTimeout := flag.Duration("first-message-timeout", defLimits.FirstMessageTimeout, "time a matched client has to send its first message")
+	maxHandshaking := flag.Int("max-handshaking", defLimits.MaxHandshaking, "connections allowed in the greeting or key-proof phase at once")
+	maxInstances := flag.Int("max-instances", defLimits.MaxInstances, "registered instances allowed")
+	maxListens := flag.Int("max-listens", defLimits.MaxListens, "parked backend listens allowed across all instances")
+	maxListensPerInstance := flag.Int("max-listens-per-instance", defLimits.MaxListensPerInstance, "parked backend listens allowed per instance")
+	maxWaiters := flag.Int("max-waiters", defLimits.MaxWaiters, "client connects allowed to wait for a listen across all instances")
+	maxWaitersPerInstance := flag.Int("max-waiters-per-instance", defLimits.MaxWaitersPerInstance, "client connects allowed to wait for a listen per instance")
+	maxBridges := flag.Int("max-bridges", defLimits.MaxBridges, "live client-to-backend bridges allowed")
 	flag.Parse()
 
 	if *showVersion {
@@ -214,6 +224,18 @@ func main() {
 		slog.Error("failed to create WebTransport server", "err", err)
 		os.Exit(1)
 	}
+	srv.SetLimits(pigeon.RelayLimits{
+		GreetingTimeout:       *greetingTimeout,
+		FirstMessageTimeout:   *firstMessageTimeout,
+		MaxGreetingSize:       defLimits.MaxGreetingSize,
+		MaxHandshaking:        *maxHandshaking,
+		MaxInstances:          *maxInstances,
+		MaxListens:            *maxListens,
+		MaxListensPerInstance: *maxListensPerInstance,
+		MaxWaiters:            *maxWaiters,
+		MaxWaitersPerInstance: *maxWaitersPerInstance,
+		MaxBridges:            *maxBridges,
+	})
 
 	// Start the raw QUIC server sharing the same hub.
 	qAddr := ":" + listenQUICPort
@@ -253,7 +275,16 @@ func main() {
 		}
 		go func() {
 			slog.Info("HTTPS listener started", "addr", wtAddr)
-			if err := http.Serve(tcpListener, healthMux); err != nil {
+			// Timeouts so idle or slow TCP peers cannot hold connections
+			// open (audit H6).
+			healthSrv := &http.Server{
+				Handler:           healthMux,
+				ReadHeaderTimeout: 10 * time.Second,
+				ReadTimeout:       30 * time.Second,
+				WriteTimeout:      30 * time.Second,
+				IdleTimeout:       60 * time.Second,
+			}
+			if err := healthSrv.Serve(tcpListener); err != nil {
 				slog.Error("HTTPS listener failed", "err", err)
 			}
 		}()

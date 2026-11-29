@@ -166,16 +166,26 @@ func (s *QUICServer) acceptLoop() error {
 }
 
 func (s *QUICServer) handleConnection(conn *quic.Conn) {
-	stream, err := conn.AcceptStream(conn.Context())
-	if err != nil {
-		slog.Error("quic: accept stream failed", "err", err)
-		conn.CloseWithError(1, "failed to accept stream")
+	// Until its greeting is read the peer is unauthenticated: it holds a
+	// handshaking slot and has GreetingTimeout to send at most
+	// MaxGreetingSize bytes.
+	lim := s.hub.lim()
+	if !s.hub.handshaking.take(lim.MaxHandshaking) {
+		slog.Warn("quic: refusing connection", "err", errRelayBusy)
+		conn.CloseWithError(1, "relay at capacity")
 		return
 	}
-	handshake, err := readMessage(stream)
+	ctx, cancel := context.WithTimeout(conn.Context(), lim.GreetingTimeout)
+	stream, err := conn.AcceptStream(ctx)
+	var handshake []byte
+	if err == nil {
+		handshake, err = readGreeting(ctx, stream, lim.MaxGreetingSize)
+	}
+	cancel()
+	s.hub.handshaking.release()
 	if err != nil {
-		slog.Error("quic: read handshake failed", "err", err)
-		conn.CloseWithError(1, "failed to read handshake")
+		slog.Warn("quic: read greeting failed", "err", err)
+		conn.CloseWithError(1, "failed to read greeting")
 		return
 	}
 	dec, err := DecodeRelayGreeting(handshake)
@@ -231,9 +241,9 @@ func (s *QUICServer) handleRegister(conn *quic.Conn, sess *quicSession, token, r
 }
 
 func (s *QUICServer) handleListen(conn *quic.Conn, sess *quicSession, token, instanceID string) {
-	if instanceID == "" {
-		slog.Error("quic listen: missing instance ID")
-		conn.CloseWithError(1, "missing instance ID")
+	if !validInstanceID(instanceID) {
+		slog.Warn("quic listen: invalid instance ID", "len", len(instanceID))
+		conn.CloseWithError(1, "invalid instance ID")
 		return
 	}
 	if s.auth.VerifyRegister != nil {
@@ -261,15 +271,15 @@ func (s *QUICServer) handleListen(conn *quic.Conn, sess *quicSession, token, ins
 		conn.CloseWithError(1, "write ack failed")
 		return
 	}
-	if err := inst.parkListen(conn.Context(), sess); err != nil {
+	if err := s.hub.parkListen(conn.Context(), inst, sess); err != nil {
 		slog.Info("quic listen: park ended", "id", instanceID, "err", err)
 		conn.CloseWithError(0, "")
 	}
 }
 
 func (s *QUICServer) handleConnect(conn *quic.Conn, sess *quicSession, instanceID string) {
-	if len(instanceID) == 0 || len(instanceID) > 64 {
-		slog.Error("quic connect: invalid instance ID", "id", instanceID)
+	if !validInstanceID(instanceID) {
+		slog.Warn("quic connect: invalid instance ID", "len", len(instanceID))
 		conn.CloseWithError(1, "invalid instance ID")
 		return
 	}
@@ -292,7 +302,13 @@ func (s *QUICServer) handleConnect(conn *quic.Conn, sess *quicSession, instanceI
 		conn.CloseWithError(1, "instance not found")
 		return
 	}
-	listen, err := inst.matchListen(conn.Context())
+	if !s.hub.bridges.take(s.hub.lim().MaxBridges) {
+		slog.Warn("quic connect: refused", "id", instanceID, "err", errRelayBusy)
+		conn.CloseWithError(1, "relay at capacity")
+		return
+	}
+	defer s.hub.bridges.release()
+	listen, err := s.hub.matchListen(conn.Context(), inst)
 	if err != nil {
 		slog.Warn("quic connect: no listener", "id", instanceID, "err", err)
 		conn.CloseWithError(1, "no listener")
@@ -306,7 +322,7 @@ func (s *QUICServer) handleConnect(conn *quic.Conn, sess *quicSession, instanceI
 	}
 	slog.Info("client connected", "instance", instanceID, "transport", "quic")
 	client, backend := s.hub.tapped(sess, listen)
-	bridge(inst, client, backend)
+	bridge(inst, client, backend, s.hub.lim().FirstMessageTimeout)
 }
 
 // Close shuts down the QUIC server. It closes the listener and the
