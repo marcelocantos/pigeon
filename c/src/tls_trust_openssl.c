@@ -70,3 +70,12 @@ static int platform_trust_configure(pigeon_ngtcp2_transport *t, SSL_CTX *ctx)
     SSL_CTX_set1_cert_store(ctx, openssl_store);
     return 0;
 }
+
+// Caller-supplied roots need nothing more here: OpenSSL verifies the
+// chain and host against the store configure_explicit_trust filled.
+static int platform_explicit_trust_configure(pigeon_ngtcp2_transport *t, SSL_CTX *ctx)
+{
+    (void)t;
+    (void)ctx;
+    return 0;
+}

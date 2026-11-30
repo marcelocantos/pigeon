@@ -194,6 +194,12 @@ func main() {
 		}
 
 		cfg := certmagic.NewDefault()
+		// A ClientHello with no SNI (a client dialling the relay's IP)
+		// or another name gets the domain's certificate rather than a
+		// handshake failure, so a verifying client refuses it on the
+		// name itself (c/test/csdke2e/tls_live_test.go relies on this).
+		cfg.DefaultServerName = *domain
+		cfg.FallbackServerName = *domain
 		if err := cfg.ManageSync(nil, []string{*domain}); err != nil {
 			slog.Warn("failed to provision Let's Encrypt certificate, falling back to self-signed",
 				"domain", *domain, "err", err)

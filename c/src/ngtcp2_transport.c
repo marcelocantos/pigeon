@@ -1198,6 +1198,9 @@ static int configure_explicit_trust(pigeon_ngtcp2_transport *t, SSL_CTX *ctx,
 }
 
 static int platform_trust_configure(pigeon_ngtcp2_transport *t, SSL_CTX *ctx);
+// Called after configure_explicit_trust: a platform whose verifier
+// replaces OpenSSL's (Apple) points it at the caller's roots.
+static int platform_explicit_trust_configure(pigeon_ngtcp2_transport *t, SSL_CTX *ctx);
 
 // The platform's root store, one implementation per platform, each in
 // its own file (#included here so every build unit that compiles this
@@ -1235,7 +1238,8 @@ static int init_ssl(pigeon_ngtcp2_transport *t, const pigeon_ngtcp2_config *cfg)
     } else {
         SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER, NULL);
         int rv = (tls->ca_file || tls->ca_pem)
-            ? configure_explicit_trust(t, ssl_ctx, tls)
+            ? (configure_explicit_trust(t, ssl_ctx, tls) != 0 ? -1
+                   : platform_explicit_trust_configure(t, ssl_ctx))
             : platform_trust_configure(t, ssl_ctx);
         if (rv != 0) {
             SSL_CTX_free(ssl_ctx);
@@ -1252,7 +1256,8 @@ static int init_ssl(pigeon_ngtcp2_transport *t, const pigeon_ngtcp2_config *cfg)
 
     // The certificate must name the host dialled: a DNS name (no partial
     // wildcards), or an IP address SAN for an IP literal. A platform
-    // verifier (Apple) checks the name itself as well.
+    // verifier that replaces OpenSSL's (Apple) checks the name itself
+    // instead.
     if (!tls->insecure_skip_verify) {
         X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
         int ok;

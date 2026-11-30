@@ -404,6 +404,20 @@ test-c-ngtcp2: build-vendor-deps amalgamate
 	@# already built (which `build-vendor-deps` above guarantees)
 	@# can link it.
 	go test -tags csdke2e -count=1 -timeout=120s ./c/test/csdke2e/
+	@# 🎯T72.2: the relay-verification tests again through the generic
+	@# OpenSSL trust path (on macOS the default is the Security framework).
+	CGO_CFLAGS="$(CSDKE2E_OPENSSL_CGO_CFLAGS)" go test -tags csdke2e -count=1 -timeout=120s -run TestCVerify ./c/test/csdke2e/
+
+# The C SDK's platform trust store and host check against the deployed
+# relay (a publicly issued certificate), on this platform's default
+# verifier and on the generic OpenSSL one. Needs the network; CI's
+# tls-live job runs it after each deploy.
+PIGEON_LIVE_RELAY ?= carrier-pigeon.fly.dev
+CSDKE2E_OPENSSL_CGO_CFLAGS = $(or $(CGO_CFLAGS),-O2 -g) -DPIGEON_TLS_TRUST_OPENSSL
+.PHONY: test-tls-live
+test-tls-live: build-vendor-deps
+	PIGEON_LIVE_RELAY=$(PIGEON_LIVE_RELAY) go test -tags csdke2e -count=1 -timeout=120s -run TestCVerifyLiveRelay -v ./c/test/csdke2e/
+	PIGEON_LIVE_RELAY=$(PIGEON_LIVE_RELAY) CGO_CFLAGS="$(CSDKE2E_OPENSSL_CGO_CFLAGS)" go test -tags csdke2e -count=1 -timeout=120s -run TestCVerifyLiveRelay -v ./c/test/csdke2e/
 
 # --- The journey (🎯T73.13) ---
 #
@@ -507,7 +521,8 @@ bullseye: bullseye-prereq
 	   && echo ok > /tmp/bullseye/proverif.status \
 	   || echo fail > /tmp/bullseye/proverif.status ) & \
 	 ( if [ -f "$(VENDOR_SENTINEL)" ]; then \
-	     go test -tags csdke2e -count=1 -timeout=180s ./c/test/csdke2e/ > /tmp/bullseye/interop.log 2>&1 \
+	     { go test -tags csdke2e -count=1 -timeout=180s ./c/test/csdke2e/ \
+	       && CGO_CFLAGS="$(CSDKE2E_OPENSSL_CGO_CFLAGS)" go test -tags csdke2e -count=1 -timeout=120s -run TestCVerify ./c/test/csdke2e/; } > /tmp/bullseye/interop.log 2>&1 \
 	       && echo ok > /tmp/bullseye/interop.status \
 	       || echo fail > /tmp/bullseye/interop.status; \
 	   else \
