@@ -6,10 +6,15 @@ state machines + TLA+ (or are evaluating them) and need to reason about
 **who can break what**, including powerful insiders—not only external
 network attackers.
 
-**Status:** method essay grounded in pigeon’s pairing / session formal
+**Status:** method essay grounded in pigeon’s v1 pairing / session formal
 models (YAML `adversary:` blocks, TLC properties, and the evolution from
 a fuller Dolev–Yao-style model to a focused MitM model). Not a threat
-catalogue for any particular industry.
+catalogue for any particular industry. Under protocol v2 those models
+are history: no pigeon YAML declares an `adversary:` block (the last,
+`session.yaml`'s v1 enrollment sketch, was removed under 🎯T74 because
+no TLC module ever ran it), and v2's handshake security is checked by
+ProVerif (`formal/proverif`). The pigeon examples and property names
+below (§4, §6) describe the v1 models.
 
 **How to use this document**
 
@@ -191,9 +196,9 @@ pairing flow: TLC checks no attacker, and the handshake's security
 against an active relay is checked symbolically by ProVerif
 (`formal/proverif`, `docs/protocol-v2.md`). The v1 model concentrated on
 **MitM pubkey substitution** on hello/welcome (the load-bearing active
-attack for SAS). A **richer historical model** (session/pairing lineage
-documented in `docs/session-protocol.md` and residual tables in
-generated session artefacts) enumerated on the order of **eight**
+attack for SAS). A **richer historical model** (the v1 enrollment sketch in
+`protocol/session.yaml`, removed under 🎯T74, and its lineage in
+`docs/session-protocol.md`'s appendix) enumerated on the order of **eight**
 attack capabilities including observation, re-encryption, concurrent
 pair, token brute-force, code guessing, and session replay. Both
 shapes are valid: start rich to discover residual power; slim the
@@ -356,7 +361,7 @@ pubkeys.
 **Adversary position:** on-path between initiator and acceptor
 (e.g. malicious relay or network attacker).
 
-**Actions (current focused model):**
+**Actions (the v1 focused model):**
 
 1. `MitM_hello` — replace initiator ephemeral pubkey with `adv_eph_pub`.
 2. `MitM_welcome` — replace acceptor ephemeral pubkey with `adv_eph_pub`.

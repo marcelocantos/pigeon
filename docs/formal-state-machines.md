@@ -363,7 +363,7 @@ Without that discipline, formal verification becomes theatre.
 |---------|-----------|
 | Exhaustive exploration of interleavings (bounded) | TLC |
 | Security ordering as invariants | Properties co-located with transitions in the spec |
-| MitM / adversary modelling (where applicable) | Explicit adversary actions in pairing-phase models |
+| MitM / adversary modelling (where applicable) | Explicit adversary actions in the model (pigeon's TLC models have none under protocol v2; its handshake security is checked by ProVerif) |
 | No silent policy outside the table | Drop unmatched events; delete backdoor handlers |
 | Reduced “looks secure” reliance | Arguments attach to checked properties |
 
@@ -523,7 +523,7 @@ pigeon invents them.
 | [`session-protocol.md`](session-protocol.md) | Concrete session/pairing machine design + full journey appendix |
 | [`DESIGN.md`](DESIGN.md) §4 | Wire protocols: generate everything; verification first; no composed TLA+ |
 | [`DESIGN.md`](DESIGN.md) §1–2 | Goals, non-goals, threat model (product context) |
-| [`protocol/*.yaml`](../protocol/) | Live formal specs (`adversary:` on pairing) |
+| [`protocol/*.yaml`](../protocol/) | Live formal specs (honest runs; none declares an `adversary:` block under protocol v2) |
 | [`formal-verification-architecture-contract.md`](formal-verification-architecture-contract.md) | Four-module TLC map, 🎯T39.2 supersession, 🎯T55 enrollment contract |
 | [`formal/`](../formal/) | Generated / maintained TLA+ and TLC configs |
 | [`audit/fable-2026-07.md`](audit/fable-2026-07.md) | Case study of seam failures and fidelity gaps |

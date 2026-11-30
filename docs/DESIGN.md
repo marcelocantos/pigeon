@@ -418,7 +418,7 @@ sub-states are listed for clarity but they are not separate FSMs.
 |------------------------------|--------------------------------|
 | **Pairing machine**          | `protocol/pairing.yaml` ✓; verified by `formal/PairingCeremony.tla` ✓ |
 | **Session machine** (whole)  | `protocol/session.yaml` ✓; verified by `formal/SessionMachine.tla` (Transport phase, 🎯T39, 🎯T39.7) — runtime consumption is partial; `api.go` still drives the per-pipe I/O directly while the YAML spec is the source of truth for protogen-emitted machines in every SDK |
-| &nbsp;&nbsp;⊢ session handshake | Sub-states `LookupRecord → AwaitConfirm → SessionActive` model the v2 reconnect; the bytes are protocol-v2.md sections 6, 7 and 10, implemented once in the C core |
+| &nbsp;&nbsp;⊢ session handshake | Sub-states `Paired → LookupRecord → AwaitConfirm → SessionActive` (the `Handshake` phase) model the v2 reconnect; the bytes are protocol-v2.md sections 6, 7 and 10, implemented once in the C core. TLC does not check this phase (🎯T55); its security is ProVerif's (`formal/proverif/session.pv`). `session.yaml` holds no pairing states: the v1 enrollment sketch was removed (🎯T74) |
 | &nbsp;&nbsp;⊢ path selection / candidate exchange | Sub-state ✓ — generic `Candidate` / `candidates` / `pair_check` / `pair_check_ack` FSM in `session.yaml` Phase 2 (🎯T39.7); LAN-direct is candidate kind `host`, STUN `srflx` plugs in additively (🎯T43) |
 | &nbsp;&nbsp;⊢ health monitor ping/pong | Sub-state ✓ — `path_ping` / `path_pong` + degraded/backoff states in `session.yaml` Phase 2 |
 | Cross-machine properties     | Interface contract (`ValidPairingRecord`) + local proofs in each spec; **no composed TLA+ spec** (state space explodes) |
@@ -433,7 +433,7 @@ The byte-vector lockstep does catch drift, but the *class* of bug is
 still possible. The target is for every entry in the catalogue above to
 be a protogen spec.
 
-The session+transport FSM (joined pairing + path-selection state
+The session+transport FSM (reconnect handshake + path-selection state
 machine) is now in protogen YAML (🎯T39 + 🎯T39.7) and verified by
 TLA+. The remaining gap is *runtime consumption*: `api.go` and the
 per-SDK executors still drive per-pipe I/O directly rather than

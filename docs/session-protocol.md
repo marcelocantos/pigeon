@@ -1,8 +1,9 @@
 # Session Protocol
 
-Pigeon's session protocol manages the entire lifecycle of a connection
-between two devices: from initial pairing through ongoing transport
-path management. It is defined as a single state machine in
+Pigeon's session protocol manages the lifecycle of a connection
+between two paired devices: from the reconnect handshake through ongoing
+transport path management. Pairing itself is
+[`protocol/pairing.yaml`](../protocol/pairing.yaml). It is defined as a single state machine in
 [`protocol/session.yaml`](../protocol/session.yaml), whose transport
 phase TLC model-checks (lifecycle invariants, no attacker).
 
@@ -21,9 +22,9 @@ protocol), see
 
 The protocol has two phases connected by a single choke point:
 
-1. **Pairing and reconnect** — the v2 `Noise_IKpsk2` "pair" handshake
-   once per device pair, then the "session" handshake on every
-   reconnect (protocol-v2.md sections 8 and 10).
+1. **Handshake** — the v2 `Noise_IKpsk2` "session" handshake on every
+   reconnect (protocol-v2.md section 10). It starts from the pairing
+   record that the "pair" handshake (section 8, `pairing.yaml`) stored.
 2. **Transport** — relay (permanent baseline) + zero-or-more alternative
    candidate-pair pipes (LAN-direct as candidate kind `host`; STUN
    server-reflexive as `srflx`; future kinds plug in additively).
@@ -40,8 +41,8 @@ Three actors participate across both phases:
 
 | Actor | Role |
 |---|---|
-| **backend** | The device behind the NAT/firewall. Registers with the relay, listens on its local candidate addresses, and advertises them as a set via the `candidates` control message. Includes CLI interactions (QR display, code entry) as local actions. |
-| **client** | The mobile device. Scans QR, connects via relay, dials remote candidates and runs the pair-check handshake on each. |
+| **backend** | The device behind the NAT/firewall. Registers with the relay, answers the reconnect handshake for the clients it holds pairing records for, listens on its local candidate addresses, and advertises them as a set via the `candidates` control message. |
+| **client** | The mobile device. Connects via relay, runs the reconnect handshake with its stored pairing record, dials remote candidates and runs the pair-check handshake on each. |
 | **relay** | The intermediary server. Bridges traffic between backend and client. Permanent baseline — never closes while the session is active. |
 
 ## State Machine Diagrams
@@ -156,7 +157,7 @@ happen.
 - **Relay reader**: always runs (relay is permanent, control messages
   arrive on it even when an alt-pair is active).
 
-## Phase 1: Pairing and reconnect
+## Phase 1: Handshake (pairing and reconnect)
 
 Protocol v2 replaces the v1 ceremony this section used to describe (a
 plaintext hello exchange, a code from the two public keys and a
@@ -180,9 +181,15 @@ Security properties (key and pairing-secret secrecy, forward secrecy,
 injective agreement, route secrecy, pairing only with the token's psk)
 are checked symbolically by ProVerif in
 [`../formal/proverif`](../formal/proverif), within the abstractions
-those models list. `session.yaml`'s Phase 1 is an abstract enrollment
-sketch plus the v2 reconnect states (`LookupRecord → AwaitConfirm →
-SessionActive`); TLC does not check security properties on it.
+those models list. Steps 1–3 are `pairing.yaml` (`PairingCeremony.tla`,
+honest-run lifecycle). `session.yaml`'s Phase 1 (the `Handshake` phase)
+is step 4 only: both actors start `Paired`, and the backend's only way
+to `SessionActive` is `Paired → LookupRecord → AwaitConfirm →
+SessionActive` on a confirm record under this handshake's keys. No TLC
+module checks this phase (protogen does not export it; 🎯T55). The v1
+enrollment sketch that used to share it (`pair_hello` /
+`pair_complete`, tokens, ECDH, a MitM adversary and invariants about
+it) was never model-checked and was removed (🎯T74).
 
 Method and generalisation of adversary modelling (including
 privileged/internal state-tampering adversaries):
@@ -399,8 +406,6 @@ into structs:
 
 | Struct | Fields | Purpose |
 |---|---|---|
-| `ECDHState` | backend_pub, client_pub, shared_key, code | ECDH key exchange state |
-| `TokenState` | current, active, used | Pairing token lifecycle |
 | `BackendPathState` | active_path, dispatcher_path, monitor_target, alt_signal | Backend transport resources |
 | `ClientPathState` | active_path, dispatcher_path | Client transport resources |
 | `Candidate` | kind, addr, priority, cand_id | Wire-level transport candidate descriptor (host / srflx / ...) carried in the `candidates` message |
@@ -809,12 +814,12 @@ T39.7 refactor.
 | Commands | Declared in `commands:` section | I/O writes, timers, resource lifecycle, notifications |
 | Emits | Per-transition command lists | Every transition declares its commands |
 | Wire constants | Declared in `wire_constants:` section | Frame types, sizes, candidate kinds, thresholds — generated per language |
-| Phases | Named groupings with scoped vars | Pairing (21 states, 24 vars), Transport (8 states, 20 vars) |
+| Phases | Named groupings with scoped vars | Handshake (6 states, 6 vars), Transport (8 states, 18 vars) |
 | Types | `string`, `int`, `bool`, `set<string>` | All variables typed |
-| Structs | Named variable groups | 5 structs (ECDH, Token, BackendPath, ClientPath, Candidate) |
+| Structs | Named variable groups | 3 structs (BackendPath, ClientPath, Candidate) |
 | Constants | Parameterised for model checking | Challenges set |
 | Fairness | Per-transition weak/strong | `backoff_expired` is strong-fair |
-| Properties | Invariants, liveness, leads-to | 14 total (6 security + 8 transport) |
+| Properties | Invariants, liveness, leads-to | 11 total (2 handshake, unchecked + 9 transport) |
 | TLA+ generation | Pure TLA+, channel-free | ~4 k distinct states, <1s |
 | Go code generation | `HandleEvent` + typed machines | Event/command/state constants |
 | Other languages | `handleEvent` + typed machines | Swift, Kotlin, TypeScript |
