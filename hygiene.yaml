@@ -24,7 +24,7 @@ floors:            # per-dimension held-tier ratchet; below floor => DRIFT
   build: 2         # go.mod pin, Makefile, Dockerfile, amalgamate job
   docs: 1          # README/agents-guide/DESIGN/STABILITY; no docs-in-CI
   perf: 0          # make bench exists but there are no Benchmark functions
-  vcs: 1           # default branch is master; no hooks, no branch protection
+  vcs: 1           # default branch is master; branch protection; no hooks
   agent: 2         # CLAUDE.md + bullseye.yaml; no AGENTS.md
 
 tiers:
@@ -224,25 +224,25 @@ items:
 
   - id: security.sast-codeql
     dim: security
-    desc: CodeQL static analysis for Go
-    state: planned
+    desc: CodeQL static analysis (Go, C/C++, Kotlin, TypeScript, Python, Actions) on push, PR and weekly
+    state: present
     cadence: continuous
-    enforce: informational
+    enforce: warning
     tier: 3
-    reason: No CodeQL workflow; go vet is local-bullseye only.
-    evidence: {absent: {ci_job: ci.yml#codeql}}
+    evidence: {ci_job: codeql.yml#analyze}
 
   - id: security.actions-perms
     dim: security
     desc: GitHub Actions default token permissions scoped to least privilege
-    state: planned
+    state: present
     cadence: once-must-hold
     enforce: warning
     tier: 3
     reason: >-
-      ci.yml has no top-level permissions block; release.yml sets
-      `contents: write` on the whole workflow, including the matrix build.
-    evidence: {absent: {ci_step: {workflow: ci.yml, name: permissions}}}
+      ci.yml and codeql.yml read only at the top level (codeql's job adds
+      security-events: write); release.yml's single job needs contents:
+      write to upload its tarballs.
+    evidence: {file: {path: .github/workflows/ci.yml, matches: '(?m)^permissions:\n  contents: read'}}
 
   - id: security.signed-releases
     dim: security
@@ -441,12 +441,12 @@ items:
   # ================================= BUILD ===============================
   - id: build.go-version
     dim: build
-    desc: Go toolchain pinned in go.mod (go 1.25)
+    desc: Go toolchain pinned in go.mod (toolchain go1.27)
     state: present
     cadence: once-must-hold
     enforce: warning
     tier: 2
-    evidence: {file: {path: go.mod, matches: '(?m)^go 1\.25'}}
+    evidence: {file: {path: go.mod, matches: '(?m)^toolchain go1\.27\.'}}
 
   - id: build.makefile
     dim: build
@@ -464,7 +464,7 @@ items:
     cadence: once-must-hold
     enforce: informational
     tier: 2
-    evidence: {file: {path: Dockerfile, matches: 'FROM golang:1.25-alpine'}}
+    evidence: {file: {path: Dockerfile, matches: 'FROM golang:1.27-alpine'}}
 
   - id: build.amalgamate
     dim: build
@@ -557,15 +557,15 @@ items:
 
   - id: vcs.branch-protection
     dim: vcs
-    desc: master is protected and requires the CI `test` job
-    state: planned
+    desc: master is protected and requires every CI gate job
+    state: present
     cadence: once-must-hold
     enforce: warning
     tier: 3
-    reason: Branch protection 404; CI runs on push/PR but is not a required check.
     evidence:
-      absent:
-        command: gh api repos/marcelocantos/pigeon/branches/master/protection --jq .url
+      command: >-
+        gh api repos/marcelocantos/pigeon/branches/master/protection
+        --jq '.required_status_checks.contexts | index("test") and index("journey") and index("sdlc")' | grep -qx true
 
   - id: vcs.pre-commit-hook
     dim: vcs
