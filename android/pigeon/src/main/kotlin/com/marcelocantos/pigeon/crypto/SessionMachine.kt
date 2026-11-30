@@ -7,15 +7,6 @@
 package com.marcelocantos.pigeon.crypto
 
 enum class SessionBackendState(val value: String) {
-    Idle("Idle"),
-    GenerateToken("GenerateToken"),
-    RegisterRelay("RegisterRelay"),
-    WaitingForClient("WaitingForClient"),
-    DeriveSecret("DeriveSecret"),
-    SendAck("SendAck"),
-    WaitingForCode("WaitingForCode"),
-    ValidateCode("ValidateCode"),
-    StorePaired("StorePaired"),
     Paired("Paired"),
     LookupRecord("LookupRecord"),
     AwaitConfirm("AwaitConfirm"),
@@ -28,14 +19,6 @@ enum class SessionBackendState(val value: String) {
 }
 
 enum class SessionClientState(val value: String) {
-    Idle("Idle"),
-    ObtainBackchannelSecret("ObtainBackchannelSecret"),
-    ConnectRelay("ConnectRelay"),
-    GenKeyPair("GenKeyPair"),
-    WaitAck("WaitAck"),
-    E2EReady("E2EReady"),
-    ShowCode("ShowCode"),
-    WaitPairComplete("WaitPairComplete"),
     Paired("Paired"),
     Reconnect("Reconnect"),
     AwaitMessage2("AwaitMessage2"),
@@ -57,10 +40,6 @@ enum class SessionRelayState(val value: String) {
 object SessionProtocol {
 
     enum class MessageType(val value: String) {
-        PairHello("pair_hello"),
-        PairHelloAck("pair_hello_ack"),
-        PairConfirm("pair_confirm"),
-        PairComplete("pair_complete"),
         SessionMessage1("session_message1"),
         SessionMessage2("session_message2"),
         SessionConfirm("session_confirm"),
@@ -72,10 +51,6 @@ object SessionProtocol {
     }
 
     enum class GuardID(val value: String) {
-        TokenValid("token_valid"),
-        TokenInvalid("token_invalid"),
-        CodeCorrect("code_correct"),
-        CodeWrong("code_wrong"),
         RecordKnown("record_known"),
         RecordUnknown("record_unknown"),
         ConfirmValid("confirm_valid"),
@@ -90,16 +65,10 @@ object SessionProtocol {
     }
 
     enum class ActionID(val value: String) {
-        GenerateToken("generate_token"),
-        RegisterRelay("register_relay"),
-        DeriveSecret("derive_secret"),
-        StoreDevice("store_device"),
         WriteMessage2("write_message2"),
         ActivateLan("activate_lan"),
         FallbackToRelay("fallback_to_relay"),
         ResetFailures("reset_failures"),
-        SendPairHello("send_pair_hello"),
-        StoreSecret("store_secret"),
         DialCandidate("dial_candidate"),
         BridgeStreams("bridge_streams"),
         Unbridge("unbridge");
@@ -117,7 +86,6 @@ object SessionProtocol {
         AppRecvDatagram("app_recv_datagram"),
         AppSend("app_send"),
         AppSendDatagram("app_send_datagram"),
-        BackchannelReceived("backchannel_received"),
         BackendDisconnect("backend_disconnect"),
         BackendRegister("backend_register"),
         BackoffExpired("backoff_expired"),
@@ -125,19 +93,12 @@ object SessionProtocol {
         CandidatesGathered("candidates_gathered"),
         CandidatesRefreshTick("candidates_refresh_tick"),
         CandidatesTimeout("candidates_timeout"),
-        CheckCode("check_code"),
-        CliCodeEntered("cli_code_entered"),
-        CliInitPair("cli_init_pair"),
         ClientConnect("client_connect"),
         ClientDisconnect("client_disconnect"),
-        CodeDisplayed("code_displayed"),
         DialFailed("dial_failed"),
         DialOk("dial_ok"),
         Disconnect("disconnect"),
-        EcdhComplete("ecdh_complete"),
-        Finalise("finalise"),
         HandshakeDeadline("handshake_deadline"),
-        KeyPairGenerated("key_pair_generated"),
         Lookup("lookup"),
         PairCheckOk("pair_check_ok"),
         PingTick("ping_tick"),
@@ -145,10 +106,6 @@ object SessionProtocol {
         RecvCandidates("recv_candidates"),
         RecvPairCheck("recv_pair_check"),
         RecvPairCheckAck("recv_pair_check_ack"),
-        RecvPairComplete("recv_pair_complete"),
-        RecvPairConfirm("recv_pair_confirm"),
-        RecvPairHello("recv_pair_hello"),
-        RecvPairHelloAck("recv_pair_hello_ack"),
         RecvPathPing("recv_path_ping"),
         RecvPathPong("recv_path_pong"),
         RecvSessionConfirm("recv_session_confirm"),
@@ -157,13 +114,9 @@ object SessionProtocol {
         RelayConnected("relay_connected"),
         RelayDatagram("relay_datagram"),
         RelayOk("relay_ok"),
-        RelayRegistered("relay_registered"),
         RelayStreamData("relay_stream_data"),
         RelayStreamError("relay_stream_error"),
-        SecretParsed("secret_parsed"),
         SessionEstablished("session_established"),
-        SignalCodeDisplay("signal_code_display"),
-        TokenCreated("token_created"),
         VerifyTimeout("verify_timeout");
     }
 
@@ -211,7 +164,7 @@ object SessionProtocol {
 
     /** backend transition table. */
     object BackendTable {
-        val initial = SessionBackendState.Idle
+        val initial = SessionBackendState.Paired
 
         data class Transition(
             val from: String,
@@ -224,23 +177,12 @@ object SessionProtocol {
         )
 
         val transitions = listOf(
-            Transition("Idle", "GenerateToken", "cli_init_pair", "internal", null, "generate_token", emptyList()),
-            Transition("GenerateToken", "RegisterRelay", "token_created", "internal", null, "register_relay", emptyList()),
-            Transition("RegisterRelay", "WaitingForClient", "relay_registered", "internal", null, null, emptyList()),
-            Transition("WaitingForClient", "DeriveSecret", "pair_hello", "recv", "token_valid", "derive_secret", emptyList()),
-            Transition("WaitingForClient", "Idle", "pair_hello", "recv", "token_invalid", null, emptyList()),
-            Transition("DeriveSecret", "SendAck", "ecdh_complete", "internal", null, null, listOf("client" to "pair_hello_ack")),
-            Transition("SendAck", "WaitingForCode", "signal_code_display", "internal", null, null, listOf("client" to "pair_confirm")),
-            Transition("WaitingForCode", "ValidateCode", "cli_code_entered", "internal", null, null, emptyList()),
-            Transition("ValidateCode", "StorePaired", "check_code", "internal", "code_correct", null, emptyList()),
-            Transition("ValidateCode", "Idle", "check_code", "internal", "code_wrong", null, emptyList()),
-            Transition("StorePaired", "Paired", "finalise", "internal", null, "store_device", listOf("client" to "pair_complete")),
             Transition("Paired", "LookupRecord", "session_message1", "recv", null, null, emptyList()),
             Transition("LookupRecord", "AwaitConfirm", "lookup", "internal", "record_known", "write_message2", listOf("client" to "session_message2")),
-            Transition("LookupRecord", "Idle", "lookup", "internal", "record_unknown", null, emptyList()),
+            Transition("LookupRecord", "Paired", "lookup", "internal", "record_unknown", null, emptyList()),
             Transition("AwaitConfirm", "SessionActive", "session_confirm", "recv", "confirm_valid", null, emptyList()),
-            Transition("AwaitConfirm", "Idle", "session_confirm", "recv", "confirm_invalid", null, emptyList()),
-            Transition("AwaitConfirm", "Idle", "handshake_deadline", "internal", null, null, emptyList()),
+            Transition("AwaitConfirm", "Paired", "session_confirm", "recv", "confirm_invalid", null, emptyList()),
+            Transition("AwaitConfirm", "Paired", "handshake_deadline", "internal", null, null, emptyList()),
             Transition("SessionActive", "RelayConnected", "session_established", "internal", null, null, emptyList()),
             Transition("RelayConnected", "CandidatesAdvertised", "candidates_gathered", "internal", null, null, listOf("client" to "candidates")),
             Transition("CandidatesAdvertised", "AltActive", "pair_check", "recv", "challenge_valid", "activate_lan", listOf("client" to "pair_check_ack")),
@@ -295,7 +237,7 @@ object SessionProtocol {
 
     /** client transition table. */
     object ClientTable {
-        val initial = SessionClientState.Idle
+        val initial = SessionClientState.Paired
 
         data class Transition(
             val from: String,
@@ -308,14 +250,6 @@ object SessionProtocol {
         )
 
         val transitions = listOf(
-            Transition("Idle", "ObtainBackchannelSecret", "backchannel_received", "internal", null, null, emptyList()),
-            Transition("ObtainBackchannelSecret", "ConnectRelay", "secret_parsed", "internal", null, null, emptyList()),
-            Transition("ConnectRelay", "GenKeyPair", "relay_connected", "internal", null, null, emptyList()),
-            Transition("GenKeyPair", "WaitAck", "key_pair_generated", "internal", null, "send_pair_hello", listOf("backend" to "pair_hello")),
-            Transition("WaitAck", "E2EReady", "pair_hello_ack", "recv", null, "derive_secret", emptyList()),
-            Transition("E2EReady", "ShowCode", "pair_confirm", "recv", null, null, emptyList()),
-            Transition("ShowCode", "WaitPairComplete", "code_displayed", "internal", null, null, emptyList()),
-            Transition("WaitPairComplete", "Paired", "pair_complete", "recv", null, "store_secret", emptyList()),
             Transition("Paired", "Reconnect", "app_launch", "internal", null, null, emptyList()),
             Transition("Reconnect", "AwaitMessage2", "relay_connected", "internal", null, null, listOf("backend" to "session_message1")),
             Transition("AwaitMessage2", "SessionActive", "session_message2", "recv", null, null, listOf("backend" to "session_confirm")),
@@ -391,24 +325,12 @@ object SessionProtocol {
 
 /** SessionBackendMachine is the generated state machine for the backend actor. */
 class SessionBackendMachine {
-    var state: SessionBackendState = SessionBackendState.Idle
+    var state: SessionBackendState = SessionBackendState.Paired
         private set
-    var currentToken: String = "none" // pairing token currently in play
-    var activeTokens: String = "" // set of valid (non-revoked) tokens
-    var usedTokens: String = "" // set of revoked tokens
-    var backendEcdhPub: String = "none" // backend ECDH public key
-    var receivedClientPub: String = "none" // pubkey backend received in pair_hello
-    var backendSharedKey: String = "" // ECDH key derived by backend
-    var backendCode: String = "" // code computed by backend
-    var receivedCode: String = "" // code entered via CLI
-    var codeAttempts: Int = 0 // failed code submission attempts
-    var deviceSecret: String = "none" // persistent device secret
-    var pairedDevices: String = "" // static keys of devices that completed pairing (the backend holds a record for each)
     var receivedPeerStatic: String = "none" // initiator static key decrypted from session_message1
     var receivedClientEph: String = "none" // initiator ephemeral from session_message1
     var backendSessionEph: String = "none" // the backend's fresh ephemeral for this handshake (session_message2)
     var confirmedSessionKey: String = "" // key the accepted confirm record was sealed under
-    var secretPublished: Boolean = false // whether token has been published via backchannel
     var pingFailures: Int = 0 // consecutive failed pings
     var backoffLevel: Int = 0 // exponential backoff level
     var bActivePath: String = "relay" // backend active path
@@ -421,78 +343,6 @@ class SessionBackendMachine {
     /** Handle an event and return the list of commands to execute. */
     fun handleEvent(ev: SessionProtocol.EventID): List<SessionProtocol.CmdID> {
         val cmds: List<SessionProtocol.CmdID> = when {
-            state == SessionBackendState.Idle && ev == SessionProtocol.EventID.CliInitPair ->
-                run {
-                    actions[SessionProtocol.ActionID.GenerateToken]?.invoke()
-                    currentToken = "tok_1"
-                    // active_tokens: active_tokens \union {"tok_1"} (set by action)
-                    state = SessionBackendState.GenerateToken
-                    emptyList()
-                }
-            state == SessionBackendState.GenerateToken && ev == SessionProtocol.EventID.TokenCreated ->
-                run {
-                    actions[SessionProtocol.ActionID.RegisterRelay]?.invoke()
-                    state = SessionBackendState.RegisterRelay
-                    emptyList()
-                }
-            state == SessionBackendState.RegisterRelay && ev == SessionProtocol.EventID.RelayRegistered ->
-                run {
-                    secretPublished = true
-                    state = SessionBackendState.WaitingForClient
-                    emptyList()
-                }
-            state == SessionBackendState.WaitingForClient && ev == SessionProtocol.EventID.RecvPairHello && guards[SessionProtocol.GuardID.TokenValid]?.invoke() == true ->
-                run {
-                    actions[SessionProtocol.ActionID.DeriveSecret]?.invoke()
-                    // received_client_pub: recv_msg.pubkey (set by action)
-                    backendEcdhPub = "backend_pub"
-                    // backend_shared_key: DeriveKey("backend_pub", recv_msg.pubkey) (set by action)
-                    // backend_code: DeriveCode("backend_pub", recv_msg.pubkey) (set by action)
-                    state = SessionBackendState.DeriveSecret
-                    emptyList()
-                }
-            state == SessionBackendState.WaitingForClient && ev == SessionProtocol.EventID.RecvPairHello && guards[SessionProtocol.GuardID.TokenInvalid]?.invoke() == true ->
-                run {
-                    state = SessionBackendState.Idle
-                    emptyList()
-                }
-            state == SessionBackendState.DeriveSecret && ev == SessionProtocol.EventID.EcdhComplete ->
-                run {
-                    state = SessionBackendState.SendAck
-                    emptyList()
-                }
-            state == SessionBackendState.SendAck && ev == SessionProtocol.EventID.SignalCodeDisplay ->
-                run {
-                    state = SessionBackendState.WaitingForCode
-                    emptyList()
-                }
-            state == SessionBackendState.WaitingForCode && ev == SessionProtocol.EventID.CliCodeEntered ->
-                run {
-                    // received_code: cli_entered_code (set by action)
-                    state = SessionBackendState.ValidateCode
-                    emptyList()
-                }
-            state == SessionBackendState.ValidateCode && ev == SessionProtocol.EventID.CheckCode && guards[SessionProtocol.GuardID.CodeCorrect]?.invoke() == true ->
-                run {
-                    state = SessionBackendState.StorePaired
-                    emptyList()
-                }
-            state == SessionBackendState.ValidateCode && ev == SessionProtocol.EventID.CheckCode && guards[SessionProtocol.GuardID.CodeWrong]?.invoke() == true ->
-                run {
-                    // code_attempts: code_attempts + 1 (set by action)
-                    state = SessionBackendState.Idle
-                    emptyList()
-                }
-            state == SessionBackendState.StorePaired && ev == SessionProtocol.EventID.Finalise ->
-                run {
-                    actions[SessionProtocol.ActionID.StoreDevice]?.invoke()
-                    deviceSecret = "dev_secret_1"
-                    // paired_devices: paired_devices \union {"client_static"} (set by action)
-                    // active_tokens: active_tokens \ {current_token} (set by action)
-                    // used_tokens: used_tokens \union {current_token} (set by action)
-                    state = SessionBackendState.Paired
-                    emptyList()
-                }
             state == SessionBackendState.Paired && ev == SessionProtocol.EventID.RecvSessionMessage1 ->
                 run {
                     // received_peer_static: recv_msg.static (set by action)
@@ -509,7 +359,7 @@ class SessionBackendMachine {
                 }
             state == SessionBackendState.LookupRecord && ev == SessionProtocol.EventID.Lookup && guards[SessionProtocol.GuardID.RecordUnknown]?.invoke() == true ->
                 run {
-                    state = SessionBackendState.Idle
+                    state = SessionBackendState.Paired
                     emptyList()
                 }
             state == SessionBackendState.AwaitConfirm && ev == SessionProtocol.EventID.RecvSessionConfirm && guards[SessionProtocol.GuardID.ConfirmValid]?.invoke() == true ->
@@ -520,12 +370,12 @@ class SessionBackendMachine {
                 }
             state == SessionBackendState.AwaitConfirm && ev == SessionProtocol.EventID.RecvSessionConfirm && guards[SessionProtocol.GuardID.ConfirmInvalid]?.invoke() == true ->
                 run {
-                    state = SessionBackendState.Idle
+                    state = SessionBackendState.Paired
                     emptyList()
                 }
             state == SessionBackendState.AwaitConfirm && ev == SessionProtocol.EventID.HandshakeDeadline ->
                 run {
-                    state = SessionBackendState.Idle
+                    state = SessionBackendState.Paired
                     emptyList()
                 }
             state == SessionBackendState.SessionActive && ev == SessionProtocol.EventID.SessionEstablished ->
@@ -831,11 +681,8 @@ class SessionBackendMachine {
 
 /** SessionClientMachine is the generated state machine for the client actor. */
 class SessionClientMachine {
-    var state: SessionClientState = SessionClientState.Idle
+    var state: SessionClientState = SessionClientState.Paired
         private set
-    var receivedBackendPub: String = "none" // pubkey client received in pair_hello_ack
-    var clientSharedKey: String = "" // ECDH key derived by client
-    var clientCode: String = "" // code computed by client
     var cActivePath: String = "relay" // client active path
     var cDispatcherPath: String = "relay" // client datagram dispatcher binding
     var altSignal: String = "pending" // AltReady notification state
@@ -845,52 +692,6 @@ class SessionClientMachine {
     /** Handle an event and return the list of commands to execute. */
     fun handleEvent(ev: SessionProtocol.EventID): List<SessionProtocol.CmdID> {
         val cmds: List<SessionProtocol.CmdID> = when {
-            state == SessionClientState.Idle && ev == SessionProtocol.EventID.BackchannelReceived ->
-                run {
-                    state = SessionClientState.ObtainBackchannelSecret
-                    emptyList()
-                }
-            state == SessionClientState.ObtainBackchannelSecret && ev == SessionProtocol.EventID.SecretParsed ->
-                run {
-                    state = SessionClientState.ConnectRelay
-                    emptyList()
-                }
-            state == SessionClientState.ConnectRelay && ev == SessionProtocol.EventID.RelayConnected ->
-                run {
-                    state = SessionClientState.GenKeyPair
-                    emptyList()
-                }
-            state == SessionClientState.GenKeyPair && ev == SessionProtocol.EventID.KeyPairGenerated ->
-                run {
-                    actions[SessionProtocol.ActionID.SendPairHello]?.invoke()
-                    state = SessionClientState.WaitAck
-                    emptyList()
-                }
-            state == SessionClientState.WaitAck && ev == SessionProtocol.EventID.RecvPairHelloAck ->
-                run {
-                    actions[SessionProtocol.ActionID.DeriveSecret]?.invoke()
-                    // received_backend_pub: recv_msg.pubkey (set by action)
-                    // client_shared_key: DeriveKey("client_pub", recv_msg.pubkey) (set by action)
-                    state = SessionClientState.E2EReady
-                    emptyList()
-                }
-            state == SessionClientState.E2EReady && ev == SessionProtocol.EventID.RecvPairConfirm ->
-                run {
-                    // client_code: DeriveCode(received_backend_pub, "client_pub") (set by action)
-                    state = SessionClientState.ShowCode
-                    emptyList()
-                }
-            state == SessionClientState.ShowCode && ev == SessionProtocol.EventID.CodeDisplayed ->
-                run {
-                    state = SessionClientState.WaitPairComplete
-                    emptyList()
-                }
-            state == SessionClientState.WaitPairComplete && ev == SessionProtocol.EventID.RecvPairComplete ->
-                run {
-                    actions[SessionProtocol.ActionID.StoreSecret]?.invoke()
-                    state = SessionClientState.Paired
-                    emptyList()
-                }
             state == SessionClientState.Paired && ev == SessionProtocol.EventID.AppLaunch ->
                 run {
                     state = SessionClientState.Reconnect

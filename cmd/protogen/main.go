@@ -235,13 +235,15 @@ func main() {
 	// Phase-specific TLA+ specs. Session export policy (🎯T39.2 history;
 	// forward contract 🎯T55.1 docs/formal-verification-architecture-contract.md):
 	//   * PairingCeremony.tla (pairing.yaml) is the ephemeral ceremony spec.
-	//   * Session Pairing phase export is suppressed until 🎯T55.2; then it
-	//     must emit formal/SessionEnrollment.tla — never Session_Pairing.tla
-	//     or composed Session.tla.
+	//   * Session Handshake phase (the v2 reconnect handshake; the v1
+	//     enrollment sketch that shared it was removed under 🎯T74) export
+	//     is suppressed until 🎯T55.2; then it must emit
+	//     formal/SessionEnrollment.tla — never Session_Pairing.tla,
+	//     Session_Handshake.tla or composed Session.tla.
 	//   * Transport phase exports as SessionMachine.tla (transport-only TLC
 	//     budget). PathSwitch.tla is a separate hand-maintained module.
 	for _, ph := range p.Phases {
-		if p.Name == "Session" && ph.Name == "Pairing" {
+		if p.Name == "Session" && ph.Name == "Handshake" {
 			continue
 		}
 		name := p.Name + "_" + strings.ReplaceAll(ph.Name, " ", "_")

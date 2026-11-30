@@ -11,16 +11,7 @@
 
 // Session backend states.
 typedef enum {
-	PIGEON_BACKEND_IDLE = 0,
-	PIGEON_BACKEND_GENERATE_TOKEN,
-	PIGEON_BACKEND_REGISTER_RELAY,
-	PIGEON_BACKEND_WAITING_FOR_CLIENT,
-	PIGEON_BACKEND_DERIVE_SECRET,
-	PIGEON_BACKEND_SEND_ACK,
-	PIGEON_BACKEND_WAITING_FOR_CODE,
-	PIGEON_BACKEND_VALIDATE_CODE,
-	PIGEON_BACKEND_STORE_PAIRED,
-	PIGEON_BACKEND_PAIRED,
+	PIGEON_BACKEND_PAIRED = 0,
 	PIGEON_BACKEND_LOOKUP_RECORD,
 	PIGEON_BACKEND_AWAIT_CONFIRM,
 	PIGEON_BACKEND_SESSION_ACTIVE,
@@ -34,15 +25,7 @@ typedef enum {
 
 // Session client states.
 typedef enum {
-	PIGEON_CLIENT_IDLE = 0,
-	PIGEON_CLIENT_OBTAIN_BACKCHANNEL_SECRET,
-	PIGEON_CLIENT_CONNECT_RELAY,
-	PIGEON_CLIENT_GEN_KEY_PAIR,
-	PIGEON_CLIENT_WAIT_ACK,
-	PIGEON_CLIENT_E2E_READY,
-	PIGEON_CLIENT_SHOW_CODE,
-	PIGEON_CLIENT_WAIT_PAIR_COMPLETE,
-	PIGEON_CLIENT_PAIRED,
+	PIGEON_CLIENT_PAIRED = 0,
 	PIGEON_CLIENT_RECONNECT,
 	PIGEON_CLIENT_AWAIT_MESSAGE2,
 	PIGEON_CLIENT_SESSION_ACTIVE,
@@ -64,11 +47,7 @@ typedef enum {
 
 // Session message types.
 typedef enum {
-	PIGEON_SESSION_MSG_PAIR_HELLO = 0,
-	PIGEON_SESSION_MSG_PAIR_HELLO_ACK,
-	PIGEON_SESSION_MSG_PAIR_CONFIRM,
-	PIGEON_SESSION_MSG_PAIR_COMPLETE,
-	PIGEON_SESSION_MSG_SESSION_MESSAGE1,
+	PIGEON_SESSION_MSG_SESSION_MESSAGE1 = 0,
 	PIGEON_SESSION_MSG_SESSION_MESSAGE2,
 	PIGEON_SESSION_MSG_SESSION_CONFIRM,
 	PIGEON_SESSION_MSG_CANDIDATES,
@@ -81,11 +60,7 @@ typedef enum {
 
 // Session guards.
 typedef enum {
-	PIGEON_SESSION_GUARD_TOKEN_VALID = 0,
-	PIGEON_SESSION_GUARD_TOKEN_INVALID,
-	PIGEON_SESSION_GUARD_CODE_CORRECT,
-	PIGEON_SESSION_GUARD_CODE_WRONG,
-	PIGEON_SESSION_GUARD_RECORD_KNOWN,
+	PIGEON_SESSION_GUARD_RECORD_KNOWN = 0,
 	PIGEON_SESSION_GUARD_RECORD_UNKNOWN,
 	PIGEON_SESSION_GUARD_CONFIRM_VALID,
 	PIGEON_SESSION_GUARD_CONFIRM_INVALID,
@@ -101,16 +76,10 @@ typedef enum {
 
 // Session actions.
 typedef enum {
-	PIGEON_SESSION_ACTION_GENERATE_TOKEN = 0,
-	PIGEON_SESSION_ACTION_REGISTER_RELAY,
-	PIGEON_SESSION_ACTION_DERIVE_SECRET,
-	PIGEON_SESSION_ACTION_STORE_DEVICE,
-	PIGEON_SESSION_ACTION_WRITE_MESSAGE2,
+	PIGEON_SESSION_ACTION_WRITE_MESSAGE2 = 0,
 	PIGEON_SESSION_ACTION_ACTIVATE_LAN,
 	PIGEON_SESSION_ACTION_FALLBACK_TO_RELAY,
 	PIGEON_SESSION_ACTION_RESET_FAILURES,
-	PIGEON_SESSION_ACTION_SEND_PAIR_HELLO,
-	PIGEON_SESSION_ACTION_STORE_SECRET,
 	PIGEON_SESSION_ACTION_DIAL_CANDIDATE,
 	PIGEON_SESSION_ACTION_BRIDGE_STREAMS,
 	PIGEON_SESSION_ACTION_UNBRIDGE,
@@ -138,14 +107,6 @@ typedef enum {
 	PIGEON_SESSION_EVENT_PING_TICK,
 	PIGEON_SESSION_EVENT_BACKOFF_EXPIRED,
 	PIGEON_SESSION_EVENT_CANDIDATES_TIMEOUT,
-	PIGEON_SESSION_EVENT_CLI_INIT_PAIR,
-	PIGEON_SESSION_EVENT_TOKEN_CREATED,
-	PIGEON_SESSION_EVENT_RELAY_REGISTERED,
-	PIGEON_SESSION_EVENT_ECDH_COMPLETE,
-	PIGEON_SESSION_EVENT_SIGNAL_CODE_DISPLAY,
-	PIGEON_SESSION_EVENT_CLI_CODE_ENTERED,
-	PIGEON_SESSION_EVENT_CHECK_CODE,
-	PIGEON_SESSION_EVENT_FINALISE,
 	PIGEON_SESSION_EVENT_LOOKUP,
 	PIGEON_SESSION_EVENT_HANDSHAKE_DEADLINE,
 	PIGEON_SESSION_EVENT_SESSION_ESTABLISHED,
@@ -153,12 +114,8 @@ typedef enum {
 	PIGEON_SESSION_EVENT_CANDIDATES_CHANGED,
 	PIGEON_SESSION_EVENT_CANDIDATES_REFRESH_TICK,
 	PIGEON_SESSION_EVENT_DISCONNECT,
-	PIGEON_SESSION_EVENT_BACKCHANNEL_RECEIVED,
-	PIGEON_SESSION_EVENT_SECRET_PARSED,
-	PIGEON_SESSION_EVENT_RELAY_CONNECTED,
-	PIGEON_SESSION_EVENT_KEY_PAIR_GENERATED,
-	PIGEON_SESSION_EVENT_CODE_DISPLAYED,
 	PIGEON_SESSION_EVENT_APP_LAUNCH,
+	PIGEON_SESSION_EVENT_RELAY_CONNECTED,
 	PIGEON_SESSION_EVENT_VERIFY_TIMEOUT,
 	PIGEON_SESSION_EVENT_ALT_ERROR,
 	PIGEON_SESSION_EVENT_RELAY_OK,
@@ -166,14 +123,10 @@ typedef enum {
 	PIGEON_SESSION_EVENT_CLIENT_CONNECT,
 	PIGEON_SESSION_EVENT_CLIENT_DISCONNECT,
 	PIGEON_SESSION_EVENT_BACKEND_DISCONNECT,
-	PIGEON_SESSION_EVENT_RECV_PAIR_HELLO,
 	PIGEON_SESSION_EVENT_RECV_SESSION_MESSAGE1,
 	PIGEON_SESSION_EVENT_RECV_SESSION_CONFIRM,
 	PIGEON_SESSION_EVENT_RECV_PAIR_CHECK,
 	PIGEON_SESSION_EVENT_RECV_PATH_PONG,
-	PIGEON_SESSION_EVENT_RECV_PAIR_HELLO_ACK,
-	PIGEON_SESSION_EVENT_RECV_PAIR_CONFIRM,
-	PIGEON_SESSION_EVENT_RECV_PAIR_COMPLETE,
 	PIGEON_SESSION_EVENT_RECV_SESSION_MESSAGE2,
 	PIGEON_SESSION_EVENT_RECV_CANDIDATES,
 	PIGEON_SESSION_EVENT_RECV_PAIR_CHECK_ACK,
@@ -231,19 +184,10 @@ typedef void (*pigeon_change_fn)(const char *var_name, void *ctx);
 // Session backend state machine.
 typedef struct {
 	pigeon_backend_state state;
-	const char * current_token; // pairing token currently in play
-	const char * backend_ecdh_pub; // backend ECDH public key
-	const char * received_client_pub; // pubkey backend received in pair_hello
-	const char * backend_shared_key; // ECDH key derived by backend
-	const char * backend_code; // code computed by backend
-	const char * received_code; // code entered via CLI
-	int code_attempts; // failed code submission attempts
-	const char * device_secret; // persistent device secret
 	const char * received_peer_static; // initiator static key decrypted from session_message1
 	const char * received_client_eph; // initiator ephemeral from session_message1
 	const char * backend_session_eph; // the backend's fresh ephemeral for this handshake (session_message2)
 	const char * confirmed_session_key; // key the accepted confirm record was sealed under
-	bool secret_published; // whether token has been published via backchannel
 	int ping_failures; // consecutive failed pings
 	int backoff_level; // exponential backoff level
 	const char * b_active_path; // backend active path
@@ -263,9 +207,6 @@ int  pigeon_backend_step(pigeon_backend_machine *m, session_event_id event);
 // Session client state machine.
 typedef struct {
 	pigeon_client_state state;
-	const char * received_backend_pub; // pubkey client received in pair_hello_ack
-	const char * client_shared_key; // ECDH key derived by client
-	const char * client_code; // code computed by client
 	const char * c_active_path; // client active path
 	const char * c_dispatcher_path; // client datagram dispatcher binding
 	const char * alt_signal; // AltReady notification state

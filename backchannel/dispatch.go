@@ -16,8 +16,8 @@ import (
 // interface, so that callers can adapt it from any closure that
 // drives their executor.
 //
-// The Name argument is the event identifier in the protogen-generated
-// event vocabulary (e.g. SessionProtocolEventCliInitPair). The Payload
+// The Name argument is one of the backchannel's event names
+// (EventCliInitPair and the other Event* constants below). The Payload
 // carries any per-event fields the transition needs; the backchannel
 // adapter sets it to the originating Message verbatim so the executor
 // can pull out InstanceID / Token / Code as required.
@@ -95,12 +95,11 @@ func MessageForEvent(name string) (MsgType, bool) {
 	}
 }
 
-// Event names mirror the protogen-generated SessionProtocol* /
-// Session* constants used by the executor. Declared here as plain
-// string constants so the backchannel package does not have to import
-// the session-protocol generated code (which would create a cycle if
-// the session protocol later references backchannel for transport
-// selection). Keep these in lockstep with protocol/session.yaml.
+// Event names of the backchannel's CLI-driven enrollment flow. They
+// used to mirror the v1 enrollment events of protocol/session.yaml;
+// that sketch was removed under 🎯T74 (protocol v2 pairing is
+// protocol/pairing.yaml), so no generated machine consumes them and
+// they are this package's own vocabulary.
 const (
 	EventCliInitPair       = "cli_init_pair"
 	EventCliCodeEntered    = "cli_code_entered"

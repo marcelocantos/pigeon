@@ -1,18 +1,21 @@
-# Unified session protocol: pairing + transport management.
+# Unified session protocol: session handshake + transport management.
 #
-# Single state machine covering the entire session lifecycle from
-# initial pairing through transport path switching. Three actors:
+# Single state machine covering the session lifecycle from the protocol
+# v2 session handshake through transport path switching. Three actors:
 # backend, client, relay.
 #
-# Phase 1 — Pairing and reconnect. The pairing half is an abstract v1-era
-# sketch kept for the enrollment slice (the v2 ceremony is specified and
-# model-checked in protocol/pairing.yaml). The reconnect half is the
-# protocol v2 session handshake (docs/protocol-v2.md section 10):
-# Noise_IKpsk2 message 1 (initiator static key and route encrypted),
-# message 2 (fresh responder ephemeral; psk = pairing secret), then the
-# confirm record, which the backend must verify before SessionActive
-# (key confirmation, section 7). The "cli" actor from the original
-# pairing spec is folded into backend as local actions.
+# Pairing is not part of this machine. The v2 pairing ceremony is
+# protocol/pairing.yaml (formal/PairingCeremony.tla); it produces the
+# PairingRecord this machine starts from (ValidPairingRecord below). The
+# v1 enrollment sketch (pair_hello / pair_complete, tokens, ECDH and its
+# MitM adversary) was removed under 🎯T74: it was never model-checked.
+#
+# Phase 1 — Handshake: the protocol v2 session handshake
+# (docs/protocol-v2.md section 10): Noise_IKpsk2 message 1 (initiator
+# static key and route encrypted), message 2 (fresh responder ephemeral;
+# psk = pairing secret), then the confirm record, which the backend must
+# verify before SessionActive (key confirmation, section 7). Its security
+# is checked by ProVerif (formal/proverif/session.pv), not TLC.
 #
 # Phase 2 — Transport: relay (permanent baseline) + alt-pair candidates (e.g. LAN host, future STUN srflx).
 # Health monitoring, exponential backoff, resource lifecycle management.
@@ -59,23 +62,7 @@ wire_constants:
   - {name: max_backoff_level,   value: 5, type: int, group: health, desc: 'exponential backoff cap'}
 
 messages:
-  # --- Phase 1: Pairing ---
-  pair_hello:
-    from: client
-    to: backend
-    desc: ECDH pubkey + pairing token
-  pair_hello_ack:
-    from: backend
-    to: client
-    desc: ECDH pubkey
-  pair_confirm:
-    from: backend
-    to: client
-    desc: signal to compute and display code
-  pair_complete:
-    from: backend
-    to: client
-    desc: encrypted device secret
+  # --- Phase 1: Handshake ---
   session_message1:
     from: client
     to: backend
@@ -179,7 +166,7 @@ commands:
 
 actors:
   backend:
-    initial: Idle
+    initial: Paired
     states:
       # Superstate: all transport path states inherit data-forwarding.
       Connected:
@@ -198,100 +185,13 @@ actors:
           - {on: alt_datagram, emits: [deliver_recv_datagram]}
     transitions:
       # ============================================================
-      # Phase 1: Pairing
+      # Phase 1: Handshake
       # ============================================================
 
-      # Backend initiates pairing (triggered by local CLI).
-      - from: Idle
-        to: GenerateToken
-        on: cli_init_pair
-        do: generate_token
-        updates:
-          current_token: '"tok_1"'
-          active_tokens: 'active_tokens \union {"tok_1"}'
-
-      - from: GenerateToken
-        to: RegisterRelay
-        on: token_created
-        do: register_relay
-
-      - from: RegisterRelay
-        to: WaitingForClient
-        on: relay_registered
-        updates:
-          # Token published via backchannel (QR code, NFC, etc.).
-          secret_published: 'TRUE'
-
-      - from: WaitingForClient
-        to: DeriveSecret
-        on: recv pair_hello
-        guard: token_valid
-        do: derive_secret
-        updates:
-          received_client_pub: recv_msg.pubkey
-          backend_ecdh_pub: '"backend_pub"'
-          backend_shared_key: 'DeriveKey("backend_pub", recv_msg.pubkey)'
-          backend_code: 'DeriveCode("backend_pub", recv_msg.pubkey)'
-
-      - from: WaitingForClient
-        to: Idle
-        on: recv pair_hello
-        guard: token_invalid
-
-      - from: DeriveSecret
-        to: SendAck
-        on: ecdh_complete
-        sends:
-          - to: client
-            msg: pair_hello_ack
-            fields:
-              pubkey: backend_ecdh_pub
-
-      - from: SendAck
-        to: WaitingForCode
-        on: signal_code_display
-        sends:
-          - to: client
-            msg: pair_confirm
-
-      # Code entry is a local backend action (CLI prompt).
-      - from: WaitingForCode
-        to: ValidateCode
-        on: cli_code_entered
-        updates:
-          received_code: cli_entered_code
-
-      - from: ValidateCode
-        to: StorePaired
-        on: check_code
-        guard: code_correct
-
-      - from: ValidateCode
-        to: Idle
-        on: check_code
-        guard: code_wrong
-        updates:
-          code_attempts: code_attempts + 1
-
-      - from: StorePaired
-        to: Paired
-        on: finalise
-        do: store_device
-        sends:
-          - to: client
-            msg: pair_complete
-            fields:
-              key: backend_shared_key
-              secret: '"dev_secret_1"'
-        updates:
-          device_secret: '"dev_secret_1"'
-          paired_devices: 'paired_devices \union {"client_static"}'
-          active_tokens: 'active_tokens \ {current_token}'
-          used_tokens: 'used_tokens \union {current_token}'
-
-      # Reconnect (protocol v2 section 10). The backend learns the
-      # client's static key only by decrypting message 1, and finds the
-      # pairing record by that key.
+      # Reconnect (protocol v2 section 10). The backend starts Paired: it
+      # holds the pairing records the ceremony (protocol/pairing.yaml)
+      # produced. It learns the client's static key only by decrypting
+      # message 1, and finds the pairing record by that key.
       - from: Paired
         to: LookupRecord
         on: recv session_message1
@@ -312,9 +212,10 @@ actors:
         updates:
           backend_session_eph: '"backend_eph"'
 
-      # No record for the key: abort silently (section 14).
+      # No record for the key: abort silently (section 14) and keep
+      # listening.
       - from: LookupRecord
-        to: Idle
+        to: Paired
         on: lookup
         guard: record_unknown
 
@@ -328,12 +229,12 @@ actors:
           confirmed_session_key: recv_msg.key
 
       - from: AwaitConfirm
-        to: Idle
+        to: Paired
         on: recv session_confirm
         guard: confirm_invalid
 
       - from: AwaitConfirm
-        to: Idle
+        to: Paired
         on: handshake_deadline
 
       # ============================================================
@@ -575,13 +476,13 @@ actors:
           - reset_alt_ready
           - start_backoff_timer
 
-      # Re-enter pairing on disconnect.
+      # Back to awaiting a reconnect handshake on disconnect.
       - from: RelayConnected
         to: Paired
         on: disconnect
 
   client:
-    initial: Idle
+    initial: Paired
     states:
       # Superstate: all transport path states inherit data-forwarding.
       Connected:
@@ -600,55 +501,11 @@ actors:
           - {on: alt_datagram, emits: [deliver_recv_datagram]}
     transitions:
       # ============================================================
-      # Phase 1: Pairing
+      # Phase 1: Handshake
       # ============================================================
 
-      - from: Idle
-        to: ObtainBackchannelSecret
-        on: backchannel_received
-
-      - from: ObtainBackchannelSecret
-        to: ConnectRelay
-        on: secret_parsed
-
-      - from: ConnectRelay
-        to: GenKeyPair
-        on: relay_connected
-
-      - from: GenKeyPair
-        to: WaitAck
-        on: key_pair_generated
-        do: send_pair_hello
-        sends:
-          - to: backend
-            msg: pair_hello
-            fields:
-              token: current_token
-              pubkey: '"client_pub"'
-
-      - from: WaitAck
-        to: E2EReady
-        on: recv pair_hello_ack
-        do: derive_secret
-        updates:
-          received_backend_pub: recv_msg.pubkey
-          client_shared_key: 'DeriveKey("client_pub", recv_msg.pubkey)'
-
-      - from: E2EReady
-        to: ShowCode
-        on: recv pair_confirm
-        updates:
-          client_code: 'DeriveCode(received_backend_pub, "client_pub")'
-
-      - from: ShowCode
-        to: WaitPairComplete
-        on: code_displayed
-
-      - from: WaitPairComplete
-        to: Paired
-        on: recv pair_complete
-        do: store_secret
-
+      # The client starts Paired: it holds the pairing record the
+      # ceremony (protocol/pairing.yaml) produced.
       - from: Paired
         to: Reconnect
         on: app_launch
@@ -810,7 +667,7 @@ actors:
           - close_alt_path
           - reset_alt_ready
 
-      # Re-enter pairing on disconnect.
+      # Back to awaiting a reconnect handshake on disconnect.
       - from: RelayConnected
         to: Paired
         on: disconnect
@@ -841,38 +698,6 @@ actors:
         on: backend_disconnect
 
 structs:
-  ECDHState:
-    backend_pub:
-      type: string
-      initial: '""'
-      desc: backend ECDH public key
-    client_pub:
-      type: string
-      initial: '""'
-      desc: pubkey received from client
-    shared_key:
-      type: string
-      initial: '""'
-      desc: ECDH-derived shared key
-    code:
-      type: string
-      initial: '""'
-      desc: confirmation code derived from pubkeys
-
-  TokenState:
-    current:
-      type: string
-      initial: '""'
-      desc: pairing token currently in play
-    active:
-      type: set<string>
-      initial: '{}'
-      desc: set of valid (non-revoked) tokens
-    used:
-      type: set<string>
-      initial: '{}'
-      desc: set of revoked tokens
-
   BackendPathState:
     active_path:
       type: string
@@ -926,67 +751,11 @@ structs:
       desc: 'stable per-session identifier; pair IDs are <<local_cand_id, remote_cand_id>>'
 
 vars:
-  # --- Phase 1: Pairing ---
-  current_token:
-    type: string
-    initial: '"none"'
-    desc: pairing token currently in play
-  active_tokens:
-    type: set<string>
-    initial: '{}'
-    desc: set of valid (non-revoked) tokens
-  used_tokens:
-    type: set<string>
-    initial: '{}'
-    desc: set of revoked tokens
-  backend_ecdh_pub:
-    type: string
-    initial: '"none"'
-    desc: backend ECDH public key
-  received_client_pub:
-    type: string
-    initial: '"none"'
-    desc: pubkey backend received in pair_hello
-  received_backend_pub:
-    type: string
-    initial: '"none"'
-    desc: pubkey client received in pair_hello_ack
-  backend_shared_key:
-    type: string
-    initial: '<<"none">>'
-    desc: ECDH key derived by backend
-  client_shared_key:
-    type: string
-    initial: '<<"none">>'
-    desc: ECDH key derived by client
-  backend_code:
-    type: string
-    initial: '<<"none">>'
-    desc: code computed by backend
-  client_code:
-    type: string
-    initial: '<<"none">>'
-    desc: code computed by client
-  received_code:
-    type: string
-    initial: '<<"none">>'
-    desc: code entered via CLI
-  cli_entered_code:
-    type: string
-    initial: '<<"none">>'
-    desc: staging for CLI code input
-  code_attempts:
-    type: int
-    initial: '0'
-    desc: failed code submission attempts
-  device_secret:
-    type: string
-    initial: '"none"'
-    desc: persistent device secret
+  # --- Phase 1: Handshake ---
   paired_devices:
     type: set<string>
-    initial: '{}'
-    desc: static keys of devices that completed pairing (the backend holds a record for each)
+    initial: '{"client_static"}'
+    desc: static keys of devices that completed pairing (the backend holds a record for each, produced by the pairing ceremony)
   received_peer_static:
     type: string
     initial: '"none"'
@@ -1003,32 +772,10 @@ vars:
     type: string
     initial: '<<"none">>'
     desc: key the accepted confirm record was sealed under
-  secret_published:
-    type: bool
-    initial: 'FALSE'
-    desc: whether token has been published via backchannel
   recv_msg:
     type: string
     initial: '[type |-> "none"]'
     desc: last received message (staging)
-
-  # --- Adversary (Phase 1 only) ---
-  adversary_keys:
-    type: set<string>
-    initial: '{}'
-    desc: encryption keys the adversary knows
-  adv_ecdh_pub:
-    type: string
-    initial: '"adv_pub"'
-    desc: adversary's ECDH public key
-  adv_saved_client_pub:
-    type: string
-    initial: '"none"'
-    desc: real client pubkey saved during MitM
-  adv_saved_server_pub:
-    type: string
-    initial: '"none"'
-    desc: real backend pubkey saved during MitM
 
   # --- Phase 2: Transport ---
   local_pair_check_challenge:
@@ -1118,10 +865,6 @@ vars:
 
 guards:
   # Phase 1
-  token_valid: 'recv_msg.token \in active_tokens'
-  token_invalid: 'recv_msg.token \notin active_tokens'
-  code_correct: received_code = backend_code
-  code_wrong: received_code /= backend_code
   record_known: 'received_peer_static \in paired_devices'
   record_unknown: 'received_peer_static \notin paired_devices'
   confirm_valid: 'recv_msg.key = SessionKey(received_client_eph, backend_session_eph)'
@@ -1136,18 +879,6 @@ guards:
   at_max_failures: 'ping_failures + 1 >= max_ping_failures'
 
 operators:
-  KeyRank:
-    params: k
-    expr: 'CASE k = "adv_pub" -> 0 [] k = "client_pub" -> 1 [] k = "backend_pub" -> 2 [] OTHER -> 3'
-    desc: deterministic ordering for ECDH
-  DeriveKey:
-    params: a, b
-    expr: 'IF KeyRank(a) <= KeyRank(b) THEN <<"ecdh", a, b>> ELSE <<"ecdh", b, a>>'
-    desc: symbolic ECDH
-  DeriveCode:
-    params: a, b
-    expr: 'IF KeyRank(a) <= KeyRank(b) THEN <<"code", a, b>> ELSE <<"code", b, a>>'
-    desc: confirmation code from pubkeys
   Min:
     params: a, b
     expr: 'IF a < b THEN a ELSE b'
@@ -1169,59 +900,24 @@ operators:
 # The names here become PlantUML superstates. For TLA+ export, each
 # phase generates an independent spec with only its relevant variables.
 phases:
-  Pairing:
+  Handshake:
     states:
-      # Backend pairing states
-      - Idle
-      - GenerateToken
-      - RegisterRelay
-      - WaitingForClient
-      - DeriveSecret
-      - SendAck
-      - WaitingForCode
-      - ValidateCode
-      - StorePaired
+      # Backend handshake states
       - Paired
       - LookupRecord
       - AwaitConfirm
       - SessionActive
-      # Client pairing states
-      - ObtainBackchannelSecret
-      - ConnectRelay
-      - GenKeyPair
-      - WaitAck
-      - E2EReady
-      - ShowCode
-      - WaitPairComplete
+      # Client handshake states
       - Reconnect
       - AwaitMessage2
     vars:
-      - current_token
-      - active_tokens
-      - used_tokens
-      - backend_ecdh_pub
-      - received_client_pub
-      - received_backend_pub
-      - backend_shared_key
-      - client_shared_key
-      - backend_code
-      - client_code
-      - received_code
-      - cli_entered_code
-      - code_attempts
-      - device_secret
       - paired_devices
       - received_peer_static
       - received_client_eph
       - backend_session_eph
       - confirmed_session_key
-      - secret_published
       - recv_msg
-      - adversary_keys
-      - adv_ecdh_pub
-      - adv_saved_client_pub
-      - adv_saved_server_pub
-    adversary: true
+    adversary: false
   Transport:
     states:
       # Backend transport states
@@ -1255,64 +951,6 @@ phases:
       - alt_signal
     adversary: false
 
-# The adversary is only active during the pairing phase. Once the
-# backend reaches transport states, the adversary self-disables.
-# This prevents combinatorial explosion from adversary interleavings
-# with transport events that can never interact with pairing.
-adversary_guard: 'backend_state \notin {backend_RelayConnected, backend_CandidatesAdvertised, backend_AltActive, backend_AltDegraded, backend_RelayBackoff}'
-
-adversary:
-  - name: QR_shoulder_surf
-    desc: observe QR code content
-    code: |
-      await current_token /= "none";
-      adversary_knowledge := adversary_knowledge \union {[type |-> "qr_token", token |-> current_token]};
-  - name: MitM_pair_hello
-    desc: intercept pair_hello and substitute adversary pubkey
-    code: |
-      await Len(chan_client_backend) > 0 /\ Head(chan_client_backend).type = MSG_pair_hello;
-      adv_saved_client_pub := Head(chan_client_backend).pubkey;
-      chan_client_backend := <<[type |-> MSG_pair_hello, token |-> Head(chan_client_backend).token, pubkey |-> adv_ecdh_pub]>> \o Tail(chan_client_backend);
-  - name: MitM_pair_hello_ack
-    desc: intercept pair_hello_ack and substitute adversary pubkey
-    code: |
-      await Len(chan_backend_client) > 0 /\ Head(chan_backend_client).type = MSG_pair_hello_ack;
-      adv_saved_server_pub := Head(chan_backend_client).pubkey;
-      adversary_keys := adversary_keys \union {DeriveKey(adv_ecdh_pub, adv_saved_server_pub), DeriveKey(adv_ecdh_pub, adv_saved_client_pub)};
-      chan_backend_client := <<[type |-> MSG_pair_hello_ack, pubkey |-> adv_ecdh_pub]>> \o Tail(chan_backend_client);
-  - name: MitM_reencrypt_secret
-    desc: decrypt pair_complete with MitM key
-    code: |
-      await Len(chan_backend_client) > 0 /\ Head(chan_backend_client).type = MSG_pair_complete /\ Head(chan_backend_client).key \in adversary_keys;
-      with msg = Head(chan_backend_client) do
-        adversary_knowledge := adversary_knowledge \union {[type |-> "plaintext_secret", secret |-> msg.secret]};
-        chan_backend_client := <<[type |-> MSG_pair_complete, key |-> DeriveKey(adv_ecdh_pub, adv_saved_client_pub), secret |-> msg.secret]>> \o Tail(chan_backend_client);
-      end with;
-  - name: concurrent_pair
-    desc: race a forged pair_hello using shoulder-surfed token
-    code: |
-      await \E m \in adversary_knowledge : m = [type |-> "qr_token", token |-> current_token];
-      await Len(chan_client_backend) < 3;
-      chan_client_backend := Append(chan_client_backend, [type |-> MSG_pair_hello, token |-> current_token, pubkey |-> adv_ecdh_pub]);
-  - name: token_bruteforce
-    desc: send pair_hello with fabricated token
-    code: |
-      await Len(chan_client_backend) < 3;
-      chan_client_backend := Append(chan_client_backend, [type |-> MSG_pair_hello, token |-> "fake_token", pubkey |-> adv_ecdh_pub]);
-  - name: code_guess
-    desc: submit fabricated confirmation code
-    code: |
-      await backend_state = backend_WaitingForCode;
-      cli_entered_code := <<"guess", "000000">>;
-  - name: session_replay
-    desc: replay a recorded session_message1 or session_confirm (audit H1)
-    code: |
-      await Len(chan_client_backend) < 3;
-      await \E m \in adversary_knowledge : m.type \in {MSG_session_message1, MSG_session_confirm};
-      with msg \in {m \in adversary_knowledge : m.type \in {MSG_session_message1, MSG_session_confirm}} do
-        chan_client_backend := Append(chan_client_backend, msg);
-      end with;
-
 constants:
   - name: Challenges
     type: set<string>
@@ -1320,19 +958,10 @@ constants:
     desc: possible challenge values (verifies protocol works for any challenge)
 
 properties:
-  # --- Phase 1: Security ---
-  - name: NoTokenReuse
-    kind: invariant
-    expr: 'used_tokens \intersect active_tokens = {}'
-    desc: A revoked pairing token is never accepted again
-  - name: MitMDetectedByCodeMismatch
-    kind: invariant
-    expr: '(backend_shared_key \in adversary_keys /\ backend_code /= <<"none">> /\ client_code /= <<"none">>) => backend_code /= client_code'
-    desc: MitM produces mismatched codes
-  - name: MitMPrevented
-    kind: invariant
-    expr: 'backend_shared_key \in adversary_keys => backend_state \notin {backend_StorePaired, backend_Paired, backend_LookupRecord, backend_AwaitConfirm, backend_SessionActive}'
-    desc: Compromised key prevents pairing completion
+  # --- Phase 1: Handshake ---
+  # Lifecycle assertions about the reconnect handshake. No TLC module
+  # checks them (protogen does not export the Handshake phase; 🎯T55);
+  # the handshake's security is ProVerif's (formal/proverif/session.pv).
   - name: AuthRequiresCompletedPairing
     kind: invariant
     expr: 'backend_state = backend_SessionActive => received_peer_static \in paired_devices'
@@ -1341,11 +970,6 @@ properties:
     kind: invariant
     expr: 'backend_state = backend_SessionActive => (backend_session_eph /= "none" /\ confirmed_session_key = SessionKey(received_client_eph, backend_session_eph))'
     desc: 'The backend reaches SessionActive only on a confirm sealed under this handshake''s keys (fresh responder ephemeral), so a replayed message 1 or confirm never establishes a session (section 7; audit H1)'
-  - name: DeviceSecretSecrecy
-    kind: invariant
-    expr: '\A m \in adversary_knowledge : "type" \in DOMAIN m => m.type /= "plaintext_secret"'
-    desc: Adversary never learns device secret
-
   # --- Phase 2: Transport ---
   - name: PathConsistency
     kind: invariant

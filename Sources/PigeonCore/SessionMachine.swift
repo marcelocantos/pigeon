@@ -7,15 +7,6 @@
 import Foundation
 
 public enum SessionBackendState: String, Sendable {
-    case idle = "Idle"
-    case generateToken = "GenerateToken"
-    case registerRelay = "RegisterRelay"
-    case waitingForClient = "WaitingForClient"
-    case deriveSecret = "DeriveSecret"
-    case sendAck = "SendAck"
-    case waitingForCode = "WaitingForCode"
-    case validateCode = "ValidateCode"
-    case storePaired = "StorePaired"
     case paired = "Paired"
     case lookupRecord = "LookupRecord"
     case awaitConfirm = "AwaitConfirm"
@@ -28,14 +19,6 @@ public enum SessionBackendState: String, Sendable {
 }
 
 public enum SessionClientState: String, Sendable {
-    case idle = "Idle"
-    case obtainBackchannelSecret = "ObtainBackchannelSecret"
-    case connectRelay = "ConnectRelay"
-    case genKeyPair = "GenKeyPair"
-    case waitAck = "WaitAck"
-    case e2EReady = "E2EReady"
-    case showCode = "ShowCode"
-    case waitPairComplete = "WaitPairComplete"
     case paired = "Paired"
     case reconnect = "Reconnect"
     case awaitMessage2 = "AwaitMessage2"
@@ -72,10 +55,6 @@ public enum SessionWire {
 public enum SessionProtocol {
 
     public enum MessageType: String, Sendable {
-        case pairHello = "pair_hello"
-        case pairHelloAck = "pair_hello_ack"
-        case pairConfirm = "pair_confirm"
-        case pairComplete = "pair_complete"
         case sessionMessage1 = "session_message1"
         case sessionMessage2 = "session_message2"
         case sessionConfirm = "session_confirm"
@@ -87,10 +66,6 @@ public enum SessionProtocol {
     }
 
     public enum GuardID: String, Sendable {
-        case tokenValid = "token_valid"
-        case tokenInvalid = "token_invalid"
-        case codeCorrect = "code_correct"
-        case codeWrong = "code_wrong"
         case recordKnown = "record_known"
         case recordUnknown = "record_unknown"
         case confirmValid = "confirm_valid"
@@ -105,16 +80,10 @@ public enum SessionProtocol {
     }
 
     public enum ActionID: String, Sendable {
-        case generateToken = "generate_token"
-        case registerRelay = "register_relay"
-        case deriveSecret = "derive_secret"
-        case storeDevice = "store_device"
         case writeMessage2 = "write_message2"
         case activateLan = "activate_lan"
         case fallbackToRelay = "fallback_to_relay"
         case resetFailures = "reset_failures"
-        case sendPairHello = "send_pair_hello"
-        case storeSecret = "store_secret"
         case dialCandidate = "dial_candidate"
         case bridgeStreams = "bridge_streams"
         case unbridge = "unbridge"
@@ -140,14 +109,6 @@ public enum SessionProtocol {
         case pingTick = "ping_tick"
         case backoffExpired = "backoff_expired"
         case candidatesTimeout = "candidates_timeout"
-        case cliInitPair = "cli_init_pair"
-        case tokenCreated = "token_created"
-        case relayRegistered = "relay_registered"
-        case ecdhComplete = "ecdh_complete"
-        case signalCodeDisplay = "signal_code_display"
-        case cliCodeEntered = "cli_code_entered"
-        case checkCode = "check_code"
-        case finalise = "finalise"
         case lookup = "lookup"
         case handshakeDeadline = "handshake_deadline"
         case sessionEstablished = "session_established"
@@ -155,12 +116,8 @@ public enum SessionProtocol {
         case candidatesChanged = "candidates_changed"
         case candidatesRefreshTick = "candidates_refresh_tick"
         case disconnect = "disconnect"
-        case backchannelReceived = "backchannel_received"
-        case secretParsed = "secret_parsed"
-        case relayConnected = "relay_connected"
-        case keyPairGenerated = "key_pair_generated"
-        case codeDisplayed = "code_displayed"
         case appLaunch = "app_launch"
+        case relayConnected = "relay_connected"
         case verifyTimeout = "verify_timeout"
         case altError = "alt_error"
         case relayOk = "relay_ok"
@@ -168,14 +125,10 @@ public enum SessionProtocol {
         case clientConnect = "client_connect"
         case clientDisconnect = "client_disconnect"
         case backendDisconnect = "backend_disconnect"
-        case recvPairHello = "recv_pair_hello"
         case recvSessionMessage1 = "recv_session_message1"
         case recvSessionConfirm = "recv_session_confirm"
         case recvPairCheck = "recv_pair_check"
         case recvPathPong = "recv_path_pong"
-        case recvPairHelloAck = "recv_pair_hello_ack"
-        case recvPairConfirm = "recv_pair_confirm"
-        case recvPairComplete = "recv_pair_complete"
         case recvSessionMessage2 = "recv_session_message2"
         case recvCandidates = "recv_candidates"
         case recvPairCheckAck = "recv_pair_check_ack"
@@ -211,26 +164,15 @@ public enum SessionProtocol {
 
 
     /// backend transitions.
-    public static let backendInitial: SessionBackendState = .idle
+    public static let backendInitial: SessionBackendState = .paired
 
     public static let backendTransitions: [(from: String, to: String, on: String, onKind: String, guard: String?, action: String?, sends: [(to: String, msg: String)])] = [
-        (from: "Idle", to: "GenerateToken", on: "cli_init_pair", onKind: "internal", guard: nil, action: "generate_token", sends: []),
-        (from: "GenerateToken", to: "RegisterRelay", on: "token_created", onKind: "internal", guard: nil, action: "register_relay", sends: []),
-        (from: "RegisterRelay", to: "WaitingForClient", on: "relay_registered", onKind: "internal", guard: nil, action: nil, sends: []),
-        (from: "WaitingForClient", to: "DeriveSecret", on: "pair_hello", onKind: "recv", guard: "token_valid", action: "derive_secret", sends: []),
-        (from: "WaitingForClient", to: "Idle", on: "pair_hello", onKind: "recv", guard: "token_invalid", action: nil, sends: []),
-        (from: "DeriveSecret", to: "SendAck", on: "ecdh_complete", onKind: "internal", guard: nil, action: nil, sends: [(to: "client", msg: "pair_hello_ack")]),
-        (from: "SendAck", to: "WaitingForCode", on: "signal_code_display", onKind: "internal", guard: nil, action: nil, sends: [(to: "client", msg: "pair_confirm")]),
-        (from: "WaitingForCode", to: "ValidateCode", on: "cli_code_entered", onKind: "internal", guard: nil, action: nil, sends: []),
-        (from: "ValidateCode", to: "StorePaired", on: "check_code", onKind: "internal", guard: "code_correct", action: nil, sends: []),
-        (from: "ValidateCode", to: "Idle", on: "check_code", onKind: "internal", guard: "code_wrong", action: nil, sends: []),
-        (from: "StorePaired", to: "Paired", on: "finalise", onKind: "internal", guard: nil, action: "store_device", sends: [(to: "client", msg: "pair_complete")]),
         (from: "Paired", to: "LookupRecord", on: "session_message1", onKind: "recv", guard: nil, action: nil, sends: []),
         (from: "LookupRecord", to: "AwaitConfirm", on: "lookup", onKind: "internal", guard: "record_known", action: "write_message2", sends: [(to: "client", msg: "session_message2")]),
-        (from: "LookupRecord", to: "Idle", on: "lookup", onKind: "internal", guard: "record_unknown", action: nil, sends: []),
+        (from: "LookupRecord", to: "Paired", on: "lookup", onKind: "internal", guard: "record_unknown", action: nil, sends: []),
         (from: "AwaitConfirm", to: "SessionActive", on: "session_confirm", onKind: "recv", guard: "confirm_valid", action: nil, sends: []),
-        (from: "AwaitConfirm", to: "Idle", on: "session_confirm", onKind: "recv", guard: "confirm_invalid", action: nil, sends: []),
-        (from: "AwaitConfirm", to: "Idle", on: "handshake_deadline", onKind: "internal", guard: nil, action: nil, sends: []),
+        (from: "AwaitConfirm", to: "Paired", on: "session_confirm", onKind: "recv", guard: "confirm_invalid", action: nil, sends: []),
+        (from: "AwaitConfirm", to: "Paired", on: "handshake_deadline", onKind: "internal", guard: nil, action: nil, sends: []),
         (from: "SessionActive", to: "RelayConnected", on: "session_established", onKind: "internal", guard: nil, action: nil, sends: []),
         (from: "RelayConnected", to: "CandidatesAdvertised", on: "candidates_gathered", onKind: "internal", guard: nil, action: nil, sends: [(to: "client", msg: "candidates")]),
         (from: "CandidatesAdvertised", to: "AltActive", on: "pair_check", onKind: "recv", guard: "challenge_valid", action: "activate_lan", sends: [(to: "client", msg: "pair_check_ack")]),
@@ -283,17 +225,9 @@ public enum SessionProtocol {
     ]
 
     /// client transitions.
-    public static let clientInitial: SessionClientState = .idle
+    public static let clientInitial: SessionClientState = .paired
 
     public static let clientTransitions: [(from: String, to: String, on: String, onKind: String, guard: String?, action: String?, sends: [(to: String, msg: String)])] = [
-        (from: "Idle", to: "ObtainBackchannelSecret", on: "backchannel_received", onKind: "internal", guard: nil, action: nil, sends: []),
-        (from: "ObtainBackchannelSecret", to: "ConnectRelay", on: "secret_parsed", onKind: "internal", guard: nil, action: nil, sends: []),
-        (from: "ConnectRelay", to: "GenKeyPair", on: "relay_connected", onKind: "internal", guard: nil, action: nil, sends: []),
-        (from: "GenKeyPair", to: "WaitAck", on: "key_pair_generated", onKind: "internal", guard: nil, action: "send_pair_hello", sends: [(to: "backend", msg: "pair_hello")]),
-        (from: "WaitAck", to: "E2EReady", on: "pair_hello_ack", onKind: "recv", guard: nil, action: "derive_secret", sends: []),
-        (from: "E2EReady", to: "ShowCode", on: "pair_confirm", onKind: "recv", guard: nil, action: nil, sends: []),
-        (from: "ShowCode", to: "WaitPairComplete", on: "code_displayed", onKind: "internal", guard: nil, action: nil, sends: []),
-        (from: "WaitPairComplete", to: "Paired", on: "pair_complete", onKind: "recv", guard: nil, action: "store_secret", sends: []),
         (from: "Paired", to: "Reconnect", on: "app_launch", onKind: "internal", guard: nil, action: nil, sends: []),
         (from: "Reconnect", to: "AwaitMessage2", on: "relay_connected", onKind: "internal", guard: nil, action: nil, sends: [(to: "backend", msg: "session_message1")]),
         (from: "AwaitMessage2", to: "SessionActive", on: "session_message2", onKind: "recv", guard: nil, action: nil, sends: [(to: "backend", msg: "session_confirm")]),
@@ -362,22 +296,10 @@ public final class SessionBackendMachine: @unchecked Sendable {
     public typealias CmdID = SessionProtocol.CmdID
 
     public private(set) var state: SessionBackendState
-    public var currentToken: String // pairing token currently in play
-    public var activeTokens: String // set of valid (non-revoked) tokens
-    public var usedTokens: String // set of revoked tokens
-    public var backendEcdhPub: String // backend ECDH public key
-    public var receivedClientPub: String // pubkey backend received in pair_hello
-    public var backendSharedKey: String // ECDH key derived by backend
-    public var backendCode: String // code computed by backend
-    public var receivedCode: String // code entered via CLI
-    public var codeAttempts: Int // failed code submission attempts
-    public var deviceSecret: String // persistent device secret
-    public var pairedDevices: String // static keys of devices that completed pairing (the backend holds a record for each)
     public var receivedPeerStatic: String // initiator static key decrypted from session_message1
     public var receivedClientEph: String // initiator ephemeral from session_message1
     public var backendSessionEph: String // the backend's fresh ephemeral for this handshake (session_message2)
     public var confirmedSessionKey: String // key the accepted confirm record was sealed under
-    public var secretPublished: Bool // whether token has been published via backchannel
     public var pingFailures: Int // consecutive failed pings
     public var backoffLevel: Int // exponential backoff level
     public var bActivePath: String // backend active path
@@ -389,23 +311,11 @@ public final class SessionBackendMachine: @unchecked Sendable {
     public var actions: [ActionID: () throws -> Void] = [:]
 
     public init() {
-        self.state = .idle
-        self.currentToken = "none"
-        self.activeTokens = ""
-        self.usedTokens = ""
-        self.backendEcdhPub = "none"
-        self.receivedClientPub = "none"
-        self.backendSharedKey = ""
-        self.backendCode = ""
-        self.receivedCode = ""
-        self.codeAttempts = 0
-        self.deviceSecret = "none"
-        self.pairedDevices = ""
+        self.state = .paired
         self.receivedPeerStatic = "none"
         self.receivedClientEph = "none"
         self.backendSessionEph = "none"
         self.confirmedSessionKey = ""
-        self.secretPublished = false
         self.pingFailures = 0
         self.backoffLevel = 0
         self.bActivePath = "relay"
@@ -418,56 +328,6 @@ public final class SessionBackendMachine: @unchecked Sendable {
     @discardableResult
     public func handleEvent(_ ev: EventID) throws -> [CmdID] {
         switch (state, ev) {
-        case (.idle, .cliInitPair):
-            try actions[.generateToken]?()
-            currentToken = "tok_1"
-            // active_tokens: active_tokens \union {"tok_1"} (set by action)
-            state = .generateToken
-            return []
-        case (.generateToken, .tokenCreated):
-            try actions[.registerRelay]?()
-            state = .registerRelay
-            return []
-        case (.registerRelay, .relayRegistered):
-            secretPublished = true
-            state = .waitingForClient
-            return []
-        case (.waitingForClient, .recvPairHello) where guards[.tokenValid]?() == true:
-            try actions[.deriveSecret]?()
-            // received_client_pub: recv_msg.pubkey (set by action)
-            backendEcdhPub = "backend_pub"
-            // backend_shared_key: DeriveKey("backend_pub", recv_msg.pubkey) (set by action)
-            // backend_code: DeriveCode("backend_pub", recv_msg.pubkey) (set by action)
-            state = .deriveSecret
-            return []
-        case (.waitingForClient, .recvPairHello) where guards[.tokenInvalid]?() == true:
-            state = .idle
-            return []
-        case (.deriveSecret, .ecdhComplete):
-            state = .sendAck
-            return []
-        case (.sendAck, .signalCodeDisplay):
-            state = .waitingForCode
-            return []
-        case (.waitingForCode, .cliCodeEntered):
-            // received_code: cli_entered_code (set by action)
-            state = .validateCode
-            return []
-        case (.validateCode, .checkCode) where guards[.codeCorrect]?() == true:
-            state = .storePaired
-            return []
-        case (.validateCode, .checkCode) where guards[.codeWrong]?() == true:
-            // code_attempts: code_attempts + 1 (set by action)
-            state = .idle
-            return []
-        case (.storePaired, .finalise):
-            try actions[.storeDevice]?()
-            deviceSecret = "dev_secret_1"
-            // paired_devices: paired_devices \union {"client_static"} (set by action)
-            // active_tokens: active_tokens \ {current_token} (set by action)
-            // used_tokens: used_tokens \union {current_token} (set by action)
-            state = .paired
-            return []
         case (.paired, .recvSessionMessage1):
             // received_peer_static: recv_msg.static (set by action)
             // received_client_eph: recv_msg.eph (set by action)
@@ -479,17 +339,17 @@ public final class SessionBackendMachine: @unchecked Sendable {
             state = .awaitConfirm
             return []
         case (.lookupRecord, .lookup) where guards[.recordUnknown]?() == true:
-            state = .idle
+            state = .paired
             return []
         case (.awaitConfirm, .recvSessionConfirm) where guards[.confirmValid]?() == true:
             // confirmed_session_key: recv_msg.key (set by action)
             state = .sessionActive
             return []
         case (.awaitConfirm, .recvSessionConfirm) where guards[.confirmInvalid]?() == true:
-            state = .idle
+            state = .paired
             return []
         case (.awaitConfirm, .handshakeDeadline):
-            state = .idle
+            state = .paired
             return []
         case (.sessionActive, .sessionEstablished):
             state = .relayConnected
@@ -697,17 +557,6 @@ public final class SessionBackendMachine: @unchecked Sendable {
     @discardableResult
     public func handleMessage(_ msg: MessageType) throws -> SessionBackendState? {
         switch (state, msg) {
-        case (.waitingForClient, .pairHello) where guards[.tokenValid]?() == true:
-            try actions[.deriveSecret]?()
-            // received_client_pub: recv_msg.pubkey (set by action)
-            backendEcdhPub = "backend_pub"
-            // backend_shared_key: DeriveKey("backend_pub", recv_msg.pubkey) (set by action)
-            // backend_code: DeriveCode("backend_pub", recv_msg.pubkey) (set by action)
-            state = .deriveSecret
-            return state
-        case (.waitingForClient, .pairHello) where guards[.tokenInvalid]?() == true:
-            state = .idle
-            return state
         case (.paired, .sessionMessage1):
             // received_peer_static: recv_msg.static (set by action)
             // received_client_eph: recv_msg.eph (set by action)
@@ -718,7 +567,7 @@ public final class SessionBackendMachine: @unchecked Sendable {
             state = .sessionActive
             return state
         case (.awaitConfirm, .sessionConfirm) where guards[.confirmInvalid]?() == true:
-            state = .idle
+            state = .paired
             return state
         case (.candidatesAdvertised, .pairCheck) where guards[.challengeValid]?() == true:
             try actions[.activateLan]?()
@@ -747,49 +596,6 @@ public final class SessionBackendMachine: @unchecked Sendable {
     @discardableResult
     public func step() throws -> SessionBackendState? {
         switch state {
-        case .idle:
-            try actions[.generateToken]?()
-            currentToken = "tok_1"
-            // active_tokens: active_tokens \union {"tok_1"} (set by action)
-            state = .generateToken
-            return state
-        case .generateToken:
-            try actions[.registerRelay]?()
-            state = .registerRelay
-            return state
-        case .registerRelay:
-            secretPublished = true
-            state = .waitingForClient
-            return state
-        case .deriveSecret:
-            state = .sendAck
-            return state
-        case .sendAck:
-            state = .waitingForCode
-            return state
-        case .waitingForCode:
-            // received_code: cli_entered_code (set by action)
-            state = .validateCode
-            return state
-        case .validateCode:
-            if guards[.codeCorrect]?() == true {
-                state = .storePaired
-                return state
-            }
-            if guards[.codeWrong]?() == true {
-                // code_attempts: code_attempts + 1 (set by action)
-                state = .idle
-                return state
-            }
-            return nil
-        case .storePaired:
-            try actions[.storeDevice]?()
-            deviceSecret = "dev_secret_1"
-            // paired_devices: paired_devices \union {"client_static"} (set by action)
-            // active_tokens: active_tokens \ {current_token} (set by action)
-            // used_tokens: used_tokens \union {current_token} (set by action)
-            state = .paired
-            return state
         case .lookupRecord:
             if guards[.recordKnown]?() == true {
                 try actions[.writeMessage2]?()
@@ -798,12 +604,12 @@ public final class SessionBackendMachine: @unchecked Sendable {
                 return state
             }
             if guards[.recordUnknown]?() == true {
-                state = .idle
+                state = .paired
                 return state
             }
             return nil
         case .awaitConfirm:
-            state = .idle
+            state = .paired
             return state
         case .sessionActive:
             state = .relayConnected
@@ -823,9 +629,6 @@ public final class SessionClientMachine: @unchecked Sendable {
     public typealias CmdID = SessionProtocol.CmdID
 
     public private(set) var state: SessionClientState
-    public var receivedBackendPub: String // pubkey client received in pair_hello_ack
-    public var clientSharedKey: String // ECDH key derived by client
-    public var clientCode: String // code computed by client
     public var cActivePath: String // client active path
     public var cDispatcherPath: String // client datagram dispatcher binding
     public var altSignal: String // AltReady notification state
@@ -834,10 +637,7 @@ public final class SessionClientMachine: @unchecked Sendable {
     public var actions: [ActionID: () throws -> Void] = [:]
 
     public init() {
-        self.state = .idle
-        self.receivedBackendPub = "none"
-        self.clientSharedKey = ""
-        self.clientCode = ""
+        self.state = .paired
         self.cActivePath = "relay"
         self.cDispatcherPath = "relay"
         self.altSignal = "pending"
@@ -847,36 +647,6 @@ public final class SessionClientMachine: @unchecked Sendable {
     @discardableResult
     public func handleEvent(_ ev: EventID) throws -> [CmdID] {
         switch (state, ev) {
-        case (.idle, .backchannelReceived):
-            state = .obtainBackchannelSecret
-            return []
-        case (.obtainBackchannelSecret, .secretParsed):
-            state = .connectRelay
-            return []
-        case (.connectRelay, .relayConnected):
-            state = .genKeyPair
-            return []
-        case (.genKeyPair, .keyPairGenerated):
-            try actions[.sendPairHello]?()
-            state = .waitAck
-            return []
-        case (.waitAck, .recvPairHelloAck):
-            try actions[.deriveSecret]?()
-            // received_backend_pub: recv_msg.pubkey (set by action)
-            // client_shared_key: DeriveKey("client_pub", recv_msg.pubkey) (set by action)
-            state = .e2EReady
-            return []
-        case (.e2EReady, .recvPairConfirm):
-            // client_code: DeriveCode(received_backend_pub, "client_pub") (set by action)
-            state = .showCode
-            return []
-        case (.showCode, .codeDisplayed):
-            state = .waitPairComplete
-            return []
-        case (.waitPairComplete, .recvPairComplete):
-            try actions[.storeSecret]?()
-            state = .paired
-            return []
         case (.paired, .appLaunch):
             state = .reconnect
             return []
@@ -1044,20 +814,6 @@ public final class SessionClientMachine: @unchecked Sendable {
     @discardableResult
     public func handleMessage(_ msg: MessageType) throws -> SessionClientState? {
         switch (state, msg) {
-        case (.waitAck, .pairHelloAck):
-            try actions[.deriveSecret]?()
-            // received_backend_pub: recv_msg.pubkey (set by action)
-            // client_shared_key: DeriveKey("client_pub", recv_msg.pubkey) (set by action)
-            state = .e2EReady
-            return state
-        case (.e2EReady, .pairConfirm):
-            // client_code: DeriveCode(received_backend_pub, "client_pub") (set by action)
-            state = .showCode
-            return state
-        case (.waitPairComplete, .pairComplete):
-            try actions[.storeSecret]?()
-            state = .paired
-            return state
         case (.awaitMessage2, .sessionMessage2):
             state = .sessionActive
             return state
@@ -1091,22 +847,6 @@ public final class SessionClientMachine: @unchecked Sendable {
     @discardableResult
     public func step() throws -> SessionClientState? {
         switch state {
-        case .idle:
-            state = .obtainBackchannelSecret
-            return state
-        case .obtainBackchannelSecret:
-            state = .connectRelay
-            return state
-        case .connectRelay:
-            state = .genKeyPair
-            return state
-        case .genKeyPair:
-            try actions[.sendPairHello]?()
-            state = .waitAck
-            return state
-        case .showCode:
-            state = .waitPairComplete
-            return state
         case .paired:
             state = .reconnect
             return state

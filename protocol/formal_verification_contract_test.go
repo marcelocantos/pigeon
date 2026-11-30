@@ -12,12 +12,13 @@ import (
 
 const contractDoc = "../docs/formal-verification-architecture-contract.md"
 
+// The 🎯T55 invariants that remain in session.yaml's Handshake phase.
+// NoTokenReuse, DeviceSecretSecrecy and MitMPrevented went with the v1
+// enrollment sketch (🎯T74); TestSessionYAMLHasNoV1Enrollment keeps them
+// out.
 var sessionEnrollmentInvariants = []string{
-	"NoTokenReuse",
 	"AuthRequiresCompletedPairing",
 	"SessionRequiresKeyConfirmation",
-	"DeviceSecretSecrecy",
-	"MitMPrevented",
 }
 
 // 🎯T55.1 contract tests: architecture invariants and forward-compatible 🎯T55.2 wiring checks.
@@ -119,16 +120,14 @@ func TestSessionRequiresKeyConfirmationPropertyPresentInYAML(t *testing.T) {
 // The backend reaches SessionActive only from AwaitConfirm, on the
 // confirm record, under the confirm_valid guard (section 7), and the
 // model's messages are exactly the v2 handshake's and the transport
-// phase's: the v1 activation exchange is gone, and a new message is a
-// deliberate change to this list.
+// phase's: the v1 activation exchange and the v1 enrollment messages are
+// gone, and a new message is a deliberate change to this list.
 func TestSessionActiveRequiresConfirmGuard(t *testing.T) {
 	p, err := LoadYAML("session.yaml")
 	if err != nil {
 		t.Fatalf("LoadYAML: %v", err)
 	}
 	want := map[string]bool{
-		// The enrollment sketch (the v2 ceremony is pairing.yaml's).
-		"pair_hello": true, "pair_hello_ack": true, "pair_confirm": true, "pair_complete": true,
 		// The v2 session handshake (docs/protocol-v2.md section 10).
 		"session_message1": true, "session_message2": true, "session_confirm": true,
 		// Transport: candidates and path health.
@@ -160,6 +159,44 @@ func TestSessionActiveRequiresConfirmGuard(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("backend has no transition to SessionActive")
+	}
+}
+
+// 🎯T74: the v1 enrollment sketch (token, ECDH and code exchange, its
+// MitM adversary and the invariants about it) was never model-checked —
+// protogen does not export the phase — so it read as a security claim
+// nothing backed. v2 pairing is protocol/pairing.yaml; its security is
+// ProVerif's (formal/proverif). Keep the sketch from coming back.
+func TestSessionYAMLHasNoV1Enrollment(t *testing.T) {
+	p, err := LoadYAML("session.yaml")
+	if err != nil {
+		t.Fatalf("LoadYAML: %v", err)
+	}
+	if len(p.AdvActions) != 0 || p.AdvGuard != "" {
+		t.Fatalf("session.yaml declares %d adversary actions (guard %q); no TLC module runs them", len(p.AdvActions), p.AdvGuard)
+	}
+	for _, ph := range p.Phases {
+		if ph.Adversary {
+			t.Fatalf("session.yaml phase %s enables the adversary; no TLC module runs it", ph.Name)
+		}
+	}
+	for _, prop := range p.Properties {
+		switch prop.Name {
+		case "NoTokenReuse", "DeviceSecretSecrecy", "MitMPrevented", "MitMDetectedByCodeMismatch":
+			t.Fatalf("session.yaml declares v1 enrollment property %s", prop.Name)
+		}
+	}
+	for _, op := range p.Operators {
+		switch op.Name {
+		case "KeyRank", "DeriveKey", "DeriveCode":
+			t.Fatalf("session.yaml declares v1 ECDH operator %s", op.Name)
+		}
+	}
+	for _, v := range p.Vars {
+		if strings.HasPrefix(v.Name, "adv") || strings.Contains(v.Name, "token") ||
+			strings.Contains(v.Name, "ecdh") || strings.Contains(v.Name, "code") {
+			t.Fatalf("session.yaml declares v1 enrollment variable %s", v.Name)
+		}
 	}
 }
 

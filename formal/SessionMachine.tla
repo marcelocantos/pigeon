@@ -83,12 +83,6 @@ CMD_stop_alt_stream_reader == "stop_alt_stream_reader"
 CMD_stop_monitor == "stop_monitor"
 CMD_write_active_stream == "write_active_stream"
 
-\* deterministic ordering for ECDH
-KeyRank(k) == CASE k = "adv_pub" -> 0 [] k = "client_pub" -> 1 [] k = "backend_pub" -> 2 [] OTHER -> 3
-\* symbolic ECDH
-DeriveKey(a, b) == IF KeyRank(a) <= KeyRank(b) THEN <<"ecdh", a, b>> ELSE <<"ecdh", b, a>>
-\* confirmation code from pubkeys
-DeriveCode(a, b) == IF KeyRank(a) <= KeyRank(b) THEN <<"code", a, b>> ELSE <<"code", b, a>>
 \* minimum of two values
 Min(a, b) == IF a < b THEN a ELSE b
 \* Symbolic transport key of one session handshake: a function of both ephemerals (ee, se) and the pairing secret, so a fresh responder ephemeral gives a fresh key (section 10).

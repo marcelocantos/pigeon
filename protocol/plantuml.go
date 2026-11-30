@@ -131,12 +131,19 @@ func (p *Protocol) ExportPlantUMLActors(w io.Writer, titleSuffix string, actors 
 				b.WriteString("  }\n\n")
 			}
 
-			// Cross-phase transitions (coalesced).
+			// An initial state outside every phase gets its marker here.
+			if _, ok := phaseOf[a.Initial]; !ok {
+				fmt.Fprintf(&b, "  [*] --> %s_%s\n", alias, sanitisePUML(string(a.Initial)))
+			}
+
+			// Cross-phase transitions, and transitions between states in
+			// no phase (an actor such as the relay may have no phase at
+			// all), coalesced.
 			var crossPhaseTransitions []Transition
 			for _, t := range a.FlattenedTransitions() {
 				fromPhase := phaseOf[t.From]
 				toPhase := phaseOf[t.To]
-				if fromPhase != toPhase {
+				if fromPhase != toPhase || fromPhase == "" {
 					crossPhaseTransitions = append(crossPhaseTransitions, t)
 				}
 			}

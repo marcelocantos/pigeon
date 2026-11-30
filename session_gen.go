@@ -41,15 +41,6 @@ var _ frozen.Set[string] // suppress unused import
 
 // SessionProtocol backend states.
 const (
-	SessionProtocolBackendIdle                 State = "Idle"
-	SessionProtocolBackendGenerateToken        State = "GenerateToken"
-	SessionProtocolBackendRegisterRelay        State = "RegisterRelay"
-	SessionProtocolBackendWaitingForClient     State = "WaitingForClient"
-	SessionProtocolBackendDeriveSecret         State = "DeriveSecret"
-	SessionProtocolBackendSendAck              State = "SendAck"
-	SessionProtocolBackendWaitingForCode       State = "WaitingForCode"
-	SessionProtocolBackendValidateCode         State = "ValidateCode"
-	SessionProtocolBackendStorePaired          State = "StorePaired"
 	SessionProtocolBackendPaired               State = "Paired"
 	SessionProtocolBackendLookupRecord         State = "LookupRecord"
 	SessionProtocolBackendAwaitConfirm         State = "AwaitConfirm"
@@ -63,23 +54,15 @@ const (
 
 // SessionProtocol client states.
 const (
-	SessionProtocolClientIdle                    State = "Idle"
-	SessionProtocolClientObtainBackchannelSecret State = "ObtainBackchannelSecret"
-	SessionProtocolClientConnectRelay            State = "ConnectRelay"
-	SessionProtocolClientGenKeyPair              State = "GenKeyPair"
-	SessionProtocolClientWaitAck                 State = "WaitAck"
-	SessionProtocolClientE2EReady                State = "E2EReady"
-	SessionProtocolClientShowCode                State = "ShowCode"
-	SessionProtocolClientWaitPairComplete        State = "WaitPairComplete"
-	SessionProtocolClientPaired                  State = "Paired"
-	SessionProtocolClientReconnect               State = "Reconnect"
-	SessionProtocolClientAwaitMessage2           State = "AwaitMessage2"
-	SessionProtocolClientSessionActive           State = "SessionActive"
-	SessionProtocolClientRelayConnected          State = "RelayConnected"
-	SessionProtocolClientPairDialing             State = "PairDialing"
-	SessionProtocolClientPairChecking            State = "PairChecking"
-	SessionProtocolClientAltActive               State = "AltActive"
-	SessionProtocolClientRelayFallback           State = "RelayFallback"
+	SessionProtocolClientPaired         State = "Paired"
+	SessionProtocolClientReconnect      State = "Reconnect"
+	SessionProtocolClientAwaitMessage2  State = "AwaitMessage2"
+	SessionProtocolClientSessionActive  State = "SessionActive"
+	SessionProtocolClientRelayConnected State = "RelayConnected"
+	SessionProtocolClientPairDialing    State = "PairDialing"
+	SessionProtocolClientPairChecking   State = "PairChecking"
+	SessionProtocolClientAltActive      State = "AltActive"
+	SessionProtocolClientRelayFallback  State = "RelayFallback"
 )
 
 // SessionProtocol relay states.
@@ -91,10 +74,6 @@ const (
 
 // SessionProtocol message types.
 const (
-	SessionProtocolMsgPairHello       MsgType = "pair_hello"
-	SessionProtocolMsgPairHelloAck    MsgType = "pair_hello_ack"
-	SessionProtocolMsgPairConfirm     MsgType = "pair_confirm"
-	SessionProtocolMsgPairComplete    MsgType = "pair_complete"
 	SessionProtocolMsgSessionMessage1 MsgType = "session_message1"
 	SessionProtocolMsgSessionMessage2 MsgType = "session_message2"
 	SessionProtocolMsgSessionConfirm  MsgType = "session_confirm"
@@ -107,10 +86,6 @@ const (
 
 // SessionProtocol guards.
 const (
-	SessionProtocolGuardTokenValid               GuardID = "token_valid"
-	SessionProtocolGuardTokenInvalid             GuardID = "token_invalid"
-	SessionProtocolGuardCodeCorrect              GuardID = "code_correct"
-	SessionProtocolGuardCodeWrong                GuardID = "code_wrong"
 	SessionProtocolGuardRecordKnown              GuardID = "record_known"
 	SessionProtocolGuardRecordUnknown            GuardID = "record_unknown"
 	SessionProtocolGuardConfirmValid             GuardID = "confirm_valid"
@@ -128,15 +103,9 @@ const (
 const (
 	SessionProtocolActionActivateLan     ActionID = "activate_lan"
 	SessionProtocolActionBridgeStreams   ActionID = "bridge_streams"
-	SessionProtocolActionDeriveSecret    ActionID = "derive_secret"
 	SessionProtocolActionDialCandidate   ActionID = "dial_candidate"
 	SessionProtocolActionFallbackToRelay ActionID = "fallback_to_relay"
-	SessionProtocolActionGenerateToken   ActionID = "generate_token"
-	SessionProtocolActionRegisterRelay   ActionID = "register_relay"
 	SessionProtocolActionResetFailures   ActionID = "reset_failures"
-	SessionProtocolActionSendPairHello   ActionID = "send_pair_hello"
-	SessionProtocolActionStoreDevice     ActionID = "store_device"
-	SessionProtocolActionStoreSecret     ActionID = "store_secret"
 	SessionProtocolActionUnbridge        ActionID = "unbridge"
 	SessionProtocolActionWriteMessage2   ActionID = "write_message2"
 )
@@ -154,7 +123,6 @@ const (
 	SessionProtocolEventAppRecvDatagram       EventID = "app_recv_datagram"
 	SessionProtocolEventAppSend               EventID = "app_send"
 	SessionProtocolEventAppSendDatagram       EventID = "app_send_datagram"
-	SessionProtocolEventBackchannelReceived   EventID = "backchannel_received"
 	SessionProtocolEventBackendDisconnect     EventID = "backend_disconnect"
 	SessionProtocolEventBackendRegister       EventID = "backend_register"
 	SessionProtocolEventBackoffExpired        EventID = "backoff_expired"
@@ -162,19 +130,12 @@ const (
 	SessionProtocolEventCandidatesGathered    EventID = "candidates_gathered"
 	SessionProtocolEventCandidatesRefreshTick EventID = "candidates_refresh_tick"
 	SessionProtocolEventCandidatesTimeout     EventID = "candidates_timeout"
-	SessionProtocolEventCheckCode             EventID = "check_code"
-	SessionProtocolEventCliCodeEntered        EventID = "cli_code_entered"
-	SessionProtocolEventCliInitPair           EventID = "cli_init_pair"
 	SessionProtocolEventClientConnect         EventID = "client_connect"
 	SessionProtocolEventClientDisconnect      EventID = "client_disconnect"
-	SessionProtocolEventCodeDisplayed         EventID = "code_displayed"
 	SessionProtocolEventDialFailed            EventID = "dial_failed"
 	SessionProtocolEventDialOk                EventID = "dial_ok"
 	SessionProtocolEventDisconnect            EventID = "disconnect"
-	SessionProtocolEventEcdhComplete          EventID = "ecdh_complete"
-	SessionProtocolEventFinalise              EventID = "finalise"
 	SessionProtocolEventHandshakeDeadline     EventID = "handshake_deadline"
-	SessionProtocolEventKeyPairGenerated      EventID = "key_pair_generated"
 	SessionProtocolEventLookup                EventID = "lookup"
 	SessionProtocolEventPairCheckOk           EventID = "pair_check_ok"
 	SessionProtocolEventPingTick              EventID = "ping_tick"
@@ -182,10 +143,6 @@ const (
 	SessionProtocolEventRecvCandidates        EventID = "recv_candidates"
 	SessionProtocolEventRecvPairCheck         EventID = "recv_pair_check"
 	SessionProtocolEventRecvPairCheckAck      EventID = "recv_pair_check_ack"
-	SessionProtocolEventRecvPairComplete      EventID = "recv_pair_complete"
-	SessionProtocolEventRecvPairConfirm       EventID = "recv_pair_confirm"
-	SessionProtocolEventRecvPairHello         EventID = "recv_pair_hello"
-	SessionProtocolEventRecvPairHelloAck      EventID = "recv_pair_hello_ack"
 	SessionProtocolEventRecvPathPing          EventID = "recv_path_ping"
 	SessionProtocolEventRecvPathPong          EventID = "recv_path_pong"
 	SessionProtocolEventRecvSessionConfirm    EventID = "recv_session_confirm"
@@ -194,13 +151,9 @@ const (
 	SessionProtocolEventRelayConnected        EventID = "relay_connected"
 	SessionProtocolEventRelayDatagram         EventID = "relay_datagram"
 	SessionProtocolEventRelayOk               EventID = "relay_ok"
-	SessionProtocolEventRelayRegistered       EventID = "relay_registered"
 	SessionProtocolEventRelayStreamData       EventID = "relay_stream_data"
 	SessionProtocolEventRelayStreamError      EventID = "relay_stream_error"
-	SessionProtocolEventSecretParsed          EventID = "secret_parsed"
 	SessionProtocolEventSessionEstablished    EventID = "session_established"
-	SessionProtocolEventSignalCodeDisplay     EventID = "signal_code_display"
-	SessionProtocolEventTokenCreated          EventID = "token_created"
 	SessionProtocolEventVerifyTimeout         EventID = "verify_timeout"
 )
 
@@ -268,24 +221,13 @@ func SessionProtocol() *Protocol {
 	return &Protocol{
 		Name: "Session",
 		Actors: []Actor{
-			{Name: "backend", Initial: "Idle", Transitions: []Transition{
-				{From: "Idle", To: "GenerateToken", On: Internal("cli_init_pair"), Do: "generate_token", Updates: []VarUpdate{{Var: "current_token", Expr: "\"tok_1\""}, {Var: "active_tokens", Expr: "active_tokens \\union {\"tok_1\"}"}}},
-				{From: "GenerateToken", To: "RegisterRelay", On: Internal("token_created"), Do: "register_relay"},
-				{From: "RegisterRelay", To: "WaitingForClient", On: Internal("relay_registered"), Updates: []VarUpdate{{Var: "secret_published", Expr: "TRUE"}}},
-				{From: "WaitingForClient", To: "DeriveSecret", On: Recv("pair_hello"), Guard: "token_valid", Do: "derive_secret", Updates: []VarUpdate{{Var: "received_client_pub", Expr: "recv_msg.pubkey"}, {Var: "backend_ecdh_pub", Expr: "\"backend_pub\""}, {Var: "backend_shared_key", Expr: "DeriveKey(\"backend_pub\", recv_msg.pubkey)"}, {Var: "backend_code", Expr: "DeriveCode(\"backend_pub\", recv_msg.pubkey)"}}},
-				{From: "WaitingForClient", To: "Idle", On: Recv("pair_hello"), Guard: "token_invalid"},
-				{From: "DeriveSecret", To: "SendAck", On: Internal("ecdh_complete"), Sends: []Send{{To: "client", Msg: "pair_hello_ack", Fields: map[string]string{"pubkey": "backend_ecdh_pub"}}}},
-				{From: "SendAck", To: "WaitingForCode", On: Internal("signal_code_display"), Sends: []Send{{To: "client", Msg: "pair_confirm"}}},
-				{From: "WaitingForCode", To: "ValidateCode", On: Internal("cli_code_entered"), Updates: []VarUpdate{{Var: "received_code", Expr: "cli_entered_code"}}},
-				{From: "ValidateCode", To: "StorePaired", On: Internal("check_code"), Guard: "code_correct"},
-				{From: "ValidateCode", To: "Idle", On: Internal("check_code"), Guard: "code_wrong", Updates: []VarUpdate{{Var: "code_attempts", Expr: "code_attempts + 1"}}},
-				{From: "StorePaired", To: "Paired", On: Internal("finalise"), Do: "store_device", Sends: []Send{{To: "client", Msg: "pair_complete", Fields: map[string]string{"key": "backend_shared_key", "secret": "\"dev_secret_1\""}}}, Updates: []VarUpdate{{Var: "device_secret", Expr: "\"dev_secret_1\""}, {Var: "paired_devices", Expr: "paired_devices \\union {\"client_static\"}"}, {Var: "active_tokens", Expr: "active_tokens \\ {current_token}"}, {Var: "used_tokens", Expr: "used_tokens \\union {current_token}"}}},
+			{Name: "backend", Initial: "Paired", Transitions: []Transition{
 				{From: "Paired", To: "LookupRecord", On: Recv("session_message1"), Updates: []VarUpdate{{Var: "received_peer_static", Expr: "recv_msg.static"}, {Var: "received_client_eph", Expr: "recv_msg.eph"}}},
 				{From: "LookupRecord", To: "AwaitConfirm", On: Internal("lookup"), Guard: "record_known", Do: "write_message2", Sends: []Send{{To: "client", Msg: "session_message2", Fields: map[string]string{"eph": "\"backend_eph\""}}}, Updates: []VarUpdate{{Var: "backend_session_eph", Expr: "\"backend_eph\""}}},
-				{From: "LookupRecord", To: "Idle", On: Internal("lookup"), Guard: "record_unknown"},
+				{From: "LookupRecord", To: "Paired", On: Internal("lookup"), Guard: "record_unknown"},
 				{From: "AwaitConfirm", To: "SessionActive", On: Recv("session_confirm"), Guard: "confirm_valid", Updates: []VarUpdate{{Var: "confirmed_session_key", Expr: "recv_msg.key"}}},
-				{From: "AwaitConfirm", To: "Idle", On: Recv("session_confirm"), Guard: "confirm_invalid"},
-				{From: "AwaitConfirm", To: "Idle", On: Internal("handshake_deadline")},
+				{From: "AwaitConfirm", To: "Paired", On: Recv("session_confirm"), Guard: "confirm_invalid"},
+				{From: "AwaitConfirm", To: "Paired", On: Internal("handshake_deadline")},
 				{From: "SessionActive", To: "RelayConnected", On: Internal("session_established")},
 				{From: "RelayConnected", To: "CandidatesAdvertised", On: Internal("candidates_gathered"), Sends: []Send{{To: "client", Msg: "candidates", Fields: map[string]string{"challenge": "local_pair_check_challenge", "set": "local_candidates"}}}},
 				{From: "CandidatesAdvertised", To: "AltActive", On: Recv("pair_check"), Guard: "challenge_valid", Do: "activate_lan", Sends: []Send{{To: "client", Msg: "pair_check_ack"}}, Updates: []VarUpdate{{Var: "ping_failures", Expr: "0"}, {Var: "backoff_level", Expr: "0"}, {Var: "b_active_path", Expr: "\"alt\""}, {Var: "b_dispatcher_path", Expr: "\"alt\""}, {Var: "monitor_target", Expr: "\"alt\""}, {Var: "alt_signal", Expr: "\"ready\""}}},
@@ -336,15 +278,7 @@ func SessionProtocol() *Protocol {
 				{From: "AltActive", To: "AltActive", On: Internal("alt_datagram")},
 				{From: "AltDegraded", To: "AltDegraded", On: Internal("alt_datagram")},
 			}},
-			{Name: "client", Initial: "Idle", Transitions: []Transition{
-				{From: "Idle", To: "ObtainBackchannelSecret", On: Internal("backchannel_received")},
-				{From: "ObtainBackchannelSecret", To: "ConnectRelay", On: Internal("secret_parsed")},
-				{From: "ConnectRelay", To: "GenKeyPair", On: Internal("relay_connected")},
-				{From: "GenKeyPair", To: "WaitAck", On: Internal("key_pair_generated"), Do: "send_pair_hello", Sends: []Send{{To: "backend", Msg: "pair_hello", Fields: map[string]string{"pubkey": "\"client_pub\"", "token": "current_token"}}}},
-				{From: "WaitAck", To: "E2EReady", On: Recv("pair_hello_ack"), Do: "derive_secret", Updates: []VarUpdate{{Var: "received_backend_pub", Expr: "recv_msg.pubkey"}, {Var: "client_shared_key", Expr: "DeriveKey(\"client_pub\", recv_msg.pubkey)"}}},
-				{From: "E2EReady", To: "ShowCode", On: Recv("pair_confirm"), Updates: []VarUpdate{{Var: "client_code", Expr: "DeriveCode(received_backend_pub, \"client_pub\")"}}},
-				{From: "ShowCode", To: "WaitPairComplete", On: Internal("code_displayed")},
-				{From: "WaitPairComplete", To: "Paired", On: Recv("pair_complete"), Do: "store_secret"},
+			{Name: "client", Initial: "Paired", Transitions: []Transition{
 				{From: "Paired", To: "Reconnect", On: Internal("app_launch")},
 				{From: "Reconnect", To: "AwaitMessage2", On: Internal("relay_connected"), Sends: []Send{{To: "backend", Msg: "session_message1", Fields: map[string]string{"eph": "\"client_eph\"", "static": "\"client_static\""}}}},
 				{From: "AwaitMessage2", To: "SessionActive", On: Recv("session_message2"), Sends: []Send{{To: "backend", Msg: "session_confirm", Fields: map[string]string{"key": "SessionKey(\"client_eph\", recv_msg.eph)"}}}},
@@ -400,10 +334,6 @@ func SessionProtocol() *Protocol {
 			}},
 		},
 		Messages: []Message{
-			{Type: "pair_hello", From: "client", To: "backend", Desc: "ECDH pubkey + pairing token"},
-			{Type: "pair_hello_ack", From: "backend", To: "client", Desc: "ECDH pubkey"},
-			{Type: "pair_confirm", From: "backend", To: "client", Desc: "signal to compute and display code"},
-			{Type: "pair_complete", From: "backend", To: "client", Desc: "encrypted device secret"},
 			{Type: "session_message1", From: "client", To: "backend", Desc: "v2 handshake message 1: fresh initiator ephemeral; initiator static key and route encrypted (no plaintext device ID or route)"},
 			{Type: "session_message2", From: "backend", To: "client", Desc: "v2 handshake message 2: fresh responder ephemeral; keys mix both ephemerals and the pairing secret"},
 			{Type: "session_confirm", From: "client", To: "backend", Desc: "confirm record: the first sealed record after message 2, under keys from this handshake"},
@@ -414,31 +344,12 @@ func SessionProtocol() *Protocol {
 			{Type: "path_pong", From: "client", To: "backend", Desc: "health check response"},
 		},
 		Vars: []VarDef{
-			{Name: "current_token", Initial: "\"none\"", Desc: "pairing token currently in play"},
-			{Name: "active_tokens", Initial: "{}", Desc: "set of valid (non-revoked) tokens"},
-			{Name: "used_tokens", Initial: "{}", Desc: "set of revoked tokens"},
-			{Name: "backend_ecdh_pub", Initial: "\"none\"", Desc: "backend ECDH public key"},
-			{Name: "received_client_pub", Initial: "\"none\"", Desc: "pubkey backend received in pair_hello"},
-			{Name: "received_backend_pub", Initial: "\"none\"", Desc: "pubkey client received in pair_hello_ack"},
-			{Name: "backend_shared_key", Initial: "<<\"none\">>", Desc: "ECDH key derived by backend"},
-			{Name: "client_shared_key", Initial: "<<\"none\">>", Desc: "ECDH key derived by client"},
-			{Name: "backend_code", Initial: "<<\"none\">>", Desc: "code computed by backend"},
-			{Name: "client_code", Initial: "<<\"none\">>", Desc: "code computed by client"},
-			{Name: "received_code", Initial: "<<\"none\">>", Desc: "code entered via CLI"},
-			{Name: "cli_entered_code", Initial: "<<\"none\">>", Desc: "staging for CLI code input"},
-			{Name: "code_attempts", Initial: "0", Desc: "failed code submission attempts"},
-			{Name: "device_secret", Initial: "\"none\"", Desc: "persistent device secret"},
-			{Name: "paired_devices", Initial: "{}", Desc: "static keys of devices that completed pairing (the backend holds a record for each)"},
+			{Name: "paired_devices", Initial: "{\"client_static\"}", Desc: "static keys of devices that completed pairing (the backend holds a record for each, produced by the pairing ceremony)"},
 			{Name: "received_peer_static", Initial: "\"none\"", Desc: "initiator static key decrypted from session_message1"},
 			{Name: "received_client_eph", Initial: "\"none\"", Desc: "initiator ephemeral from session_message1"},
 			{Name: "backend_session_eph", Initial: "\"none\"", Desc: "the backend's fresh ephemeral for this handshake (session_message2)"},
 			{Name: "confirmed_session_key", Initial: "<<\"none\">>", Desc: "key the accepted confirm record was sealed under"},
-			{Name: "secret_published", Initial: "FALSE", Desc: "whether token has been published via backchannel"},
 			{Name: "recv_msg", Initial: "[type |-> \"none\"]", Desc: "last received message (staging)"},
-			{Name: "adversary_keys", Initial: "{}", Desc: "encryption keys the adversary knows"},
-			{Name: "adv_ecdh_pub", Initial: "\"adv_pub\"", Desc: "adversary's ECDH public key"},
-			{Name: "adv_saved_client_pub", Initial: "\"none\"", Desc: "real client pubkey saved during MitM"},
-			{Name: "adv_saved_server_pub", Initial: "\"none\"", Desc: "real backend pubkey saved during MitM"},
 			{Name: "local_pair_check_challenge", Initial: "\"none\"", Desc: "32-byte random challenge for pair_check exchange"},
 			{Name: "received_pair_check_challenge", Initial: "\"none\"", Desc: "challenge most recently received in pair_check"},
 			{Name: "instance_id", Initial: "\"none\"", Desc: "relay instance ID"},
@@ -460,10 +371,6 @@ func SessionProtocol() *Protocol {
 			{Name: "relay_bridge", Initial: "\"idle\"", Desc: "relay bridge state"},
 		},
 		Guards: []GuardDef{
-			{ID: "token_valid", Expr: "recv_msg.token \\in active_tokens"},
-			{ID: "token_invalid", Expr: "recv_msg.token \\notin active_tokens"},
-			{ID: "code_correct", Expr: "received_code = backend_code"},
-			{ID: "code_wrong", Expr: "received_code /= backend_code"},
 			{ID: "record_known", Expr: "received_peer_static \\in paired_devices"},
 			{ID: "record_unknown", Expr: "received_peer_static \\notin paired_devices"},
 			{ID: "confirm_valid", Expr: "recv_msg.key = SessionKey(received_client_eph, backend_session_eph)"},
@@ -477,31 +384,15 @@ func SessionProtocol() *Protocol {
 			{ID: "at_max_failures", Expr: "ping_failures + 1 >= max_ping_failures"},
 		},
 		Operators: []Operator{
-			{Name: "KeyRank", Params: "k", Expr: "CASE k = \"adv_pub\" -> 0 [] k = \"client_pub\" -> 1 [] k = \"backend_pub\" -> 2 [] OTHER -> 3", Desc: "deterministic ordering for ECDH"},
-			{Name: "DeriveKey", Params: "a, b", Expr: "IF KeyRank(a) <= KeyRank(b) THEN <<\"ecdh\", a, b>> ELSE <<\"ecdh\", b, a>>", Desc: "symbolic ECDH"},
-			{Name: "DeriveCode", Params: "a, b", Expr: "IF KeyRank(a) <= KeyRank(b) THEN <<\"code\", a, b>> ELSE <<\"code\", b, a>>", Desc: "confirmation code from pubkeys"},
 			{Name: "Min", Params: "a, b", Expr: "IF a < b THEN a ELSE b", Desc: "minimum of two values"},
 			{Name: "SessionKey", Params: "ie, re", Expr: "<<\"session\", ie, re>>", Desc: "Symbolic transport key of one session handshake: a function of both ephemerals (ee, se) and the pairing secret, so a fresh responder ephemeral gives a fresh key (section 10)."},
 			{Name: "InstanceIDOf", Params: "k", Expr: "<<\"instance_id\", k>>", Desc: "InstanceID(S) = base64url-nopad(HASH(S)[0:16]) (section 3): a function of the static key alone."},
 			{Name: "ValidPairingRecord", Params: "r", Expr: "r.peer_static_pub /= \"none\" /\\ r.pairing_secret /= \"none\" /\\ r.peer_instance_id = InstanceIDOf(r.peer_static_pub)", Desc: "Interface contract with PairingCeremony.tla (protocol/pairing.yaml, same definition): a v2 PairingRecord carries the peer's authenticated static key, the pairing secret (the session psk), and a peer instance ID computed from that key (sections 3 and 9). SessionMachine treats this as an axiom over its initial state — the session begins with a record that PairingCeremony.tla's PairingProducesValidRecord postcondition has already established."},
 		},
-		AdvActions: []AdvAction{
-			{Name: "QR_shoulder_surf", Desc: "observe QR code content", Code: "      await current_token /= \"none\";\n      adversary_knowledge := adversary_knowledge \\union {[type |-> \"qr_token\", token |-> current_token]};"},
-			{Name: "MitM_pair_hello", Desc: "intercept pair_hello and substitute adversary pubkey", Code: "      await Len(chan_client_backend) > 0 /\\ Head(chan_client_backend).type = MSG_pair_hello;\n      adv_saved_client_pub := Head(chan_client_backend).pubkey;\n      chan_client_backend := <<[type |-> MSG_pair_hello, token |-> Head(chan_client_backend).token, pubkey |-> adv_ecdh_pub]>> \\o Tail(chan_client_backend);"},
-			{Name: "MitM_pair_hello_ack", Desc: "intercept pair_hello_ack and substitute adversary pubkey", Code: "      await Len(chan_backend_client) > 0 /\\ Head(chan_backend_client).type = MSG_pair_hello_ack;\n      adv_saved_server_pub := Head(chan_backend_client).pubkey;\n      adversary_keys := adversary_keys \\union {DeriveKey(adv_ecdh_pub, adv_saved_server_pub), DeriveKey(adv_ecdh_pub, adv_saved_client_pub)};\n      chan_backend_client := <<[type |-> MSG_pair_hello_ack, pubkey |-> adv_ecdh_pub]>> \\o Tail(chan_backend_client);"},
-			{Name: "MitM_reencrypt_secret", Desc: "decrypt pair_complete with MitM key", Code: "      await Len(chan_backend_client) > 0 /\\ Head(chan_backend_client).type = MSG_pair_complete /\\ Head(chan_backend_client).key \\in adversary_keys;\n      with msg = Head(chan_backend_client) do\n        adversary_knowledge := adversary_knowledge \\union {[type |-> \"plaintext_secret\", secret |-> msg.secret]};\n        chan_backend_client := <<[type |-> MSG_pair_complete, key |-> DeriveKey(adv_ecdh_pub, adv_saved_client_pub), secret |-> msg.secret]>> \\o Tail(chan_backend_client);\n      end with;"},
-			{Name: "concurrent_pair", Desc: "race a forged pair_hello using shoulder-surfed token", Code: "      await \\E m \\in adversary_knowledge : m = [type |-> \"qr_token\", token |-> current_token];\n      await Len(chan_client_backend) < 3;\n      chan_client_backend := Append(chan_client_backend, [type |-> MSG_pair_hello, token |-> current_token, pubkey |-> adv_ecdh_pub]);"},
-			{Name: "token_bruteforce", Desc: "send pair_hello with fabricated token", Code: "      await Len(chan_client_backend) < 3;\n      chan_client_backend := Append(chan_client_backend, [type |-> MSG_pair_hello, token |-> \"fake_token\", pubkey |-> adv_ecdh_pub]);"},
-			{Name: "code_guess", Desc: "submit fabricated confirmation code", Code: "      await backend_state = backend_WaitingForCode;\n      cli_entered_code := <<\"guess\", \"000000\">>;"},
-			{Name: "session_replay", Desc: "replay a recorded session_message1 or session_confirm (audit H1)", Code: "      await Len(chan_client_backend) < 3;\n      await \\E m \\in adversary_knowledge : m.type \\in {MSG_session_message1, MSG_session_confirm};\n      with msg \\in {m \\in adversary_knowledge : m.type \\in {MSG_session_message1, MSG_session_confirm}} do\n        chan_client_backend := Append(chan_client_backend, msg);\n      end with;"},
-		},
+		AdvActions: []AdvAction{},
 		Properties: []Property{
-			{Name: "NoTokenReuse", Kind: Invariant, Expr: "used_tokens \\intersect active_tokens = {}", Desc: "A revoked pairing token is never accepted again"},
-			{Name: "MitMDetectedByCodeMismatch", Kind: Invariant, Expr: "(backend_shared_key \\in adversary_keys /\\ backend_code /= <<\"none\">> /\\ client_code /= <<\"none\">>) => backend_code /= client_code", Desc: "MitM produces mismatched codes"},
-			{Name: "MitMPrevented", Kind: Invariant, Expr: "backend_shared_key \\in adversary_keys => backend_state \\notin {backend_StorePaired, backend_Paired, backend_LookupRecord, backend_AwaitConfirm, backend_SessionActive}", Desc: "Compromised key prevents pairing completion"},
 			{Name: "AuthRequiresCompletedPairing", Kind: Invariant, Expr: "backend_state = backend_SessionActive => received_peer_static \\in paired_devices", Desc: "A session exists only for a static key the backend holds a pairing record for"},
 			{Name: "SessionRequiresKeyConfirmation", Kind: Invariant, Expr: "backend_state = backend_SessionActive => (backend_session_eph /= \"none\" /\\ confirmed_session_key = SessionKey(received_client_eph, backend_session_eph))", Desc: "The backend reaches SessionActive only on a confirm sealed under this handshake's keys (fresh responder ephemeral), so a replayed message 1 or confirm never establishes a session (section 7; audit H1)"},
-			{Name: "DeviceSecretSecrecy", Kind: Invariant, Expr: "\\A m \\in adversary_knowledge : \"type\" \\in DOMAIN m => m.type /= \"plaintext_secret\"", Desc: "Adversary never learns device secret"},
 			{Name: "PathConsistency", Kind: Invariant, Expr: "b_active_path \\in {\"relay\", \"alt\"} /\\ c_active_path \\in {\"relay\", \"alt\"}", Desc: "Paths are always valid"},
 			{Name: "BackoffBounded", Kind: Invariant, Expr: "backoff_level <= max_backoff_level", Desc: "Backoff never exceeds cap"},
 			{Name: "BackoffResetsOnSuccess", Kind: Invariant, Expr: "backend_state = backend_AltActive => backoff_level = 0", Desc: "alt-pair success resets backoff"},
@@ -515,19 +406,6 @@ func SessionProtocol() *Protocol {
 		ChannelBound: 3,
 		OneShot:      false,
 	}
-}
-
-type ECDHState struct {
-	BackendPub string // backend ECDH public key
-	ClientPub  string // pubkey received from client
-	SharedKey  string // ECDH-derived shared key
-	Code       string // confirmation code derived from pubkeys
-}
-
-type TokenState struct {
-	Current string             // pairing token currently in play
-	Active  frozen.Set[string] // set of valid (non-revoked) tokens
-	Used    frozen.Set[string] // set of revoked tokens
 }
 
 type BackendPathState struct {
@@ -552,28 +430,16 @@ type Candidate struct {
 // SessionProtocolBackendMachine is the generated state machine for the backend actor.
 type SessionProtocolBackendMachine struct {
 	State               State
-	CurrentToken        string             // pairing token currently in play
-	ActiveTokens        frozen.Set[string] // set of valid (non-revoked) tokens
-	UsedTokens          frozen.Set[string] // set of revoked tokens
-	BackendEcdhPub      string             // backend ECDH public key
-	ReceivedClientPub   string             // pubkey backend received in pair_hello
-	BackendSharedKey    string             // ECDH key derived by backend
-	BackendCode         string             // code computed by backend
-	ReceivedCode        string             // code entered via CLI
-	CodeAttempts        int                // failed code submission attempts
-	DeviceSecret        string             // persistent device secret
-	PairedDevices       frozen.Set[string] // static keys of devices that completed pairing (the backend holds a record for each)
-	ReceivedPeerStatic  string             // initiator static key decrypted from session_message1
-	ReceivedClientEph   string             // initiator ephemeral from session_message1
-	BackendSessionEph   string             // the backend's fresh ephemeral for this handshake (session_message2)
-	ConfirmedSessionKey string             // key the accepted confirm record was sealed under
-	SecretPublished     bool               // whether token has been published via backchannel
-	PingFailures        int                // consecutive failed pings
-	BackoffLevel        int                // exponential backoff level
-	BActivePath         string             // backend active path
-	BDispatcherPath     string             // backend datagram dispatcher binding
-	MonitorTarget       string             // health monitor target
-	AltSignal           string             // AltReady notification state
+	ReceivedPeerStatic  string // initiator static key decrypted from session_message1
+	ReceivedClientEph   string // initiator ephemeral from session_message1
+	BackendSessionEph   string // the backend's fresh ephemeral for this handshake (session_message2)
+	ConfirmedSessionKey string // key the accepted confirm record was sealed under
+	PingFailures        int    // consecutive failed pings
+	BackoffLevel        int    // exponential backoff level
+	BActivePath         string // backend active path
+	BDispatcherPath     string // backend datagram dispatcher binding
+	MonitorTarget       string // health monitor target
+	AltSignal           string // AltReady notification state
 
 	Guards   map[GuardID]func() bool
 	Actions  map[ActionID]func() error
@@ -582,20 +448,11 @@ type SessionProtocolBackendMachine struct {
 
 func NewSessionProtocolBackendMachine() *SessionProtocolBackendMachine {
 	return &SessionProtocolBackendMachine{
-		State:               SessionProtocolBackendIdle,
-		CurrentToken:        "none",
-		BackendEcdhPub:      "none",
-		ReceivedClientPub:   "none",
-		BackendSharedKey:    "",
-		BackendCode:         "",
-		ReceivedCode:        "",
-		CodeAttempts:        0,
-		DeviceSecret:        "none",
+		State:               SessionProtocolBackendPaired,
 		ReceivedPeerStatic:  "none",
 		ReceivedClientEph:   "none",
 		BackendSessionEph:   "none",
 		ConfirmedSessionKey: "",
-		SecretPublished:     false,
 		PingFailures:        0,
 		BackoffLevel:        0,
 		BActivePath:         "relay",
@@ -609,24 +466,6 @@ func NewSessionProtocolBackendMachine() *SessionProtocolBackendMachine {
 
 func (m *SessionProtocolBackendMachine) HandleMessage(msg MsgType) (bool, error) {
 	switch {
-	case m.State == SessionProtocolBackendWaitingForClient && msg == SessionProtocolMsgPairHello && m.Guards[SessionProtocolGuardTokenValid] != nil && m.Guards[SessionProtocolGuardTokenValid]():
-		if fn := m.Actions[SessionProtocolActionDeriveSecret]; fn != nil {
-			if err := fn(); err != nil {
-				return false, err
-			}
-		}
-		// received_client_pub: recv_msg.pubkey (set by action)
-		m.BackendEcdhPub = "backend_pub"
-		if m.OnChange != nil {
-			m.OnChange("backend_ecdh_pub")
-		}
-		// backend_shared_key: DeriveKey("backend_pub", recv_msg.pubkey) (set by action)
-		// backend_code: DeriveCode("backend_pub", recv_msg.pubkey) (set by action)
-		m.State = SessionProtocolBackendDeriveSecret
-		return true, nil
-	case m.State == SessionProtocolBackendWaitingForClient && msg == SessionProtocolMsgPairHello && m.Guards[SessionProtocolGuardTokenInvalid] != nil && m.Guards[SessionProtocolGuardTokenInvalid]():
-		m.State = SessionProtocolBackendIdle
-		return true, nil
 	case m.State == SessionProtocolBackendPaired && msg == SessionProtocolMsgSessionMessage1:
 		// received_peer_static: recv_msg.static (set by action)
 		// received_client_eph: recv_msg.eph (set by action)
@@ -637,7 +476,7 @@ func (m *SessionProtocolBackendMachine) HandleMessage(msg MsgType) (bool, error)
 		m.State = SessionProtocolBackendSessionActive
 		return true, nil
 	case m.State == SessionProtocolBackendAwaitConfirm && msg == SessionProtocolMsgSessionConfirm && m.Guards[SessionProtocolGuardConfirmInvalid] != nil && m.Guards[SessionProtocolGuardConfirmInvalid]():
-		m.State = SessionProtocolBackendIdle
+		m.State = SessionProtocolBackendPaired
 		return true, nil
 	case m.State == SessionProtocolBackendCandidatesAdvertised && msg == SessionProtocolMsgPairCheck && m.Guards[SessionProtocolGuardChallengeValid] != nil && m.Guards[SessionProtocolGuardChallengeValid]():
 		if fn := m.Actions[SessionProtocolActionActivateLan]; fn != nil {
@@ -692,69 +531,6 @@ func (m *SessionProtocolBackendMachine) HandleMessage(msg MsgType) (bool, error)
 
 func (m *SessionProtocolBackendMachine) Step(event EventID) (bool, error) {
 	switch {
-	case m.State == SessionProtocolBackendIdle && event == SessionProtocolEventCliInitPair:
-		if fn := m.Actions[SessionProtocolActionGenerateToken]; fn != nil {
-			if err := fn(); err != nil {
-				return false, err
-			}
-		}
-		m.CurrentToken = "tok_1"
-		if m.OnChange != nil {
-			m.OnChange("current_token")
-		}
-		// active_tokens: active_tokens \union {"tok_1"} (set by action)
-		m.State = SessionProtocolBackendGenerateToken
-		return true, nil
-	case m.State == SessionProtocolBackendGenerateToken && event == SessionProtocolEventTokenCreated:
-		if fn := m.Actions[SessionProtocolActionRegisterRelay]; fn != nil {
-			if err := fn(); err != nil {
-				return false, err
-			}
-		}
-		m.State = SessionProtocolBackendRegisterRelay
-		return true, nil
-	case m.State == SessionProtocolBackendRegisterRelay && event == SessionProtocolEventRelayRegistered:
-		m.SecretPublished = true
-		if m.OnChange != nil {
-			m.OnChange("secret_published")
-		}
-		m.State = SessionProtocolBackendWaitingForClient
-		return true, nil
-	case m.State == SessionProtocolBackendDeriveSecret && event == SessionProtocolEventEcdhComplete:
-		m.State = SessionProtocolBackendSendAck
-		return true, nil
-	case m.State == SessionProtocolBackendSendAck && event == SessionProtocolEventSignalCodeDisplay:
-		m.State = SessionProtocolBackendWaitingForCode
-		return true, nil
-	case m.State == SessionProtocolBackendWaitingForCode && event == SessionProtocolEventCliCodeEntered:
-		// received_code: cli_entered_code (set by action)
-		m.State = SessionProtocolBackendValidateCode
-		return true, nil
-	case m.State == SessionProtocolBackendValidateCode && event == SessionProtocolEventCheckCode && m.Guards[SessionProtocolGuardCodeCorrect] != nil && m.Guards[SessionProtocolGuardCodeCorrect]():
-		m.State = SessionProtocolBackendStorePaired
-		return true, nil
-	case m.State == SessionProtocolBackendValidateCode && event == SessionProtocolEventCheckCode && m.Guards[SessionProtocolGuardCodeWrong] != nil && m.Guards[SessionProtocolGuardCodeWrong]():
-		m.CodeAttempts = m.CodeAttempts + 1
-		if m.OnChange != nil {
-			m.OnChange("code_attempts")
-		}
-		m.State = SessionProtocolBackendIdle
-		return true, nil
-	case m.State == SessionProtocolBackendStorePaired && event == SessionProtocolEventFinalise:
-		if fn := m.Actions[SessionProtocolActionStoreDevice]; fn != nil {
-			if err := fn(); err != nil {
-				return false, err
-			}
-		}
-		m.DeviceSecret = "dev_secret_1"
-		if m.OnChange != nil {
-			m.OnChange("device_secret")
-		}
-		// paired_devices: paired_devices \union {"client_static"} (set by action)
-		// active_tokens: active_tokens \ {current_token} (set by action)
-		// used_tokens: used_tokens \union {current_token} (set by action)
-		m.State = SessionProtocolBackendPaired
-		return true, nil
 	case m.State == SessionProtocolBackendLookupRecord && event == SessionProtocolEventLookup && m.Guards[SessionProtocolGuardRecordKnown] != nil && m.Guards[SessionProtocolGuardRecordKnown]():
 		if fn := m.Actions[SessionProtocolActionWriteMessage2]; fn != nil {
 			if err := fn(); err != nil {
@@ -768,10 +544,10 @@ func (m *SessionProtocolBackendMachine) Step(event EventID) (bool, error) {
 		m.State = SessionProtocolBackendAwaitConfirm
 		return true, nil
 	case m.State == SessionProtocolBackendLookupRecord && event == SessionProtocolEventLookup && m.Guards[SessionProtocolGuardRecordUnknown] != nil && m.Guards[SessionProtocolGuardRecordUnknown]():
-		m.State = SessionProtocolBackendIdle
+		m.State = SessionProtocolBackendPaired
 		return true, nil
 	case m.State == SessionProtocolBackendAwaitConfirm && event == SessionProtocolEventHandshakeDeadline:
-		m.State = SessionProtocolBackendIdle
+		m.State = SessionProtocolBackendPaired
 		return true, nil
 	case m.State == SessionProtocolBackendSessionActive && event == SessionProtocolEventSessionEstablished:
 		m.State = SessionProtocolBackendRelayConnected
@@ -1068,87 +844,6 @@ func (m *SessionProtocolBackendMachine) Step(event EventID) (bool, error) {
 
 func (m *SessionProtocolBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 	switch {
-	case m.State == SessionProtocolBackendIdle && ev == SessionProtocolEventCliInitPair:
-		if fn := m.Actions[SessionProtocolActionGenerateToken]; fn != nil {
-			if err := fn(); err != nil {
-				return nil, err
-			}
-		}
-		m.CurrentToken = "tok_1"
-		if m.OnChange != nil {
-			m.OnChange("current_token")
-		}
-		// active_tokens: active_tokens \union {"tok_1"} (set by action)
-		m.State = SessionProtocolBackendGenerateToken
-		return nil, nil
-	case m.State == SessionProtocolBackendGenerateToken && ev == SessionProtocolEventTokenCreated:
-		if fn := m.Actions[SessionProtocolActionRegisterRelay]; fn != nil {
-			if err := fn(); err != nil {
-				return nil, err
-			}
-		}
-		m.State = SessionProtocolBackendRegisterRelay
-		return nil, nil
-	case m.State == SessionProtocolBackendRegisterRelay && ev == SessionProtocolEventRelayRegistered:
-		m.SecretPublished = true
-		if m.OnChange != nil {
-			m.OnChange("secret_published")
-		}
-		m.State = SessionProtocolBackendWaitingForClient
-		return nil, nil
-	case m.State == SessionProtocolBackendWaitingForClient && ev == SessionProtocolEventRecvPairHello && m.Guards[SessionProtocolGuardTokenValid] != nil && m.Guards[SessionProtocolGuardTokenValid]():
-		if fn := m.Actions[SessionProtocolActionDeriveSecret]; fn != nil {
-			if err := fn(); err != nil {
-				return nil, err
-			}
-		}
-		// received_client_pub: recv_msg.pubkey (set by action)
-		m.BackendEcdhPub = "backend_pub"
-		if m.OnChange != nil {
-			m.OnChange("backend_ecdh_pub")
-		}
-		// backend_shared_key: DeriveKey("backend_pub", recv_msg.pubkey) (set by action)
-		// backend_code: DeriveCode("backend_pub", recv_msg.pubkey) (set by action)
-		m.State = SessionProtocolBackendDeriveSecret
-		return nil, nil
-	case m.State == SessionProtocolBackendWaitingForClient && ev == SessionProtocolEventRecvPairHello && m.Guards[SessionProtocolGuardTokenInvalid] != nil && m.Guards[SessionProtocolGuardTokenInvalid]():
-		m.State = SessionProtocolBackendIdle
-		return nil, nil
-	case m.State == SessionProtocolBackendDeriveSecret && ev == SessionProtocolEventEcdhComplete:
-		m.State = SessionProtocolBackendSendAck
-		return nil, nil
-	case m.State == SessionProtocolBackendSendAck && ev == SessionProtocolEventSignalCodeDisplay:
-		m.State = SessionProtocolBackendWaitingForCode
-		return nil, nil
-	case m.State == SessionProtocolBackendWaitingForCode && ev == SessionProtocolEventCliCodeEntered:
-		// received_code: cli_entered_code (set by action)
-		m.State = SessionProtocolBackendValidateCode
-		return nil, nil
-	case m.State == SessionProtocolBackendValidateCode && ev == SessionProtocolEventCheckCode && m.Guards[SessionProtocolGuardCodeCorrect] != nil && m.Guards[SessionProtocolGuardCodeCorrect]():
-		m.State = SessionProtocolBackendStorePaired
-		return nil, nil
-	case m.State == SessionProtocolBackendValidateCode && ev == SessionProtocolEventCheckCode && m.Guards[SessionProtocolGuardCodeWrong] != nil && m.Guards[SessionProtocolGuardCodeWrong]():
-		m.CodeAttempts = m.CodeAttempts + 1
-		if m.OnChange != nil {
-			m.OnChange("code_attempts")
-		}
-		m.State = SessionProtocolBackendIdle
-		return nil, nil
-	case m.State == SessionProtocolBackendStorePaired && ev == SessionProtocolEventFinalise:
-		if fn := m.Actions[SessionProtocolActionStoreDevice]; fn != nil {
-			if err := fn(); err != nil {
-				return nil, err
-			}
-		}
-		m.DeviceSecret = "dev_secret_1"
-		if m.OnChange != nil {
-			m.OnChange("device_secret")
-		}
-		// paired_devices: paired_devices \union {"client_static"} (set by action)
-		// active_tokens: active_tokens \ {current_token} (set by action)
-		// used_tokens: used_tokens \union {current_token} (set by action)
-		m.State = SessionProtocolBackendPaired
-		return nil, nil
 	case m.State == SessionProtocolBackendPaired && ev == SessionProtocolEventRecvSessionMessage1:
 		// received_peer_static: recv_msg.static (set by action)
 		// received_client_eph: recv_msg.eph (set by action)
@@ -1167,17 +862,17 @@ func (m *SessionProtocolBackendMachine) HandleEvent(ev EventID) ([]CmdID, error)
 		m.State = SessionProtocolBackendAwaitConfirm
 		return nil, nil
 	case m.State == SessionProtocolBackendLookupRecord && ev == SessionProtocolEventLookup && m.Guards[SessionProtocolGuardRecordUnknown] != nil && m.Guards[SessionProtocolGuardRecordUnknown]():
-		m.State = SessionProtocolBackendIdle
+		m.State = SessionProtocolBackendPaired
 		return nil, nil
 	case m.State == SessionProtocolBackendAwaitConfirm && ev == SessionProtocolEventRecvSessionConfirm && m.Guards[SessionProtocolGuardConfirmValid] != nil && m.Guards[SessionProtocolGuardConfirmValid]():
 		// confirmed_session_key: recv_msg.key (set by action)
 		m.State = SessionProtocolBackendSessionActive
 		return nil, nil
 	case m.State == SessionProtocolBackendAwaitConfirm && ev == SessionProtocolEventRecvSessionConfirm && m.Guards[SessionProtocolGuardConfirmInvalid] != nil && m.Guards[SessionProtocolGuardConfirmInvalid]():
-		m.State = SessionProtocolBackendIdle
+		m.State = SessionProtocolBackendPaired
 		return nil, nil
 	case m.State == SessionProtocolBackendAwaitConfirm && ev == SessionProtocolEventHandshakeDeadline:
-		m.State = SessionProtocolBackendIdle
+		m.State = SessionProtocolBackendPaired
 		return nil, nil
 	case m.State == SessionProtocolBackendSessionActive && ev == SessionProtocolEventSessionEstablished:
 		m.State = SessionProtocolBackendRelayConnected
@@ -1521,13 +1216,10 @@ func (m *SessionProtocolBackendMachine) HandleEvent(ev EventID) ([]CmdID, error)
 
 // SessionProtocolClientMachine is the generated state machine for the client actor.
 type SessionProtocolClientMachine struct {
-	State              State
-	ReceivedBackendPub string // pubkey client received in pair_hello_ack
-	ClientSharedKey    string // ECDH key derived by client
-	ClientCode         string // code computed by client
-	CActivePath        string // client active path
-	CDispatcherPath    string // client datagram dispatcher binding
-	AltSignal          string // AltReady notification state
+	State           State
+	CActivePath     string // client active path
+	CDispatcherPath string // client datagram dispatcher binding
+	AltSignal       string // AltReady notification state
 
 	Guards   map[GuardID]func() bool
 	Actions  map[ActionID]func() error
@@ -1536,42 +1228,17 @@ type SessionProtocolClientMachine struct {
 
 func NewSessionProtocolClientMachine() *SessionProtocolClientMachine {
 	return &SessionProtocolClientMachine{
-		State:              SessionProtocolClientIdle,
-		ReceivedBackendPub: "none",
-		ClientSharedKey:    "",
-		ClientCode:         "",
-		CActivePath:        "relay",
-		CDispatcherPath:    "relay",
-		AltSignal:          "pending",
-		Guards:             make(map[GuardID]func() bool),
-		Actions:            make(map[ActionID]func() error),
+		State:           SessionProtocolClientPaired,
+		CActivePath:     "relay",
+		CDispatcherPath: "relay",
+		AltSignal:       "pending",
+		Guards:          make(map[GuardID]func() bool),
+		Actions:         make(map[ActionID]func() error),
 	}
 }
 
 func (m *SessionProtocolClientMachine) HandleMessage(msg MsgType) (bool, error) {
 	switch {
-	case m.State == SessionProtocolClientWaitAck && msg == SessionProtocolMsgPairHelloAck:
-		if fn := m.Actions[SessionProtocolActionDeriveSecret]; fn != nil {
-			if err := fn(); err != nil {
-				return false, err
-			}
-		}
-		// received_backend_pub: recv_msg.pubkey (set by action)
-		// client_shared_key: DeriveKey("client_pub", recv_msg.pubkey) (set by action)
-		m.State = SessionProtocolClientE2EReady
-		return true, nil
-	case m.State == SessionProtocolClientE2EReady && msg == SessionProtocolMsgPairConfirm:
-		// client_code: DeriveCode(received_backend_pub, "client_pub") (set by action)
-		m.State = SessionProtocolClientShowCode
-		return true, nil
-	case m.State == SessionProtocolClientWaitPairComplete && msg == SessionProtocolMsgPairComplete:
-		if fn := m.Actions[SessionProtocolActionStoreSecret]; fn != nil {
-			if err := fn(); err != nil {
-				return false, err
-			}
-		}
-		m.State = SessionProtocolClientPaired
-		return true, nil
 	case m.State == SessionProtocolClientAwaitMessage2 && msg == SessionProtocolMsgSessionMessage2:
 		m.State = SessionProtocolClientSessionActive
 		return true, nil
@@ -1623,26 +1290,6 @@ func (m *SessionProtocolClientMachine) HandleMessage(msg MsgType) (bool, error) 
 
 func (m *SessionProtocolClientMachine) Step(event EventID) (bool, error) {
 	switch {
-	case m.State == SessionProtocolClientIdle && event == SessionProtocolEventBackchannelReceived:
-		m.State = SessionProtocolClientObtainBackchannelSecret
-		return true, nil
-	case m.State == SessionProtocolClientObtainBackchannelSecret && event == SessionProtocolEventSecretParsed:
-		m.State = SessionProtocolClientConnectRelay
-		return true, nil
-	case m.State == SessionProtocolClientConnectRelay && event == SessionProtocolEventRelayConnected:
-		m.State = SessionProtocolClientGenKeyPair
-		return true, nil
-	case m.State == SessionProtocolClientGenKeyPair && event == SessionProtocolEventKeyPairGenerated:
-		if fn := m.Actions[SessionProtocolActionSendPairHello]; fn != nil {
-			if err := fn(); err != nil {
-				return false, err
-			}
-		}
-		m.State = SessionProtocolClientWaitAck
-		return true, nil
-	case m.State == SessionProtocolClientShowCode && event == SessionProtocolEventCodeDisplayed:
-		m.State = SessionProtocolClientWaitPairComplete
-		return true, nil
 	case m.State == SessionProtocolClientPaired && event == SessionProtocolEventAppLaunch:
 		m.State = SessionProtocolClientReconnect
 		return true, nil
@@ -1828,48 +1475,6 @@ func (m *SessionProtocolClientMachine) Step(event EventID) (bool, error) {
 
 func (m *SessionProtocolClientMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 	switch {
-	case m.State == SessionProtocolClientIdle && ev == SessionProtocolEventBackchannelReceived:
-		m.State = SessionProtocolClientObtainBackchannelSecret
-		return nil, nil
-	case m.State == SessionProtocolClientObtainBackchannelSecret && ev == SessionProtocolEventSecretParsed:
-		m.State = SessionProtocolClientConnectRelay
-		return nil, nil
-	case m.State == SessionProtocolClientConnectRelay && ev == SessionProtocolEventRelayConnected:
-		m.State = SessionProtocolClientGenKeyPair
-		return nil, nil
-	case m.State == SessionProtocolClientGenKeyPair && ev == SessionProtocolEventKeyPairGenerated:
-		if fn := m.Actions[SessionProtocolActionSendPairHello]; fn != nil {
-			if err := fn(); err != nil {
-				return nil, err
-			}
-		}
-		m.State = SessionProtocolClientWaitAck
-		return nil, nil
-	case m.State == SessionProtocolClientWaitAck && ev == SessionProtocolEventRecvPairHelloAck:
-		if fn := m.Actions[SessionProtocolActionDeriveSecret]; fn != nil {
-			if err := fn(); err != nil {
-				return nil, err
-			}
-		}
-		// received_backend_pub: recv_msg.pubkey (set by action)
-		// client_shared_key: DeriveKey("client_pub", recv_msg.pubkey) (set by action)
-		m.State = SessionProtocolClientE2EReady
-		return nil, nil
-	case m.State == SessionProtocolClientE2EReady && ev == SessionProtocolEventRecvPairConfirm:
-		// client_code: DeriveCode(received_backend_pub, "client_pub") (set by action)
-		m.State = SessionProtocolClientShowCode
-		return nil, nil
-	case m.State == SessionProtocolClientShowCode && ev == SessionProtocolEventCodeDisplayed:
-		m.State = SessionProtocolClientWaitPairComplete
-		return nil, nil
-	case m.State == SessionProtocolClientWaitPairComplete && ev == SessionProtocolEventRecvPairComplete:
-		if fn := m.Actions[SessionProtocolActionStoreSecret]; fn != nil {
-			if err := fn(); err != nil {
-				return nil, err
-			}
-		}
-		m.State = SessionProtocolClientPaired
-		return nil, nil
 	case m.State == SessionProtocolClientPaired && ev == SessionProtocolEventAppLaunch:
 		m.State = SessionProtocolClientReconnect
 		return nil, nil
