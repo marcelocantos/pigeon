@@ -64,7 +64,7 @@ func TestCVerifyLiveRelay(t *testing.T) {
 
 	other := strings.ReplaceAll(ip.String(), ".", "-") + ".sslip.io"
 	err = dialC(other, port, roleRegister, "", "", "", false)
-	if err == nil || !strings.Contains(err.Error(), verifyFailed) || !strings.Contains(err.Error(), "Hostname mismatch") {
-		t.Fatalf("dial %s (same address, another name): got %v, want %q (Hostname mismatch)", other, err, verifyFailed)
+	if err == nil || !strings.Contains(err.Error(), verifyFailed) || !strings.Contains(err.Error(), "hostname mismatch") {
+		t.Fatalf("dial %s (same address, another name): got %v, want %q (hostname mismatch)", other, err, verifyFailed)
 	}
 }

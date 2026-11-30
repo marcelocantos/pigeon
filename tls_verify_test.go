@@ -222,6 +222,49 @@ func TestGoDefaultTLSRefusesUntrustedRelay(t *testing.T) {
 	l.Close()
 }
 
+// The WebTransport (HTTP/3) dial verifies by default too: Register with
+// WebTransport set and a nil TLS refuses a self-signed relay, and
+// trusting its certificate registers (so the refusal is the
+// certificate's, not the path's).
+func TestGoDefaultTLSRefusesUntrustedRelayWebTransport(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cert := newTLSCert(t, []string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, false, nil)
+	wtSrv, err := pigeon.NewWebTransportServer("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert.tls}}, pigeon.Auth{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = wtSrv.Serve(udp) }()
+	t.Cleanup(func() { _ = wtSrv.Close() })
+	relayURL := fmt.Sprintf("https://127.0.0.1:%d", udp.LocalAddr().(*net.UDPAddr).Port)
+
+	register := func(tlsCfg *tls.Config) (*pigeon.Listener, error) {
+		id, err := crypto.NewFileIdentity(t.TempDir() + "/backend.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
+			Identity: id, Relay: relayURL, TLS: tlsCfg, WebTransport: true, Pairing: noPairing,
+		})
+		return l, err
+	}
+	if l, err := register(nil); err == nil {
+		l.Close()
+		t.Fatal("WebTransport Register with nil TLS succeeded against an untrusted relay")
+	} else if !strings.Contains(err.Error(), "certificate") {
+		t.Fatalf("WebTransport Register with nil TLS: %v, want a certificate error", err)
+	}
+	l, err := register(trusting(cert))
+	if err != nil {
+		t.Fatalf("WebTransport Register trusting the certificate: %v", err)
+	}
+	l.Close()
+}
+
 // The Go SDK refuses a relay whose certificate it trusts but which names
 // another host.
 func TestGoRefusesWrongHost(t *testing.T) {

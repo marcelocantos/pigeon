@@ -38,41 +38,70 @@ type greetingRecorder struct {
 
 func startGreetingRecorder(t *testing.T, cert tls.Certificate) *greetingRecorder {
 	t.Helper()
-	ln, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{"pigeon"},
-	}, &quic.Config{EnableDatagrams: true})
+	ln, err := quic.ListenAddr("127.0.0.1:0", recorderTLS(cert), &quic.Config{EnableDatagrams: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
 	r := &greetingRecorder{ln: ln, port: port, greetings: make(chan string, 4)}
-	go func() {
-		for {
-			conn, err := ln.Accept(context.Background())
+	go r.serve(ln)
+	t.Cleanup(func() { _ = ln.Close() })
+	return r
+}
+
+// startLocalhostGreetingRecorder is startGreetingRecorder on both
+// loopback addresses at one port, so that a client dialling the name
+// "localhost" reaches it whichever address it resolves first.
+func startLocalhostGreetingRecorder(t *testing.T, cert tls.Certificate) *greetingRecorder {
+	t.Helper()
+	for attempt := 0; attempt < 20; attempt++ {
+		v4, err := quic.ListenAddr("127.0.0.1:0", recorderTLS(cert), &quic.Config{EnableDatagrams: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, port, _ := net.SplitHostPort(v4.Addr().String())
+		v6, err := quic.ListenAddr(net.JoinHostPort("::1", port), recorderTLS(cert), &quic.Config{EnableDatagrams: true})
+		if err != nil {
+			_ = v4.Close() // the port is taken on ::1; try another
+			continue
+		}
+		r := &greetingRecorder{ln: v4, port: port, greetings: make(chan string, 4)}
+		go r.serve(v4)
+		go r.serve(v6)
+		t.Cleanup(func() { _ = v4.Close(); _ = v6.Close() })
+		return r
+	}
+	t.Fatal("no port free on both loopback addresses")
+	return nil
+}
+
+func recorderTLS(cert tls.Certificate) *tls.Config {
+	return &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"pigeon"}}
+}
+
+func (r *greetingRecorder) serve(ln *quic.Listener) {
+	for {
+		conn, err := ln.Accept(context.Background())
+		if err != nil {
+			return
+		}
+		go func() {
+			st, err := conn.AcceptStream(context.Background())
 			if err != nil {
 				return
 			}
-			go func() {
-				st, err := conn.AcceptStream(context.Background())
-				if err != nil {
-					return
-				}
-				var n [4]byte
-				if _, err := io.ReadFull(st, n[:]); err != nil {
-					return
-				}
-				msg := make([]byte, binary.BigEndian.Uint32(n[:]))
-				if _, err := io.ReadFull(st, msg); err != nil {
-					return
-				}
-				r.greetings <- string(msg)
-				_ = conn.CloseWithError(0, "recorded")
-			}()
-		}
-	}()
-	t.Cleanup(func() { _ = ln.Close() })
-	return r
+			var n [4]byte
+			if _, err := io.ReadFull(st, n[:]); err != nil {
+				return
+			}
+			msg := make([]byte, binary.BigEndian.Uint32(n[:]))
+			if _, err := io.ReadFull(st, msg); err != nil {
+				return
+			}
+			r.greetings <- string(msg)
+			_ = conn.CloseWithError(0, "recorded")
+		}()
+	}
 }
 
 // greeting returns the recorded greeting, or "" if none arrived within d.
@@ -161,6 +190,36 @@ func TestCVerifyRefusesWrongHost(t *testing.T) {
 				t.Fatalf("the relay received the greeting %q from a wrong-host connection", g)
 			}
 		})
+	}
+}
+
+// A C client dialling a DNS name refuses a trusted certificate that names
+// another host, and sends the greeting once the certificate names the
+// one it dialled.
+func TestCVerifyRefusesWrongHostName(t *testing.T) {
+	wrong, err := newCert(certSpec{dns: []string{"relay.wrong.example"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := startLocalhostGreetingRecorder(t, wrong.tls)
+	err = dialC("localhost", rec.port, roleRegister, "", "secret-token", wrong.pem, false)
+	if err == nil || !strings.Contains(err.Error(), verifyFailed) || !strings.Contains(err.Error(), "hostname mismatch") {
+		t.Fatalf("dial localhost, certificate for relay.wrong.example: got %v, want %q (hostname mismatch)", err, verifyFailed)
+	}
+	if g := rec.greeting(500 * time.Millisecond); g != "" {
+		t.Fatalf("the relay received the greeting %q from a wrong-host connection", g)
+	}
+
+	// Control: a certificate naming localhost verifies and the greeting
+	// is sent.
+	right, err := newCert(certSpec{dns: []string{"localhost"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = startLocalhostGreetingRecorder(t, right.tls)
+	_ = dialC("localhost", rec.port, roleRegister, "", "secret-token", right.pem, false)
+	if g := rec.greeting(5 * time.Second); !strings.HasPrefix(g, "register:secret-token") {
+		t.Fatalf("dial localhost, certificate for localhost: recorder saw %q, want the register greeting", g)
 	}
 }
 
