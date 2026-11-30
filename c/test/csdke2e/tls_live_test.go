@@ -34,7 +34,7 @@ func TestCVerifyLiveRelay(t *testing.T) {
 	if host == "" {
 		t.Skipf("%s not set (run `make test-tls-live`)", liveRelayEnv)
 	}
-	const port = "443"
+	const port = "4433"
 
 	// The register dial completes (handshake, greeting, the relay's
 	// ack) only if the certificate verified.
