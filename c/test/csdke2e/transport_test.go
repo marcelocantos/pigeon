@@ -28,6 +28,17 @@ func largeMessage(i int) []byte {
 	return b
 }
 
+// backendOutcome names what the backend goroutine reported, if it has,
+// so that a failure the client sees carries the backend's cause.
+func backendOutcome(backendDone <-chan error) string {
+	select {
+	case err := <-backendDone:
+		return fmt.Sprintf(" (backend: %v)", err)
+	case <-time.After(time.Second):
+		return " (backend still running)"
+	}
+}
+
 // The client sends several full-size frames before the backend reads
 // any: far more than the 256 KiB stream window, so the sender must wait
 // for credit that the backend returns only as it reads. Every byte must
@@ -64,8 +75,11 @@ func TestCSDKLargeFramesBacklog(t *testing.T) {
 			return
 		}
 		// Keep the session (and its connection) up until the client has
-		// read the reply: closing it would tear the bridge down.
-		defer func() { <-shutdown; st.Free(); sess.Close() }()
+		// read the reply: closing it would tear the bridge down. Drive it
+		// meanwhile: Send returns once the reply is handed to QUIC, and a
+		// packet of it lost on the way is resent only while some call is
+		// inside the connection.
+		defer func() { sess.driveUntil(shutdown); st.Free(); sess.Close() }()
 		// Let the backlog build up against the window before reading.
 		time.Sleep(500 * time.Millisecond)
 		for i := 0; i < messages; i++ {
@@ -101,12 +115,12 @@ func TestCSDKLargeFramesBacklog(t *testing.T) {
 	start := time.Now()
 	for i := 0; i < messages; i++ {
 		if err := st.Send(largeMessage(i)); err != nil {
-			t.Fatalf("send %d: %v", i, err)
+			t.Fatalf("send %d: %v%s", i, err, backendOutcome(backendDone))
 		}
 	}
 	got, rc := st.RecvRC()
 	if rc < 0 || !bytes.Equal(got, largeMessage(messages)) {
-		t.Fatalf("client reply: rc %d, %d bytes", rc, len(got))
+		t.Fatalf("client reply: rc %d, %d bytes%s", rc, len(got), backendOutcome(backendDone))
 	}
 	t.Logf("%d x %d bytes and a reply in %v", messages, maxRecordPlaintext, time.Since(start))
 	close(shutdown)
@@ -149,10 +163,12 @@ func TestCSDKManyStreamsOneConnection(t *testing.T) {
 			backendDone <- err
 			return
 		}
-		// Keep the session up until the client has read the last close
-		// record: closing it tears the bridge down. (Deferred after the
-		// listener's close, so it runs first.)
-		defer func() { <-shutdown; sess.Close() }()
+		// Keep the session up, and driven, until the client has read the
+		// last close record: closing it tears the bridge down, and a lost
+		// packet of that record is resent only while some call is inside
+		// the connection. (Deferred after the listener's close, so it runs
+		// first.)
+		defer func() { sess.driveUntil(shutdown); sess.Close() }()
 		for i := 0; i < streams; i++ {
 			st, err := sess.acceptStream("s")
 			if err != nil {

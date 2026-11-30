@@ -60,6 +60,11 @@ package csdke2e
 //                                                        const pigeon_pairing_record *rec);
 // extern void csdke2e_silent_close(pigeon_ngtcp2_transport *t);
 //
+// // csdke2e_pigeon.c: service a session's connection while the Go side
+// // waits; whether it is still up.
+// extern int csdke2e_session_drive(pigeon_session *s, int ms);
+// extern int csdke2e_session_alive(pigeon_session *s);
+//
 // // Args built on the C stack: a Go-allocated struct would hold Go
 // // pointers, which cgo forbids.
 // // ca_pem NULL leaves pigeon_register's default: the platform's roots.
@@ -99,6 +104,7 @@ import (
 	"os"
 	"runtime/cgo"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/marcelocantos/pigeon/crypto"
@@ -494,6 +500,13 @@ func (s *sessionHandle) openStream(name string) (*streamHandle, error) {
 	return st, nil
 }
 
+// acceptPatience bounds how long acceptStream waits for the peer's
+// stream. The C accept gives up with PIGEON_ERR after 5 s with no stream
+// (ACCEPT_IDLE_MS; callers retry, as the JNI binding does), which a
+// loaded machine can exceed between a session's handshake and the
+// peer's first stream.
+const acceptPatience = 60 * time.Second
+
 // acceptStream blocks until the peer opens a sub-stream with the given
 // name on this session's own QUIC pipe (T45: each session owns its
 // connection). Streams with other names are buffered for later
@@ -502,10 +515,38 @@ func (s *sessionHandle) acceptStream(name string) (*streamHandle, error) {
 	cName := C.CString(name)
 	defer C.free(unsafe.Pointer(cName))
 	st := &streamHandle{}
-	if rv := C.pigeon_session_accept_incoming_stream(s.c, cName, &st.c); rv != 0 {
-		return nil, fmt.Errorf("pigeon_session_accept_incoming_stream(%q) failed", name)
+	deadline := time.Now().Add(acceptPatience)
+	for {
+		rv := C.pigeon_session_accept_incoming_stream(s.c, cName, &st.c)
+		if rv == 0 {
+			return st, nil
+		}
+		// Only "no stream yet" on a live connection is worth retrying.
+		if rv != C.PIGEON_ERR || C.csdke2e_session_alive(s.c) == 0 || time.Now().After(deadline) {
+			return nil, fmt.Errorf("pigeon_session_accept_incoming_stream(%q): rc %d", name, int(rv))
+		}
 	}
-	return st, nil
+}
+
+// driveUntil services the session's connection (acks, retransmissions,
+// flow-control credit) until stop is closed or the connection ends. The
+// C SDK has no I/O thread, so a side that has sent its last bytes and
+// waits must keep its connection moving, as an application's event loop
+// would; otherwise a packet lost on the way is never resent and the
+// peer waits until the relay's idle timeout tears the bridge down.
+func (s *sessionHandle) driveUntil(stop <-chan struct{}) {
+	const slice = 20 // ms per C call, so stop is noticed promptly
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		if C.csdke2e_session_drive(s.c, slice) != 0 {
+			<-stop
+			return
+		}
+	}
 }
 
 // datagram looks up the pre-declared datagram channel by name.

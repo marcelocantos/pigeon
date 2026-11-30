@@ -281,4 +281,48 @@ void csdke2e_silent_close(pigeon_ngtcp2_transport *t)
     free(t);
 }
 
+// --- Driving an idle side's connection ---
+//
+// The C SDK has no I/O thread: a connection makes progress (acks,
+// retransmissions, flow-control credit) only while a call is inside
+// it. A pigeon_stream_send returns once its bytes are handed to QUIC,
+// not once the peer has them, so a test side that sends its last bytes
+// and then waits on a Go channel would never resend a lost packet, as
+// an application's event loop would. Every session here (listener- or
+// connection-owned) runs over an ngtcp2 transport.
+
+#include "record_internal.h"
+#include "session_internal.h"
+
+static pigeon_ngtcp2_transport *csdke2e_session_transport(pigeon_session *s)
+{
+    return (pigeon_ngtcp2_transport *)s->transport.userdata;
+}
+
+// Services s's connection for up to ms milliseconds. Returns 0, or -1
+// once the connection is closed or broken.
+int csdke2e_session_drive(pigeon_session *s, int ms)
+{
+    pigeon_ngtcp2_transport *t = csdke2e_session_transport(s);
+    if (io_enter(t) != 0) return -1;
+    uint64_t until = now_ns() + (uint64_t)ms * NS_PER_MS;
+    int rv = 0;
+    while (rv == 0 && now_ns() < until) {
+        if (pump(t, until) != 0) rv = -1;
+    }
+    io_leave(t);
+    return rv;
+}
+
+// 1 while s's connection is up: an accept that found no stream is then
+// worth retrying (ACCEPT_IDLE_MS), unlike one that failed with it.
+int csdke2e_session_alive(pigeon_session *s)
+{
+    pigeon_ngtcp2_transport *t = csdke2e_session_transport(s);
+    pthread_mutex_lock(&t->io_mu);
+    int alive = t->conn && !t->closed && !t->broken;
+    pthread_mutex_unlock(&t->io_mu);
+    return alive;
+}
+
 #endif

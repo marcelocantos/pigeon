@@ -313,6 +313,8 @@ func runBackendSingle(t *testing.T, relay *relayFixture, p *bond, ready chan<- s
 		done <- fmt.Errorf("listener Accept: %w", err)
 		return
 	}
+	// Until the client has the reply (runs before the listener's close).
+	defer sess.driveUntil(shutdown)
 	st, err := pumpAcceptStream(l, sess, "chat", 10*time.Second)
 	if err != nil {
 		done <- fmt.Errorf("backend pumpAcceptStream: %w", err)
@@ -481,6 +483,8 @@ func runBackendMulti(t *testing.T, relay *relayFixture, p *bond, dgs map[string]
 		done <- fmt.Errorf("Accept: %w", err)
 		return
 	}
+	// Until the client has the replies (runs before the listener's close).
+	defer sess.driveUntil(shutdown)
 
 	// chat: echo with prefix.
 	chat, err := pumpAcceptStream(l, sess, "chat", 10*time.Second)
@@ -683,6 +687,8 @@ func runBackendTwoClients(t *testing.T, relay *relayFixture, bid crypto.Identity
 			done <- fmt.Errorf("Accept #%d: %w", i, err)
 			return
 		}
+		// Keep this session's reply moving while the next is served.
+		go sess.driveUntil(shutdown)
 		st, err := pumpAcceptStream(l, sess, "chat", 15*time.Second)
 		if err != nil {
 			done <- fmt.Errorf("pumpAcceptStream #%d: %w", i, err)
@@ -747,7 +753,7 @@ func TestCSDKFullDuplexRecvFirst(t *testing.T) {
 					err = a.Send([]byte("reply"))
 				}
 				done <- err
-				<-shutdown
+				sess.driveUntil(shutdown) // until the client has the reply
 			}()
 			<-ready
 			conn, err := connectClient(relay.host, relay.port, p.backendID.InstanceID(), p.clientID.InstanceID(), p.clientView, nil)
