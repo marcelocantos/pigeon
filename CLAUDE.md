@@ -143,7 +143,9 @@ runs on macOS and iOS (device and simulator): macOS links the host
 vendor `.a` files (`make build-vendor-deps`); iOS links per-SDK
 XCFrameworks from `make build-vendor-deps-ios` (`c/vendor/build-ios.sh`),
 which Package.swift declares only once they exist. The physical-iPhone
-oracle is `scripts/ios-device-e2e.sh` (`e2e/ios-device-oracle`, signed
+oracle is `scripts/ios-device-e2e.sh` (run it through the pueue `lab`
+group; it also checks and holds a spyder reservation;
+`e2e/ios-device-oracle`, signed
 with an existing wildcard development profile): LAN pairing + encrypted
 echo with a verified relay certificate, and system-root checks against
 the deployed relay.

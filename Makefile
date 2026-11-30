@@ -366,7 +366,8 @@ $(IOS_VENDOR_SENTINEL):
 	bash c/vendor/build-ios.sh all
 
 # Physical-iPhone oracle: pairing + encrypted echo through a LAN relay,
-# and system-root verification against the deployed relay.
+# and system-root verification against the deployed relay. The device is
+# shared: run it through the pueue lab group (see the script's header).
 ios-device-e2e: build-vendor-deps-ios
 	bash scripts/ios-device-e2e.sh all
 
