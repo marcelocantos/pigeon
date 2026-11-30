@@ -332,6 +332,20 @@ afterEvaluate {
         val journeyDir = System.getenv("PIGEON_JOURNEY_DIR") ?: ""
         inputs.property("pigeonJourneyDir", journeyDir)
         environment("PIGEON_JOURNEY_DIR", journeyDir)
+        // The CI oracle's negative control (scripts/ci-oracle-negative-test.sh,
+        // run by `go test ./protocol`) runs this task in a second Gradle
+        // build while `make bullseye`'s kotlin step runs it too. Sharing a
+        // results directory, the second build's test task truncated the
+        // first's binary/output.bin, and the first then failed writing the
+        // XML of every class with captured output ("Could not write XML
+        // test results": EOFException in TestOutputStore). The negative
+        // control writes its results apart.
+        if (System.getenv("PIGEON_CI_ORACLE_NEGATIVE") == "1") {
+            val apart = layout.buildDirectory.dir("oracle-negative/$name")
+            binaryResultsDirectory.set(apart.map { it.dir("binary") })
+            reports.junitXml.outputLocation.set(apart.map { it.dir("xml") })
+            reports.html.outputLocation.set(apart.map { it.dir("html") })
+        }
     }
 }
 
