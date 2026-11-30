@@ -7,10 +7,17 @@
 
 set -e
 
-OUTDIR="${1:-dist}"
+DESTDIR="${1:-dist}"
 SRCDIR="$(cd "$(dirname "$0")" && pwd)"
 
-mkdir -p "$OUTDIR"
+# Everything is built in a staging directory beside the outputs, and an
+# output is replaced (atomically, by rename) only when its content
+# changed. A rerun therefore never rewrites dist/ under a concurrent
+# reader: make bullseye runs swift test while the Kotlin build reruns
+# this script, and a half-written pigeon.h broke Swift's module cache.
+mkdir -p "$DESTDIR"
+OUTDIR="$(mktemp -d "$DESTDIR/.amalgamate.XXXXXX")"
+trap 'rm -rf "$OUTDIR"' EXIT
 
 # --- pigeon.h ---
 # Inline the generated header into pigeon.h, replacing the #include directive.
@@ -290,5 +297,11 @@ HEADER
 
 } > "$OUTDIR/pigeon.c"
 
-echo "wrote $OUTDIR/pigeon.h"
-echo "wrote $OUTDIR/pigeon.c"
+for f in pigeon.h pigeon.c loopback.h pairing_driver_fsm.h; do
+    if cmp -s "$OUTDIR/$f" "$DESTDIR/$f"; then
+        echo "unchanged $DESTDIR/$f"
+    else
+        mv "$OUTDIR/$f" "$DESTDIR/$f"
+        echo "wrote $DESTDIR/$f"
+    fi
+done

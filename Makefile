@@ -489,7 +489,9 @@ formal-proverif:
 
 bullseye: bullseye-prereq
 	@rm -rf /tmp/bullseye && mkdir -p /tmp/bullseye
-	@( out=$$(gofmt -l .); \
+	@# Tracked files only: a worktree with the vendored submodules checked
+	@# out recursively holds third-party Go (quictls's pyca-cryptography).
+	@( out=$$(git ls-files -z '*.go' | xargs -0 gofmt -l); \
 	   if test -z "$$out"; then echo ok > /tmp/bullseye/gofmt.status; \
 	   else { echo "$$out" > /tmp/bullseye/gofmt.log; echo fail > /tmp/bullseye/gofmt.status; }; fi ) & \
 	 ( go vet ./... > /tmp/bullseye/govet.log 2>&1 \
