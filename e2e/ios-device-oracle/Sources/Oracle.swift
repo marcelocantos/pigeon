@@ -191,7 +191,7 @@ final class Oracle: ObservableObject {
 
     private func live() async throws {
         let host = try require("PIGEON_ORACLE_LIVE_HOST")
-        let port = env["PIGEON_ORACLE_LIVE_PORT"] ?? "443"
+        let port = env["PIGEON_ORACLE_LIVE_PORT"] ?? "4433"
         var failures: [String] = []
 
         // By name: the REGISTER dial (handshake, greeting, the relay's
@@ -207,7 +207,7 @@ final class Oracle: ObservableObject {
         }
         let refusals = [
             (ip, "IP address mismatch"),
-            (ip.replacingOccurrences(of: ".", with: "-") + ".sslip.io", "Hostname mismatch"),
+            (ip.replacingOccurrences(of: ".", with: "-") + ".sslip.io", "hostname mismatch"),
         ]
         for (target, want) in refusals {
             let err = await dialRegister(target, port)
