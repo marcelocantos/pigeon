@@ -160,7 +160,9 @@ The package provides two libraries (iOS 16+, macOS 13+):
 - **Pigeon** — full stack (`PigeonCore` + `CPigeon` + ngtcp2):
   identities, pairing (`PigeonPairing`, `PigeonPairingResponder`),
   sessions (`PigeonSession`, `PigeonListener`). Every handshake and
-  record runs in the C core.
+  record runs in the C core. Supported on macOS and on iOS (device and
+  Apple-silicon simulator); see "Swift / iOS (SPM)" below for the
+  vendor build each needs.
 
 ```swift
 // Pair once: scan the token, show the code, store the record.
@@ -558,8 +560,20 @@ packages:
 One-time on each machine that builds the C stack from source:
 
 ```bash
-make build-vendor-deps   # libsodium + quictls + ngtcp2 static libs
+make build-vendor-deps       # macOS: libsodium + quictls + ngtcp2 static libs
+make build-vendor-deps-ios   # iOS: the same, for iphoneos + iphonesimulator
 ```
+
+`make build-vendor-deps-ios` (`bash c/vendor/build-ios.sh`) cross-compiles
+the five libraries for iOS device (arm64) and the Apple-silicon simulator
+(arm64) and packages each as an XCFramework under
+`c/vendor/build-ios/xcframeworks/`, with one slice per SDK, so Xcode
+links the right archive for the destination. `Package.swift` links them
+for iOS only, and declares them only once they exist, so a checkout that
+never built for iOS resolves unchanged. Needs Xcode, cmake, perl and
+autotools; about ten minutes. The simulator slice is arm64 only (Apple
+silicon): build simulator destinations with `ARCHS=arm64`, or pick a
+concrete simulator rather than `generic/platform=iOS Simulator`.
 
 Notes:
 
@@ -568,11 +582,13 @@ Notes:
   Relative `c/vendor/…` flags resolve against the *app* CWD when Xcode
   links the consumer dylib and break path/git dependents (Orthograph,
   Jevons, …).
-- **`make build-vendor-deps` builds for the host (macOS) today.** Linking
-  into an iOS / iOS-Simulator app will fail with “building for iOS-simulator,
-  but linking in object file … built for macOS” until multi-platform
-  (iphoneos / iphonesimulator) vendor artifacts or an XCFramework land.
-  macOS app / `swift build` on Mac is fine. Jevons still pins older
+- iOS links the XCFrameworks from `make build-vendor-deps-ios`, with no
+  `unsafeFlags` (a `binaryTarget` path is package-relative). Without them
+  an iOS build of `Pigeon` fails to link; `PigeonCore` needs neither.
+  `scripts/ios-device-e2e.sh` (`make ios-device-e2e`) is the
+  physical-iPhone oracle: pairing and an encrypted echo through a LAN
+  relay whose certificate the device verifies, and system-root
+  verification against the deployed relay. Jevons still pins older
   pure-Swift tags (`0.19.x`) that predate the CPigeon static stack.
 - Fine for an **application** target (Xcode / XcodeGen). A pure SwiftPM
   *library* that depends on Pigeon may still be rejected by SPM’s

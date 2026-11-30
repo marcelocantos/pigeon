@@ -19,7 +19,7 @@ export ANDROID_HOME
 .PHONY: all build test test-go test-swift test-kotlin test-web \
         e2e e2e-go e2e-swift e2e-kotlin \
         test-live bench clean hygiene \
-        build-vendor-deps test-c test-c-only test-c-asan test-c-ngtcp2 \
+        build-vendor-deps build-vendor-deps-ios ios-device-e2e test-c test-c-only test-c-asan test-c-ngtcp2 \
         test-go-race \
         bullseye bullseye-prereq bullseye-strict demo server
 
@@ -353,6 +353,22 @@ $(SODIUM_SENTINEL):
 $(VENDOR_SENTINEL):
 	bash c/vendor/build.sh openssl
 	bash c/vendor/build.sh ngtcp2
+
+# iOS (🎯T76): the same five libraries for iphoneos and iphonesimulator
+# (arm64), one XCFramework each under c/vendor/build-ios/xcframeworks/,
+# which Package.swift links on iOS once they exist. macOS-only builds
+# never need this.
+IOS_VENDOR_SENTINEL = c/vendor/build-ios/xcframeworks/libsodium.xcframework
+
+build-vendor-deps-ios: $(IOS_VENDOR_SENTINEL)
+
+$(IOS_VENDOR_SENTINEL):
+	bash c/vendor/build-ios.sh all
+
+# Physical-iPhone oracle: pairing + encrypted echo through a LAN relay,
+# and system-root verification against the deployed relay.
+ios-device-e2e: build-vendor-deps-ios
+	bash scripts/ios-device-e2e.sh all
 
 # --- ngtcp2 QUIC transport test ---
 #

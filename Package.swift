@@ -40,17 +40,45 @@ import PackageDescription
 //     iOS device without host-only static libs.
 //   * Pigeon — full stack (PigeonCore + CPigeon + ngtcp2): identities,
 //     pairing, sessions and listeners. Every handshake and AEAD runs in
-//     the C core (🎯T73.7). Host macOS vendor .a today; iOS once a
-//     multi-platform vendor build exists.
+//     the C core (🎯T73.7). macOS links the host vendor .a files above;
+//     iOS (device and simulator, 🎯T76) links the XCFrameworks below.
+//
+// iOS: `make build-vendor-deps-ios` (bash c/vendor/build-ios.sh) builds
+// the same five libraries for iphoneos and iphonesimulator (arm64) and
+// packages each as c/vendor/build-ios/xcframeworks/<lib>.xcframework,
+// one slice per SDK, so Xcode links the device or the simulator archive
+// as the destination requires (one fat .a cannot hold both: they are the
+// same architecture). CPigeon depends on them only on iOS, and they are
+// declared only once they exist, so a checkout that never built for iOS
+// (CI, macOS-only consumers, `swift test`) resolves the package exactly
+// as before. A binaryTarget path is package-relative, so the
+// consumer-CWD problem above does not arise. Headers for iOS come from
+// c/vendor/build-ios/include (build-ios.sh checks they are identical for
+// both SDKs).
 let packageRoot = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()
     .path
 let vendorLibDir = packageRoot + "/c/vendor/build/lib"
 
+let iosVendorLibs = [
+    "libngtcp2_crypto_quictls", "libngtcp2", "libssl", "libcrypto", "libsodium",
+]
+let iosXCFrameworkDir = "c/vendor/build-ios/xcframeworks"
+let haveIOSVendor = iosVendorLibs.allSatisfy {
+    FileManager.default.fileExists(atPath: "\(packageRoot)/\(iosXCFrameworkDir)/\($0).xcframework")
+}
+let iosVendorTargets: [Target] = haveIOSVendor
+    ? iosVendorLibs.map { .binaryTarget(name: $0, path: "\(iosXCFrameworkDir)/\($0).xcframework") }
+    : []
+let iosVendorDependencies: [Target.Dependency] = haveIOSVendor
+    ? iosVendorLibs.map { .target(name: $0, condition: .when(platforms: [.iOS])) }
+    : []
+
 let cpigeonCSettings: [CSetting] = [
     .define("PIGEON_CRYPTO_LIBSODIUM"),
     .headerSearchPath("../../dist"),
-    .headerSearchPath("../../c/vendor/build/include"),
+    .headerSearchPath("../../c/vendor/build/include", .when(platforms: [.macOS, .linux])),
+    .headerSearchPath("../../c/vendor/build-ios/include", .when(platforms: [.iOS])),
     .headerSearchPath("../../c/include"),
 ]
 
@@ -61,7 +89,7 @@ let cpigeonLinkerSettings: [LinkerSetting] = [
         vendorLibDir + "/libssl.a",
         vendorLibDir + "/libcrypto.a",
         vendorLibDir + "/libsodium.a",
-    ]),
+    ], .when(platforms: [.macOS, .linux])),
     // 🎯T72.2: the transport verifies the relay's certificate with the
     // Security framework (c/src/tls_trust_apple.c).
     .linkedFramework("Security"),
@@ -78,6 +106,7 @@ let package = Package(
     targets: [
         .target(
             name: "CPigeon",
+            dependencies: iosVendorDependencies,
             path: "Sources/CPigeon",
             publicHeadersPath: "include",
             cSettings: cpigeonCSettings,
@@ -112,5 +141,5 @@ let package = Package(
             dependencies: ["Pigeon"],
             path: "e2e/journey-swift"
         ),
-    ]
+    ] + iosVendorTargets
 )
