@@ -451,6 +451,7 @@ throttling, blackhole periods, sequence-aware drop (`DropAfter`,
 go build -o pigeon ./cmd/pigeon
 PORT=443 ./pigeon                           # self-signed cert (development)
 ./pigeon --cert-out relay.pem               # ...written out for clients to trust
+./pigeon --cert-san 192.168.1.20 --cert-out relay.pem  # ...also naming a LAN address
 ./pigeon --cert cert.pem --key key.pem      # production TLS certificate
 ```
 
@@ -482,6 +483,7 @@ WebTransport; the same greeting selects the role.
 | `--key` | — | TLS private key file (PEM); used with `--cert` |
 | `--cert-validity` | `365` | Self-signed certificate validity in days (use ≤14 for WebTransport `serverCertificateHashes`) |
 | `--cert-out` | — | Write the generated self-signed certificate (PEM) to this file, for clients to trust explicitly ([Relay TLS](#relay-tls)) |
+| `--cert-san` | — | Comma-separated extra IP addresses / DNS names for the generated self-signed certificate (it always names `localhost` and the loopback addresses), e.g. the LAN address a device dials |
 | `--lan` | — | Start a LAN QUIC listener at this address (dev convenience). App backends pass `NewLANServer` via `RegisterArgs.LAN` for automatic upgrade (see [LAN Upgrade](#lan-upgrade)). |
 | `PIGEON_TOKEN` | — | Bearer token required for backend registration; open if unset. Wires through the default `BearerTokenAuth` verifier; replace with any custom `pigeon.Auth` for more complex admission policies. |
 | `--greeting-timeout` | `10s` | Time a new connection has to send its greeting (at most 4 KiB) |

@@ -79,6 +79,8 @@ SDKs now pair and reconnect through the C core against Go peers directly
 | `--acme-email` | string | `""` | Contact email for ACME certificate registration |
 | `--lan` | string | `""` | LAN listener address for direct connections (e.g. `:0`, `localhost:44333`) |
 | `--cert-validity` | int | `365` | Self-signed certificate validity in days (use ≤14 for browser `serverCertificateHashes`) |
+| `--cert-out` | string | `""` | Write the generated self-signed certificate (PEM) to this file, for clients to trust explicitly |
+| `--cert-san` | string | `""` | Comma-separated extra IP addresses / DNS names for the generated self-signed certificate |
 | `--version` | bool | `false` | Print version and exit |
 | `--help-agent` | bool | `false` | Print usage + agents-guide.md and exit |
 

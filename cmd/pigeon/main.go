@@ -40,6 +40,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -54,8 +55,11 @@ var version = "dev"
 // generateSelfSignedCert creates a self-signed TLS certificate for
 // development use. Production deployments should provide a real certificate.
 // validityDays controls the certificate lifetime; use ≤14 for WebTransport
-// serverCertificateHashes compatibility (Chromium's limit).
-func generateSelfSignedCert(validityDays int) (tls.Certificate, error) {
+// serverCertificateHashes compatibility (Chromium's limit). The
+// certificate names localhost and the loopback addresses, plus each of
+// sans (an IP address or a DNS name), so that a client on another
+// machine that trusts it (--cert-out) can verify the address it dials.
+func generateSelfSignedCert(validityDays int, sans []string) (tls.Certificate, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("generate key: %w", err)
@@ -63,10 +67,19 @@ func generateSelfSignedCert(validityDays int) (tls.Certificate, error) {
 
 	serialNumber, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	notBefore := time.Now().Add(-time.Hour)
+	dnsNames := []string{"localhost"}
+	ips := []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback}
+	for _, san := range sans {
+		if ip := net.ParseIP(san); ip != nil {
+			ips = append(ips, ip)
+		} else {
+			dnsNames = append(dnsNames, san)
+		}
+	}
 	template := &x509.Certificate{
 		SerialNumber: serialNumber,
-		DNSNames:     []string{"localhost"},
-		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
+		DNSNames:     dnsNames,
+		IPAddresses:  ips,
 		NotBefore:    notBefore,
 		// NotAfter is calculated from NotBefore, not from now, so the validity
 		// period is exactly validityDays. This matters for WebTransport's
@@ -85,6 +98,17 @@ func generateSelfSignedCert(validityDays int) (tls.Certificate, error) {
 		Certificate: [][]byte{certDER},
 		PrivateKey:  key,
 	}, nil
+}
+
+// splitSANs splits a comma-separated --cert-san value, dropping blanks.
+func splitSANs(v string) []string {
+	var out []string
+	for _, f := range strings.Split(v, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // writeCertPEM writes cert's leaf as PEM to path, atomically (a temp
@@ -138,6 +162,7 @@ func main() {
 	maxWaiters := flag.Int("max-waiters", defLimits.MaxWaiters, "client connects allowed to wait for a listen across all instances")
 	maxWaitersPerInstance := flag.Int("max-waiters-per-instance", defLimits.MaxWaitersPerInstance, "client connects allowed to wait for a listen per instance")
 	maxBridges := flag.Int("max-bridges", defLimits.MaxBridges, "live client-to-backend bridges allowed")
+	certSAN := flag.String("cert-san", "", "comma-separated extra IP addresses / DNS names for the generated self-signed certificate (e.g. the LAN address devices dial)")
 	certOut := flag.String("cert-out", "", "write the generated self-signed certificate (PEM) to this file, for clients to trust explicitly")
 	flag.Parse()
 
@@ -203,7 +228,7 @@ func main() {
 		if err := cfg.ManageSync(nil, []string{*domain}); err != nil {
 			slog.Warn("failed to provision Let's Encrypt certificate, falling back to self-signed",
 				"domain", *domain, "err", err)
-			tlsCert, _ := generateSelfSignedCert(*certValidity)
+			tlsCert, _ := generateSelfSignedCert(*certValidity, splitSANs(*certSAN))
 			tlsConfig = &tls.Config{Certificates: []tls.Certificate{tlsCert}}
 			slog.Info("using self-signed certificate (Let's Encrypt unavailable)",
 				"cert-hash", certSHA256Hex(tlsCert))
@@ -224,7 +249,7 @@ func main() {
 		slog.Info("loaded TLS certificate", "cert", *certFile)
 
 	default:
-		tlsCert, err := generateSelfSignedCert(*certValidity)
+		tlsCert, err := generateSelfSignedCert(*certValidity, splitSANs(*certSAN))
 		if err != nil {
 			slog.Error("failed to generate self-signed certificate", "err", err)
 			os.Exit(1)
