@@ -585,8 +585,9 @@ Notes:
 - iOS links the XCFrameworks from `make build-vendor-deps-ios`, with no
   `unsafeFlags` (a `binaryTarget` path is package-relative). Without them
   an iOS build of `Pigeon` fails to link; `PigeonCore` needs neither.
-  `scripts/ios-device-e2e.sh` (`make ios-device-e2e`) is the
-  physical-iPhone oracle: pairing and an encrypted echo through a LAN
+  `scripts/ios-device-e2e.sh` (`make ios-device-e2e`; queue it in the
+  pueue `lab` group, since the device is shared) is the physical-iPhone
+  oracle: pairing and an encrypted echo through a LAN
   relay whose certificate the device verifies, and system-root
   verification against the deployed relay. Jevons still pins older
   pure-Swift tags (`0.19.x`) that predate the CPigeon static stack.

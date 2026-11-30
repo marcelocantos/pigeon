@@ -27,9 +27,17 @@
 #                        wildcard development profile that lists the device
 #                        and whose certificate is in the keychain)
 #
-# A missing device, relay, fixture, identity or profile is a hard failure,
-# never a skip. On a fresh install iOS asks for Local Network access; the
-# script answers it with spyder's system-alert runner when spyder is up
+# The lab iPhone is shared: queue this behind other device jobs in the
+# pueue lab group rather than running it directly, e.g.
+#   pueue add --group lab --label 'pigeon iOS device oracle' -- \
+#     env GOWORK=off bash scripts/ios-device-e2e.sh all
+#   pueue wait <id>
+# It also refuses a device that another owner holds in spyder, and holds
+# its own spyder reservation from install to exit (spyder is required).
+#
+# A missing device, relay, fixture, identity, profile or spyder is a hard
+# failure, never a skip. On a fresh install iOS asks for Local Network
+# access; the script answers it with spyder's system-alert runner
 # (otherwise tap Allow on the device and re-run).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -154,11 +162,30 @@ codesign --force --sign "$identity" --timestamp=none --entitlements "$tmp/entitl
 codesign --verify --deep --strict "$app"
 echo "==> Signed $app"
 
-# --- spyder: reservation + Local Network alert --------------------------------
-if command -v spyder >/dev/null && spyder status >/dev/null 2>&1; then
-  spyder reserve "$device" --as "$spyder_owner" --ttl 900 --note 'pigeon iOS device oracle' >/dev/null
-  reserved=1
+# --- spyder: reservation -------------------------------------------------------
+# Nothing touches the device before this. Another owner's reservation is a
+# failure (re-queue in the pueue lab group), not something to wait out here.
+command -v spyder >/dev/null && spyder status >/dev/null 2>&1 || {
+  echo 'spyder daemon not reachable: cannot check or take the device reservation (FAIL)' >&2
+  exit 1
+}
+alias=$(spyder resolve "$device" | plutil -extract alias raw -o - -)
+holder=$(spyder reservations --json | python3 -c '
+import json,sys
+for r in json.load(sys.stdin) or []:
+    if r.get("device") in sys.argv[1:]:
+        print(r.get("owner","?")); break
+' "$alias" "$device")
+if [[ -n "$holder" && "$holder" != "$spyder_owner" ]]; then
+  echo "$alias is reserved by $holder; not touching it (FAIL). Queue behind it: pueue add --group lab ..." >&2
+  exit 1
 fi
+spyder reserve "$device" --as "$spyder_owner" --ttl 900 --note 'pigeon iOS device oracle' >/dev/null || {
+  echo "could not reserve $alias in spyder (FAIL)" >&2
+  exit 1
+}
+reserved=1
+echo "==> Reserved $alias in spyder as $spyder_owner"
 
 xcrun devicectl device install app --device "$device" "$app" >/dev/null
 echo "==> Installed $bundle_id"
