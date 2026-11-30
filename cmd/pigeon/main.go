@@ -111,6 +111,15 @@ func splitSANs(v string) []string {
 	return out
 }
 
+// listenUDP binds addr ("host:port"; port 0 picks a free one).
+func listenUDP(addr string) (*net.UDPConn, error) {
+	udpAddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	return net.ListenUDP("udp", udpAddr)
+}
+
 // writeCertPEM writes cert's leaf as PEM to path, atomically (a temp
 // file renamed into place), so a reader never sees a partial file.
 func writeCertPEM(path string, cert tls.Certificate) error {
@@ -209,6 +218,7 @@ func main() {
 	// 2. --cert/--key: static PEM certificate files
 	// 3. Neither: self-signed certificate (development mode)
 	var tlsConfig *tls.Config
+	var selfSigned *tls.Certificate // the generated development certificate, for --cert-out
 
 	switch {
 	case *domain != "":
@@ -262,15 +272,7 @@ func main() {
 			"cert-hash", certSHA256Hex(tlsCert),
 			"cert-validity-days", *certValidity,
 		)
-		// Native clients verify the relay's certificate by default
-		// (🎯T72.2); a development client trusts this one by its PEM.
-		if *certOut != "" {
-			if err := writeCertPEM(*certOut, tlsCert); err != nil {
-				slog.Error("failed to write the certificate", "path", *certOut, "err", err)
-				os.Exit(1)
-			}
-			slog.Info("wrote the self-signed certificate", "path", *certOut)
-		}
+		selfSigned = &tlsCert
 	}
 
 	auth := pigeon.BearerTokenAuth(token)
@@ -347,10 +349,36 @@ func main() {
 		}()
 	}
 
+	// Bind both UDP ports before announcing anything. The certificate
+	// file and the "pigeon starting" line are what a harness waits for,
+	// so they appear only once the relay is listening, and name the
+	// ports it actually bound (a port of 0 picks a free one, which a
+	// harness can use instead of probing for one and racing to reuse it).
+	wtConn, err := listenUDP(wtAddr)
+	if err != nil {
+		slog.Error("failed to bind the WebTransport port", "addr", wtAddr, "err", err)
+		os.Exit(1)
+	}
+	qConn, err := listenUDP(qAddr)
+	if err != nil {
+		slog.Error("failed to bind the raw QUIC port", "addr", qAddr, "err", err)
+		os.Exit(1)
+	}
+
+	// Native clients verify the relay's certificate by default
+	// (🎯T72.2); a development client trusts this one by its PEM.
+	if *certOut != "" && selfSigned != nil {
+		if err := writeCertPEM(*certOut, *selfSigned); err != nil {
+			slog.Error("failed to write the certificate", "path", *certOut, "err", err)
+			os.Exit(1)
+		}
+		slog.Info("wrote the self-signed certificate", "path", *certOut)
+	}
+
 	// Start raw QUIC server in background.
 	go func() {
-		slog.Info("raw QUIC server starting", "addr", qAddr)
-		if err := qsrv.ListenAndServe(tlsConfig); err != nil {
+		slog.Info("raw QUIC server starting", "addr", qConn.LocalAddr().String())
+		if err := qsrv.ServeWithTLS(qConn, tlsConfig); err != nil {
 			slog.Error("raw QUIC server failed", "err", err)
 		}
 	}()
@@ -375,15 +403,15 @@ func main() {
 	}
 
 	slog.Info("pigeon starting",
-		"wt-addr", wtAddr,
-		"quic-addr", qAddr,
+		"wt-addr", wtConn.LocalAddr().String(),
+		"quic-addr", qConn.LocalAddr().String(),
 		"version", pigeon.Version,
 		"commit", pigeon.Commit,
 	)
 
 	// Start WebTransport server in a goroutine so we can handle signals.
 	go func() {
-		if err := srv.ListenAndServe(); err != nil {
+		if err := srv.Serve(wtConn); err != nil {
 			slog.Error("pigeon failed", "err", err)
 		}
 	}()
