@@ -1,0 +1,44 @@
+# Copyright 2026 Marcelo Cantos
+# SPDX-License-Identifier: Apache-2.0
+#
+# The iOS device oracle's app (🎯T76). scripts/ios-device-e2e.sh generates
+# the Xcode project from this file (xcodegen), builds it unsigned against
+# the local package's full `Pigeon` product, then signs it with an
+# existing development identity and wildcard profile.
+name: PigeonDeviceOracle
+options:
+  deploymentTarget:
+    iOS: "16.0"
+packages:
+  Pigeon:
+    path: ../..
+targets:
+  PigeonDeviceOracle:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    dependencies:
+      - package: Pigeon
+        product: Pigeon
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.marcelocantos.pigeon.deviceoracle
+        GENERATE_INFOPLIST_FILE: YES
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        # One signed executable: no separate debug dylib to sign.
+        ENABLE_DEBUG_DYLIB: NO
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: Pigeon Oracle
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        # The relay and the fixture are on the Mac's LAN address.
+        NSLocalNetworkUsageDescription: The pigeon device oracle talks to a relay and a test backend on this network.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true

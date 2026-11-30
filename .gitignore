@@ -59,3 +59,8 @@ formal/.tools/
 
 # libFuzzer scratch: generated inputs, logs, crash artifacts (🎯T73.12)
 c/fuzz/work/
+
+# iOS device oracle (scripts/ios-device-e2e.sh): generated project and build.
+e2e/ios-device-oracle/PigeonDeviceOracle.xcodeproj/
+e2e/ios-device-oracle/Sources/Info.plist
+e2e/ios-device-oracle/build/

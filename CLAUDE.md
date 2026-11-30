@@ -138,8 +138,15 @@ pairing record and artifact types, credential stores, generated machines
 and wire helpers, and the deprecated unencrypted `PigeonConn` relay pipe)
 and **`Pigeon`** (full stack: PigeonCore + CPigeon + ngtcp2: identities,
 `PigeonPairing` / `PigeonPairingResponder`, `PigeonSession` /
-`PigeonListener`; every handshake and record runs in the C core). iOS
-apps can depend on PigeonCore alone; macOS host tools link Pigeon.
+`PigeonListener`; every handshake and record runs in the C core). Pigeon
+runs on macOS and iOS (device and simulator): macOS links the host
+vendor `.a` files (`make build-vendor-deps`); iOS links per-SDK
+XCFrameworks from `make build-vendor-deps-ios` (`c/vendor/build-ios.sh`),
+which Package.swift declares only once they exist. The physical-iPhone
+oracle is `scripts/ios-device-e2e.sh` (`e2e/ios-device-oracle`, signed
+with an existing wildcard development profile): LAN pairing + encrypted
+echo with a verified relay certificate, and system-root checks against
+the deployed relay.
 
 ### Android/Kotlin Library (`android/pigeon/`)
 
