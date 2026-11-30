@@ -316,14 +316,19 @@ jobs:
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
 
-  # 🎯T72.2: after each deploy, the C SDK's platform verifiers (Apple's
-  # Security framework, and the generic OpenSSL bundle) against the
-  # deployed relay's publicly issued certificate: by name it verifies;
-  # by IP address and under another name it is refused.
+  # 🎯T72.2: after each deploy, the C SDK's platform verifiers against
+  # the deployed relay's publicly issued certificate: by name it
+  # verifies; by IP address and under another name it is refused. macOS
+  # runs Apple's Security framework and the generic OpenSSL bundle
+  # search; Ubuntu runs the OpenSSL path on a real Linux root store.
   tls-live:
     needs: [deploy]
     if: github.ref == 'refs/heads/master' && github.event_name == 'push'
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
