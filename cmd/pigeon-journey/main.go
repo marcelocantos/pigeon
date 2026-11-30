@@ -56,10 +56,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -243,25 +243,11 @@ type relayProc struct {
 	quicAdr string
 }
 
-func freeUDPPort() (string, error) {
-	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		return "", err
-	}
-	defer c.Close()
-	_, port, err := net.SplitHostPort(c.LocalAddr().String())
-	return port, err
-}
+// relayStarting is the relay's readiness line: it is logged only once
+// both UDP ports are bound, with the addresses bound (cmd/pigeon).
+var relayStarting = regexp.MustCompile(`msg="pigeon starting" wt-addr=\S*:(\d+) quic-addr=\S*:(\d+)`)
 
 func startRelay(ctx context.Context, bin, runDir string, pki *journeyPKI) (*relayProc, error) {
-	wtPort, err := freeUDPPort()
-	if err != nil {
-		return nil, err
-	}
-	qPort, err := freeUDPPort()
-	if err != nil {
-		return nil, err
-	}
 	certPath, keyPath := filepath.Join(runDir, "relay-cert.pem"), filepath.Join(runDir, "relay-key.pem")
 	if err := pki.writeLeaf(certPath, keyPath); err != nil {
 		return nil, err
@@ -269,32 +255,58 @@ func startRelay(ctx context.Context, bin, runDir string, pki *journeyPKI) (*rela
 	if err := os.WriteFile(filepath.Join(runDir, "relay-ca.pem"), pki.caPEM, 0o600); err != nil {
 		return nil, err
 	}
-	logf, err := os.Create(filepath.Join(runDir, "relay.log"))
+	logPath := filepath.Join(runDir, "relay.log")
+	logf, err := os.Create(logPath)
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(bin, "-port", wtPort, "-quic-port", qPort, "-cert", certPath, "-key", keyPath)
+	// Port 0: the relay binds free ports itself and names them in its
+	// readiness line, so no other process can take a port between a
+	// probe here and the relay's bind.
+	cmd := exec.Command(bin, "-port", "0", "-quic-port", "0", "-cert", certPath, "-key", keyPath)
 	cmd.Env = append(os.Environ(), "PIGEON_TOKEN=", "PORT=", "QUIC_PORT=")
 	cmd.Stdout, cmd.Stderr = logf, logf
 	if err := cmd.Start(); err != nil {
 		logf.Close()
 		return nil, err
 	}
-	r := &relayProc{
-		pki:     pki,
-		cmd:     cmd,
-		exited:  make(chan struct{}),
-		quicAdr: "127.0.0.1:" + qPort,
-		quicURL: "https://127.0.0.1:" + qPort,
-		wtURL:   "https://127.0.0.1:" + wtPort,
-	}
+	r := &relayProc{pki: pki, cmd: cmd, exited: make(chan struct{})}
 	go func() {
 		_ = cmd.Wait()
 		logf.Close()
 		close(r.exited)
 	}()
-	// Ready once a raw QUIC handshake with the relay succeeds.
-	deadline := time.Now().Add(20 * time.Second)
+	// The log is in the run directory, which is removed on exit: a
+	// failure quotes it.
+	fail := func(format string, args ...any) (*relayProc, error) {
+		r.stop()
+		log, _ := os.ReadFile(logPath)
+		return nil, fmt.Errorf(format+"\n--- relay log ---\n%s", append(args, log)...)
+	}
+
+	// Ready once the relay has logged its bound ports and a raw QUIC
+	// handshake with it succeeds.
+	deadline := time.Now().Add(60 * time.Second)
+	for r.quicAdr == "" {
+		if b, _ := os.ReadFile(logPath); b != nil {
+			if m := relayStarting.FindSubmatch(b); m != nil {
+				wtPort, qPort := string(m[1]), string(m[2])
+				r.quicAdr = "127.0.0.1:" + qPort
+				r.quicURL = "https://127.0.0.1:" + qPort
+				r.wtURL = "https://127.0.0.1:" + wtPort
+				break
+			}
+		}
+		select {
+		case <-r.exited:
+			return fail("relay exited before listening")
+		default:
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return fail("relay did not log its ports within 60s")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	for {
 		dctx, cancel := context.WithTimeout(ctx, time.Second)
 		probe := pki.clientTLS()
@@ -305,9 +317,13 @@ func startRelay(ctx context.Context, bin, runDir string, pki *journeyPKI) (*rela
 			_ = conn.CloseWithError(0, "")
 			return r, nil
 		}
+		select {
+		case <-r.exited:
+			return fail("relay exited: last dial %v", err)
+		default:
+		}
 		if time.Now().After(deadline) || ctx.Err() != nil {
-			r.stop()
-			return nil, fmt.Errorf("relay not reachable at %s: %v (log %s)", r.quicAdr, err, filepath.Join(runDir, "relay.log"))
+			return fail("relay not reachable at %s: %v", r.quicAdr, err)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
