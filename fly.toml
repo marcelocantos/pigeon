@@ -18,7 +18,12 @@ primary_region = "syd"
   internal_port = 443
   protocol = "tcp"
   auto_start_machines = true
-  auto_stop_machines = "stop"
+  # Never stop: the relay's real traffic is QUIC over UDP, which Fly's proxy
+  # does not count as activity and cannot wake a machine for. With "stop",
+  # an idle-looking relay was stopped and every QUIC dial timed out while
+  # HTTPS /health still answered (2026-12-03).
+  auto_stop_machines = "off"
+  min_machines_running = 1
   processes = ["app"]
 
   [[services.ports]]
