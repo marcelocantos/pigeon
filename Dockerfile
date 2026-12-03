@@ -20,6 +20,8 @@ COPY protocol/ protocol/
 COPY qr/ qr/
 COPY cwire/ cwire/
 COPY internal/ internal/
+COPY c/src/ c/src/
+COPY c/include/ c/include/
 COPY dist/ dist/
 COPY cmd/pigeon/ cmd/pigeon/
 
