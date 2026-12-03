@@ -155,6 +155,7 @@ func main() {
 	helpAgent := flag.Bool("help-agent", false, "print help and agent guide")
 	port := flag.String("port", "", "WebTransport listening port (overrides PORT env var)")
 	quicPort := flag.String("quic-port", "", "raw QUIC listening port (overrides QUIC_PORT env var)")
+	udpHost := flag.String("udp-host", "", "host the UDP listeners (WebTransport and raw QUIC) bind; overrides PIGEON_UDP_HOST. On Fly.io this must be fly-global-services, or UDP replies leave from the wrong address and are dropped")
 	certFile := flag.String("cert", "", "TLS certificate file (PEM)")
 	keyFile := flag.String("key", "", "TLS private key file (PEM)")
 	domain := flag.String("domain", "", "domain for automatic Let's Encrypt TLS (e.g. carrier-pigeon.fly.dev)")
@@ -354,12 +355,18 @@ func main() {
 	// so they appear only once the relay is listening, and name the
 	// ports it actually bound (a port of 0 picks a free one, which a
 	// harness can use instead of probing for one and racing to reuse it).
-	wtConn, err := listenUDP(wtAddr)
+	// Fly.io routes UDP only to a socket bound to fly-global-services; a
+	// wildcard bind half-works (handshakes and bursts intermittently lost).
+	udpBindHost := *udpHost
+	if udpBindHost == "" {
+		udpBindHost = os.Getenv("PIGEON_UDP_HOST")
+	}
+	wtConn, err := listenUDP(udpBindHost + wtAddr)
 	if err != nil {
 		slog.Error("failed to bind the WebTransport port", "addr", wtAddr, "err", err)
 		os.Exit(1)
 	}
-	qConn, err := listenUDP(qAddr)
+	qConn, err := listenUDP(udpBindHost + qAddr)
 	if err != nil {
 		slog.Error("failed to bind the raw QUIC port", "addr", qAddr, "err", err)
 		os.Exit(1)
