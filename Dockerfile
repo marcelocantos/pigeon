@@ -19,6 +19,7 @@ COPY crypto/ crypto/
 COPY protocol/ protocol/
 COPY qr/ qr/
 COPY cwire/ cwire/
+COPY internal/ internal/
 COPY dist/ dist/
 COPY cmd/pigeon/ cmd/pigeon/
 
