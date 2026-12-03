@@ -7,6 +7,8 @@ primary_region = "syd"
 [env]
   XDG_DATA_HOME = "/data/certmagic"
   QUIC_PORT = "4433"
+  # UDP services on Fly must bind this address (see cmd/pigeon -udp-host).
+  PIGEON_UDP_HOST = "fly-global-services"
 
 [processes]
   app = "/pigeon --domain carrier-pigeon.fly.dev --acme-email marcelo@cantos.id.au"
