@@ -37,5 +37,5 @@ RUN CGO_ENABLED=1 go build \
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates && mkdir -p /data/certmagic
 COPY --from=build /pigeon /pigeon
-EXPOSE 443/udp 443/tcp 4433/udp
+EXPOSE 443/udp 443/tcp 4433/udp 4434/tcp
 CMD ["/pigeon"]

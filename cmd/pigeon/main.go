@@ -174,6 +174,7 @@ func main() {
 	maxBridges := flag.Int("max-bridges", defLimits.MaxBridges, "live client-to-backend bridges allowed")
 	certSAN := flag.String("cert-san", "", "comma-separated extra IP addresses / DNS names for the generated self-signed certificate (e.g. the LAN address devices dial)")
 	certOut := flag.String("cert-out", "", "write the generated self-signed certificate (PEM) to this file, for clients to trust explicitly")
+	tcpTunnelPort := flag.String("tcp-tunnel-port", "", "serve the TCP datagram tunnel (QUIC framed over TCP, for networks that block UDP to the relay) on this port; overrides PIGEON_TCP_TUNNEL_PORT. Empty disables it")
 	flag.Parse()
 
 	if *showVersion {
@@ -380,6 +381,25 @@ func main() {
 			os.Exit(1)
 		}
 		slog.Info("wrote the self-signed certificate", "path", *certOut)
+	}
+
+	tunnelPort := *tcpTunnelPort
+	if tunnelPort == "" {
+		tunnelPort = os.Getenv("PIGEON_TCP_TUNNEL_PORT")
+	}
+	if tunnelPort != "" {
+		tln, err := net.Listen("tcp", ":"+tunnelPort)
+		if err != nil {
+			slog.Error("failed to bind the TCP tunnel port", "port", tunnelPort, "err", err)
+			os.Exit(1)
+		}
+		quicTarget := qConn.LocalAddr().(*net.UDPAddr)
+		if quicTarget.IP.IsUnspecified() {
+			quicTarget = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: quicTarget.Port}
+		}
+		slog.Info("tcp tunnel listening", "addr", tln.Addr().String(), "quic", quicTarget.String())
+		// Each bridge joins two connections; handshaking ones come on top.
+		go serveDatagramTunnel(tln, quicTarget, 2*(*maxBridges)+*maxHandshaking)
 	}
 
 	// Start raw QUIC server in background.

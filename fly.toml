@@ -9,6 +9,8 @@ primary_region = "syd"
   QUIC_PORT = "4433"
   # UDP services on Fly must bind this address (see cmd/pigeon -udp-host).
   PIGEON_UDP_HOST = "fly-global-services"
+  # QUIC framed over TCP, for networks that block UDP to the relay.
+  PIGEON_TCP_TUNNEL_PORT = "4434"
 
 [processes]
   app = "/pigeon --domain carrier-pigeon.fly.dev --acme-email marcelo@cantos.id.au"
@@ -52,6 +54,16 @@ primary_region = "syd"
 
   [[services.ports]]
     port = 4433
+
+# TCP datagram tunnel (cmd/pigeon/tcptunnel.go): raw TCP passthrough, no
+# Fly handlers, so the framed QUIC stream reaches the relay untouched.
+[[services]]
+  internal_port = 4434
+  protocol = "tcp"
+  processes = ["app"]
+
+  [[services.ports]]
+    port = 4434
 
 [mounts]
   source = "certdata"
