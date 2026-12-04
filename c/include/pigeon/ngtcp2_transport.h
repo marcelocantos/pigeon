@@ -130,7 +130,19 @@ typedef enum {
     // client matches, at which point it byte-bridges the two whole QUIC
     // connections end-to-end.
     PIGEON_ROLE_LISTEN = 2,
+    // Direct LAN dial (🎯T94): no relay. Connect to a backend's LAN
+    // server (the address in its sealed LAN offer) with ALPN
+    // "pigeon-lan", accept its self-signed certificate only if the
+    // SHA-256 of the DER leaf equals cfg.lan_cert_hash, send
+    // cfg.greeting (the lanVerify JSON) as the greeting and require the
+    // ack "ok". cfg.tls and instance_id are ignored.
+    PIGEON_ROLE_LAN = 3,
 } pigeon_role;
+
+// SHA-256 of a LAN server's DER certificate (PIGEON_ROLE_LAN).
+#define PIGEON_LAN_CERT_HASH_LEN 32
+// The LAN greeting's capacity (the lanVerify JSON).
+#define PIGEON_LAN_GREETING_MAX 256
 
 // Configuration passed to pigeon_ngtcp2_transport_init.
 typedef struct {
@@ -152,6 +164,12 @@ typedef struct {
     // ID presents it in place of a key proof. NULL when unused.
     const pigeon_keypair *identity;
     const uint8_t        *listen_capability;
+    // PIGEON_ROLE_LAN only: the pinned certificate hash
+    // (PIGEON_LAN_CERT_HASH_LEN bytes) and the greeting to send
+    // (at most PIGEON_LAN_GREETING_MAX bytes). Both copied.
+    const uint8_t        *lan_cert_hash;
+    const uint8_t        *greeting;
+    size_t                greeting_len;
 } pigeon_ngtcp2_config;
 
 // A stream's received, unread bytes: a ring that grows on demand (heap)
@@ -263,6 +281,10 @@ typedef struct pigeon_ngtcp2_transport {
     // capability that LISTEN dials on the assigned ID must present.
     uint8_t     listen_capability[PIGEON_LISTEN_CAPABILITY_LEN];
     bool        has_listen_capability;
+    // ---- direct LAN dial (PIGEON_ROLE_LAN, 🎯T94) ----
+    uint8_t     lan_cert_hash[PIGEON_LAN_CERT_HASH_LEN];
+    uint8_t     lan_greeting[PIGEON_LAN_GREETING_MAX];
+    size_t      lan_greeting_len;
 } pigeon_ngtcp2_transport;
 
 // Initialize the transport and establish a QUIC connection to the relay.

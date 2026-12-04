@@ -146,6 +146,16 @@ void pigeon_session_set_route(pigeon_session *s, const char *route, size_t route
 // Deliver reserved-name streams from pigeon_session_accept_next_stream.
 void pigeon_session_set_deliver_library_streams(pigeon_session *s, bool deliver);
 
+// Accept the next peer-opened stream with this reserved library name
+// (name_len bytes, first byte 0x00), buffering any other stream that
+// arrives first for a later accept. Needs deliver_library_streams.
+// PIGEON_ERR_NAME for a name that is not reserved. Otherwise as
+// pigeon_session_accept_incoming_stream; a transport read deadline
+// bounds the wait.
+int pigeon_session_accept_library_stream(pigeon_session *s,
+                                         const uint8_t *name, size_t name_len,
+                                         pigeon_stream **out_stream);
+
 // Open a stream with a reserved library name (name_len bytes, first byte
 // 0x00). PIGEON_ERR_NAME for any other name. Otherwise as
 // pigeon_session_open_stream.

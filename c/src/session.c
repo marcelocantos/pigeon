@@ -302,14 +302,20 @@ static int accept_first_frame(pigeon_session *s, pigeon_stream_handle *h,
     return PIGEON_OK;
 }
 
+// Whether a stream carries exactly this name (name_len bytes; a library
+// name starts with 0x00, which no application name does).
+static bool stream_named(const pigeon_stream *st, const uint8_t *name, size_t name_len)
+{
+    return st->name_len == name_len && memcmp(st->name, name, name_len) == 0;
+}
+
 // Takes a buffered stream with this name (any name when name is NULL).
-static pigeon_stream *take_buffered(pigeon_session *s, const char *name)
+static pigeon_stream *take_buffered(pigeon_session *s, const uint8_t *name, size_t name_len)
 {
     pigeon_stream *found = NULL;
     pthread_mutex_lock(&s->accept_mu);
     for (size_t i = 0; i < PIGEON_SESSION_MAX_INCOMING; i++) {
-        if (s->incoming[i] && (!name || (s->incoming[i]->name[0] != '\0' &&
-                                         strcmp(s->incoming[i]->name, name) == 0))) {
+        if (s->incoming[i] && (!name || stream_named(s->incoming[i], name, name_len))) {
             found = s->incoming[i];
             s->incoming[i] = NULL;
             break;
@@ -333,13 +339,14 @@ static bool put_buffered(pigeon_session *s, pigeon_stream *st)
     return stored;
 }
 
-// Accepts the next peer-opened stream named `name`, or any stream when
-// name is NULL.
-static int session_accept(pigeon_session *s, const char *name, pigeon_stream **out_stream)
+// Accepts the next peer-opened stream named `name` (name_len bytes), or
+// any stream when name is NULL.
+static int session_accept(pigeon_session *s, const uint8_t *name, size_t name_len,
+                          pigeon_stream **out_stream)
 {
     if (session_is_aborted(s)) return PIGEON_ERR_ABORTED;
 
-    pigeon_stream *st = take_buffered(s, name);
+    pigeon_stream *st = take_buffered(s, name, name_len);
     if (st) {
         *out_stream = st;
         return PIGEON_OK;
@@ -373,7 +380,7 @@ static int session_accept(pigeon_session *s, const char *name, pigeon_stream **o
             transport_discard(s, h);
             continue;
         }
-        if (!name || (in->name[0] != '\0' && strcmp(in->name, name) == 0)) {
+        if (!name || stream_named(in, name, name_len)) {
             *out_stream = in;
             break;
         }
@@ -393,14 +400,24 @@ int pigeon_session_accept_incoming_stream(pigeon_session *s, const char *name,
     *out_stream = NULL;
     size_t name_len = bounded_name_len(name);
     if (!pigeon_record_app_name_valid((const uint8_t *)name, name_len)) return PIGEON_ERR_NAME;
-    return session_accept(s, name, out_stream);
+    return session_accept(s, (const uint8_t *)name, name_len, out_stream);
 }
 
 int pigeon_session_accept_next_stream(pigeon_session *s, pigeon_stream **out_stream)
 {
     if (!s || !out_stream) return PIGEON_ERR;
     *out_stream = NULL;
-    return session_accept(s, NULL, out_stream);
+    return session_accept(s, NULL, 0, out_stream);
+}
+
+int pigeon_session_accept_library_stream(pigeon_session *s,
+                                         const uint8_t *name, size_t name_len,
+                                         pigeon_stream **out_stream)
+{
+    if (!s || !name || !out_stream) return PIGEON_ERR;
+    *out_stream = NULL;
+    if (!pigeon_record_reserved_name(name, name_len)) return PIGEON_ERR_NAME;
+    return session_accept(s, name, name_len, out_stream);
 }
 
 int pigeon_stream_send(pigeon_stream *st, const uint8_t *msg, size_t msg_len)

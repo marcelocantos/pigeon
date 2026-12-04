@@ -62,6 +62,8 @@
 // ALPN token for the pigeon raw-QUIC protocol.
 // Format: 1-byte length + ASCII bytes (no null terminator).
 static const uint8_t PIGEON_ALPN[] = "\x06pigeon";
+// ALPN for a direct dial to a backend's LAN server (lan.go).
+static const uint8_t PIGEON_LAN_ALPN[] = "\x0apigeon-lan";
 
 #define NS_PER_MS 1000000ull
 
@@ -1233,7 +1235,10 @@ static int init_ssl(pigeon_ngtcp2_transport *t, const pigeon_ngtcp2_config *cfg)
 
     const pigeon_tls_config *tls = &cfg->tls;
     bool ip_host = host_is_ip(cfg->host);
-    if (tls->insecure_skip_verify) {
+    // A LAN server's certificate is self-signed: it is pinned by hash
+    // once the handshake completes (check_peer_verified), not chained.
+    bool lan = cfg->role == PIGEON_ROLE_LAN;
+    if (lan || tls->insecure_skip_verify) {
         SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
     } else {
         SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER, NULL);
@@ -1258,7 +1263,7 @@ static int init_ssl(pigeon_ngtcp2_transport *t, const pigeon_ngtcp2_config *cfg)
     // wildcards), or an IP address SAN for an IP literal. A platform
     // verifier that replaces OpenSSL's (Apple) checks the name itself
     // instead.
-    if (!tls->insecure_skip_verify) {
+    if (!lan && !tls->insecure_skip_verify) {
         X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
         int ok;
         if (ip_host) {
@@ -1283,11 +1288,15 @@ static int init_ssl(pigeon_ngtcp2_transport *t, const pigeon_ngtcp2_config *cfg)
 
     SSL_set_connect_state(ssl);
 
-    // Set ALPN: 1-byte length prefix + "pigeon".
-    SSL_set_alpn_protos(ssl, PIGEON_ALPN, sizeof(PIGEON_ALPN) - 1);
+    // Set ALPN: 1-byte length prefix + "pigeon" (or "pigeon-lan").
+    if (lan) {
+        SSL_set_alpn_protos(ssl, PIGEON_LAN_ALPN, sizeof(PIGEON_LAN_ALPN) - 1);
+    } else {
+        SSL_set_alpn_protos(ssl, PIGEON_ALPN, sizeof(PIGEON_ALPN) - 1);
+    }
 
     // SNI for DNS names only (RFC 6066 forbids IP literals).
-    if (!ip_host) {
+    if (!lan && !ip_host) {
         SSL_set_tlsext_host_name(ssl, cfg->host);
     }
 
@@ -1301,7 +1310,7 @@ static int init_ssl(pigeon_ngtcp2_transport *t, const pigeon_ngtcp2_config *cfg)
 // not reached).
 static int note_cert_refused(pigeon_ngtcp2_transport *t)
 {
-    if (t->insecure_skip_verify || !t->ssl) return 0;
+    if (t->role == PIGEON_ROLE_LAN || t->insecure_skip_verify || !t->ssl) return 0;
     long vr = SSL_get_verify_result((SSL *)t->ssl);
     if (vr == X509_V_OK) return 0;
     snprintf(t->last_error, sizeof(t->last_error),
@@ -1313,8 +1322,41 @@ static int note_cert_refused(pigeon_ngtcp2_transport *t)
 // The verdict on the relay's certificate once the handshake completed.
 // Returns 0 when verification is off or passed, -1 with last_error
 // naming the failure otherwise.
+// A LAN server's leaf certificate must hash (SHA-256 of its DER) to the
+// value pinned from the backend's sealed offer, as in Go's lanTLSConfig.
+static int check_lan_pin(pigeon_ngtcp2_transport *t)
+{
+    X509 *leaf = SSL_get0_peer_certificate((SSL *)t->ssl);
+    if (!leaf) {
+        set_error(t, "LAN server sent no certificate");
+        return -1;
+    }
+    int der_len = i2d_X509(leaf, NULL);
+    if (der_len <= 0) {
+        set_error(t, "LAN server certificate cannot be encoded");
+        return -1;
+    }
+    unsigned char *der = (unsigned char *)malloc((size_t)der_len);
+    if (!der) {
+        set_error(t, "out of memory");
+        return -1;
+    }
+    unsigned char *p = der;
+    uint8_t got[crypto_hash_sha256_BYTES];
+    int ok = i2d_X509(leaf, &p) == der_len &&
+             crypto_hash_sha256(got, der, (unsigned long long)der_len) == 0 &&
+             sodium_memcmp(got, t->lan_cert_hash, sizeof(got)) == 0;
+    free(der);
+    if (!ok) {
+        set_error(t, "LAN server certificate does not match the offer");
+        return -1;
+    }
+    return 0;
+}
+
 static int check_peer_verified(pigeon_ngtcp2_transport *t)
 {
+    if (t->role == PIGEON_ROLE_LAN && t->ssl) return check_lan_pin(t);
     if (t->insecure_skip_verify || !t->ssl) return 0;
     if (note_cert_refused(t) != 0) return -1;
     if (!SSL_get0_peer_certificate((SSL *)t->ssl)) {
@@ -1481,6 +1523,11 @@ static int build_handshake(const pigeon_ngtcp2_transport *t,
         n = pigeon_wire_relay_greeting_encode_listen(
                 token, id, (uint8_t *)out, out_len);
         break;
+    case PIGEON_ROLE_LAN:
+        if (t->lan_greeting_len >= out_len) return -1;
+        memcpy(out, t->lan_greeting, t->lan_greeting_len);
+        n = (int)t->lan_greeting_len;
+        break;
     default:
         return -1;
     }
@@ -1519,7 +1566,7 @@ static int read_frame(pigeon_ngtcp2_transport *t,
 // bidi stream.
 static int send_pigeon_handshake(pigeon_ngtcp2_transport *t)
 {
-    char msg[256];
+    char msg[PIGEON_LAN_GREETING_MAX + 64];
     int msg_len = build_handshake(t, msg, sizeof(msg));
     if (msg_len < 0) {
         set_error(t, "handshake too long");
@@ -1600,6 +1647,12 @@ static int read_greeting_ack(pigeon_ngtcp2_transport *t)
         }
         memcpy(t->instance_id, payload, id_len);
         t->instance_id[id_len] = '\0';
+    }
+    // A LAN server answers a matching challenge with "ok" and closes the
+    // connection otherwise.
+    if (t->role == PIGEON_ROLE_LAN && (plen != 2 || memcmp(payload, "ok", 2) != 0)) {
+        set_error(t, "LAN server refused the challenge");
+        return -1;
     }
     // LISTEN / CONNECT acks are consumed for their gating effect only.
     return 0;
@@ -1792,6 +1845,12 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
         set_error(t, "instance_id required for CONNECT/LISTEN role");
         return -1;
     }
+    if (cfg->role == PIGEON_ROLE_LAN &&
+        (!cfg->lan_cert_hash || !cfg->greeting || cfg->greeting_len == 0 ||
+         cfg->greeting_len > PIGEON_LAN_GREETING_MAX)) {
+        set_error(t, "LAN dial needs a certificate hash and a greeting");
+        return -1;
+    }
     if (sodium_init() < 0) {
         set_error(t, "sodium_init failed");
         return -1;
@@ -1817,6 +1876,11 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
     }
     t->insecure_skip_verify = cfg->tls.insecure_skip_verify;
     t->role        = cfg->role;
+    if (cfg->role == PIGEON_ROLE_LAN) {
+        memcpy(t->lan_cert_hash, cfg->lan_cert_hash, PIGEON_LAN_CERT_HASH_LEN);
+        memcpy(t->lan_greeting, cfg->greeting, cfg->greeting_len);
+        t->lan_greeting_len = cfg->greeting_len;
+    }
 
     // 1. UDP socket, 2. TLS, 3. the QUIC connection object.
     if (make_udp_socket(t, cfg->host, cfg->port) != 0 ||
@@ -1829,6 +1893,12 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
     // release it while it waits.
     pthread_mutex_lock(&t->io_mu);
     int timeout_ms = cfg->timeout_ms > 0 ? cfg->timeout_ms : HANDSHAKE_DEFAULT_MS;
+    // A LAN dial is optional: a server that completes TLS and then
+    // stalls must not hold the caller past the timeout, so the timeout
+    // also bounds the challenge and its ack.
+    if (t->role == PIGEON_ROLE_LAN) {
+        t->read_deadline_ns = now_ns() + (uint64_t)timeout_ms * NS_PER_MS;
+    }
     // 4. The QUIC handshake and the primary stream; 5. the greeting.
     bool ok = run_handshake(t, timeout_ms) == 0 && send_pigeon_handshake(t) == 0;
     // 6. Ownership proof (🎯T73.10): REGISTER with a requested ID and
@@ -1839,6 +1909,7 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
     // 7. The relay's framed ack: REGISTER → assigned instance ID,
     //    LISTEN / CONNECT → ack.
     if (ok) ok = read_greeting_ack(t) == 0;
+    t->read_deadline_ns = 0;
     pthread_mutex_unlock(&t->io_mu);
     if (!ok) {
         pigeon_ngtcp2_transport_close(t);

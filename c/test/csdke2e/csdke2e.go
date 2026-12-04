@@ -82,14 +82,16 @@ package csdke2e
 //     return pigeon_register(&a, out, out_id, out_id_cap);
 // }
 //
-// static int csdke2e_connect(const char *host, const char *port, const pigeon_keypair *identity,
-//                            const pigeon_pairing_record *record, const char *route,
-//                            const pigeon_dgchannel_def *dgs, size_t n, const char *ca_pem,
-//                            pigeon_connection **out) {
+// // pigeon_connect; lan_wait_ms > 0 turns on the LAN upgrade (🎯T94).
+// static int csdke2e_connect_lan(const char *host, const char *port, const pigeon_keypair *identity,
+//                                const pigeon_pairing_record *record, const char *route,
+//                                const pigeon_dgchannel_def *dgs, size_t n, const char *ca_pem,
+//                                int lan_wait_ms, int lan_timeout_ms, pigeon_connection **out) {
 //     pigeon_connect_args a = {
 //         .relay_host = host, .relay_port = port, .identity = identity,
 //         .record = record, .route = route, .datagrams = dgs, .datagram_count = n,
 //         .tls = { .ca_pem = ca_pem },
+//         .lan_wait_ms = lan_wait_ms, .lan_timeout_ms = lan_timeout_ms,
 //     };
 //     return pigeon_connect(&a, out);
 // }
@@ -411,6 +413,15 @@ func connectClientRoute(host, port, peerInstanceID, clientInstanceID string,
 // tls.ca_pem set to caPEM ("" leaves the default: the platform's roots).
 func connectClientTrusting(host, port, peerInstanceID, clientInstanceID string,
 	rec *PairingRecord, route, caPEM string, datagrams map[string]uint64) (*connectionHandle, error) {
+	return connectClientLAN(host, port, peerInstanceID, clientInstanceID, rec, route, caPEM, datagrams, 0, 0)
+}
+
+// connectClientLAN is connectClientTrusting with pigeon_connect's LAN
+// upgrade (🎯T94): wait lanWaitMs for an offer, lanTimeoutMs for the
+// direct dial. lanWaitMs 0 leaves the upgrade off.
+func connectClientLAN(host, port, peerInstanceID, clientInstanceID string,
+	rec *PairingRecord, route, caPEM string, datagrams map[string]uint64,
+	lanWaitMs, lanTimeoutMs int) (*connectionHandle, error) {
 	cCA := cStringOrNil(caPEM)
 	defer C.free(unsafe.Pointer(cCA))
 	if rec == nil || rec.PeerInstanceID != peerInstanceID {
@@ -442,7 +453,8 @@ func connectClientTrusting(host, port, peerInstanceID, clientInstanceID string,
 	}()
 	recordToC(rec, cRec)
 	var conn *C.pigeon_connection
-	if rv := C.csdke2e_connect(cHost, cPort, &kp, cRec, cRoute, defsPtr, C.size_t(n), cCA, &conn); rv != 0 {
+	if rv := C.csdke2e_connect_lan(cHost, cPort, &kp, cRec, cRoute, defsPtr, C.size_t(n), cCA,
+		C.int(lanWaitMs), C.int(lanTimeoutMs), &conn); rv != 0 {
 		return nil, fmt.Errorf("pigeon_connect failed (%d)", int(rv))
 	}
 	return &connectionHandle{c: conn}, nil
@@ -457,6 +469,11 @@ type connectionHandle struct {
 func (c *connectionHandle) closeTransportOnly() {
 	C.pigeon_ngtcp2_transport_close(C.pigeon_connect_transport(c.c))
 }
+
+// usingLAN and lanStatus report the LAN upgrade (🎯T94).
+func (c *connectionHandle) usingLAN() bool { return bool(C.pigeon_connect_using_lan(c.c)) }
+
+func (c *connectionHandle) lanStatus() string { return C.GoString(C.pigeon_connect_lan_status(c.c)) }
 
 func (c *connectionHandle) Close() {
 	if c == nil || c.c == nil {

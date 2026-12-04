@@ -260,12 +260,37 @@ typedef struct {
 
     const pigeon_dgchannel_def  *datagrams;
     size_t                       datagram_count;
+
+    // LAN upgrade (🎯T94). With lan_wait_ms > 0, pigeon_connect waits up
+    // to that long after the handshake for the backend's sealed LAN offer
+    // (a backend registered with a LAN server sends one at once). On an
+    // offer it dials the advertised address directly, pins the LAN
+    // server's certificate to the hash in the offer, answers the
+    // challenge, and moves the session onto the direct connection before
+    // returning, so every stream the caller opens runs on it. The dial
+    // and challenge get lan_timeout_ms (0 = 3000). Any failure leaves the
+    // session on the relay; pigeon_connect_lan_status says why. 0 = never
+    // upgrade (the default).
+    int                          lan_wait_ms;
+    int                          lan_timeout_ms;
 } pigeon_connect_args;
 
 // Dial connect:<record's peer instance ID> over ngtcp2 and run the
 // session handshake as the initiator. Returns 0 and a connection whose
 // session (pigeon_connect_session) has sent its confirm record.
+//
+// After a LAN upgrade the backend closes the relay connection; the
+// session lives or dies with the direct one. A caller that reconnects
+// after losing the session gets the relay again, and a fresh offer.
 int pigeon_connect(const pigeon_connect_args *args, pigeon_connection **out_conn);
+
+// Whether the session runs on the direct LAN connection.
+bool pigeon_connect_using_lan(const pigeon_connection *c);
+
+// What the LAN upgrade did, for logs: "lan <addr>", "relay: no LAN
+// offer", "relay: LAN dial <addr> failed: <reason>", "relay: LAN upgrade
+// off", and so on. Never NULL; valid until pigeon_connect_close.
+const char *pigeon_connect_lan_status(const pigeon_connection *c);
 
 // The connection's session (owned by the connection; do not free it).
 pigeon_session *pigeon_connect_session(pigeon_connection *c);

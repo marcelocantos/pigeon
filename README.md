@@ -422,6 +422,27 @@ challenge; the client dials the advertised address, proves the challenge,
 and both sides swap their Session transport to the verified connection.
 If the dial fails (peers not co-located), the Session stays on the relay.
 
+The C client does the same from `pigeon_connect` (🎯T94). Set
+`lan_wait_ms` in `pigeon_connect_args` and it waits that long after the
+handshake for the offer, dials the LAN server with its certificate pinned
+to the offer's hash, answers the challenge and moves the session before
+`pigeon_connect` returns, so every stream the caller opens runs on the
+direct path. The dial and challenge together get `lan_timeout_ms`
+(default 3 s). Any failure leaves the session on the relay, and
+`pigeon_connect_lan_status` says why:
+
+```c
+pigeon_connect_args a = { /* relay, identity, record, ... */
+                          .lan_wait_ms = 1500 };
+pigeon_connection *conn;
+if (pigeon_connect(&a, &conn) == 0)
+    printf("%s\n", pigeon_connect_lan_status(conn)); // "lan 192.168.1.5:50123"
+```
+
+After the swap the backend closes the relay connection, so a session on
+the direct path ends if that path fails. A client that reconnects goes
+through the relay again and gets a fresh offer.
+
 The relay's `--lan` flag only starts a standalone listener for local
 development (port / cert-hash probing). Application backends always create
 their own `NewLANServer` and pass it via `RegisterArgs.LAN`.
