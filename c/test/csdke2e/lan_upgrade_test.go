@@ -14,6 +14,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -212,6 +213,70 @@ func TestCClientLANDialFailsStaysOnRelay(t *testing.T) {
 		t.Fatalf("usingLAN=%v status=%q", conn.usingLAN(), status)
 	}
 	chatRoundTrip(t, conn.Session(), "still on the relay")
+}
+
+// A LAN address that swallows packets without answering (a blackholed
+// Wi-Fi path, or an OS holding packets behind a permission prompt) must not
+// hold connect past the LAN timeout; the session stays on the relay.
+func TestCClientLANSilentAddressStaysOnRelay(t *testing.T) {
+	relay := startRelay(t)
+	defer relay.stop()
+	bond := mintInteropBond(t, t.TempDir(), relay.url, "lan-silent")
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	lan, err := pigeon.NewLANServer("127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatalf("NewLANServer: %v", err)
+	}
+	lan.Close()
+	var sink net.PacketConn
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		sink, err = net.ListenPacket("udp", lan.Addr())
+		if err == nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("silent listener on %s: %v", lan.Addr(), err)
+	}
+	defer sink.Close()
+	received := make(chan int, 1)
+	go func() {
+		buf := make([]byte, 2048)
+		n := 0
+		for {
+			if _, _, err := sink.ReadFrom(buf); err != nil {
+				received <- n
+				return
+			}
+			n++
+		}
+	}()
+	lanBackend(t, ctx, relay, bond, lan, nil)
+
+	const lanTimeoutMs = 1500
+	start := time.Now()
+	conn, err := connectClientLAN(relay.host, relay.port, bond.backendID.InstanceID(),
+		bond.clientID.InstanceID(), bond.clientCView, "", trustedRelayPEM, nil, 2000, lanTimeoutMs)
+	took := time.Since(start)
+	if err != nil {
+		t.Fatalf("connectClientLAN after %v: %v", took, err)
+	}
+	defer conn.Close()
+	t.Logf("connect took %v; status %q", took, conn.lanStatus())
+	if took > 2000*time.Millisecond+lanTimeoutMs*time.Millisecond+2*time.Second {
+		t.Fatalf("a silent LAN address held connect for %v", took)
+	}
+	if conn.usingLAN() || !strings.HasPrefix(conn.lanStatus(), "relay: LAN dial "+lan.Addr()+" failed") {
+		t.Fatalf("usingLAN=%v status=%q", conn.usingLAN(), conn.lanStatus())
+	}
+	chatRoundTrip(t, conn.Session(), "still on the relay")
+	sink.Close()
+	if n := <-received; n == 0 {
+		t.Fatal("the client never sent anything to the silent address")
+	}
 }
 
 // A backend with no LAN server sends no offer; the client stays on the
