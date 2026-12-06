@@ -28,10 +28,10 @@
 #                        and whose certificate is in the keychain)
 #
 # The lab iPhone is shared: queue this behind other device jobs in the
-# pueue lab group rather than running it directly, e.g.
-#   pueue add --group lab --label 'pigeon iOS device oracle' -- \
+# cv lab pool rather than running it directly, e.g.
+#   cv -d -pool lab -label 'pigeon iOS device oracle' -- \
 #     env GOWORK=off bash scripts/ios-device-e2e.sh all
-#   pueue wait <id>
+#   cv -wait <id>
 # It also refuses a device that another owner holds in spyder, and holds
 # its own spyder reservation from install to exit (spyder is required).
 #
@@ -164,7 +164,7 @@ echo "==> Signed $app"
 
 # --- spyder: reservation -------------------------------------------------------
 # Nothing touches the device before this. Another owner's reservation is a
-# failure (re-queue in the pueue lab group), not something to wait out here.
+# failure (re-queue in the cv lab pool), not something to wait out here.
 command -v spyder >/dev/null && spyder status >/dev/null 2>&1 || {
   echo 'spyder daemon not reachable: cannot check or take the device reservation (FAIL)' >&2
   exit 1
@@ -177,7 +177,7 @@ for r in json.load(sys.stdin) or []:
         print(r.get("owner","?")); break
 ' "$alias" "$device")
 if [[ -n "$holder" && "$holder" != "$spyder_owner" ]]; then
-  echo "$alias is reserved by $holder; not touching it (FAIL). Queue behind it: pueue add --group lab ..." >&2
+  echo "$alias is reserved by $holder; not touching it (FAIL). Queue behind it: cv -d -pool lab ..." >&2
   exit 1
 fi
 spyder reserve "$device" --as "$spyder_owner" --ttl 900 --note 'pigeon iOS device oracle' >/dev/null || {
