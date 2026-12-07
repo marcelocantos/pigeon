@@ -84,6 +84,7 @@ build_openssl() {
     ./Configure \
         --prefix="$BUILD" \
         --openssldir="$BUILD/etc/ssl" \
+        --libdir=lib \
         no-shared \
         no-tests \
         enable-quic \
