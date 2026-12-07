@@ -221,6 +221,9 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+      # The JVM tests build Go fixtures with cgo, which need libsodium.
+      - name: Install libsodium for cgo
+        run: sudo apt-get update && sudo apt-get install -y libsodium-dev pkg-config
       - name: Kotlin unit tests (:pigeon:test)
         run: bash scripts/ci-kotlin-test.sh
 
@@ -290,6 +293,9 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
+      # govulncheck type-checks the cgo packages, which need libsodium.
+      - name: Install libsodium for cgo
+        run: sudo apt-get update && sudo apt-get install -y libsodium-dev pkg-config
       - name: govulncheck module
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
