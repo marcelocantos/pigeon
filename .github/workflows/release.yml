@@ -15,6 +15,15 @@ name: release
 on:
   release:
     types: [published]
+  # Rebuild and re-upload the binaries of an existing release, building the
+  # tagged source with this (default-branch) workflow. For a release whose
+  # build failed on a CI-environment problem, without moving its tag: the Go
+  # module proxy may already have cached the tag.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build, e.g. v0.36.0
+        required: true
 
 permissions:
   contents: write
@@ -39,6 +48,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
 
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
@@ -68,6 +79,16 @@ jobs:
       - name: Select vendored static libsodium
         run: echo "PKG_CONFIG_PATH=$PWD/c/vendor/build/lib/pkgconfig" >> "$GITHUB_ENV"
 
+      # The protocol package's Kotlin oracle self-test runs Gradle when the
+      # runner has an Android SDK; pin the JDK as ci.yml does. The runner's
+      # default JDK (25.0.5.1 on 2026-12-07) is a version this Gradle can't
+      # parse, which failed v0.36.0's linux-amd64 build.
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        if: matrix.os == 'linux' && matrix.arch == 'amd64'
+        with:
+          distribution: temurin
+          java-version: "21"
+
       - name: Run tests
         if: matrix.os == 'linux' && matrix.arch == 'amd64'
         run: go test ./...
@@ -75,7 +96,7 @@ jobs:
       - name: Smoke-test the published tag as a fresh external Go consumer
         if: matrix.os == 'linux' && matrix.arch == 'amd64'
         env:
-          VERSION: ${{ github.event.release.tag_name }}
+          VERSION: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
           sudo apt-get update
           sudo apt-get install -y libsodium-dev pkg-config
@@ -84,7 +105,7 @@ jobs:
       - name: Build binary
         env:
           CGO_ENABLED: "1"
-          VERSION: ${{ github.event.release.tag_name }}
+          VERSION: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
           go build -ldflags "-X main.version=${VERSION}" -o pigeon ./cmd/pigeon
 
@@ -95,7 +116,7 @@ jobs:
 
       - name: Package tarball
         env:
-          VERSION: ${{ github.event.release.tag_name }}
+          VERSION: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
           TARBALL="pigeon-${VERSION#v}-${{ matrix.os }}-${{ matrix.arch }}.tar.gz"
           tar czf "${TARBALL}" pigeon
@@ -104,6 +125,6 @@ jobs:
       - name: Upload to release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ github.event.release.tag_name }}
+          VERSION: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
-          gh release upload "${VERSION}" "${TARBALL}"
+          gh release upload --clobber "${VERSION}" "${TARBALL}"
