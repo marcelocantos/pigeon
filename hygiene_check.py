@@ -30,6 +30,7 @@ Usage: hygiene_check.py [--json] [path/to/hygiene.yaml]
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -206,6 +207,13 @@ def resolve(ctx: Ctx, ev: dict) -> tuple[bool, str]:
             return False, err
         got = gh_jq_value(obj, str(val["key"])).strip()
         want = json.dumps(val["equals"]) if isinstance(val["equals"], bool) else str(val["equals"])
+        # GitHub returns admin-only settings (allow_merge_commit,
+        # delete_branch_on_merge, ...) only to callers with admin access. A
+        # GitHub Actions job token never has it, so in CI an absent key is
+        # unverifiable, not unmet; the owner's local run, with gh signed in as
+        # an admin, is where these settings are checked.
+        if got == "" and os.environ.get("GITHUB_ACTIONS") == "true":
+            return True, f"{val['key']}: not readable with the Actions token (checked locally)"
         return (got == want), f"{val['key']}={got} (want {want})"
 
     if kind == "scanner":
