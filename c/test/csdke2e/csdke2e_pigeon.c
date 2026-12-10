@@ -281,6 +281,51 @@ void csdke2e_silent_close(pigeon_ngtcp2_transport *t)
     free(t);
 }
 
+// --- A silent peer (🎯T97.13) ---
+//
+// A REGISTER transport on a relay connection that the test then silences
+// (the Go side's UDP proxy drops every packet). idle_ms is the QUIC idle
+// timeout the transport advertises (0 = the default, 60 s).
+pigeon_ngtcp2_transport *csdke2e_idle_open(const char *host, const char *port, unsigned idle_ms)
+{
+    pigeon_ngtcp2_transport *t = calloc(1, sizeof(*t));
+    if (!t) return NULL;
+    pigeon_ngtcp2_config cfg = {
+        .host = host, .port = port, .instance_id = NULL,
+        .role = PIGEON_ROLE_REGISTER, .tls = csdke2e_tls(), .timeout_ms = 5000,
+        .idle_timeout_ms = idle_ms,
+    };
+    if (pigeon_ngtcp2_transport_init(t, &cfg) != 0) {
+        free(t);
+        return NULL;
+    }
+    return t;
+}
+
+// The max_idle_timeout the connection advertised, in ms.
+unsigned csdke2e_idle_advertised_ms(pigeon_ngtcp2_transport *t)
+{
+    const ngtcp2_transport_params *p = ngtcp2_conn_get_local_transport_params(conn_of(t));
+    return (unsigned)(p->max_idle_timeout / NGTCP2_MILLISECONDS);
+}
+
+// One blocking read of the primary stream, bounded by limit_ms so that a
+// transport with no idle timeout cannot hang the test. Returns the
+// transport's result (-1: the connection ended; PIGEON_TRANSPORT_TIMEOUT:
+// only the bound ended the read) and the time it took.
+int csdke2e_idle_read(pigeon_ngtcp2_transport *t, unsigned limit_ms, unsigned *elapsed_ms)
+{
+    pigeon_transport *vt = pigeon_ngtcp2_as_transport(t);
+    uint8_t buf[256];
+    size_t n = 0;
+    uint64_t t0 = now_ns();
+    vt->set_read_deadline(vt->userdata, limit_ms, 0);
+    int rv = vt->recv_on_stream(vt->userdata, pigeon_ngtcp2_transport_primary_handle(t),
+                                buf, sizeof(buf), &n);
+    *elapsed_ms = (unsigned)((now_ns() - t0) / NS_PER_MS);
+    return rv;
+}
+
 // --- Driving an idle side's connection ---
 //
 // The C SDK has no I/O thread: a connection makes progress (acks,

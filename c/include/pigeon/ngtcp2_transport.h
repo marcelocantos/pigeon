@@ -107,6 +107,13 @@ typedef void pigeon_ngtcp2_conn_handle;
 // (datagrams are unreliable).
 #define PIGEON_NGTCP2_DGRAM_QUEUE 16
 
+// The QUIC idle timeout the transport advertises (max_idle_timeout):
+// 60 s, the value the Go relay and LAN server use. The relay and the LAN
+// server send keep-alives every 10 s, so a healthy idle session never
+// reaches it; a peer that goes silent ends the connection after it
+// (docs/protocol-v2.md section 14).
+#define PIGEON_NGTCP2_IDLE_TIMEOUT_MS 60000
+
 // Role of this transport endpoint relative to the relay handshake
 // (T45 remote-Listen L1; see protocol/wireformats.yaml).
 typedef enum {
@@ -170,6 +177,10 @@ typedef struct {
     const uint8_t        *lan_cert_hash;
     const uint8_t        *greeting;
     size_t                greeting_len;
+    // The QUIC idle timeout to advertise, in ms (0 = the default,
+    // PIGEON_NGTCP2_IDLE_TIMEOUT_MS). For tests that need a silent peer
+    // dropped in less than a minute.
+    uint32_t              idle_timeout_ms;
 } pigeon_ngtcp2_config;
 
 // A stream's received, unread bytes: a ring that grows on demand (heap)
@@ -256,6 +267,7 @@ typedef struct pigeon_ngtcp2_transport {
     // ---- read deadline (set_read_deadline, 🎯T73.12) ----
     uint64_t  read_deadline_ns;   // CLOCK_MONOTONIC; 0 = none
     uint64_t  deadline_pending_ns; // armed from the next byte received; 0 = none
+    uint64_t  read_cap_ns;         // set_read_cap: CLOCK_MONOTONIC; 0 = none
 
     // ---- synchronized steady-state I/O ----
     pthread_mutex_t io_mu;
@@ -267,7 +279,6 @@ typedef struct pigeon_ngtcp2_transport {
     int       closed;           // teardown began (pigeon_ngtcp2_transport_close)
     bool      broken;           // aborted, or ngtcp2 reported a fatal error: every call fails
     bool      close_sent;       // a CONNECTION_CLOSE was written (abort or close)
-    uint64_t  read_cap_ns;         // set_read_cap: CLOCK_MONOTONIC; 0 = none
     char      last_error[128];  // human-readable error string
 
     // ---- configuration (retained for reconnect / diagnostics) ----
@@ -277,6 +288,7 @@ typedef struct pigeon_ngtcp2_transport {
     bool        insecure_skip_verify;
     pigeon_role role;
     char        token[128];
+    uint32_t    idle_timeout_ms; // 0 = PIGEON_NGTCP2_IDLE_TIMEOUT_MS
 
     // ---- ownership proof (🎯T73.10) ----
     // Set by a REGISTER with an empty instance_id: the relay-issued

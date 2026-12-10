@@ -1088,6 +1088,20 @@ each SDK uses its own idiom.
 A failed handshake is never retried with the same ephemeral key. A new
 attempt is a new connection and a new handshake.
 
+**Idle timeout (silent peers).** Every endpoint advertises a QUIC
+`max_idle_timeout` of 60 s, and the relay and the LAN server send a
+keep-alive PING every 10 s (the Go relay, LAN server and Go client set
+`MaxIdleTimeout` 60 s and `KeepAlivePeriod` 10 s; the C transport sets
+`max_idle_timeout` to `PIGEON_NGTCP2_IDLE_TIMEOUT_MS`, 60 000 ms). A
+healthy idle session therefore never reaches the bound. A peer or relay
+that stops sending ends the connection after 60 s of silence, and every
+read blocked on it fails as *session lost* (the last row of the table);
+without a bound a silent peer would hold the connection for ever. QUIC
+applies the smaller non-zero value of the two endpoints, so a peer that
+advertises 0 (no timeout) does not remove it. The handshake deadline
+(10 s) and the token expiry (section 8.3) are shorter, independent
+bounds on their own waits.
+
 ---
 
 ## 15. Version negotiation
