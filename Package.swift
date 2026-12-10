@@ -36,7 +36,8 @@ import PackageDescription
 //   * PigeonCore — pure Swift, no cryptography: value types that hold
 //     opaque bytes the C core produced (PairingRecord, PairingArtifact,
 //     StoredIdentity), credential stores, generated machines and wire
-//     helpers, and the unencrypted legacy PigeonConn relay pipe. Links on
+//     helpers, and the unencrypted legacy PigeonConn relay pipe (backend
+//     side: register and listen). Links on
 //     iOS device without host-only static libs.
 //   * Pigeon — full stack (PigeonCore + CPigeon + ngtcp2): identities,
 //     pairing, sessions and listeners. Every handshake and AEAD runs in

@@ -71,7 +71,7 @@ final class PigeonRelayTests: XCTestCase {
     // MARK: - Relay greeting construction (T45)
     //
     // Greetings now go through the protogen-generated PigeonWire
-    // encoders; PigeonConn.register / .listen / .connect call these
+    // encoders; PigeonConn.register / .listen call these
     // directly. Vectors match wire_vectors_test.go.
 
     private func greeting(_ data: Data) -> String {
