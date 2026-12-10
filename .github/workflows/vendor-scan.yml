@@ -5,7 +5,9 @@
 # to exact upstream commits in c/vendor/pins.txt. This checks each commit
 # against the OSV database weekly, and whenever the pins change, and
 # fails on any advisory that names a pinned commit (or if OSV cannot be
-# reached). The fix is a pin move to a patched release tag.
+# reached). The fix is a pin move to a patched release tag. The image
+# job rescans the relay image weekly for advisories published since the
+# last push (ci.yml's image-scan gates each push and the deploy).
 
 name: vendor-scan
 
@@ -18,11 +20,13 @@ on:
       - c/vendor/pins.txt
       - scripts/vendorosv/**
       - .github/workflows/vendor-scan.yml
+      - Dockerfile
   pull_request:
     paths:
       - c/vendor/pins.txt
       - scripts/vendorosv/**
       - .github/workflows/vendor-scan.yml
+      - Dockerfile
   workflow_dispatch:
 
 permissions:
@@ -50,3 +54,16 @@ jobs:
           done < c/vendor/pins.txt
       - name: OSV advisories against the pinned commits
         run: go run ./scripts/vendorosv -pins c/vendor/pins.txt
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the relay image
+        run: docker build -t pigeon-relay:scan .
+      - name: Grype (anchore/grype v0.122.1), fail on fixable high or critical
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            anchore/grype:v0.122.1@sha256:661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c \
+            docker:pigeon-relay:scan --only-fixed --fail-on high

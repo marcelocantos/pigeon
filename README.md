@@ -528,7 +528,21 @@ PORT=443 ./pigeon                           # self-signed cert (development)
 ```
 
 The server is also deployable via Fly.io (`fly.toml` and `Dockerfile`
-are included).
+are included). The image is a static binary on distroless (base images
+pinned by digest, no shell) running as uid 65532 with a read-only-capable
+root filesystem; it writes only to `XDG_DATA_HOME` (certmagic's store,
+a volume on Fly), and binds ports 443 through the binary's
+`cap_net_bind_service` file capability. Locally:
+
+```bash
+docker build -t pigeon-relay .
+docker run --read-only --cap-drop ALL --cap-add NET_BIND_SERVICE \
+  -e QUIC_PORT=4433 -v pigeon-data:/data/certmagic -e XDG_DATA_HOME=/data/certmagic \
+  -p 443:443/udp -p 4433:4433/udp pigeon-relay
+```
+
+Map host and container ports one to one: WebTransport registration
+failed when UDP 443 was published on another host port.
 
 **Endpoints (HTTP/3 over WebTransport):**
 

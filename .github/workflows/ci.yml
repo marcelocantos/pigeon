@@ -303,9 +303,27 @@ jobs:
       - name: govulncheck module
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
+  # 🎯T97.6: build the relay image from this Dockerfile and fail on any
+  # high or critical finding that has a fix. Grype runs from its image,
+  # pinned by digest; its vulnerability database is fetched fresh, by
+  # design. Fly's remote builder builds the same Dockerfile (same base
+  # digests, same go.sum, libsodium by pinned commit) for the deploy.
+  image-scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the relay image
+        run: docker build -t pigeon-relay:ci .
+      - name: Grype (anchore/grype v0.122.1), fail on fixable high or critical
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            anchore/grype:v0.122.1@sha256:661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c \
+            docker:pigeon-relay:ci --only-fixed --fail-on high
+
   deploy:
     name: Deploy to Fly.io
-    needs: [test, web-e2e, amalgamate, swift-test, fuzz, tlc, kotlin, journey, sdlc]
+    needs: [test, web-e2e, amalgamate, swift-test, fuzz, tlc, kotlin, journey, sdlc, image-scan]
     if: github.ref == 'refs/heads/master' && github.event_name == 'push'
     runs-on: ubuntu-24.04
     steps:

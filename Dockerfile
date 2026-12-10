@@ -1,8 +1,27 @@
-FROM golang:1.27-alpine AS build
+# The relay image (🎯T97.6).
+#
+# - Base images are pinned by digest; the tag beside each digest is for
+#   the reader. Move a pin by resolving the new tag's digest
+#   (`docker buildx imagetools inspect <tag>`) and changing both.
+# - The relay runs as the distroless "nonroot" user (65532) from a
+#   static binary, in an image with no shell, package manager or other
+#   tools, and writes only to its certificate volume (/data/certmagic),
+#   so the root filesystem can be mounted read-only.
+# - It binds UDP 443 (WebTransport), UDP 4433 (raw QUIC), TCP 443
+#   (HTTPS /health and ACME TLS-ALPN-01) and TCP 4434 (datagram tunnel).
+#   Ports below 1024 need CAP_NET_BIND_SERVICE: the binary carries it as
+#   a file capability (setcap below), so it gets that one capability and
+#   no other. Port mapping cannot replace it on Fly.io, which does not
+#   rewrite UDP ports, so UDP 443 must be bound inside the machine.
+
+# golang:1.27.4-alpine3.23 (go.mod's toolchain)
+FROM golang:1.27.4-alpine3.23@sha256:f70850ef6ce341e8b6427f677049145d63c0b7ce002d4d7e3d464828b1b96dcd AS build
 WORKDIR /src
 
-# Build deps for libsodium's autotools chain + cgo, and git to fetch it.
-RUN apk add --no-cache build-base autoconf automake libtool bash pkgconf git
+# Build deps for libsodium's autotools chain + cgo, git to fetch it, and
+# libcap for setcap. Package versions follow the Alpine 3.23 branch (its
+# signed index); they are build-time only and never reach the image.
+RUN apk add --no-cache build-base autoconf automake libtool bash pkgconf git libcap
 
 # Build the vendored static libsodium that cwire links against. The
 # build context carries no submodule (.dockerignore): c/vendor/pins.sh
@@ -29,14 +48,22 @@ COPY cmd/pigeon/ cmd/pigeon/
 # VERSION / COMMIT are injected by CI (`flyctl deploy --build-arg`) so
 # GET /status and --version report what is actually running. Local
 # docker builds default to "dev" with an empty commit.
+#
+# Statically linked against musl and libsodium (netgo/osusergo keep the
+# resolver and user lookup in Go), so the runtime image needs no libc.
 ARG VERSION=dev
 ARG COMMIT=
-RUN CGO_ENABLED=1 go build \
-    -ldflags "-X main.version=${VERSION} -X github.com/marcelocantos/pigeon.Commit=${COMMIT}" \
-    -o /pigeon ./cmd/pigeon
+RUN CGO_ENABLED=1 go build -trimpath -tags netgo,osusergo \
+    -ldflags "-linkmode external -extldflags -static -X main.version=${VERSION} -X github.com/marcelocantos/pigeon.Commit=${COMMIT}" \
+    -o /pigeon ./cmd/pigeon \
+ && setcap cap_net_bind_service=+ep /pigeon \
+ && mkdir -p /rootfs/data/certmagic
 
-FROM alpine:3.21
-RUN apk add --no-cache ca-certificates && mkdir -p /data/certmagic
+# gcr.io/distroless/static-debian13:nonroot: CA certificates, tzdata,
+# /etc/passwd with nonroot (65532); no shell.
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=build /pigeon /pigeon
+COPY --from=build --chown=65532:65532 /rootfs/data /data
+USER 65532:65532
 EXPOSE 443/udp 443/tcp 4433/udp 4434/tcp
 CMD ["/pigeon"]
