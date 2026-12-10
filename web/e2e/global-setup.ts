@@ -9,14 +9,15 @@
 // The cert hash and relay URL are passed to the test worker processes via
 // environment variables:
 //
-//   PIGEON_RELAY_URL   — e.g. "https://localhost:14433"
+//   PIGEON_RELAY_URL   — e.g. "https://127.0.0.1:53211"
 //   PIGEON_CERT_HASH   — hex SHA-256 fingerprint (set only for local relay)
 //
-// The WebTransport port is fixed at LOCAL_WT_PORT (from playwright.config.ts)
-// so that --origin-to-force-quic-on can be set statically in Chromium args.
+// The relay binds 127.0.0.1 on ports it picks itself and reports them on its
+// readiness line (see GoRelayProcess.ts), so two runs on one machine never
+// contend for a port. The browser dials the same address the relay bound, and
+// the relay's certificate covers it (it is also pinned by hash).
 
-import { startRelayOnPort } from "../src/test-helpers/GoRelayProcess.js";
-import { LOCAL_WT_PORT } from "./local-relay-port.js";
+import { RELAY_HOST, startRelay } from "../src/test-helpers/GoRelayProcess.js";
 import type { FullConfig } from "@playwright/test";
 
 // Module-level handle so teardown can stop the relay.
@@ -29,11 +30,11 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
     return;
   }
 
-  const relay = await startRelayOnPort(LOCAL_WT_PORT);
+  const relay = await startRelay();
   stopRelay = relay.close;
 
   // Inject env vars that relay.spec.ts reads to find the relay and cert.
-  process.env.PIGEON_RELAY_URL = `https://localhost:${relay.wtPort}`;
+  process.env.PIGEON_RELAY_URL = `https://${RELAY_HOST}:${relay.wtPort}`;
   process.env.PIGEON_CERT_HASH = relay.certHash;
   // Use a sentinel token so tests don't skip (local relay requires no token).
   process.env.PIGEON_TOKEN = "__local__";
