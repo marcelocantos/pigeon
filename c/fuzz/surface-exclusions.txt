@@ -11,6 +11,28 @@
 # measurement that every entry point, listed here or not, executes under
 # the corpus replay. Continuation lines are indented.
 
+# --- Out of the derivation's scope (residue, not fuzzed) ---
+#
+# The script reads c/include/pigeon, c/src and c/src/*_internal.h. Each SDK
+# also has C glue that implements the transport vtable over its runtime's
+# queues and marshals arguments: web/wasm/pigeon_wasm.c (pw_conn_push_frame,
+# pw_conn_push_end, pw_conn_push_datagram copy the browser's bytes into
+# queues the core reads), c/jni/pigeon_jni.c, cwire/cwire_pigeon.c and
+# Sources/CPigeon. They hand peer bytes to the core functions listed here,
+# which are fuzzed, and hold none of the parsing; their own queue and
+# marshalling code is covered by the SDK test suites and the journey, not
+# by a harness. There is no C TCP-tunnel framing in the repository.
+#
+# --- Not C of ours ---
+#
+# ngtcp2's packet and frame parser (ngtcp2_conn_read_pkt) and OpenSSL's TLS
+# and X.509 parsers are vendored libraries, reached by read_quic below and
+# by the QUIC handshake; the harnesses reach only our callbacks and our
+# code. Fuzzing the libraries belongs upstream (ngtcp2 and OpenSSL run
+# their own fuzzers); a harness that drove a real connection with
+# mutated packets would reach them through this repository's transport and
+# is the largest gap this file records.
+
 # --- Reached through a fuzzed caller ---
 
 pigeon_noise_cs_decrypt: via pigeon_noise_read_message1, pigeon_noise_read_message2 |
