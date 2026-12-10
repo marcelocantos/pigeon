@@ -90,6 +90,15 @@ object PigeonNative {
     /** Graceful close: a close record on the primary stream, then FIN. Does not free. */
     @JvmStatic external fun sessionClose(sessionHandle: Long)
 
+    /**
+     * Read the primary stream until the peer's verified close record
+     * (returns) or an end: throws [com.marcelocantos.pigeon.PigeonException]
+     * with SESSION_LOST when the connection ended without one, and with
+     * the abort's code when a record the primary stream may not carry
+     * aborted the session. Blocks; one at a time per session.
+     */
+    @JvmStatic external fun sessionAwaitClose(sessionHandle: Long)
+
     @JvmStatic external fun sessionFree(sessionHandle: Long)
 
     /** InstanceID of the peer's authenticated static key. */

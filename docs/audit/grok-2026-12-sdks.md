@@ -178,10 +178,10 @@ The listen transport is a local of the accept job. Nothing outside that job can 
 
 `PigeonPairing.confirm` also blocks on the worker, and `close()` / the post-confirm `closeTransport()` run on the caller (`Pairing.swift` 236, 250–251), so pairing is not this bug.
 
-Reproduction of the scheduling (the assertion fails; exit non-zero). The package identity is this checkout's directory name:
+Reproduction of the scheduling (the assertion fails; exit non-zero). The reviewer's out-of-tree package was replaced on 2026-12-11 by the package test `RelayE2ETests.testCloseDoesNotWaitBehindABlockedRecv` (🎯T97.13), which fails with `close` and the receives on one worker:
 
 ```
-swift test --package-path docs/audit/regression-2026-12/close-behind-recv
+swift test --filter RelayE2ETests/testCloseDoesNotWaitBehindABlockedRecv
 ```
 
 ```
@@ -377,7 +377,7 @@ JNI was checked at the identity, pairing-handshake, send, recv and record-encode
 | `cd web && npm ci && npm test` | `npm ci` added 11 packages. `npm test`: 20 tests, 20 passed, 0 failed (wasm manifest and identity, vectors, interop against the local Go fixture). `npm ci` from the repo root fails because `package-lock.json` is in `web/` |
 | `swift docs/audit/regression-2026-12/keychain-accessible.swift` | Exit 1. Attribute absent. Data-protection add returned -34018. The item was deleted (a dump of the login keychain afterwards had no `pigeon-audit-sdk-` item) |
 | `cd web && npx tsx --test ../docs/audit/regression-2026-12/wasm-malloc0.test.ts` | Exit 1. The 36-byte blob remained at WASM address 0 |
-| `swift test --package-path docs/audit/regression-2026-12/close-behind-recv` | XCTest failed: close was still queued 300 ms after the worker blocked. PigeonCore only; no vendor libraries |
+| `swift test --package-path docs/audit/regression-2026-12/close-behind-recv` (removed 2026-12-11; now `RelayE2ETests.testCloseDoesNotWaitBehindABlockedRecv`) | XCTest failed: close was still queued 300 ms after the worker blocked. PigeonCore only; no vendor libraries |
 
 JDK on `PATH` is OpenJDK 21.0.13.1. The Gradle run used Temurin 21 at `/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home`. Swift is 6.4.2, macOS arm64. Node is v26.14.0.
 
@@ -395,7 +395,7 @@ JDK on `PATH` is OpenJDK 21.0.13.1. The Gradle run used Temurin 21 at `/Library/
 
 ## Regressions
 
-The three commands above live under `docs/audit/regression-2026-12/`. They fail while the defect is present. They are not part of `swift test` or `npm test` at the package root. `close-behind-recv/.build/` is gitignored by the repo's `.build/` rule.
+Two of the three commands above still live under `docs/audit/regression-2026-12/`. They fail while the defect is present. They are not part of `swift test` or `npm test` at the package root. The third (`close-behind-recv`) is now a package test, `RelayE2ETests.testCloseDoesNotWaitBehindABlockedRecv`, and its out-of-tree copy is gone.
 
 ## Status (2026-12-11, parent session)
 
@@ -405,9 +405,9 @@ accepted.
 | Finding | Status | Evidence |
 |---|---|---|
 | M1 macOS keychain drops the accessibility class | Confirmed by the reviewer's run; open under 🎯T97.8 | `KeychainCredentialStore.put` never asks for the data-protection keychain; the regression script stays in `docs/audit/regression-2026-12/` until the fix replaces it |
-| M2 Swift close waits behind a blocked receive; no local idle timeout | Confirmed by reading; open under 🎯T97.13 | `close` and `recv` share one `BigStackWorker`; `init_quic` never sets `max_idle_timeout`; `PigeonListener.close` closes only the control connection |
+| M2 Swift close waits behind a blocked receive; no local idle timeout | The Swift half is fixed under 🎯T97.13; the C idle timeout is open under 🎯T97.13 (C core) | `PigeonSession.close()` runs on a thread of its own and closes the transport, so a parked `PigeonStream.recv` or `PigeonDatagram.recv` fails with `PigeonSessionError.closed` (`RelayE2ETests.testCloseDoesNotWaitBehindABlockedRecv`); each receive has its own worker; `PigeonListener.close()` ends a parked `accept()` (`testListenerCloseEndsAParkedAccept`). `BigStackWorker` also no longer holds itself alive from its own thread, so a released worker's thread ends. Still open: `init_quic` never sets `max_idle_timeout` |
 | M3 a failed WASM allocation writes a secret at address 0 | Fixed in the commit that adds this section | Every allocation in `web/src/core.ts` goes through one checked `alloc`, and sites that make several allocations do so inside their `try`, so a later failure still wipes an earlier copy. `web/src/wasm.test.ts` "allocation failure" is in `npm test`; with the check removed it fails with "the start of WASM memory changed during failed allocations" |
-| L1 Kotlin `Identity` is never wiped | Confirmed by reading; open under 🎯T97.13 | `Identity.kt` holds the `ByteArray` with no `close` |
+| L1 Kotlin `Identity` is never wiped | Fixed under 🎯T97.13 | `Identity` is `AutoCloseable`; `close()` zeroes the private-key array and later uses of the key throw. `IdentityWipeTest` reads the array after close; with the wipe removed it fails |
 | L2 STABILITY.md says web keys never leave WASM memory | Fixed in the same commit | The paragraph now says which two blobs cross into JavaScript. "No key handling" for PigeonCore is now "no cryptography" in README.md, Package.swift and CLAUDE.md |
 
 Not covered by any of the three reviews and still owed under 🎯T97.10:

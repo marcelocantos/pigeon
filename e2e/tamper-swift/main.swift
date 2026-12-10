@@ -187,7 +187,7 @@ func runScenario(_ i: Int) async throws {
     for name in streams {
         guard let st = open[name], sendOK.contains(name) else { continue }
         do {
-            try st.close()
+            try st.closeWrite()
             log("SENDCLOSE", name, "")
         } catch {
             log("SENDERR", name, "close:\(kind(error))")

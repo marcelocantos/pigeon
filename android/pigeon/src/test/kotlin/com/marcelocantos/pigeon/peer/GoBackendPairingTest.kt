@@ -27,6 +27,7 @@ class GoBackendPairingTest {
         GoFixture.start().use { fx ->
             val token = fx.http("/token").trim()
             val identity = Identity.generate()
+            try {
             val tls = RelayTLS(caCertFile = fx.relayCertFile) // trust the private relay's self-signed certificate
             var shown = ""
             val record = pair(token, identity, confirm = { code ->
@@ -54,6 +55,9 @@ class GoBackendPairingTest {
                 }
             }
             fx.awaitPass()
+            } finally {
+                identity.close()
+            }
         }
     }
 }

@@ -14,9 +14,11 @@ import com.marcelocantos.pigeon.jni.PigeonNative
  * Persist it with a [CredentialStore] ([CredentialStore.saveIdentity]);
  * it never appears in a [PairingArtifact] or a [PairingRecord].
  */
-class Identity private constructor(private val privateKey: ByteArray) {
+class Identity private constructor(private val privateKey: ByteArray) : AutoCloseable {
 
     private val pub: ByteArray = PigeonNative.publicKey(privateKey)
+    private val lock = Any()
+    private var closed = false
 
     /** The 32-byte static public key. */
     val publicKey: ByteArray get() = pub.copyOf()
@@ -25,13 +27,32 @@ class Identity private constructor(private val privateKey: ByteArray) {
     val instanceID: String = PigeonNative.instanceId(pub)
 
     /** A copy of the private key for a JNI call; the caller wipes it. */
-    internal fun privateKeyBytes(): ByteArray = privateKey.copyOf()
+    internal fun privateKeyBytes(): ByteArray = synchronized(lock) {
+        check(!closed) { "identity closed" }
+        privateKey.copyOf()
+    }
 
     /**
      * The 32-byte private key, for a [CredentialStore] to persist under OS
      * protection. Wipe the copy when done.
      */
-    fun exportPrivateKey(): ByteArray = privateKey.copyOf()
+    fun exportPrivateKey(): ByteArray = privateKeyBytes()
+
+    /**
+     * Zeroes the private key held by this object. Copies already made
+     * ([exportPrivateKey], a call in progress) are the holders' to wipe.
+     * The public key and instance ID stay readable; every use of the
+     * private key (pairing, reconnecting, exporting) throws
+     * [IllegalStateException] afterwards. Idempotent. Close an identity
+     * once nothing needs to sign with it again; a long-lived identity that
+     * an app keeps for its whole life need not be closed.
+     */
+    override fun close() {
+        synchronized(lock) {
+            closed = true
+            privateKey.fill(0)
+        }
+    }
 
     override fun toString(): String = "Identity($instanceID)"
 

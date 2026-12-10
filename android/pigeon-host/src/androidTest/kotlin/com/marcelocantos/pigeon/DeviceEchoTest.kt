@@ -43,6 +43,7 @@ class DeviceEchoTest {
             "device oracle arguments invalid"
         }
         val identity = Identity.generate()
+        try {
         // A self-signed LAN relay is allowed ONLY by this explicit test parameter.
         // The public API and all production calls default to certificate verification.
         // The LAN relay's self-signed certificate is not on the device:
@@ -60,6 +61,9 @@ class DeviceEchoTest {
                 assertEquals("fixture did not receive byte-exact encrypted ACK", 204,
                     control("$controlURL/ack", "GET"))
             }
+        }
+        } finally {
+            identity.close()
         }
     }
 }

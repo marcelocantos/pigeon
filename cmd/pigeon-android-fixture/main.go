@@ -149,7 +149,7 @@ func run(ctx context.Context, relay string, tlsCfg *tls.Config, s *state, token 
 	// the session handshake finds it by the device's authenticated key.
 	listener, id, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: identity, Relay: relay, TLS: tlsCfg,
-		Streams: []string{"chat"}, Pairing: func(peer string) (*crypto.PairingRecord, error) {
+		Streams: backendStreams(), Pairing: func(peer string) (*crypto.PairingRecord, error) {
 			if peer != record.PeerInstanceID {
 				return nil, fmt.Errorf("unpaired peer %q", peer)
 			}
@@ -179,7 +179,54 @@ func run(ctx context.Context, relay string, tlsCfg *tls.Config, s *state, token 
 	}
 	close(s.acked)
 	log.Printf("DEVICE_ORACLE encrypted chat ping -> echo: ping -> ack: echo: ping peer=%s", record.PeerInstanceID)
+	if *serveRPC {
+		// The device runs far more streams than a QUIC peer allows open at
+		// once; the session ends when the device closes it (🎯T97.12).
+		go rpcLoop(ctx, sess)
+		select {
+		case <-sess.Done():
+		case <-ctx.Done():
+		}
+	}
 	return nil
+}
+
+// serveRPC makes the backend also answer "rpc" streams after the chat, for
+// a client that tests stream release.
+var serveRPC = flag.Bool("serve-rpc", false, "after the chat, answer \"rpc\" streams until the device closes the session")
+
+func backendStreams() []string {
+	if *serveRPC {
+		return []string{"chat", "rpc"}
+	}
+	return []string{"chat"}
+}
+
+// rpcLoop answers each "rpc" stream with one reply and closes it, never
+// reading the device's end. A request "tick" also opens a "tick" stream
+// toward the device, sends one message on it and closes it.
+func rpcLoop(ctx context.Context, sess *pigeon.Session) {
+	for {
+		st, err := sess.AcceptStream(ctx, "rpc")
+		if err != nil {
+			return
+		}
+		req, err := st.Recv(ctx)
+		if err == nil && string(req) == "tick" {
+			var tick *pigeon.Stream
+			if tick, err = sess.OpenStream(ctx, "tick"); err == nil {
+				if err = tick.Send([]byte("tick")); err == nil {
+					err = tick.Close()
+				}
+			}
+		}
+		if err == nil {
+			err = st.Send(append([]byte("rpc: "), req...))
+		}
+		if cerr := st.Close(); err != nil || cerr != nil {
+			return
+		}
+	}
 }
 
 func main() {

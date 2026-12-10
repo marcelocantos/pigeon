@@ -45,6 +45,36 @@ class Session internal constructor(
     val peerInstanceID: String get() = ref.use { PigeonNative.sessionPeerInstanceId(handle) }
 
     /**
+     * Reads the primary stream from the start of the session, as the Go
+     * and TypeScript SDKs do (docs/protocol-v2.md section 11.4): a record
+     * it may not carry (anything but the peer's close) aborts the session
+     * when it arrives, not when the application next closes it. The peer's
+     * close record is answered with this side's, so a peer that waits for
+     * it can close knowing nothing it sent was lost. A session that ended
+     * any other way fails its later calls itself; nothing is reported
+     * here. Started for a session that owns a connection; the in-process
+     * test pairs have no transport that blocks.
+     */
+    internal fun startWatcher() {
+        val t = Thread({ watchPrimary() }, "pigeon-session-watch")
+        t.isDaemon = true
+        t.start()
+    }
+
+    private fun watchPrimary() {
+        try {
+            ref.use {
+                PigeonNative.sessionAwaitClose(handle)
+                try { PigeonNative.sessionClose(handle) } catch (_: RuntimeException) {}
+            }
+        } catch (_: PigeonException) {
+            // Lost or aborted: the core has ended the session and every later call says so.
+        } catch (_: IllegalStateException) {
+            // The session was closed before the watcher started.
+        }
+    }
+
+    /**
      * Open a new outbound stream. The name (1..64 UTF-8 bytes) travels
      * only inside the stream's first sealed record.
      */

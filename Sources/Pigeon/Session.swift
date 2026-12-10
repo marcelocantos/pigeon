@@ -44,6 +44,9 @@ public enum PigeonSessionError: LocalizedError {
     case unknownPeer
     /// The session's close failed, or the peer's close record never came.
     case close(Int32)
+    /// The session, the stream or the listener was closed locally; a call
+    /// that was waiting on it ends with this.
+    case closed
 
     public var errorDescription: String? {
         switch self {
@@ -83,6 +86,8 @@ public enum PigeonSessionError: LocalizedError {
             return "no pairing record for the connecting peer"
         case .close(let rc):
             return "session close failed (rc=\(rc))"
+        case .closed:
+            return "closed locally"
         }
     }
 }
@@ -103,14 +108,101 @@ public struct DatagramChannelDef: Sendable, Hashable {
 
 // MARK: - PigeonSession
 
+/// The C session, its end and the transport it runs on. The watcher
+/// thread holds this, not the `PigeonSession`, so the session object can
+/// go away (ending the watcher) while the thread is still inside the C
+/// core; the C session is freed after the last holder.
+private final class SessionCore: @unchecked Sendable {
+    let ptr: OpaquePointer
+    // Closes the transport after the session is freed (an Ngtcp2Transport
+    // the session owns); a no-op for borrowed transports. Closing a
+    // transport wakes every call parked in it, so it is also how a
+    // session ends a receive in progress.
+    let closeTransport: () -> Void
+    // The transport's and the identity's owners: the watcher thread can be
+    // inside the transport until it has been closed, so they must outlive
+    // it, whatever happens to the `PigeonSession`.
+    private let anchors: [AnyObject]
+
+    private let lock = NSLock()
+    private var ended: Int32?                // the watcher's result, once it has one
+    private var waiters: [CheckedContinuation<Int32, Never>] = []
+    private(set) var watching = false
+
+    init(ptr: OpaquePointer, anchors: [AnyObject], closeTransport: @escaping () -> Void) {
+        self.ptr = ptr
+        self.anchors = anchors
+        self.closeTransport = closeTransport
+    }
+
+    deinit {
+        // Wipes every key and frees the session, then closes a transport
+        // the session owns. Streams and datagrams hold a strong reference
+        // to their session, so none outlive it.
+        pigeon_session_free(ptr)
+        closeTransport()
+    }
+
+    /// Reads the primary stream from now on, on a thread of its own (the
+    /// read parks in the transport until the peer's close record, the
+    /// connection's end or a record the primary stream may not carry,
+    /// docs/protocol-v2.md section 11.4, which aborts the session when it
+    /// arrives, not at close). The peer's close record is answered with
+    /// this side's, so a peer that waits for it can close knowing nothing
+    /// it sent was lost.
+    func startWatcher() {
+        lock.lock()
+        watching = true
+        lock.unlock()
+        let t = Thread { [self] in
+            let rc = pigeon_session_await_close(ptr)
+            if rc == PIGEON_OK { _ = pigeon_session_close(ptr) }
+            finish(rc)
+        }
+        t.stackSize = 4 * 1024 * 1024
+        t.name = "com.pigeon.SessionWatcher"
+        t.start()
+    }
+
+    private func finish(_ rc: Int32) {
+        lock.lock()
+        ended = rc
+        let ws = waiters
+        waiters = []
+        lock.unlock()
+        for w in ws { w.resume(returning: rc) }
+    }
+
+    /// The watcher's result: PIGEON_OK for the peer's close record, an
+    /// error code for any other end. Waits for it.
+    func awaitEnd() async -> Int32 {
+        await withCheckedContinuation { (cont: CheckedContinuation<Int32, Never>) in
+            lock.lock()
+            if let rc = ended {
+                lock.unlock()
+                cont.resume(returning: rc)
+            } else {
+                waiters.append(cont)
+                lock.unlock()
+            }
+        }
+    }
+}
+
 /// One end-to-end association between two peers, built from a finished
 /// handshake. Owns the C session; streams and datagrams refer back to
 /// it.
+///
+/// The receives of a session's streams and datagram channels, `accept`
+/// and `close` each run on a thread of their own, so a receive parked in
+/// the transport never holds up a `close` or a send. The sends and stream
+/// opens share one worker thread.
 public final class PigeonSession: @unchecked Sendable {
+    private let core: SessionCore
     // The opaque C session (pigeon_session *).
-    fileprivate let sessionPtr: OpaquePointer
+    fileprivate var sessionPtr: OpaquePointer { core.ptr }
 
-    // Calls into libpigeon run on this worker thread so blocking
+    // Sends and stream opens run on this worker thread so blocking
     // transport calls stay off Swift's cooperative pool.
     private let worker: BigStackWorker
 
@@ -118,17 +210,31 @@ public final class PigeonSession: @unchecked Sendable {
     // as long as the session.
     private let transportAnchors: [AnyObject]
 
-    // Closes the transport after the session is freed (an Ngtcp2Transport
-    // the session owns); a no-op for borrowed transports.
-    private let closeTransport: () -> Void
+    private let closeLock = NSLock()
+    private var closingFlag = false
 
     init(adopting ptr: OpaquePointer, transportAnchors: [AnyObject],
          worker: BigStackWorker = BigStackWorker(),
-         closeTransport: @escaping () -> Void = {}) {
-        self.sessionPtr = ptr
+         closeTransport: @escaping () -> Void = {},
+         watchPrimary: Bool = false) {
+        self.core = SessionCore(ptr: ptr, anchors: transportAnchors, closeTransport: closeTransport)
         self.worker = worker
         self.transportAnchors = transportAnchors
-        self.closeTransport = closeTransport
+        if watchPrimary { core.startWatcher() }
+    }
+
+    private func markClosing() {
+        closeLock.lock()
+        closingFlag = true
+        closeLock.unlock()
+    }
+
+    /// True once `close()` has begun: every call parked on this session
+    /// then ends with `PigeonSessionError.closed`.
+    fileprivate var isClosing: Bool {
+        closeLock.lock()
+        defer { closeLock.unlock() }
+        return closingFlag
     }
 
     /// Client: dial connect:<peer instance ID> on the record's relay (or
@@ -197,7 +303,8 @@ public final class PigeonSession: @unchecked Sendable {
                     throw PigeonSessionError.connectFailed(rc)
                 }
                 return PigeonSession(adopting: out, transportAnchors: [transport, identity],
-                                     worker: worker, closeTransport: { transport.close() })
+                                     worker: worker, closeTransport: { transport.close() },
+                                     watchPrimary: true)
             }
         }
         return try result.get()
@@ -255,11 +362,9 @@ public final class PigeonSession: @unchecked Sendable {
     }
 
     deinit {
-        // Wipes every key and frees the session, then closes a transport
-        // the session owns. Streams and datagrams hold a strong reference
-        // to their session, so none outlive it.
-        pigeon_session_free(sessionPtr)
-        closeTransport()
+        // A watcher still reading the primary stream ends with its
+        // transport; the C session is freed when it has.
+        if core.watching { core.closeTransport() }
     }
 
     /// True once the session aborted (a forged or malformed record).
@@ -285,16 +390,38 @@ public final class PigeonSession: @unchecked Sendable {
     }
 
     /// Close gracefully (docs/protocol-v2.md section 13): send the close
-    /// record on the primary stream, then FIN it. Idempotent. The
-    /// transport closes when the session is released.
+    /// record on the primary stream, then FIN it, and close the transport
+    /// (which waits up to a second for the peer's end first). Idempotent.
+    ///
+    /// It does not wait behind a receive parked in the transport: that
+    /// receive, and every other call in progress, ends with
+    /// `PigeonSessionError.closed`.
     public func close() async throws {
-        let rc = await worker.run { pigeon_session_close(self.sessionPtr) }
+        markClosing()
+        let core = self.core
+        let rc: Int32 = await BigStackWorker().run {
+            let rc = pigeon_session_close(core.ptr)
+            // Wakes the primary-stream watcher and every call parked in
+            // the transport. A session without one (the test pairs) has no
+            // blocking transport.
+            if core.watching { core.closeTransport() }
+            return rc
+        }
         if rc != PIGEON_OK { throw PigeonSessionError.close(rc) }
     }
 
-    /// Wait for the peer's close record on the primary stream.
+    /// Wait for the peer's close record on the primary stream. Throws
+    /// `.close` with the core's status if the connection ended without
+    /// one, or if a record the primary stream may not carry aborted the
+    /// session.
     public func awaitClose() async throws {
-        let rc = await worker.run { pigeon_session_await_close(self.sessionPtr) }
+        let rc: Int32
+        if core.watching {
+            rc = await core.awaitEnd()
+        } else {
+            let core = self.core
+            rc = await BigStackWorker().run { pigeon_session_await_close(core.ptr) }
+        }
         if rc != PIGEON_OK { throw PigeonSessionError.close(rc) }
     }
 
@@ -318,14 +445,18 @@ public final class PigeonSession: @unchecked Sendable {
     /// Accept the next peer-opened stream with this name. Streams with
     /// other names are buffered for later calls.
     public func acceptStream(name: String) async throws -> PigeonStream {
-        let (rc, ptr): (Int32, OpaquePointer?) = await worker.run {
+        // A wait for the peer's stream has a thread of its own: it would
+        // hold every send behind it on the shared worker.
+        let (rc, ptr): (Int32, OpaquePointer?) = await BigStackWorker().run {
             var out: OpaquePointer? = nil
             let rc = name.withCString {
                 pigeon_session_accept_incoming_stream(self.sessionPtr, $0, &out)
             }
             return (rc, out)
         }
-        guard rc == 0, let ptr else { throw PigeonSessionError.acceptStream(rc) }
+        guard rc == 0, let ptr else {
+            throw isClosing ? PigeonSessionError.closed : PigeonSessionError.acceptStream(rc)
+        }
         return PigeonStream(parent: self, ptr: ptr, worker: worker)
     }
 
@@ -350,32 +481,119 @@ public final class PigeonSession: @unchecked Sendable {
 
 // MARK: - PigeonStream
 
+/// The lifetime of one C stream: it is freed (keys wiped, transport handle
+/// and QUIC stream slot returned) once the application has closed it or
+/// dropped it and no call is inside it.
+private final class StreamRef: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ptr: OpaquePointer?
+    private var calls = 0
+    private var closing = false
+
+    init(_ ptr: OpaquePointer) { self.ptr = ptr }
+
+    deinit { if let p = ptr { pigeon_stream_free(p) } }
+
+    /// The stream for one call, which must `leave()`; nil once the stream
+    /// is closed.
+    func enter() -> OpaquePointer? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closing, let p = ptr else { return nil }
+        calls += 1
+        return p
+    }
+
+    func leave() {
+        lock.lock()
+        calls -= 1
+        let free = closing && calls == 0 ? ptr : nil
+        if free != nil { ptr = nil }
+        lock.unlock()
+        if let p = free { pigeon_stream_free(p) }
+    }
+
+    var isClosing: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return closing
+    }
+
+    /// Starts the close: later calls are refused. Returns the stream and
+    /// whether a call is inside it, or nil if it was already closing. The
+    /// stream stays valid until `finishClose`.
+    func beginClose() -> (ptr: OpaquePointer, busy: Bool)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closing, let p = ptr else { return nil }
+        closing = true
+        return (p, calls > 0)
+    }
+
+    /// Gives the stream up: freed now, or by the last call to leave.
+    func finishClose() {
+        lock.lock()
+        let free = calls == 0 ? ptr : nil
+        if free != nil { ptr = nil }
+        lock.unlock()
+        if let p = free { pigeon_stream_free(p) }
+    }
+}
+
 /// A bidirectional stream of sealed application messages.
+///
+/// Finish with a stream by calling `close()`: it returns the stream's QUIC
+/// slot to the peer even if the peer's direction was never read to its
+/// end. A QUIC peer may have only 100 incoming streams open, and a slot
+/// returns only once the stream has been read to its end or closed.
 public final class PigeonStream: @unchecked Sendable {
     private let parent: PigeonSession
-    private let ptr: OpaquePointer
+    private let ref: StreamRef
     private let worker: BigStackWorker
+    private let recvLock = NSLock()
+    private var recvWorkerStore: BigStackWorker?
 
     fileprivate init(parent: PigeonSession, ptr: OpaquePointer, worker: BigStackWorker) {
         self.parent = parent
-        self.ptr = ptr
+        self.ref = StreamRef(ptr)
         self.worker = worker
     }
 
+    // A receive parks in the transport until the peer sends, so it has a
+    // thread of its own: on the session's worker it would hold every send
+    // behind it, and `close` could not wake it.
+    private var recvWorker: BigStackWorker {
+        recvLock.lock()
+        defer { recvLock.unlock() }
+        if let w = recvWorkerStore { return w }
+        let w = BigStackWorker()
+        recvWorkerStore = w
+        return w
+    }
+
     deinit {
-        pigeon_stream_free(ptr)
+        // Freed before the session it belongs to.
+        _ = ref.beginClose()
+        ref.finishClose()
     }
 
     /// The stream's name.
-    public var name: String { String(cString: pigeon_stream_name(ptr)) }
+    public var name: String {
+        guard let p = ref.enter() else { return "" }
+        defer { ref.leave() }
+        return String(cString: pigeon_stream_name(p))
+    }
 
     public func send(_ data: Data) async throws {
         let rc: Int32 = await worker.run {
-            data.withUnsafeBytes { rb -> Int32 in
+            guard let p = self.ref.enter() else { return Int32.min }
+            defer { self.ref.leave() }
+            return data.withUnsafeBytes { rb -> Int32 in
                 let base = rb.bindMemory(to: UInt8.self).baseAddress
-                return pigeon_stream_send(self.ptr, base, data.count)
+                return pigeon_stream_send(p, base, data.count)
             }
         }
+        if rc == Int32.min { throw PigeonSessionError.closed }
         if rc != 0 {
             throw PigeonSessionError.streamSend(rc)
         }
@@ -383,16 +601,24 @@ public final class PigeonStream: @unchecked Sendable {
 
     /// Receive the next message. Throws `.endOfStream` after the peer's
     /// verified close record and `.truncated` if the stream ended
-    /// without one.
+    /// without one. A receive in progress when the stream or its session
+    /// is closed locally throws `.closed`.
     public func recv() async throws -> Data {
-        let result: Result<Data, PigeonSessionError> = await worker.run {
+        let result: Result<Data, PigeonSessionError> = await recvWorker.run {
+            guard let p = self.ref.enter() else { return .failure(.closed) }
+            defer { self.ref.leave() }
             let cap = Int(PIGEON_MAX_MSG)
             let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: cap)
             defer { buf.deallocate() }
-            let n = pigeon_stream_recv(self.ptr, buf, cap)
+            let n = pigeon_stream_recv(p, buf, cap)
             if n == PIGEON_ERR_EOF { return .failure(.endOfStream) }
             if n == PIGEON_ERR_TRUNCATED { return .failure(.truncated) }
-            if n < 0 { return .failure(.streamRecv(n)) }
+            if n < 0 {
+                // A local close ends the receive by resetting the stream or
+                // closing the transport: say that, not a reset.
+                if self.ref.isClosing || self.parent.isClosing { return .failure(.closed) }
+                return .failure(.streamRecv(n))
+            }
             return .success(Data(bytes: buf, count: Int(n)))
         }
         return try result.get()
@@ -422,15 +648,37 @@ public final class PigeonStream: @unchecked Sendable {
         }
     }
 
-    /// End this side's direction: a close record, then FIN.
-    public func close() throws {
-        let rc = pigeon_stream_close_write(ptr)
+    /// End this side's direction: a close record, then FIN. The stream
+    /// stays readable. Its QUIC slot returns to the peer only once it has
+    /// been read to its end (or closed with `close()`).
+    public func closeWrite() throws {
+        guard let p = ref.enter() else { return }
+        defer { ref.leave() }
+        let rc = pigeon_stream_close_write(p)
         if rc != 0 { throw PigeonSessionError.streamClose(rc) }
+    }
+
+    /// Finish the stream in both directions: this side's close record and
+    /// FIN go out if they have not, the stream stops reading (a peer still
+    /// sending is told to stop, and its QUIC slot for the stream returns
+    /// even if its direction was never read to its end), and the stream's
+    /// keys and transport handle are released now. A receive in progress
+    /// throws `.closed`; later calls throw `.closed`. A close record the
+    /// peer's stop kept from being sent is not an error. Idempotent.
+    public func close() throws {
+        guard let (p, busy) = ref.beginClose() else { return }
+        // With a call inside the stream the close resets it, which ends
+        // that call; otherwise the close record and FIN go out first.
+        let rc = busy ? pigeon_stream_reset(p) : pigeon_stream_close_write(p)
+        ref.finishClose()
+        if rc != 0 && rc != PIGEON_ERR { throw PigeonSessionError.streamClose(rc) }
     }
 
     /// Abort the stream (RESET_STREAM).
     public func reset() throws {
-        let rc = pigeon_stream_reset(ptr)
+        guard let p = ref.enter() else { return }
+        defer { ref.leave() }
+        let rc = pigeon_stream_reset(p)
         if rc != 0 { throw PigeonSessionError.streamClose(rc) }
     }
 }
@@ -444,6 +692,9 @@ public final class PigeonDatagram: @unchecked Sendable {
     private let parent: PigeonSession
     private let ptr: UnsafeMutablePointer<pigeon_datagram>
     private let worker: BigStackWorker
+    // A receive parks in the transport until a datagram arrives: it has a
+    // thread of its own, so a send and `close` never wait behind it.
+    private let recvWorker = BigStackWorker()
 
     fileprivate init(parent: PigeonSession,
                      ptr: UnsafeMutablePointer<pigeon_datagram>,
@@ -485,7 +736,7 @@ public final class PigeonDatagram: @unchecked Sendable {
     /// can re-dispatch (`pigeon_datagram_recv` returns -2 for wrong channel).
     public func recv() async throws -> Part? {
         enum Outcome { case ok(Part), notForMe, fail(Int32) }
-        let outcome: Outcome = await worker.run {
+        let outcome: Outcome = await recvWorker.run {
             let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: Int(PIGEON_MAX_MSG))
             defer { buf.deallocate() }
             var part = pigeon_datagram_part()
@@ -501,7 +752,9 @@ public final class PigeonDatagram: @unchecked Sendable {
         switch outcome {
         case .ok(let p): return p
         case .notForMe: return nil
-        case .fail(let rc): throw PigeonSessionError.datagramRecv(rc)
+        case .fail(let rc):
+            // A local close ends the receive by closing the transport.
+            throw parent.isClosing ? PigeonSessionError.closed : PigeonSessionError.datagramRecv(rc)
         }
     }
 }
