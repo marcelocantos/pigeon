@@ -16,9 +16,9 @@ repo: pigeon
 aspires: 3
 floors:            # per-dimension held-tier ratchet; below floor => DRIFT
   correctness: 2   # Go+Swift+Playwright in CI; full SDK/TLC matrix is local bullseye
-  security: 2      # go.sum pin; GitHub secret scanning is T3
+  security: 3      # 🎯T97.6: pins, scans, signed releases and immutable refs all held
   quality: 0       # gofmt/vet live in `make bullseye` only, not GitHub Actions
-  deps: 2          # go.sum + web/package-lock.json committed
+  deps: 3          # lockfiles + Dependabot + npm audit in CI
   release: 2       # CI-built tarballs + Homebrew + Fly deploy; no CHANGELOG
   governance: 2    # Apache LICENSE + squash-only + NOTICE
   build: 2         # go.mod pin, Makefile, Dockerfile, amalgamate job
@@ -206,7 +206,7 @@ items:
 
   - id: security.vuln-scan
     dim: security
-    desc: govulncheck (or equivalent) runs in CI over the module
+    desc: govulncheck (pinned version) runs in CI over the module and over each release binary
     state: present
     cadence: periodic:30d
     enforce: warning
@@ -215,7 +215,7 @@ items:
 
   - id: security.dependabot
     dim: security
-    desc: Dependabot (or equivalent) watches gomod / npm / gradle for advisories
+    desc: Dependabot (or equivalent) watches gomod / npm / gradle / github-actions for advisories
     state: present
     cadence: periodic:30d
     enforce: warning
@@ -239,22 +239,89 @@ items:
     enforce: warning
     tier: 3
     reason: >-
-      ci.yml and codeql.yml read only at the top level (codeql's job adds
-      security-events: write); release.yml's single job needs contents:
-      write to upload its tarballs.
+      ci.yml, codeql.yml, vendor-scan.yml and release.yml read only at the
+      top level; codeql's job adds security-events: write, and only
+      release.yml's publish job may write the release and mint attestations
+      (contents, id-token, attestations: write).
     evidence: {file: {path: .github/workflows/ci.yml, matches: '(?m)^permissions:\n  contents: read'}}
 
   - id: security.signed-releases
     dim: security
-    desc: Release artifacts carry provenance / are signed (cosign/sigstore)
-    state: planned
+    desc: Every release tarball and SHA256SUMS carries a GitHub build provenance attestation (Sigstore), verified after upload
+    state: enforced
     cadence: per-release
-    enforce: informational
+    enforce: blocking
+    tier: 3
+    evidence: {file: {path: .github/workflows/release.yml, matches: 'uses: actions/attest-build-provenance@[0-9a-f]{40}'}}
+
+  - id: security.release-checksums
+    dim: security
+    desc: Releases publish SHA256SUMS over every tarball; the publish job re-downloads and checks them
+    state: enforced
+    cadence: per-release
+    enforce: blocking
+    tier: 3
+    evidence: {ci_step: {workflow: release.yml, name: Verify the published assets}}
+
+  - id: security.vendored-pins
+    dim: security
+    desc: Vendored C sources are pinned to release commits (c/vendor/pins.txt) that agree with the submodule gitlinks; the build scripts refuse any other checkout
+    state: enforced
+    cadence: continuous
+    enforce: blocking
+    tier: 3
+    evidence:
+      command: >-
+        awk '!/^#/ && NF == 5 { print $2, $4 }' c/vendor/pins.txt
+        | while read -r p c; do test "$(git ls-files -s -- "$p" | awk '{ print $2 }')" = "$c" || exit 1; done
+        && grep -q 'source "$SCRIPT_DIR/pins.sh"' c/vendor/build.sh
+
+  - id: security.vendor-osv
+    dim: security
+    desc: The pinned vendored commits are checked against OSV weekly and when the pins change
+    state: present
+    cadence: periodic:7d
+    enforce: blocking
+    tier: 3
+    evidence: {ci_job: vendor-scan.yml#osv}
+
+  - id: security.image-scan
+    dim: security
+    desc: The relay image is scanned (Grype) on every push and weekly; a fixable high or critical finding fails it and blocks the deploy
+    state: enforced
+    cadence: continuous
+    enforce: blocking
+    tier: 3
+    evidence: {ci_job: ci.yml#image-scan}
+
+  - id: security.image-nonroot
+    dim: security
+    desc: Every Dockerfile base image is pinned by digest and the relay runs as a non-root user
+    state: enforced
+    cadence: once-must-hold
+    enforce: blocking
+    tier: 3
+    evidence:
+      command: >-
+        test -z "$(grep -E '^FROM ' Dockerfile | grep -vE '@sha256:[0-9a-f]{64}')"
+        && grep -qE '^USER 65532' Dockerfile
+
+  - id: security.immutable-refs
+    dim: security
+    desc: CI, release and the image fetch nothing by a mutable reference (actions by SHA, exact toolchain versions, no @latest or -latest)
+    state: enforced
+    cadence: continuous
+    enforce: blocking
     tier: 3
     reason: >-
-      release.yml uploads tarballs via gh release upload; no signing/attestation
-      step.
-    evidence: {absent: {ci_step: {workflow: release.yml, name: Sign}}}
+      Not machine-checked, by design: apt and apk packages float within
+      their distribution's signed release branch (runner image / Alpine
+      3.23 build stage), and the runner images themselves are versioned
+      labels GitHub updates weekly; Playwright's browser build is pinned by
+      the locked Playwright version; JitPack picks its own openjdk17 build;
+      vulnerability databases (Grype, OSV, govulncheck) are fetched fresh
+      on purpose.
+    evidence: {command: bash scripts/check-pinned-refs.sh}
 
   # ============================== CODE QUALITY ============================
   - id: quality.format
@@ -305,6 +372,24 @@ items:
     enforce: warning
     tier: 2
     evidence: {file: {path: web/package-lock.json}}
+
+  - id: deps.npm-audit
+    dim: deps
+    desc: npm audit gates the locked web tree in CI
+    state: enforced
+    cadence: continuous
+    enforce: blocking
+    tier: 3
+    evidence: {ci_step: {workflow: ci.yml, name: npm audit}}
+
+  - id: deps.script-lock
+    dim: deps
+    desc: hygiene_check.py's inline dependencies are locked (hygiene_check.py.lock) and CI runs it --locked
+    state: enforced
+    cadence: continuous
+    enforce: blocking
+    tier: 3
+    evidence: {file: {path: .github/workflows/ci.yml, matches: 'uv run --locked --script ./hygiene_check.py'}}
 
   - id: deps.dependabot
     dim: deps
@@ -474,6 +559,15 @@ items:
     enforce: blocking
     tier: 2
     evidence: {ci_job: ci.yml#amalgamate}
+
+  - id: build.gradle-wrapper-sha
+    dim: build
+    desc: The Gradle wrapper verifies its distribution's sha256
+    state: enforced
+    cadence: once-must-hold
+    enforce: blocking
+    tier: 3
+    evidence: {file: {path: android/gradle/wrapper/gradle-wrapper.properties, matches: '(?m)^distributionSha256Sum=[0-9a-f]{64}$'}}
 
   - id: build.go-sum
     dim: build

@@ -43,7 +43,7 @@ jobs:
         include:
           - os: darwin
             arch: arm64
-            runner: macos-latest
+            runner: macos-26
           - os: linux
             arch: amd64
             runner: ubuntu-24.04
@@ -92,7 +92,7 @@ jobs:
         if: matrix.os == 'linux' && matrix.arch == 'amd64'
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "21.0.13"
 
       # This job ships the relay binary. Hide the runner's Android SDK so the
       # protocol package's Kotlin oracle self-test skips: it builds the
@@ -124,7 +124,7 @@ jobs:
       # The binary carries its toolchain's stdlib; a source scan does not
       # see stdlib advisories against the Go release that built it.
       - name: govulncheck release binary
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest -mode binary pigeon
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -mode binary pigeon
 
       - name: Package tarball
         env:
