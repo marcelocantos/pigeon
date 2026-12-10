@@ -338,7 +338,12 @@ or not the peer's direction was read to its end. Call it on every stream you
 are done with: a QUIC peer may have only 100 incoming streams open, and a
 stream's slot returns only once it is read to its end or closed. After the
 close record the receive that reads it goes on to the stream's FIN, and
-bytes after it abort the session. WebTransport Sessions and the C ngtcp2 transport emit
+bytes after it abort the session. What a paired peer can make a session hold
+is bounded: at most the QUIC allowance of 100 incoming streams open at once,
+and, of the streams no `AcceptStream` has asked for, at most
+`DefaultMaxBufferedStreams` (one) per name parked for `DefaultStreamRendezvous`
+(two seconds), the rest reset at once
+(`TestE2EWhatAPeerCanMakeASessionHold`). WebTransport Sessions and the C ngtcp2 transport emit
 the same signals on a live carrier (`RegisterArgs.WebTransport`,
 `pigeon_stream_close_write` / `pigeon_stream_reset`). `Session.GoAway()` refuses new streams and leaves
 in-flight ones up; `Session.Close()` still aborts the connection.

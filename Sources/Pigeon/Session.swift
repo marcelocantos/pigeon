@@ -108,6 +108,10 @@ public struct DatagramChannelDef: Sendable, Hashable {
 
 // MARK: - PigeonSession
 
+/// How long a graceful close waits for the peer's close record before it
+/// closes the transport (the Go SDK's closeLinger).
+private let closeLinger = 1.0
+
 /// The C session, its end and the transport it runs on. The watcher
 /// thread holds this, not the `PigeonSession`, so the session object can
 /// go away (ending the watcher) while the thread is still inside the C
@@ -125,6 +129,7 @@ private final class SessionCore: @unchecked Sendable {
     private let anchors: [AnyObject]
 
     private let lock = NSLock()
+    private let watcherDone = DispatchGroup()
     private var ended: Int32?                // the watcher's result, once it has one
     private var waiters: [CheckedContinuation<Int32, Never>] = []
     private(set) var watching = false
@@ -154,6 +159,7 @@ private final class SessionCore: @unchecked Sendable {
         lock.lock()
         watching = true
         lock.unlock()
+        watcherDone.enter()
         let t = Thread { [self] in
             let rc = pigeon_session_await_close(ptr)
             if rc == PIGEON_OK { _ = pigeon_session_close(ptr) }
@@ -170,7 +176,16 @@ private final class SessionCore: @unchecked Sendable {
         let ws = waiters
         waiters = []
         lock.unlock()
+        watcherDone.leave()
         for w in ws { w.resume(returning: rc) }
+    }
+
+    /// Waits up to `seconds` for the watcher to end (the peer's close
+    /// record, or the connection's end). A graceful close does this before
+    /// it closes the transport, so the peer's answering close record is
+    /// read, not cut off.
+    func waitForEnd(seconds: Double) {
+        _ = watcherDone.wait(timeout: .now() + seconds)
     }
 
     /// The watcher's result: PIGEON_OK for the peer's close record, an
@@ -409,10 +424,15 @@ public final class PigeonSession: @unchecked Sendable {
         let core = self.core
         let rc: Int32 = await BigStackWorker().run {
             let rc = pigeon_session_close(core.ptr)
-            // Wakes the primary-stream watcher and every call parked in
-            // the transport. A session without one (the test pairs) has no
-            // blocking transport.
-            if core.watching { core.closeTransport() }
+            if core.watching {
+                // The peer answers a close record with its own; the watcher
+                // reads it. Closing the transport first would cut it off.
+                core.waitForEnd(seconds: closeLinger)
+                // Wakes the watcher, if the peer never answered, and every
+                // call parked in the transport. A session without a watcher
+                // (the test pairs) has no blocking transport.
+                core.closeTransport()
+            }
             return rc
         }
         if rc != PIGEON_OK { throw PigeonSessionError.close(rc) }

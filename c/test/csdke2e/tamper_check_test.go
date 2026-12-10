@@ -272,8 +272,11 @@ func verdict(sc *scenario, cc combo, r *runResult) []string {
 		}
 	case wantReset:
 		// A reset can discard a stream's unread open frame at the
-		// receiver: the stream is then never delivered at all.
-		if rEnd != kReset && rEnd != "open:"+kTimeout {
+		// receiver: the stream is then never delivered at all, and the
+		// accept for it ends with its own deadline or, now that an accept
+		// returns when the session ends (🎯T97.14 D1), with the session's
+		// clean end (checked below).
+		if rEnd != kReset && rEnd != "open:"+kTimeout && rEnd != "open:"+kPeerClosed && rEnd != "open:"+kLocalClosed {
 			bad = append(bad, fmt.Sprintf("receiver's stream %s ended %q, want reset (or never delivered)", sc.stream, rEnd))
 		}
 		if !cleanSession(rs) {

@@ -274,3 +274,96 @@ func TestE2ECloseEndsBlockedRecv(t *testing.T) {
 		})
 	}
 }
+
+// TestE2EWhatAPeerCanMakeASessionHold (🎯T97.12): a paired peer that opens
+// streams and never finishes them can make the other side hold at most the
+// QUIC allowance of 100 unfinished streams, plus (per name) the parked
+// stream of an AcceptStream nobody has called, which is reset after
+// DefaultStreamRendezvous; the session stays usable throughout.
+func TestE2EWhatAPeerCanMakeASessionHold(t *testing.T) {
+	const quicAllowance = 100
+	for _, carrier := range releaseCarriers {
+		t.Run(carrier.name, func(t *testing.T) {
+			t.Parallel()
+			backend, client, ctx, _ := pairedSessionCarrier(t, nil, carrier.webTransport)
+
+			// Streams nobody accepts: one per name is parked, the rest are
+			// reset at once, and the parked one is reset when the rendezvous
+			// window ends. None of them accumulates.
+			//
+			// The count stays under the allowance: the relay does not yet pass a
+			// receiver's refusal back to the sender's stream (its bridge returns
+			// on a write error and leaves the sender's read half unfinished), so
+			// a sender holds each refused stream's slot at the relay until it
+			// ends the stream itself, and the 100th open fails.
+			for i := 0; i < quicAllowance*4/5; i++ {
+				st, err := client.OpenStream(ctx, "unaccepted")
+				if err != nil {
+					t.Fatalf("open unaccepted %d: %v", i, err)
+				}
+				if err := st.Send([]byte("held")); err != nil {
+					t.Fatalf("send unaccepted %d: %v", i, err)
+				}
+				// The sender is done with it; the receiver's side is the point.
+				_ = st.Close()
+			}
+			time.Sleep(500 * time.Millisecond)
+			if n := backend.BufferedStreamCount(); n > pigeon.DefaultMaxBufferedStreams {
+				t.Errorf("%d unaccepted streams parked, cap %d", n, pigeon.DefaultMaxBufferedStreams)
+			}
+			if n := backend.LiveStreams(); n > pigeon.DefaultMaxBufferedStreams {
+				t.Errorf("backend holds %d streams for a peer that none of the application accepted, cap %d", n, pigeon.DefaultMaxBufferedStreams)
+			}
+			time.Sleep(pigeon.DefaultStreamRendezvous + time.Second)
+			if n := backend.LiveStreams(); n != 0 {
+				t.Errorf("backend holds %d streams after the rendezvous window", n)
+			}
+
+			// Streams the application accepts and the peer never finishes: the
+			// peer's own allowance of 100 bounds what is open at once.
+			accepted := make(chan *pigeon.Stream, 4*quicAllowance)
+			go func() {
+				for {
+					st, err := backend.AcceptStream(ctx, "work")
+					if err != nil {
+						return
+					}
+					accepted <- st
+				}
+			}()
+			opened := 0
+			for i := 0; i < 2*quicAllowance; i++ {
+				octx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+				st, err := client.OpenStream(octx, "work")
+				if err == nil {
+					err = st.Send([]byte("held"))
+				}
+				cancel()
+				if err != nil {
+					break
+				}
+				opened++
+			}
+			time.Sleep(500 * time.Millisecond)
+			live := backend.LiveStreams()
+			if opened > quicAllowance+2 || live > quicAllowance+2 {
+				t.Errorf("a peer opened %d unfinished streams and the backend holds %d: more than the QUIC allowance of %d", opened, live, quicAllowance)
+			}
+			t.Logf("a peer opened %d unfinished streams; the backend holds %d", opened, live)
+			// Finishing them gives the slots back: the session carries on.
+			for len(accepted) > 0 {
+				_ = (<-accepted).Close()
+			}
+			ok, err := client.OpenStream(ctx, "after")
+			if err != nil {
+				t.Fatalf("open after: %v", err)
+			}
+			if err := ok.Send([]byte("hi")); err != nil {
+				t.Fatalf("send after: %v", err)
+			}
+			if _, err := backend.AcceptStream(ctx, "after"); err != nil {
+				t.Fatalf("accept after: %v", err)
+			}
+		})
+	}
+}
