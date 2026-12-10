@@ -1041,10 +1041,23 @@ limit keeps reordering of first frames far below 1024.
   The receiver reports a distinct truncation error for that stream,
   never a clean end of stream. A truncation does not by itself abort
   the session.
-- **Reset.** A QUIC RESET_STREAM (or STOP_SENDING) is an abort of the
-  stream. The receiver reports a reset error, distinct from both clean
-  end and truncation. A reset carries no authenticated meaning; the
-  relay can inject one, as it can drop any traffic.
+- **Reset.** A QUIC RESET_STREAM is an abort of the stream. The
+  receiver reports a reset error, distinct from both clean end and
+  truncation. A reset carries no authenticated meaning; the relay can
+  inject one, as it can drop any traffic.
+- **Stop.** A QUIC STOP_SENDING is a receiver saying it will read no
+  more of a stream: its application closed the stream without reading it
+  to its end. It ends the *sender's* direction only. The sender's sends
+  fail; what the stopping side itself sent (its close record and FIN,
+  which it sends before it stops reading) is unaffected, and the sender
+  reads it as the clean end the close record makes, not as a reset or a
+  truncation. A stop frees the stream's place in the peer's allowance of
+  streams once the sender has answered it, whether or not the sender had
+  anything more to say. A relay MUST pass a receiver's stop on to the
+  sender's stream at once, not at the sender's next frame (it stops
+  reading the sender's stream), and MUST keep forwarding the other
+  direction until it ends. A stop carries no authenticated meaning
+  either; the relay can inject one, as it can drop any traffic.
 - A stream that ends before its first frame is complete is discarded
   without delivery and without affecting the seen-number state.
 
@@ -1242,6 +1255,7 @@ each SDK uses its own idiom.
 | Name not admitted by local stream policy | QUIC reset of that stream | (opener) reset |
 | FIN or end of stream without close record | that stream only | truncation |
 | RESET_STREAM from the peer or relay | that stream only | reset |
+| STOP_SENDING from the peer or relay | sends on that stream fail; its receive is unaffected | (sender) send fails |
 | Datagram rejected by the window, failed tag, bad plaintext, unknown channel | drop | (counter only) |
 | Counter would reach `2^64 − 1` | refuse the send or open | exhaustion |
 | Verdict reject, or invalid verdict | no record stored; abort if invalid | pairing rejected |

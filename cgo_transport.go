@@ -37,6 +37,7 @@ type sessionTransport struct {
 	ctx context.Context // the session's: ends the pumps and blocked receives
 
 	mu      sync.Mutex
+	openCtx context.Context // see SetOpenContext
 	carrier *transport
 	handles map[unsafe.Pointer]io.ReadWriteCloser
 
@@ -80,6 +81,7 @@ func newSessionTransport(ctx context.Context, carrier *transport) *sessionTransp
 var _ cwire.GoTransport = (*sessionTransport)(nil)
 var _ cwire.StreamReleaser = (*sessionTransport)(nil)
 var _ cwire.ReadStopper = (*sessionTransport)(nil)
+var _ cwire.OpenContexter = (*sessionTransport)(nil)
 var _ cwire.Aborter = (*sessionTransport)(nil)
 var _ cwire.DatagramDiscarder = (*sessionTransport)(nil)
 
@@ -202,12 +204,35 @@ func (t *sessionTransport) swapCarrier(next *transport, primary unsafe.Pointer, 
 // cancelled and the carriers are closed.
 func (t *sessionTransport) waitPumps() { t.pumps.Wait() }
 
+// SetOpenContext sets the context the next OpenStream waits on for the
+// peer's stream credit (nil: fail at once when there is none). The caller
+// serialises opens (cwire.Session.OpenStreamContext).
+func (t *sessionTransport) SetOpenContext(ctx context.Context) {
+	t.mu.Lock()
+	t.openCtx = ctx
+	t.mu.Unlock()
+}
+
 func (t *sessionTransport) OpenStream() (unsafe.Pointer, error) {
 	c := t.current()
 	if c == nil {
 		return nil, io.ErrClosedPipe
 	}
-	rwc, err := c.OpenStream()
+	t.mu.Lock()
+	octx := t.openCtx
+	t.mu.Unlock()
+	var rwc io.ReadWriteCloser
+	var err error
+	if octx != nil {
+		// Waits for credit until the caller's context or the session ends.
+		wctx, cancel := context.WithCancel(octx)
+		stop := context.AfterFunc(t.ctx, cancel)
+		rwc, err = c.OpenStreamContext(wctx)
+		stop()
+		cancel()
+	} else {
+		rwc, err = c.OpenStream()
+	}
 	if err != nil {
 		return nil, err
 	}

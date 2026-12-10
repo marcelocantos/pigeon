@@ -8,7 +8,6 @@ package csdke2e
 import (
 	"context"
 	"fmt"
-	"sync"
 	"testing"
 	"time"
 
@@ -16,21 +15,6 @@ import (
 	"github.com/marcelocantos/pigeon/crypto"
 )
 
-// 🎯T97.12: a stream the C SDK has finished with holds nothing. The C
-// client finishes a stream with pigeon_stream_close_write and
-// pigeon_stream_free: the free stops reading (STOP_SENDING for a read half
-// that is not at its end), wipes the keys and returns the stream's slot, so
-// a session's life is not limited to 100 streams. A Go backend (Stream.Close,
-// the same finish) answers.
-//
-// Three shapes, each well past one hop's allowance of 100 streams (250):
-//   - the C client reads the reply and the end, then frees;
-//   - the C client frees right after the reply, never reading the end;
-//   - the Go backend opens streams toward the C client, which reads one
-//     message and frees each without reading it to the end. A control stream
-//     asks for each, so no request stream is finished early (see the
-//     backend's loop).
-//
 // openWhenCredit opens a stream, servicing the connection and trying again
 // for a few seconds when the transport has no slot for it yet. The C SDK has
 // no I/O thread: a stream just freed gives its slot back only when the
@@ -51,6 +35,23 @@ func openWhenCredit(s *sessionHandle, name string) (*streamHandle, error) {
 	}
 }
 
+// 🎯T97.12: a stream the C SDK has finished with holds nothing. The C
+// client finishes a stream with pigeon_stream_close_write and
+// pigeon_stream_free: the free stops reading (STOP_SENDING for a read half
+// that is not at its end), wipes the keys and returns the stream's slot, so
+// a session's life is not limited to 100 streams. A Go backend (Stream.Close,
+// the same finish) answers.
+//
+// Three shapes, each well past one hop's allowance of 100 streams (250):
+//   - the C client reads the reply and the end, then frees;
+//   - the C client frees right after the reply, never reading the end;
+//   - the Go backend opens streams toward the C client and leaves each open
+//     until the client's next request; the C client reads one message and
+//     frees it, which stops the read and resets the write side.
+//
+// The backend closes each reply stream the moment it has replied, never
+// reading the client's end: the relay passes that stop on to the client's
+// stream, which is what returns the client's slot at the relay.
 func TestCSDKStreamsFinishedByFreeReturnTheirSlots(t *testing.T) {
 	relay := startRelay(t)
 	defer relay.stop()
@@ -83,9 +84,10 @@ func TestCSDKStreamsFinishedByFreeReturnTheirSlots(t *testing.T) {
 			return
 		}
 		defer bsess.Close()
-		// Shapes 1 and 2: one reply per "rpc" stream, then Close without reading
-		// the client's end.
-		for i := 0; i < 2*rounds; i++ {
+		var prevTick *pigeon.Stream // the last "tick" stream, still open
+		// One reply per "rpc" stream, then Close without reading the client's
+		// end; a request "tick" also opens a "tick" stream toward the client.
+		for i := 0; i < 3*rounds; i++ {
 			st, err := bsess.AcceptStream(ctx, "rpc")
 			if err != nil {
 				backendDone <- fmt.Errorf("backend accept %d: %w", i, err)
@@ -96,51 +98,29 @@ func TestCSDKStreamsFinishedByFreeReturnTheirSlots(t *testing.T) {
 				backendDone <- fmt.Errorf("backend recv %d: %w", i, err)
 				return
 			}
+			if string(req) == "tick" {
+				if prevTick != nil {
+					_ = prevTick.Close() // the client freed it long ago
+				}
+				tick, err := bsess.OpenStream(ctx, "tick")
+				if err != nil {
+					backendDone <- fmt.Errorf("backend open tick %d: %w", i, err)
+					return
+				}
+				if err := tick.Send([]byte("tick")); err != nil {
+					backendDone <- fmt.Errorf("backend send tick %d: %w", i, err)
+					return
+				}
+				// Left open for now: the client's free stops the read and resets the
+				// write side, without waiting for this side to finish.
+				prevTick = tick
+			}
 			if err := st.Send(append([]byte("rpc: "), req...)); err != nil {
 				backendDone <- fmt.Errorf("backend send %d: %w", i, err)
 				return
 			}
 			_ = st.Close()
 		}
-		// Shape 3: each message on the control stream asks for a "tick" stream
-		// toward the client. The backend finishes its end and reads the client's
-		// before it closes, so nothing here stops a stream the relay is still
-		// bridging (the relay does not yet pass a receiver's stop on to the
-		// sender's stream).
-		ctl, err := bsess.AcceptStream(ctx, "ctl")
-		if err != nil {
-			backendDone <- fmt.Errorf("backend accept ctl: %w", err)
-			return
-		}
-		var wg sync.WaitGroup
-		for i := 0; i < rounds; i++ {
-			if _, err := ctl.Recv(ctx); err != nil {
-				backendDone <- fmt.Errorf("backend ctl recv %d: %w", i, err)
-				return
-			}
-			tick, err := bsess.OpenStream(ctx, "tick")
-			if err != nil {
-				backendDone <- fmt.Errorf("backend open tick %d: %w", i, err)
-				return
-			}
-			if err := tick.Send([]byte("tick")); err != nil {
-				backendDone <- fmt.Errorf("backend send tick %d: %w", i, err)
-				return
-			}
-			_ = tick.CloseWrite()
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for {
-					if _, err := tick.Recv(ctx); err != nil {
-						break
-					}
-				}
-				_ = tick.Close()
-			}()
-		}
-		wg.Wait()
-		_ = ctl.Close()
 		backendDone <- nil
 	}()
 
@@ -192,13 +172,13 @@ func TestCSDKStreamsFinishedByFreeReturnTheirSlots(t *testing.T) {
 	}
 
 	// 3. Streams the backend opens: read one message and free.
-	ctl, err := openWhenCredit(csess, "ctl")
-	if err != nil {
-		t.Fatalf("open ctl: %v", err)
-	}
 	for i := 0; i < rounds; i++ {
-		if err := ctl.Send([]byte("tick")); err != nil {
-			t.Fatalf("tick %d: ask: %v", i, err)
+		rpc, err := openWhenCredit(csess, "rpc")
+		if err != nil {
+			t.Fatalf("tick %d: open: %v", i, err)
+		}
+		if err := rpc.Send([]byte("tick")); err != nil {
+			t.Fatalf("tick %d: send: %v", i, err)
 		}
 		tick, err := csess.acceptStream("tick")
 		if err != nil {
@@ -214,10 +194,12 @@ func TestCSDKStreamsFinishedByFreeReturnTheirSlots(t *testing.T) {
 		}
 		_ = tick.CloseWrite()
 		tick.Free()
-		csess.drive(2)
+		if got, rc := rpc.RecvRC(); rc < 0 || string(got) != "rpc: tick" {
+			t.Fatalf("tick %d: reply %q rc %d", i, got, rc)
+		}
+		_ = rpc.CloseWrite()
+		rpc.Free()
 	}
-	_ = ctl.CloseWrite()
-	ctl.Free()
 
 	select {
 	case err := <-backendDone:

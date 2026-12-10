@@ -534,10 +534,63 @@ func (t *streamTracker) closeAll() {
 // bridgeStream copies messages from src to dst until an error occurs.
 // A QUIC/WebTransport stream reset is forwarded as Reset so the peer
 // sees RST rather than a clean FIN (🎯T63.3).
+//
+// A receiver can stop reading at any moment: its application closed or
+// refused the stream, and its QUIC stack sent STOP_SENDING. The relay
+// hears of it on dst's write side, but this loop may be parked reading a
+// sender that has nothing more to say, and no write error would ever
+// come. So the stop is passed on to the sender as soon as it arrives
+// (🎯T97.12): the relay stops reading src (STOP_SENDING toward the
+// sender), the sender's stream ends at the relay, and its slot is
+// returned instead of being held until the session ends. Only the read
+// of src stops. The other direction of the same stream (dst's data,
+// ending in the receiver's close record and FIN) is a bridgeStream of its
+// own and is left to finish, so the sender still reads how the receiver
+// ended the stream.
 func bridgeStream(src, dst readWriteCloserPair) {
+	var finished, stopped atomic.Bool
+	done := make(chan struct{})
+	defer close(done)
+	stop := func() {
+		// Set before the read is cancelled, so the read's error is
+		// recognised as ours.
+		stopped.Store(true)
+		stopReadingPair(src)
+	}
+	if w, ok := dst.(writeEnder); ok {
+		if ended := w.WriteEnded(); ended != nil {
+			go func() {
+				select {
+				case <-ended:
+					// Closed here (finished is set first) or refused by the peer.
+					if !finished.Load() {
+						stop()
+					}
+				case <-done:
+				}
+			}()
+		}
+	}
 	for {
 		msg, err := src.ReadMessage()
 		if err != nil {
+			if stopped.Load() {
+				// The read ended because it was stopped: the receiver has
+				// already ended dst's write side, and src's other direction
+				// is the other bridge's. Resetting dst would cut off the
+				// receiver's own close record on the way back.
+				//
+				// The relay's own side of dst's write half must still be ended:
+				// quic-go keeps a stream, and the sender's credit for it, until
+				// the application has consumed a STOP_SENDING by writing or
+				// closing. Close it (a FIN the receiver has stopped reading;
+				// only dst's write half, which carries what src sent, so what
+				// dst's peer sends back is not touched).
+				closeWritePair(dst)
+				slog.Debug("bridgeStream: stopped by the receiver", "err", err)
+				return
+			}
+			finished.Store(true)
 			if IsStreamReset(err) {
 				resetPair(dst)
 			} else {
@@ -549,6 +602,9 @@ func bridgeStream(src, dst readWriteCloserPair) {
 			return
 		}
 		if err := dst.WriteMessage(msg); err != nil {
+			// The receiver refused the stream (STOP_SENDING, a reset) or its
+			// connection is gone. Pass it on to the sender, as above.
+			stop()
 			slog.Debug("bridgeStream: write error", "err", err)
 			return
 		}

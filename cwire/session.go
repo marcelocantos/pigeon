@@ -19,6 +19,7 @@ package cwire
 import "C"
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -140,6 +141,8 @@ type Session struct {
 	peerStatic []byte
 	peerID     string
 	route      string
+
+	openMu sync.Mutex // OpenStreamContext
 
 	streamsMu sync.Mutex
 	streams   map[*Stream]struct{}
@@ -434,6 +437,23 @@ func (s *Session) OpenStream(name string) (*Stream, error) {
 		return nil, recordError("open stream", rv)
 	}
 	return s.trackStream(c), nil
+}
+
+// OpenStreamContext is OpenStream that waits for the peer's stream credit
+// until ctx is done, when the transport can (OpenContexter): a QUIC peer
+// allows only so many streams open at once, and an open past that waits
+// for the peer to finish one instead of failing. ctx ending, or the
+// session's, returns an error. Opens are serialised.
+func (s *Session) OpenStreamContext(ctx context.Context, name string) (*Stream, error) {
+	oc, ok := s.transport.(OpenContexter)
+	if !ok {
+		return s.OpenStream(name)
+	}
+	s.openMu.Lock()
+	defer s.openMu.Unlock()
+	oc.SetOpenContext(ctx)
+	defer oc.SetOpenContext(nil)
+	return s.OpenStream(name)
 }
 
 // OpenLibraryStream opens a stream with a reserved library name (first

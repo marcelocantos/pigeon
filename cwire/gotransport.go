@@ -35,6 +35,7 @@ package cwire
 import "C"
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
 	"io"
@@ -111,6 +112,14 @@ type StreamReleaser interface {
 // receive to return on its own.
 type ReadStopper interface {
 	StopReading(handle unsafe.Pointer)
+}
+
+// OpenContexter is implemented by a GoTransport whose OpenStream can wait
+// for the peer's stream credit: Session.OpenStreamContext sets the context
+// the next OpenStream waits on (and clears it afterwards), so a caller's
+// context bounds the wait. A transport without it opens at once or fails.
+type OpenContexter interface {
+	SetOpenContext(ctx context.Context)
 }
 
 // GoTransportRef ties a GoTransport to a cgo.Handle. The C-side

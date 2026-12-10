@@ -166,6 +166,10 @@ func (o quicOpener) OpenStream() (io.ReadWriteCloser, error) {
 	return o.conn.OpenStream()
 }
 
+func (o quicOpener) OpenStreamContext(ctx context.Context) (io.ReadWriteCloser, error) {
+	return o.conn.OpenStreamSync(ctx)
+}
+
 type quicAcceptor struct{ conn *quic.Conn }
 
 func (a quicAcceptor) AcceptStream(ctx context.Context) (io.ReadWriteCloser, error) {
@@ -186,6 +190,10 @@ type wtOpener struct{ session *webtransport.Session }
 
 func (o wtOpener) OpenStream() (io.ReadWriteCloser, error) {
 	return o.session.OpenStream()
+}
+
+func (o wtOpener) OpenStreamContext(ctx context.Context) (io.ReadWriteCloser, error) {
+	return o.session.OpenStreamSync(ctx)
 }
 
 type wtAcceptor struct{ session *webtransport.Session }

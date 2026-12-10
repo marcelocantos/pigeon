@@ -926,6 +926,11 @@ func validStreamName(name string) bool {
 // named `name` (1..64 bytes of UTF-8 without 0x00). The peer receives it
 // from AcceptStream with the same name. The name travels only inside the
 // stream's sealed open record.
+//
+// A QUIC peer allows only so many streams open at once (100). When it has
+// granted no credit, OpenStream waits for it (the peer finishing a stream
+// returns a slot) until ctx is done, and then fails with ctx's error; it
+// does not fail at once. A session that ends while it waits ends it too.
 func (s *Session) OpenStream(ctx context.Context, name string) (*Stream, error) {
 	if !validStreamName(name) {
 		return nil, fmt.Errorf("OpenStream: %w", ErrStreamName)
@@ -936,9 +941,12 @@ func (s *Session) OpenStream(ctx context.Context, name string) (*Stream, error) 
 	if s.isDraining() {
 		return nil, ErrSessionDraining
 	}
-	core, err := s.core.OpenStream(name)
+	core, err := s.core.OpenStreamContext(ctx, name)
 	if err != nil {
 		s.abortIfAborted(err)
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("open stream: %w: %w", ctx.Err(), err)
+		}
 		return nil, fmt.Errorf("open stream: %w", err)
 	}
 	return s.wrapStream(core), nil

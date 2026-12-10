@@ -157,9 +157,13 @@ func TestE2EFinishedStreamsHoldNothing(t *testing.T) {
 
 // TestE2EAbandonedStreamsReturnTheirSlot (🎯T97.12): a responder that
 // closes each stream the moment it arrives, never reading it, does not
-// exhaust its peer's allowance of streams: the requester, still sending,
-// is stopped, sees the responder's close record and carries on to the next
-// stream, past the QUIC allowance.
+// exhaust its peer's allowance of streams. The requester sends one
+// message, never ends the stream and never closes it, so what returns its
+// slot is the relay telling it the responder stopped reading: the
+// requester's receive ends with the responder's close record (io.EOF, not
+// a truncation or a reset) and its next stream opens, past the QUIC
+// allowance. A hundred and fifty streams more than the allowance would
+// stall at the hundredth without that.
 func TestE2EAbandonedStreamsReturnTheirSlot(t *testing.T) {
 	const rounds = 250
 	for _, carrier := range releaseCarriers {
@@ -183,26 +187,27 @@ func TestE2EAbandonedStreamsReturnTheirSlot(t *testing.T) {
 				errCh <- nil
 			}()
 
+			var kept []*pigeon.Stream // never finished by the requester
 			for i := 0; i < rounds; i++ {
-				rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-				st, err := client.OpenStream(rctx, "rpc")
+				// OpenStream waits for the peer's stream credit.
+				st, err := client.OpenStream(ctx, "rpc")
 				if err != nil {
-					cancel()
 					t.Fatalf("open stream %d: %v", i, err)
 				}
+				kept = append(kept, st)
 				// The responder may already have stopped reading; that is
 				// not an error of the requester's.
 				_ = st.Send([]byte("never read"))
 				// The responder's close record ends its direction.
-				if _, err := st.Recv(rctx); !errors.Is(err, io.EOF) && !pigeon.IsStreamReset(err) {
-					cancel()
-					t.Fatalf("stream %d: recv: %v, want the end the responder's Close made", i, err)
+				if _, err := st.Recv(ctx); !errors.Is(err, io.EOF) {
+					t.Fatalf("stream %d: recv: %v, want io.EOF (the end the responder's Close made)", i, err)
 				}
-				_ = st.Close()
-				cancel()
 			}
 			if err := <-errCh; err != nil {
 				t.Fatal(err)
+			}
+			for _, st := range kept {
+				_ = st.Close()
 			}
 			if n := backend.LiveStreams(); n != 0 {
 				t.Errorf("backend holds %d streams", n)
@@ -276,10 +281,12 @@ func TestE2ECloseEndsBlockedRecv(t *testing.T) {
 }
 
 // TestE2EWhatAPeerCanMakeASessionHold (🎯T97.12): a paired peer that opens
-// streams and never finishes them can make the other side hold at most the
-// QUIC allowance of 100 unfinished streams, plus (per name) the parked
+// streams and never finishes them can make the other side hold at most
+// the QUIC allowance of 100 unfinished streams, plus (per name) the parked
 // stream of an AcceptStream nobody has called, which is reset after
-// DefaultStreamRendezvous; the session stays usable throughout.
+// DefaultStreamRendezvous; the session stays usable throughout, and once
+// the receiver closes what it holds the sender's slots come back, though
+// the sender never ended its streams.
 func TestE2EWhatAPeerCanMakeASessionHold(t *testing.T) {
 	const quicAllowance = 100
 	for _, carrier := range releaseCarriers {
@@ -289,23 +296,19 @@ func TestE2EWhatAPeerCanMakeASessionHold(t *testing.T) {
 
 			// Streams nobody accepts: one per name is parked, the rest are
 			// reset at once, and the parked one is reset when the rendezvous
-			// window ends. None of them accumulates.
-			//
-			// The count stays under the allowance: the relay does not yet pass a
-			// receiver's refusal back to the sender's stream (its bridge returns
-			// on a write error and leaves the sender's read half unfinished), so
-			// a sender holds each refused stream's slot at the relay until it
-			// ends the stream itself, and the 100th open fails.
-			for i := 0; i < quicAllowance*4/5; i++ {
+			// window ends. None of them accumulates, and the sender never
+			// runs out of streams: OpenStream waits for each slot.
+			for i := 0; i < 3*quicAllowance; i++ {
 				st, err := client.OpenStream(ctx, "unaccepted")
 				if err != nil {
 					t.Fatalf("open unaccepted %d: %v", i, err)
 				}
-				if err := st.Send([]byte("held")); err != nil {
-					t.Fatalf("send unaccepted %d: %v", i, err)
-				}
-				// The sender is done with it; the receiver's side is the point.
-				_ = st.Close()
+				// The receiver may already have refused the stream, and the relay
+				// told us: a send that fails for that is not an error here.
+				_ = st.Send([]byte("held"))
+				// Not finished: the relay returns its slot when the receiver
+				// refuses it.
+				defer st.Close()
 			}
 			time.Sleep(500 * time.Millisecond)
 			if n := backend.BufferedStreamCount(); n > pigeon.DefaultMaxBufferedStreams {
@@ -322,47 +325,137 @@ func TestE2EWhatAPeerCanMakeASessionHold(t *testing.T) {
 			// Streams the application accepts and the peer never finishes: the
 			// peer's own allowance of 100 bounds what is open at once.
 			accepted := make(chan *pigeon.Stream, 4*quicAllowance)
-			go func() {
-				for {
-					st, err := backend.AcceptStream(ctx, "work")
-					if err != nil {
-						return
+			// Accepting is a pool of waiters: a stream that arrives while none
+			// waits is parked (one per name) or reset, and a reset returns its
+			// sender a slot, which is not what this part measures.
+			for w := 0; w < 16; w++ {
+				go func() {
+					for {
+						st, err := backend.AcceptStream(ctx, "work")
+						if err != nil {
+							return
+						}
+						accepted <- st
 					}
-					accepted <- st
-				}
-			}()
+				}()
+			}
 			opened := 0
-			for i := 0; i < 2*quicAllowance; i++ {
-				octx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+			var kept []*pigeon.Stream
+			for {
+				// With no credit left OpenStream waits, and the short context
+				// ends the wait: this is the allowance, not an accident.
+				octx, cancel := context.WithTimeout(ctx, time.Second)
 				st, err := client.OpenStream(octx, "work")
-				if err == nil {
-					err = st.Send([]byte("held"))
-				}
 				cancel()
 				if err != nil {
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("open work %d: %v, want the wait to end with the context", opened, err)
+					}
 					break
 				}
+				if err := st.Send([]byte("held")); err != nil {
+					t.Fatalf("send work %d: %v", opened, err)
+				}
+				kept = append(kept, st)
 				opened++
+				if opened > quicAllowance+20 {
+					t.Fatalf("a peer opened %d unfinished streams: more than the QUIC allowance of %d", opened, quicAllowance)
+				}
 			}
 			time.Sleep(500 * time.Millisecond)
 			live := backend.LiveStreams()
-			if opened > quicAllowance+2 || live > quicAllowance+2 {
-				t.Errorf("a peer opened %d unfinished streams and the backend holds %d: more than the QUIC allowance of %d", opened, live, quicAllowance)
+			if opened < quicAllowance-4 || opened > quicAllowance+2 {
+				t.Errorf("a peer opened %d unfinished streams, want about the QUIC allowance of %d (the stream the relay was still handing over may add one or two)", opened, quicAllowance)
+			}
+			if live > opened {
+				t.Errorf("the backend holds %d streams for %d the peer opened", live, opened)
 			}
 			t.Logf("a peer opened %d unfinished streams; the backend holds %d", opened, live)
-			// Finishing them gives the slots back: the session carries on.
+
+			// The receiver finishes with what it holds: the sender's slots come
+			// back although the sender never ended or closed its streams.
 			for len(accepted) > 0 {
 				_ = (<-accepted).Close()
 			}
-			ok, err := client.OpenStream(ctx, "after")
+			actx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			ok, err := client.OpenStream(actx, "after")
 			if err != nil {
 				t.Fatalf("open after: %v", err)
 			}
 			if err := ok.Send([]byte("hi")); err != nil {
 				t.Fatalf("send after: %v", err)
 			}
-			if _, err := backend.AcceptStream(ctx, "after"); err != nil {
+			if _, err := backend.AcceptStream(actx, "after"); err != nil {
 				t.Fatalf("accept after: %v", err)
+			}
+			for _, st := range kept {
+				_ = st.Close()
+			}
+		})
+	}
+}
+
+// TestE2EAbandoningStreamsThePeerOpened (🎯T97.12): the other direction of
+// the abandoned-stream case. The backend opens streams toward the client,
+// sends one message on each and closes it; the client reads that message
+// and closes the stream without reading it to its end. Well past the QUIC
+// allowance of streams, each side's close returns its slot.
+func TestE2EAbandoningStreamsThePeerOpened(t *testing.T) {
+	const rounds = 250
+	for _, carrier := range releaseCarriers {
+		t.Run(carrier.name, func(t *testing.T) {
+			t.Parallel()
+			backend, client, ctx, _ := pairedSessionCarrier(t, nil, carrier.webTransport)
+
+			errCh := make(chan error, 1)
+			go func() {
+				for i := 0; i < rounds; i++ {
+					req, err := backend.AcceptStream(ctx, "ask")
+					if err != nil {
+						errCh <- fmt.Errorf("backend accept %d: %w", i, err)
+						return
+					}
+					tick, err := backend.OpenStream(ctx, "tick")
+					if err != nil {
+						errCh <- fmt.Errorf("backend open %d: %w", i, err)
+						return
+					}
+					if err := tick.Send([]byte("tick")); err != nil {
+						errCh <- fmt.Errorf("backend send %d: %w", i, err)
+						return
+					}
+					if err := tick.Close(); err != nil {
+						errCh <- fmt.Errorf("backend close %d: %w", i, err)
+						return
+					}
+					_ = req.Close()
+				}
+				errCh <- nil
+			}()
+
+			for i := 0; i < rounds; i++ {
+				ask, err := client.OpenStream(ctx, "ask")
+				if err != nil {
+					t.Fatalf("open ask %d: %v", i, err)
+				}
+				tick, err := client.AcceptStream(ctx, "tick")
+				if err != nil {
+					select {
+					case berr := <-errCh:
+						t.Fatalf("accept tick %d: %v (backend: %v)", i, err, berr)
+					default:
+					}
+					t.Fatalf("accept tick %d: %v (client holds %d streams, %d handles; buffered %d; backend holds %d streams, %d handles)", i, err, client.LiveStreams(), client.TransportHandles(), client.BufferedStreamCount(), backend.LiveStreams(), backend.TransportHandles())
+				}
+				if got, err := tick.Recv(ctx); err != nil || string(got) != "tick" {
+					t.Fatalf("tick %d: %q, %v", i, got, err)
+				}
+				_ = tick.Close()
+				_ = ask.Close()
+			}
+			if err := <-errCh; err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

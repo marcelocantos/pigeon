@@ -112,6 +112,30 @@ func closeWritePair(p readWriteCloserPair) {
 	_ = p.Close()
 }
 
+// readStopper is the optional "stop reading" surface of a relay stream:
+// it ends the read side alone, which tells the sender to stop
+// (STOP_SENDING) and returns the stream's slot once the sender has
+// answered, without touching the write side, where the other direction
+// of the same stream may still be in flight.
+type readStopper interface {
+	StopReading()
+}
+
+// writeEnder is the optional surface that says when a relay stream's
+// write side has ended: closed or reset by the relay, or refused by the
+// peer (STOP_SENDING). A nil channel never fires.
+type writeEnder interface {
+	WriteEnded() <-chan struct{}
+}
+
+// stopReadingPair stops reading p when it can; a stream with no such
+// control is left as it is.
+func stopReadingPair(p readWriteCloserPair) {
+	if s, ok := p.(readStopper); ok {
+		s.StopReading()
+	}
+}
+
 func resetPair(p readWriteCloserPair) {
 	if p == nil {
 		return

@@ -47,6 +47,13 @@ func (w *quicStreamWrapper) Reset() error {
 	return nil
 }
 
+// StopReading ends the read side only (STOP_SENDING to the sender).
+func (w *quicStreamWrapper) StopReading() { w.stream.CancelRead(0) }
+
+// WriteEnded is closed when the write side ends: closed or reset here, or
+// the peer stopped reading (STOP_SENDING).
+func (w *quicStreamWrapper) WriteEnded() <-chan struct{} { return w.stream.Context().Done() }
+
 func (s *quicSession) ReadMessage() ([]byte, error) {
 	return readMessage(s.stream)
 }

@@ -30,6 +30,14 @@ type streamOpener interface {
 	OpenStream() (io.ReadWriteCloser, error)
 }
 
+// streamOpenerContext is a streamOpener that can wait for stream credit:
+// OpenStreamContext blocks until the peer allows another stream, ctx is
+// done or the connection ends, where OpenStream fails at once when the
+// peer has granted none (🎯T97.12).
+type streamOpenerContext interface {
+	OpenStreamContext(ctx context.Context) (io.ReadWriteCloser, error)
+}
+
 // streamAcceptor can accept incoming bidirectional streams.
 type streamAcceptor interface {
 	AcceptStream(context.Context) (io.ReadWriteCloser, error)
@@ -73,6 +81,16 @@ type transport struct {
 }
 
 func (t *transport) OpenStream() (io.ReadWriteCloser, error) {
+	return t.opener.OpenStream()
+}
+
+// OpenStreamContext opens a stream, waiting for the peer's stream credit
+// until ctx is done when the carrier can; a carrier that cannot opens at
+// once or fails, as OpenStream does.
+func (t *transport) OpenStreamContext(ctx context.Context) (io.ReadWriteCloser, error) {
+	if o, ok := t.opener.(streamOpenerContext); ok {
+		return o.OpenStreamContext(ctx)
+	}
 	return t.opener.OpenStream()
 }
 

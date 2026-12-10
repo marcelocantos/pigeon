@@ -822,6 +822,13 @@ func (s *tamperStream) Close() error {
 
 func (s *tamperStream) CloseWrite() error { closeWritePair(s.inner); return nil }
 func (s *tamperStream) Reset() error      { resetPair(s.inner); return nil }
+func (s *tamperStream) StopReading()      { stopReadingPair(s.inner) }
+func (s *tamperStream) WriteEnded() <-chan struct{} {
+	if w, ok := s.inner.(writeEnder); ok {
+		return w.WriteEnded()
+	}
+	return nil
+}
 
 var _ streamCtl = (*tamperStream)(nil)
 

@@ -513,7 +513,14 @@ static int stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
     // A close with an application error code (a reset either way) aborts
     // even previously queued bytes. A clean close (both FINs) keeps them
     // so an RPC-shaped CloseWrite can still read the reply.
-    if (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) {
+    //
+    // Not when the peer's direction ended cleanly (its FIN arrived): the
+    // error code is then the write half's (the peer, or the relay for it,
+    // sent STOP_SENDING: it stopped reading while it was still answering),
+    // and the bytes it sent before its FIN are a valid, complete message
+    // stream to read. Dropping them made a receiver's early Close look to
+    // the sender as a reset of the whole stream (🎯T97.12).
+    if ((flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) && !s->fin_received) {
         s->peer_reset = true;
         drop_received(t, s);
     }
