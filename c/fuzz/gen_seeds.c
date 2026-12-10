@@ -388,6 +388,89 @@ static void trust_seeds(void)
     write_seed("trust", "host-dns", &s);
 }
 
+// fuzz_stateful operations: [op][a][b], and a fourth byte after a net op
+// (OP_NET). The op numbers are the harness's enum: 0 send on a stream,
+// 1 send a datagram, 2 close a stream, 3 attacker op, 4 deliver the
+// oldest, 5 receive on a stream, 6 receive a datagram, 7 accept a
+// stream, 8 bare FIN or reset, 9 close the session. `a` bit 0 is the
+// side, bit 1 the opener of the stream, bits 2+ the stream slot.
+static void stateful_seeds(void)
+{
+    seed s = {0};
+    // A sends three messages on a stream and closes it; every frame is
+    // delivered in order; B accepts and reads three messages and the
+    // clean end; then one datagram each way.
+    const uint8_t sends[] = {0, 0, 5, 0, 0, 10, 0, 0, 0, 2, 0, 0};
+    put(&s, sends, sizeof(sends));
+    for (int i = 0; i < 6; i++) { const uint8_t o[] = {4, 0, 0}; put(&s, o, 3); }
+    const uint8_t acc[] = {7, 1, 0};
+    put(&s, acc, 3);
+    for (int i = 0; i < 5; i++) { const uint8_t o[] = {5, 1, 0}; put(&s, o, 3); }
+    const uint8_t dg[] = {1, 0, 10, 4, 0, 0, 6, 1, 0, 1, 1, 7, 4, 0, 0, 6, 0, 0};
+    put(&s, dg, sizeof(dg));
+    write_seed("stateful", "happy", &s);
+
+    // The attacker: replies on an accepted stream, a datagram of three
+    // parts, a duplicate, a flipped bit, a truncation, a splice, a bare FIN.
+    s.n = 0;
+    const uint8_t att[] = {
+        0, 0, 3, 4, 0, 0, 7, 1, 0, 0, 1, 4, 4, 0, 0, 5, 1, 0, 5, 0, 0,
+        1, 0, 200, 1, 0, 3, 3, 1, 2, 0, 3, 0, 3, 1, 6, 1, 0, 6, 1, 1,
+        3, 0, 2, 0, 3, 0, 3, 9, 5, 1, 0, 8, 0, 3, 5, 1, 0, 3, 0, 5, 7, 5, 1, 0,
+        3, 0, 4, 2, 3, 0, 6, 1, 3, 0, 7, 0, 9, 0, 0,
+    };
+    put(&s, att, sizeof(att));
+    write_seed("stateful", "attacks", &s);
+
+    // The same datagram delivered twice: the replay window must refuse the
+    // second. (net: [3][index][mode][arg]; mode 2 delivers and keeps.)
+    s.n = 0;
+    const uint8_t dgdup[] = {1, 0, 10, 3, 0, 2, 0, 3, 0, 0, 0, 6, 1, 0, 6, 1, 0};
+    put(&s, dgdup, sizeof(dgdup));
+    write_seed("stateful", "datagram-duplicate", &s);
+
+    // Three messages arrive out of order (m1, m0, m2): the record counters
+    // must refuse them, not deliver them in the wrong order.
+    s.n = 0;
+    const uint8_t reorder[] = {0, 0, 3, 0, 0, 4, 0, 0, 5, 4, 0, 0, 7, 1, 0,
+                               3, 1, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0, 5, 1, 0, 5, 1, 0, 5, 1, 0};
+    put(&s, reorder, sizeof(reorder));
+    write_seed("stateful", "stream-reorder", &s);
+
+    // The middle message is dropped; the one after it must not be delivered.
+    s.n = 0;
+    const uint8_t drop[] = {0, 0, 3, 0, 0, 4, 0, 0, 5, 4, 0, 0, 7, 1, 0,
+                            3, 0, 0, 0, 3, 0, 1, 0, 3, 0, 0, 0, 5, 1, 0, 5, 1, 0, 5, 1, 0};
+    put(&s, drop, sizeof(drop));
+    write_seed("stateful", "stream-drop", &s);
+
+    // A message delivered twice must not be delivered twice.
+    s.n = 0;
+    const uint8_t dup[] = {0, 0, 3, 0, 0, 4, 4, 0, 0, 7, 1, 0,
+                           3, 0, 2, 0, 3, 0, 0, 0, 3, 0, 0, 0, 5, 1, 0, 5, 1, 0, 5, 1, 0};
+    put(&s, dup, sizeof(dup));
+    write_seed("stateful", "stream-duplicate", &s);
+
+    // A frame of one stream delivered on another (mode 6 retargets it).
+    s.n = 0;
+    const uint8_t cross[] = {0, 0, 3, 0, 4, 3, 4, 0, 0, 3, 1, 0, 0, 7, 1, 0, 7, 1, 0,
+                             3, 1, 6, 1, 3, 0, 6, 2, 5, 1, 0, 5, 5, 0};
+    put(&s, cross, sizeof(cross));
+    write_seed("stateful", "stream-cross", &s);
+
+    // The sender's own frame reflected back to it (mode 7).
+    s.n = 0;
+    const uint8_t reflect[] = {0, 0, 3, 4, 0, 0, 3, 0, 7, 0, 5, 0, 0};
+    put(&s, reflect, sizeof(reflect));
+    write_seed("stateful", "stream-reflect", &s);
+
+    // A bare FIN where a close record should be, then a read.
+    s.n = 0;
+    const uint8_t fin[] = {0, 0, 3, 4, 0, 0, 7, 1, 0, 5, 1, 0, 8, 1, 0, 5, 1, 0};
+    put(&s, fin, sizeof(fin));
+    write_seed("stateful", "stream-bare-fin", &s);
+}
+
 static void wire_seeds(void)
 {
     seed s = {0};
@@ -537,6 +620,7 @@ int main(int argc, char **argv)
     name_seeds();
     lan_offer_seeds();
     trust_seeds();
+    stateful_seeds();
     ngtcp2_seeds();
     return 0;
 }

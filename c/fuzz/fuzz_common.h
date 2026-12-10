@@ -25,7 +25,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG)
+// PIGEON_FUZZ_REAL_CIPHER builds the same harnesses against the cipher
+// that ships, for scripts/fuzz-coverage.py: the corpus then fails
+// authentication, and what it still reaches is the product's own
+// pre-authentication coverage. Never a fuzzing build.
+#if !defined(PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG) && !defined(PIGEON_FUZZ_REAL_CIPHER)
 #error "the harnesses expect the fuzzing-only identity cipher"
 #endif
 

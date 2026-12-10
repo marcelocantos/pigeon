@@ -1,0 +1,22 @@
+# The libFuzzer harnesses under c/fuzz/: one line each, "name kind".
+# Read by scripts/fuzz.sh (build and run), scripts/fuzz-coverage.py
+# (coverage build) and the scheduled workflow (the job matrix).
+#
+# kinds:
+#   core        built from the core only (dist/pigeon.c, libsodium)
+#   transport   #includes c/src/ngtcp2_transport.c (its test seam), so it
+#               also links ngtcp2 and OpenSSL
+#   lan         #includes c/src/listener_ngtcp2.c and links
+#               c/src/ngtcp2_transport.c beside it
+#   real        the core, but built with the cipher that ships (no
+#               identity cipher): the stateful two-session harness
+noise               core
+pairing_codec       core
+session_handshake   core
+pairing_ceremony    core
+record              core
+wire                core
+ngtcp2_recv         transport
+trust               transport
+lan_offer           lan
+stateful            real
