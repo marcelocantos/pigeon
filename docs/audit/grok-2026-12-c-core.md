@@ -273,3 +273,16 @@ Fuzz: `make fuzz FUZZ_TIME=300 FUZZ_JOBS=3`, compiler Homebrew clang 23.1.6 (App
 - A live QUIC connection to a relay. The ngtcp2 tests and the L1 regression use the `conn == NULL` seam.
 - MemorySanitizer, so L2 is Read rather than Reproduced.
 - Whether ngtcp2 itself honours `initial_max_data` against a peer that lies in a transport parameter. The ring rejects a write past `PIGEON_NGTCP2_STREAM_WINDOW` even if ngtcp2 delivered it (`check_window`).
+
+## Status (2026-12-10, parent session)
+
+All four findings were confirmed by reading the code at `24c0034`. None
+lets an attacker read or forge data. They are tracked together as
+🎯T97.11.
+
+| Finding | Status | Evidence |
+|---|---|---|
+| L1 oversized frame does not abort a session | Confirmed, open (🎯T97.11) | `read_frame_on` returns `-1`; `session.c` maps it to `PIGEON_ERR_RESET` |
+| L2 empty open body reads `body[0]` | Confirmed, open (🎯T97.11) | `c/src/record.c:397` |
+| L3 early datagrams queued, not dropped | Confirmed, open (🎯T97.11) | `recv_datagram_cb` enqueues with no handshake state |
+| L4 expiry does not wake a parked pairing listen | Confirmed, open (🎯T97.11) | `c/src/pairing.c` checks expiry only after `pairing_recv` returns |
