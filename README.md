@@ -674,7 +674,10 @@ Two kinds of model, with different jobs:
   flow (`formal/PairingCeremony.tla`), the session transport and path
   lifecycle (`formal/SessionMachine.tla`) and path switching
   (`formal/PathSwitch.tla`). Each run is paired with a mutant of its
-  model, made fresh from the generated spec, that TLC must reject. These
+  model, made fresh from the generated spec, that TLC must reject, and
+  passes only if a second run reaches every state of every actor and the
+  premise of every checked implication (`cmd/tlcgate`), so an invariant
+  cannot pass because the states it talks about never happen. These
   models have no attacker; they make no security claim.
 
 ```bash

@@ -110,10 +110,10 @@ typedef struct {
 	pigeon_backend_state state;
 	int ping_failures; // consecutive failed pings on the direct path
 	int backoff_level; // current exponential backoff level (0 = no backoff)
-	const char * active_path; // "relay" or "lan" — which path carries application traffic
-	const char * dispatcher_path; // which path the datagram dispatcher reads from ("relay", "lan", "none")
-	const char * monitor_target; // which path the health monitor pings ("lan", "none")
-	const char * lan_signal; // LANReady notification state ("pending" = not yet, "ready" = closed/signalled)
+	const char * b_active_path; // backend: "relay" or "lan", which path carries application traffic
+	const char * b_dispatcher_path; // backend: which path the datagram dispatcher reads from ("relay", "lan")
+	const char * monitor_target; // which path the backend health monitor pings ("lan", "none")
+	const char * b_lan_signal; // backend LANReady notification state ("pending" = not yet, "ready" = closed/signalled)
 	pigeon_guard_fn guards[PIGEON_PATHSWITCH_GUARD_COUNT];
 	pigeon_action_fn actions[PIGEON_PATHSWITCH_ACTION_COUNT];
 	pigeon_change_fn on_change;
@@ -127,9 +127,9 @@ int  pigeon_backend_step(pigeon_backend_machine *m, path_switch_event_id event);
 // PathSwitch client state machine.
 typedef struct {
 	pigeon_client_state state;
-	const char * active_path; // "relay" or "lan" — which path carries application traffic
-	const char * dispatcher_path; // which path the datagram dispatcher reads from ("relay", "lan", "none")
-	const char * lan_signal; // LANReady notification state ("pending" = not yet, "ready" = closed/signalled)
+	const char * c_active_path; // client: "relay" or "lan", which path carries application traffic
+	const char * c_dispatcher_path; // client: which path the datagram dispatcher reads from ("relay", "lan")
+	const char * c_lan_signal; // client LANReady notification state ("pending" = not yet, "ready" = closed/signalled)
 	pigeon_guard_fn guards[PIGEON_PATHSWITCH_GUARD_COUNT];
 	pigeon_action_fn actions[PIGEON_PATHSWITCH_ACTION_COUNT];
 	pigeon_change_fn on_change;

@@ -77,10 +77,10 @@ actors:
         updates:
           ping_failures: '0'
           backoff_level: '0'
-          active_path: '"lan"'
+          b_active_path: '"lan"'
           monitor_target: '"lan"'
-          dispatcher_path: '"lan"'
-          lan_signal: '"ready"'
+          b_dispatcher_path: '"lan"'
+          b_lan_signal: '"ready"'
 
       - from: LANOffered
         to: RelayConnected
@@ -135,10 +135,10 @@ actors:
         do: fallback_to_relay
         updates:
           backoff_level: 'Min(backoff_level + 1, max_backoff_level)'
-          active_path: '"relay"'
+          b_active_path: '"relay"'
           monitor_target: '"none"'
-          dispatcher_path: '"relay"'
-          lan_signal: '"pending"'
+          b_dispatcher_path: '"relay"'
+          b_lan_signal: '"pending"'
           ping_failures: '0'
 
       # --- Backoff before re-advertisement ---
@@ -214,15 +214,15 @@ actors:
         on: recv lan_confirm
         do: activate_lan
         updates:
-          active_path: '"lan"'
-          dispatcher_path: '"lan"'
-          lan_signal: '"ready"'
+          c_active_path: '"lan"'
+          c_dispatcher_path: '"lan"'
+          c_lan_signal: '"ready"'
 
       - from: LANVerifying
         to: RelayConnected
         on: verify_timeout
         updates:
-          dispatcher_path: '"relay"'
+          c_dispatcher_path: '"relay"'
 
       # --- Health monitoring ---
       - from: LANActive
@@ -237,9 +237,9 @@ actors:
         on: lan_error
         do: fallback_to_relay
         updates:
-          active_path: '"relay"'
-          dispatcher_path: '"relay"'
-          lan_signal: '"pending"'
+          c_active_path: '"relay"'
+          c_dispatcher_path: '"relay"'
+          c_lan_signal: '"pending"'
 
       # --- Relay fallback ---
       - from: RelayFallback
@@ -322,19 +322,32 @@ vars:
   # --- Resource lifecycle state ---
   # These variables track which path each resource is bound to.
   # Transitions that change paths MUST update these. The executor
-  # diffs the state and rebinds any changed resources.
-  active_path:
+  # diffs the state and rebinds any changed resources. Each endpoint
+  # has its own carrier, dispatcher and LANReady signal, so each gets
+  # its own variable (b_ backend, c_ client): one shared variable let
+  # one side's transition rebind the other side's resources (🎯T97.1,
+  # the same fix session.yaml's Transport machine took).
+  b_active_path:
     initial: '"relay"'
-    desc: '"relay" or "lan" — which path carries application traffic'
-  dispatcher_path:
+    desc: 'backend: "relay" or "lan", which path carries application traffic'
+  c_active_path:
     initial: '"relay"'
-    desc: 'which path the datagram dispatcher reads from ("relay", "lan", "none")'
+    desc: 'client: "relay" or "lan", which path carries application traffic'
+  b_dispatcher_path:
+    initial: '"relay"'
+    desc: 'backend: which path the datagram dispatcher reads from ("relay", "lan")'
+  c_dispatcher_path:
+    initial: '"relay"'
+    desc: 'client: which path the datagram dispatcher reads from ("relay", "lan")'
   monitor_target:
     initial: '"none"'
-    desc: 'which path the health monitor pings ("lan", "none")'
-  lan_signal:
+    desc: 'which path the backend health monitor pings ("lan", "none")'
+  b_lan_signal:
     initial: '"pending"'
-    desc: 'LANReady notification state ("pending" = not yet, "ready" = closed/signalled)'
+    desc: 'backend LANReady notification state ("pending" = not yet, "ready" = closed/signalled)'
+  c_lan_signal:
+    initial: '"pending"'
+    desc: 'client LANReady notification state ("pending" = not yet, "ready" = closed/signalled)'
   relay_bridge:
     initial: '"idle"'
     desc: 'relay bridge state ("active" = bridging, "idle" = backend registered but no client)'
@@ -358,18 +371,25 @@ guards:
   at_max_failures: 'ping_failures + 1 >= max_ping_failures'
 
 properties:
-  - name: RelayAlwaysAvailable
-    kind: invariant
-    expr: 'relay_state \in {relay_BackendRegistered, relay_Bridged}'
-    desc: The relay registration is never lost while the session is active
+  # Every property here is checked by TLC (formal/PathSwitch.cfg, through
+  # cmd/tlcgate, which also requires each premise to be reachable).
+  # Removed in 🎯T97.1:
+  # - RelayAlwaysAvailable (relay_state in {BackendRegistered, Bridged}):
+  #   false from Init (the relay starts Idle) and by design afterwards
+  #   (BackendRegistered -> Idle on backend_disconnect). The relay actor
+  #   shares no variable or message with the path machines (nothing sends
+  #   relay_resume), so the "while the session is active" it meant cannot
+  #   be stated in this model.
+  # - LANRequiresVerification ((both LANActive) => challenge_bytes =
+  #   offer_challenge): both sides of the consequent are constants (no
+  #   transition writes them), so it was true in every state. Whether a
+  #   path that did not present the offer's challenge can become the
+  #   session's carrier needs an attacker on the LAN; that is the LAN
+  #   attacker model's job (🎯T97.2).
   - name: PathConsistency
     kind: invariant
-    expr: 'active_path \in {"relay", "lan"}'
-    desc: Traffic flows through exactly one valid path
-  - name: LANRequiresVerification
-    kind: invariant
-    expr: '(backend_state = backend_LANActive /\ client_state = client_LANActive) => challenge_bytes = offer_challenge'
-    desc: LAN path is only active after successful challenge verification
+    expr: 'b_active_path \in {"relay", "lan"} /\ c_active_path \in {"relay", "lan"}'
+    desc: Each endpoint's traffic flows through exactly one valid path
   - name: BackoffBounded
     kind: invariant
     expr: 'backoff_level <= max_backoff_level'
@@ -380,16 +400,16 @@ properties:
     desc: Successful LAN establishment resets the backoff level
   - name: DispatcherAlwaysBound
     kind: invariant
-    expr: 'dispatcher_path \in {"relay", "lan"}'
-    desc: The datagram dispatcher is always reading from a valid path
+    expr: 'b_dispatcher_path \in {"relay", "lan"} /\ c_dispatcher_path \in {"relay", "lan"}'
+    desc: Each endpoint's datagram dispatcher is always reading from a valid path
   - name: DispatcherMatchesActivePath
     kind: invariant
-    expr: '(backend_state = backend_LANActive \/ client_state = client_LANActive) => dispatcher_path = "lan"'
-    desc: When LAN is active, the dispatcher reads from LAN
+    expr: '(backend_state = backend_LANActive => b_dispatcher_path = "lan") /\ (client_state = client_LANActive => c_dispatcher_path = "lan")'
+    desc: When an endpoint's LAN path is active, its dispatcher reads from LAN
   - name: DispatcherRelayOnFallback
     kind: invariant
-    expr: '(backend_state = backend_RelayBackoff \/ client_state = client_RelayFallback) => dispatcher_path = "relay"'
-    desc: After fallback, the dispatcher reads from relay
+    expr: '(backend_state = backend_RelayBackoff => b_dispatcher_path = "relay") /\ (client_state = client_RelayFallback => c_dispatcher_path = "relay")'
+    desc: After an endpoint falls back, its dispatcher reads from relay
   - name: MonitorOnlyWhenLANActive
     kind: invariant
     expr: 'monitor_target = "lan" => backend_state \in {backend_LANActive, backend_LANDegraded}'
@@ -400,9 +420,9 @@ properties:
     desc: Health monitor stops on fallback
   - name: LANSignalReady
     kind: invariant
-    expr: '(backend_state = backend_LANActive /\ lan_signal = "ready") => active_path = "lan"'
-    desc: LANReady signal is only "ready" when LAN is the active path
+    expr: '(backend_state = backend_LANActive /\ b_lan_signal = "ready") => b_active_path = "lan"'
+    desc: The backend's LANReady signal is only "ready" when LAN is its active path
   - name: LANSignalPendingOnFallback
     kind: invariant
-    expr: 'backend_state = backend_RelayBackoff => lan_signal = "pending"'
-    desc: LANReady resets to pending on fallback
+    expr: '(backend_state = backend_RelayBackoff => b_lan_signal = "pending") /\ (client_state = client_RelayFallback => c_lan_signal = "pending")'
+    desc: An endpoint's LANReady signal resets to pending when it falls back

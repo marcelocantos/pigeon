@@ -176,10 +176,10 @@ class PathSwitchBackendMachine {
         private set
     var pingFailures: Int = 0 // consecutive failed pings on the direct path
     var backoffLevel: Int = 0 // current exponential backoff level (0 = no backoff)
-    var activePath: String = "relay" // "relay" or "lan" — which path carries application traffic
-    var dispatcherPath: String = "relay" // which path the datagram dispatcher reads from ("relay", "lan", "none")
-    var monitorTarget: String = "none" // which path the health monitor pings ("lan", "none")
-    var lanSignal: String = "pending" // LANReady notification state ("pending" = not yet, "ready" = closed/signalled)
+    var bActivePath: String = "relay" // backend: "relay" or "lan", which path carries application traffic
+    var bDispatcherPath: String = "relay" // backend: which path the datagram dispatcher reads from ("relay", "lan")
+    var monitorTarget: String = "none" // which path the backend health monitor pings ("lan", "none")
+    var bLanSignal: String = "pending" // backend LANReady notification state ("pending" = not yet, "ready" = closed/signalled)
     val guards = mutableMapOf<PathSwitchProtocol.GuardID, () -> Boolean>()
     val actions = mutableMapOf<PathSwitchProtocol.ActionID, () -> Unit>()
 
@@ -196,10 +196,10 @@ class PathSwitchBackendMachine {
                     actions[PathSwitchProtocol.ActionID.ActivateLan]?.invoke()
                     pingFailures = 0
                     backoffLevel = 0
-                    activePath = "lan"
+                    bActivePath = "lan"
                     monitorTarget = "lan"
-                    dispatcherPath = "lan"
-                    lanSignal = "ready"
+                    bDispatcherPath = "lan"
+                    bLanSignal = "ready"
                     state = PathSwitchBackendState.LANActive
                     emptyList()
                 }
@@ -247,10 +247,10 @@ class PathSwitchBackendMachine {
                 run {
                     actions[PathSwitchProtocol.ActionID.FallbackToRelay]?.invoke()
                     // backoff_level: Min(backoff_level + 1, max_backoff_level) (set by action)
-                    activePath = "relay"
+                    bActivePath = "relay"
                     monitorTarget = "none"
-                    dispatcherPath = "relay"
-                    lanSignal = "pending"
+                    bDispatcherPath = "relay"
+                    bLanSignal = "pending"
                     pingFailures = 0
                     state = PathSwitchBackendState.RelayBackoff
                     emptyList()
@@ -281,9 +281,9 @@ class PathSwitchBackendMachine {
 class PathSwitchClientMachine {
     var state: PathSwitchClientState = PathSwitchClientState.RelayConnected
         private set
-    var activePath: String = "relay" // "relay" or "lan" — which path carries application traffic
-    var dispatcherPath: String = "relay" // which path the datagram dispatcher reads from ("relay", "lan", "none")
-    var lanSignal: String = "pending" // LANReady notification state ("pending" = not yet, "ready" = closed/signalled)
+    var cActivePath: String = "relay" // client: "relay" or "lan", which path carries application traffic
+    var cDispatcherPath: String = "relay" // client: which path the datagram dispatcher reads from ("relay", "lan")
+    var cLanSignal: String = "pending" // client LANReady notification state ("pending" = not yet, "ready" = closed/signalled)
     val guards = mutableMapOf<PathSwitchProtocol.GuardID, () -> Boolean>()
     val actions = mutableMapOf<PathSwitchProtocol.ActionID, () -> Unit>()
 
@@ -314,15 +314,15 @@ class PathSwitchClientMachine {
             state == PathSwitchClientState.LANVerifying && ev == PathSwitchProtocol.EventID.RecvLanConfirm ->
                 run {
                     actions[PathSwitchProtocol.ActionID.ActivateLan]?.invoke()
-                    activePath = "lan"
-                    dispatcherPath = "lan"
-                    lanSignal = "ready"
+                    cActivePath = "lan"
+                    cDispatcherPath = "lan"
+                    cLanSignal = "ready"
                     state = PathSwitchClientState.LANActive
                     emptyList()
                 }
             state == PathSwitchClientState.LANVerifying && ev == PathSwitchProtocol.EventID.VerifyTimeout ->
                 run {
-                    dispatcherPath = "relay"
+                    cDispatcherPath = "relay"
                     state = PathSwitchClientState.RelayConnected
                     emptyList()
                 }
@@ -334,9 +334,9 @@ class PathSwitchClientMachine {
             state == PathSwitchClientState.LANActive && ev == PathSwitchProtocol.EventID.LanError ->
                 run {
                     actions[PathSwitchProtocol.ActionID.FallbackToRelay]?.invoke()
-                    activePath = "relay"
-                    dispatcherPath = "relay"
-                    lanSignal = "pending"
+                    cActivePath = "relay"
+                    cDispatcherPath = "relay"
+                    cLanSignal = "pending"
                     state = PathSwitchClientState.RelayFallback
                     emptyList()
                 }

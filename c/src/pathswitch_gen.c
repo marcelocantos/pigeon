@@ -12,10 +12,10 @@ void pigeon_backend_machine_init(pigeon_backend_machine *m)
 	m->state = PIGEON_BACKEND_RELAY_CONNECTED;
 	m->ping_failures = 0;
 	m->backoff_level = 0;
-	m->active_path = "relay";
-	m->dispatcher_path = "relay";
+	m->b_active_path = "relay";
+	m->b_dispatcher_path = "relay";
 	m->monitor_target = "none";
-	m->lan_signal = "pending";
+	m->b_lan_signal = "pending";
 }
 
 int pigeon_backend_handle_message(pigeon_backend_machine *m, path_switch_msg_type msg)
@@ -29,14 +29,14 @@ int pigeon_backend_handle_message(pigeon_backend_machine *m, path_switch_msg_typ
 		if (m->on_change) m->on_change("ping_failures", m->userdata);
 		m->backoff_level = 0;
 		if (m->on_change) m->on_change("backoff_level", m->userdata);
-		m->active_path = "lan";
-		if (m->on_change) m->on_change("active_path", m->userdata);
+		m->b_active_path = "lan";
+		if (m->on_change) m->on_change("b_active_path", m->userdata);
 		m->monitor_target = "lan";
 		if (m->on_change) m->on_change("monitor_target", m->userdata);
-		m->dispatcher_path = "lan";
-		if (m->on_change) m->on_change("dispatcher_path", m->userdata);
-		m->lan_signal = "ready";
-		if (m->on_change) m->on_change("lan_signal", m->userdata);
+		m->b_dispatcher_path = "lan";
+		if (m->on_change) m->on_change("b_dispatcher_path", m->userdata);
+		m->b_lan_signal = "ready";
+		if (m->on_change) m->on_change("b_lan_signal", m->userdata);
 		m->state = PIGEON_BACKEND_LAN_ACTIVE;
 		return 1;
 	}
@@ -94,14 +94,14 @@ int pigeon_backend_step(pigeon_backend_machine *m, path_switch_event_id event)
 			if (err) return -err;
 		}
 		// backoff_level: Min(backoff_level + 1, max_backoff_level) (set by action)
-		m->active_path = "relay";
-		if (m->on_change) m->on_change("active_path", m->userdata);
+		m->b_active_path = "relay";
+		if (m->on_change) m->on_change("b_active_path", m->userdata);
 		m->monitor_target = "none";
 		if (m->on_change) m->on_change("monitor_target", m->userdata);
-		m->dispatcher_path = "relay";
-		if (m->on_change) m->on_change("dispatcher_path", m->userdata);
-		m->lan_signal = "pending";
-		if (m->on_change) m->on_change("lan_signal", m->userdata);
+		m->b_dispatcher_path = "relay";
+		if (m->on_change) m->on_change("b_dispatcher_path", m->userdata);
+		m->b_lan_signal = "pending";
+		if (m->on_change) m->on_change("b_lan_signal", m->userdata);
 		m->ping_failures = 0;
 		if (m->on_change) m->on_change("ping_failures", m->userdata);
 		m->state = PIGEON_BACKEND_RELAY_BACKOFF;
@@ -128,9 +128,9 @@ void pigeon_client_machine_init(pigeon_client_machine *m)
 {
 	memset(m, 0, sizeof(*m));
 	m->state = PIGEON_CLIENT_RELAY_CONNECTED;
-	m->active_path = "relay";
-	m->dispatcher_path = "relay";
-	m->lan_signal = "pending";
+	m->c_active_path = "relay";
+	m->c_dispatcher_path = "relay";
+	m->c_lan_signal = "pending";
 }
 
 int pigeon_client_handle_message(pigeon_client_machine *m, path_switch_msg_type msg)
@@ -152,12 +152,12 @@ int pigeon_client_handle_message(pigeon_client_machine *m, path_switch_msg_type 
 			int err = m->actions[PIGEON_PATHSWITCH_ACTION_ACTIVATE_LAN](m->userdata);
 			if (err) return -err;
 		}
-		m->active_path = "lan";
-		if (m->on_change) m->on_change("active_path", m->userdata);
-		m->dispatcher_path = "lan";
-		if (m->on_change) m->on_change("dispatcher_path", m->userdata);
-		m->lan_signal = "ready";
-		if (m->on_change) m->on_change("lan_signal", m->userdata);
+		m->c_active_path = "lan";
+		if (m->on_change) m->on_change("c_active_path", m->userdata);
+		m->c_dispatcher_path = "lan";
+		if (m->on_change) m->on_change("c_dispatcher_path", m->userdata);
+		m->c_lan_signal = "ready";
+		if (m->on_change) m->on_change("c_lan_signal", m->userdata);
 		m->state = PIGEON_CLIENT_LAN_ACTIVE;
 		return 1;
 	}
@@ -187,8 +187,8 @@ int pigeon_client_step(pigeon_client_machine *m, path_switch_event_id event)
 		return 1;
 	}
 	if (m->state == PIGEON_CLIENT_LAN_VERIFYING && event == PIGEON_PATHSWITCH_EVENT_VERIFY_TIMEOUT) {
-		m->dispatcher_path = "relay";
-		if (m->on_change) m->on_change("dispatcher_path", m->userdata);
+		m->c_dispatcher_path = "relay";
+		if (m->on_change) m->on_change("c_dispatcher_path", m->userdata);
 		m->state = PIGEON_CLIENT_RELAY_CONNECTED;
 		return 1;
 	}
@@ -197,12 +197,12 @@ int pigeon_client_step(pigeon_client_machine *m, path_switch_event_id event)
 			int err = m->actions[PIGEON_PATHSWITCH_ACTION_FALLBACK_TO_RELAY](m->userdata);
 			if (err) return -err;
 		}
-		m->active_path = "relay";
-		if (m->on_change) m->on_change("active_path", m->userdata);
-		m->dispatcher_path = "relay";
-		if (m->on_change) m->on_change("dispatcher_path", m->userdata);
-		m->lan_signal = "pending";
-		if (m->on_change) m->on_change("lan_signal", m->userdata);
+		m->c_active_path = "relay";
+		if (m->on_change) m->on_change("c_active_path", m->userdata);
+		m->c_dispatcher_path = "relay";
+		if (m->on_change) m->on_change("c_dispatcher_path", m->userdata);
+		m->c_lan_signal = "pending";
+		if (m->on_change) m->on_change("c_lan_signal", m->userdata);
 		m->state = PIGEON_CLIENT_RELAY_FALLBACK;
 		return 1;
 	}
