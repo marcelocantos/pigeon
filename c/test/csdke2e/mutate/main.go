@@ -18,6 +18,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"os"
@@ -204,11 +206,17 @@ func main() {
 	}
 	env = append(env, "TAMPER_RELAY_BIN="+relayBin)
 
-	goTest := func(id int, only string) (red bool, failing []string, out string, err error) {
+	// Go's build cache does not see a change to a C file that a package
+	// includes from outside its directory (dist/pigeon.c under cwire): only
+	// the cgo flags are in the cache key. Every run therefore carries a
+	// define named for the content of the file it mutated, so no two
+	// different mutants (or a mutant and the control, across any number of
+	// runs of this tool) can share a cached build.
+	goTest := func(key string, only string) (red bool, failing []string, out string, err error) {
 		cmd := exec.Command("go", "test", "-tags", "csdke2e,pigeon_tamper", "-count=1", "-timeout", timeout.String(),
 			"-parallel", fmt.Sprint(*parallel), "-run", "TestTamper", "./c/test/csdke2e/")
 		cmd.Dir = top
-		cmd.Env = append(append([]string{}, env...), "TAMPER_ONLY="+only, fmt.Sprintf("CGO_CFLAGS=-DPIGEON_MUTANT_ID=%d", id))
+		cmd.Env = append(append([]string{}, env...), "TAMPER_ONLY="+only, "CGO_CFLAGS=-DPIGEON_MUTANT_KEY="+key)
 		var buf bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &buf, &buf
 		runErr := cmd.Run()
@@ -235,7 +243,7 @@ func main() {
 		fmt.Println("control run skipped (-skip-control)")
 	} else {
 		fmt.Println("control run (unmutated core) ...")
-		red, failing, out, err := goTest(0, strings.Join(onlys, ","))
+		red, failing, out, err := goTest("control_"+treeKey(top), strings.Join(onlys, ","))
 		if err != nil || red {
 			fatal("the control run is not green (%v): a mutant's red would prove nothing\n%v\n%s", err, failing, tailLines(out, 40))
 		}
@@ -253,7 +261,7 @@ func main() {
 		evidence []string
 	}
 	var results []result
-	for i, m := range run {
+	for _, m := range run {
 		start := time.Now()
 		fmt.Printf("\nmutant %s (%s) ...\n", m.name, m.class)
 		path := filepath.Join(top, m.file)
@@ -276,7 +284,8 @@ func main() {
 			restore()
 			fatal("make amalgamate on mutant %s: %v\n%s", m.name, err, out)
 		}
-		red, failing, out, terr := goTest(i+1, m.only)
+		sum := sha256.Sum256([]byte(mutated))
+		red, failing, out, terr := goTest(m.name+"_"+hex.EncodeToString(sum[:8]), m.only)
 		restore()
 		r := result{m: m, caught: red, failing: failing, took: time.Since(start), evidence: violationLines(out, 2)}
 		if terr != nil {
@@ -343,6 +352,14 @@ func output(dir string, name string, args ...string) (string, error) {
 	cmd.Dir = dir
 	b, err := cmd.Output()
 	return string(b), err
+}
+
+// treeKey names the committed C sources, so the control run's cached build
+// is the one for these sources.
+func treeKey(top string) string {
+	out, _ := output(top, "git", "rev-parse", "HEAD:c/src", "HEAD:c/include", "HEAD:dist")
+	sum := sha256.Sum256([]byte(out))
+	return hex.EncodeToString(sum[:8])
 }
 
 func firstLine(s string) string {
