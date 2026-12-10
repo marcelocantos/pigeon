@@ -137,6 +137,7 @@ func main() {
 	only := flag.String("only", "", "comma-separated mutant names to run")
 	timeout := flag.Duration("timeout", 12*time.Minute, "go test timeout per run")
 	parallel := flag.Int("parallel", 8, "go test -parallel")
+	skipControl := flag.Bool("skip-control", false, "skip the control run (another run of the tool, on the same sources, already had one green)")
 	flag.Parse()
 
 	if *list {
@@ -204,7 +205,7 @@ func main() {
 	env = append(env, "TAMPER_RELAY_BIN="+relayBin)
 
 	goTest := func(id int, only string) (red bool, failing []string, out string, err error) {
-		cmd := exec.Command("go", "test", "-tags", "csdke2e", "-count=1", "-timeout", timeout.String(),
+		cmd := exec.Command("go", "test", "-tags", "csdke2e,pigeon_tamper", "-count=1", "-timeout", timeout.String(),
 			"-parallel", fmt.Sprint(*parallel), "-run", "TestTamper", "./c/test/csdke2e/")
 		cmd.Dir = top
 		cmd.Env = append(append([]string{}, env...), "TAMPER_ONLY="+only, fmt.Sprintf("CGO_CFLAGS=-DPIGEON_MUTANT_ID=%d", id))
@@ -227,15 +228,19 @@ func main() {
 	for _, m := range run {
 		onlys = append(onlys, m.only)
 	}
-	fmt.Println("control run (unmutated core) ...")
 	if err := exec.Command("make", "-C", top, "-s", "amalgamate").Run(); err != nil {
 		fatal("make amalgamate: %v", err)
 	}
-	red, failing, out, err := goTest(0, strings.Join(onlys, ","))
-	if err != nil || red {
-		fatal("the control run is not green (%v): a mutant's red would prove nothing\n%v\n%s", err, failing, tailLines(out, 40))
+	if *skipControl {
+		fmt.Println("control run skipped (-skip-control)")
+	} else {
+		fmt.Println("control run (unmutated core) ...")
+		red, failing, out, err := goTest(0, strings.Join(onlys, ","))
+		if err != nil || red {
+			fatal("the control run is not green (%v): a mutant's red would prove nothing\n%v\n%s", err, failing, tailLines(out, 40))
+		}
+		fmt.Println("control: green")
 	}
-	fmt.Println("control: green")
 
 	type result struct {
 		m       mutant
@@ -243,6 +248,9 @@ func main() {
 		failing []string
 		note    string
 		took    time.Duration
+		// evidence is the first violations the harness printed: what it
+		// saw, so a red can be told from a timeout.
+		evidence []string
 	}
 	var results []result
 	for i, m := range run {
@@ -270,7 +278,7 @@ func main() {
 		}
 		red, failing, out, terr := goTest(i+1, m.only)
 		restore()
-		r := result{m: m, caught: red, failing: failing, took: time.Since(start)}
+		r := result{m: m, caught: red, failing: failing, took: time.Since(start), evidence: violationLines(out, 2)}
 		if terr != nil {
 			r.note = terr.Error() + "\n" + tailLines(out, 20)
 		}
@@ -291,6 +299,9 @@ func main() {
 			first = " e.g. " + strings.Join(r.failing[:min(2, len(r.failing))], ", ")
 		}
 		fmt.Printf("| %-26s | %-58s | %-10s |%s\n", r.m.name, r.m.class, status, first)
+		for _, e := range r.evidence {
+			fmt.Printf("|   saw: %s\n", e)
+		}
 		if r.note != "" {
 			fmt.Println(r.note)
 		}
@@ -304,6 +315,28 @@ func main() {
 }
 
 var failRE = regexp.MustCompile(`(?m)^\s+--- FAIL: TestTamper\S+`)
+
+// violationLines returns the first n violation lines of the harness's
+// failure reports in out.
+func violationLines(out string, n int) []string {
+	var lines []string
+	in := false
+	for _, l := range strings.Split(out, "\n") {
+		t := strings.TrimSpace(l)
+		switch {
+		case t == "violations:":
+			in = true
+		case in && strings.HasPrefix(t, "- "):
+			lines = append(lines, strings.TrimSpace(strings.TrimPrefix(t, "- ")))
+			if len(lines) == n {
+				return lines
+			}
+		case in:
+			in = false
+		}
+	}
+	return lines
+}
 
 func output(dir string, name string, args ...string) (string, error) {
 	cmd := exec.Command(name, args...)

@@ -295,13 +295,20 @@ jobs:
   # the oracle is on delivered application data and on the error each
   # side reports. Mutation runs (make tamper-mutations) prove it can fail.
   tamper:
-    runs-on: ubuntu-24.04
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "20"
       - name: Resolve vendor pinned SHAs
         id: vendor-shas
         run: |
@@ -328,10 +335,11 @@ jobs:
           bash c/vendor/build.sh libsodium
           bash c/vendor/build.sh openssl
           bash c/vendor/build.sh ngtcp2
-      - name: Increase UDP buffer size for QUIC
-        run: sudo sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032
-      - name: Tamper harness (every tamper class, Go and C peers)
-        run: make tamper
+      - name: Install npm dependencies
+        run: npm ci
+        working-directory: web
+      - name: Tamper harness (every tamper class; Go, C, TypeScript, Swift and Kotlin clients)
+        run: bash scripts/ci-tamper.sh
 
   sdlc:
     runs-on: ubuntu-24.04

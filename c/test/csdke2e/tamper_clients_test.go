@@ -136,7 +136,11 @@ var processClients = []processClient{
 		root := repoRoot(t)
 		cmd := exec.Command(filepath.Join(root, "android", "gradlew"), "-p", filepath.Join(root, "android"),
 			":pigeon:testDebugUnitTest", "--tests", "com.marcelocantos.pigeon.journey.TamperClientTest", "--no-daemon", "--console=plain")
-		cmd.Env = append(os.Environ(), "PIGEON_JOURNEY_DIR="+dir, "JAVA_HOME="+jdk, "GOWORK=off")
+		sdk := os.Getenv("ANDROID_HOME")
+		if sdk == "" {
+			sdk = filepath.Join(os.Getenv("HOME"), "Library", "Android", "sdk")
+		}
+		cmd.Env = append(os.Environ(), "PIGEON_JOURNEY_DIR="+dir, "JAVA_HOME="+jdk, "ANDROID_HOME="+sdk, "GOWORK=off")
 		return cmd, func() {}, ""
 	}},
 }

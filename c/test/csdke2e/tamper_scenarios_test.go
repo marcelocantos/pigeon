@@ -1,7 +1,7 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build csdke2e
+//go:build csdke2e && pigeon_tamper
 
 package csdke2e
 
@@ -18,6 +18,9 @@ import (
 // relay tampering what the client sends, and what the responder sends)
 // and between every pair of SDKs; docs/protocol-v2.md section 14 says
 // what each must end in.
+//
+// A stream is named by its number in the clear in the open frame
+// (stream:1 is the first the client opened: s1; stream:2 is s2).
 //
 // Frame indexes (the relay's view): on a stream the client opened,
 // client→responder frames are [open, data 0..wlMsgs-1, close] and
@@ -51,8 +54,8 @@ func fixedDg(f float64) func(int) int { return func(s int) int { return int(f * 
 
 // dataScenarios are the classes that tamper with an established session.
 func dataScenarios(dir string, rng *rand.Rand) []*scenario {
-	s1 := "stream:c1"
-	s2 := "stream:c2"
+	s1 := "stream:1"
+	s2 := "stream:2"
 	j := 1 + rng.Intn(wlMsgs-3) // a message in the middle, seeded
 	f := func(n int) int { return frameIdx(dir, n) }
 	last := f(wlMsgs - 1)
