@@ -110,6 +110,7 @@ func TestCSDKStreamsFinishedByFreeReturnTheirSlots(t *testing.T) {
 
 	// 1. Read the reply and the end, then free.
 	for i := 0; i < rounds; i++ {
+		csess.drive(2)
 		st, err := csess.openStream("rpc")
 		if err != nil {
 			t.Fatalf("round %d: open: %v", i, err)
@@ -132,6 +133,7 @@ func TestCSDKStreamsFinishedByFreeReturnTheirSlots(t *testing.T) {
 
 	// 2. Free right after the reply: the end is never read.
 	for i := 0; i < rounds; i++ {
+		csess.drive(2)
 		st, err := csess.openStream("rpc")
 		if err != nil {
 			t.Fatalf("abandon %d: open: %v", i, err)
@@ -149,6 +151,7 @@ func TestCSDKStreamsFinishedByFreeReturnTheirSlots(t *testing.T) {
 
 	// 3. Streams the backend opens: read one message and free.
 	for i := 0; i < rounds; i++ {
+		csess.drive(2)
 		rpc, err := csess.openStream("rpc")
 		if err != nil {
 			t.Fatalf("tick %d: open: %v", i, err)

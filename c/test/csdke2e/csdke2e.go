@@ -545,6 +545,13 @@ func (s *sessionHandle) acceptStream(name string) (*streamHandle, error) {
 	}
 }
 
+// drive services the session's connection for up to ms milliseconds: it
+// reads what has arrived (acks of the streams just freed, flow-control
+// credit), so the transport can recycle their slots. The C SDK has no I/O
+// thread; a caller that opens streams in a tight loop does this between
+// them, as an application's event loop would.
+func (s *sessionHandle) drive(ms int) { C.csdke2e_session_drive(s.c, C.int(ms)) }
+
 // driveUntil services the session's connection (acks, retransmissions,
 // flow-control credit) until stop is closed or the connection ends. The
 // C SDK has no I/O thread, so a side that has sent its last bytes and
