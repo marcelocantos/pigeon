@@ -301,7 +301,7 @@ fuzz-seeds: amalgamate $(SODIUM_SENTINEL)
 		c/fuzz/gen_seeds.c dist/pigeon.c $(SODIUM_LDFLAGS) -lpthread -o $(FUZZ_SEED_BIN)
 	rm -rf c/fuzz/corpus/session_handshake c/fuzz/corpus/pairing_ceremony \
 		c/fuzz/corpus/noise c/fuzz/corpus/pairing_codec c/fuzz/corpus/record c/fuzz/corpus/wire \
-		c/fuzz/corpus/ngtcp2_recv
+		c/fuzz/corpus/ngtcp2_recv c/fuzz/corpus/trust c/fuzz/corpus/lan_offer
 	./$(FUZZ_SEED_BIN) c/fuzz/corpus
 
 # --- Sanitiser-instrumented C tests ---
@@ -497,6 +497,16 @@ bullseye-prereq: $(SODIUM_SENTINEL)
 	@bash scripts/formal-fetch-proverif.sh >/dev/null
 	@$(MAKE) -s amalgamate >/dev/null
 
+# 🎯T97.5: the C core's hardening checks that need no build: every
+# attack-surface entry point derived from the source has a fuzz harness.
+# Later pieces of the target add their checks as prerequisites of
+# c-security, which make bullseye runs.
+.PHONY: c-security check-fuzz-surface
+c-security: check-fuzz-surface
+
+check-fuzz-surface:
+	python3 -I scripts/check-fuzz-surface.py
+
 # Symbolic models of the v2 handshake (formal/proverif/): every lemma
 # proved on the base models and falsified on its mutant. Needs OCaml to
 # build the pinned ProVerif on first use.
@@ -539,6 +549,9 @@ bullseye: bullseye-prereq
 	 ( bash scripts/formal-proverif.sh > /tmp/bullseye/proverif.log 2>&1 \
 	   && echo ok > /tmp/bullseye/proverif.status \
 	   || echo fail > /tmp/bullseye/proverif.status ) & \
+	 ( $(MAKE) -s c-security > /tmp/bullseye/c-security.log 2>&1 \
+	   && echo ok > /tmp/bullseye/c-security.status \
+	   || echo fail > /tmp/bullseye/c-security.status ) & \
 	 ( if [ -f "$(VENDOR_SENTINEL)" ]; then \
 	     { go test -tags csdke2e -count=1 -timeout=180s ./c/test/csdke2e/ \
 	       && CGO_CFLAGS="$(CSDKE2E_OPENSSL_CGO_CFLAGS)" go test -tags csdke2e -count=1 -timeout=120s -run TestCVerify ./c/test/csdke2e/; } > /tmp/bullseye/interop.log 2>&1 \
@@ -555,7 +568,7 @@ bullseye: bullseye-prereq
 	   && echo ok > /tmp/bullseye/journey.status \
 	   || echo fail > /tmp/bullseye/journey.status )
 	@fail=0; \
-	 for step in gofmt govet gobuild gotest swift-test kotlin web test-c tlc proverif interop journey; do \
+	 for step in gofmt govet gobuild gotest swift-test kotlin web test-c tlc proverif c-security interop journey; do \
 	   status=$$(cat /tmp/bullseye/$$step.status 2>/dev/null); \
 	   case "$$status" in \
 	     ok)         printf "✓ %s\n" "$$step" ;; \

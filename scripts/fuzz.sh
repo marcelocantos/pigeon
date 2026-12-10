@@ -29,7 +29,7 @@ FUZZ_JOBS="${FUZZ_JOBS:-1}"
 FUZZ_WORK="${FUZZ_WORK:-$repo/c/fuzz/work}"
 vendor="$repo/c/vendor/build"
 
-all_harnesses=(noise pairing_codec session_handshake pairing_ceremony record wire ngtcp2_recv)
+all_harnesses=(noise pairing_codec session_handshake pairing_ceremony record wire ngtcp2_recv trust lan_offer)
 if [[ $# -gt 0 ]]; then
     harnesses=("$@")
 else
@@ -73,10 +73,15 @@ mkdir -p "$bin"
 build() {
     local h="$1"
     local src="c/fuzz/fuzz_$h.c"
-    if [[ "$h" == ngtcp2_recv ]]; then
+    if [[ "$h" == ngtcp2_recv || "$h" == trust ]]; then
         # The harness #includes c/src/ngtcp2_transport.c (its test seam);
         # the core comes from the amalgamation.
         "$FUZZ_CC" "${common_flags[@]}" "$src" dist/pigeon.c \
+            "${ngtcp2_libs[@]}" "${sodium_lib[@]}" -lpthread -ldl -o "$bin/fuzz_$h"
+    elif [[ "$h" == lan_offer ]]; then
+        # #includes c/src/listener_ngtcp2.c for its static parsers; the
+        # transport it calls is linked as its own unit.
+        "$FUZZ_CC" "${common_flags[@]}" "$src" c/src/ngtcp2_transport.c dist/pigeon.c \
             "${ngtcp2_libs[@]}" "${sodium_lib[@]}" -lpthread -ldl -o "$bin/fuzz_$h"
     else
         "$FUZZ_CC" "${common_flags[@]}" "$src" dist/pigeon.c \

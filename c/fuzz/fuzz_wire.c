@@ -6,7 +6,8 @@
 // generated pairing and session machines (their inputs are enum values,
 // not bytes, so they are fed arbitrary integers).
 //
-// Input: [mode u8][output capacity u8][bytes]. The capacity bounds the
+// Input: [mode u8][output capacity u8][bytes]. Mode % 4: 0 = uvarint,
+// 1 = relay greeting, 2 = machines, 3 = frame header. The capacity bounds the
 // decoders' output buffers so short buffers are exercised. Each decode
 // that succeeds is checked for consistency (lengths within the input and
 // the buffer, NUL termination, a value round trip through the encoder).
@@ -14,6 +15,8 @@
 #include "fuzz_common.h"
 
 #include "pigeon/pairing_driver_fsm.h"
+
+#define FUZZ_FRAME_BUF 4096
 
 int LLVMFuzzerInitialize(int *argc, char ***argv)
 {
@@ -112,6 +115,21 @@ static void machines(const uint8_t *in, size_t len)
     }
 }
 
+// The 4-byte big-endian frame length header (section 4) and its encoder.
+static void frame_header(const uint8_t *in, size_t len)
+{
+    if (len < 4) return;
+    uint32_t n = pigeon_read_frame_length(in);
+    FUZZ_ASSERT(n == (((uint32_t)in[0] << 24) | ((uint32_t)in[1] << 16) |
+                      ((uint32_t)in[2] << 8) | (uint32_t)in[3]));
+    // A frame the encoder builds reads back as the length it was given.
+    uint8_t out[FUZZ_FRAME_BUF];
+    size_t pl = len - 4 < sizeof(out) - 4 ? len - 4 : sizeof(out) - 4;
+    int w = pigeon_frame_message(in + 4, pl, out, sizeof(out));
+    FUZZ_ASSERT(w == (int)(pl + 4) && pigeon_read_frame_length(out) == (uint32_t)pl);
+    FUZZ_ASSERT(memcmp(out + 4, in + 4, pl) == 0);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (size < 2) return 0;
@@ -121,10 +139,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     uint8_t *in = (uint8_t *)malloc(len > 0 ? len : 1);
     if (!in) abort();
     if (len > 0) memcpy(in, data + 2, len);
-    switch (mode % 3) {
+    switch (mode % 4) {
     case 0: uvarint(in, len); break;
     case 1: relay_greeting(in, len, cap); break;
-    default: machines(in, len); break;
+    case 2: machines(in, len); break;
+    default: frame_header(in, len); break;
     }
     free(in);
     return 0;
