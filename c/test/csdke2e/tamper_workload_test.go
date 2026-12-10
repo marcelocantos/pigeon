@@ -31,6 +31,9 @@ import (
 const (
 	wlMsgs = 8  // messages per stream per direction
 	wlDgs  = 48 // datagrams per channel per direction
+	// wlDgSettle is how long a C peer keeps reading a channel after its
+	// last round of datagrams before it calls the channel quiet.
+	wlDgSettle = 100 * time.Millisecond
 )
 
 var (
@@ -283,6 +286,10 @@ func runWorkload(initiator bool, p peer, lg *wlog, bud workloadBudget) {
 		}
 		recvDg(3 * time.Millisecond)
 	}
+	// The last datagrams are still in flight: a C peer reads only inside a
+	// call, so it settles once, after the last round, for what has not
+	// arrived yet (what its transport holds stays there until a read).
+	recvDg(wlDgSettle)
 
 	// D: read every stream to its end.
 	deadline := time.Now().Add(bud.stream)
