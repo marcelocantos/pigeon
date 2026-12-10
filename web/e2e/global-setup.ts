@@ -20,18 +20,14 @@
 import { RELAY_HOST, startRelay } from "../src/test-helpers/GoRelayProcess.js";
 import type { FullConfig } from "@playwright/test";
 
-// Module-level handle so teardown can stop the relay.
-let stopRelay: (() => void) | null = null;
-
-export default async function globalSetup(_config: FullConfig): Promise<void> {
+export default async function globalSetup(_config: FullConfig): Promise<() => Promise<void>> {
   // If a real relay token is provided, the tests connect to the live relay
   // and no local relay is needed.
   if (process.env.PIGEON_TOKEN) {
-    return;
+    return async () => {};
   }
 
   const relay = await startRelay();
-  stopRelay = relay.close;
 
   // Inject env vars that relay.spec.ts reads to find the relay and cert.
   process.env.PIGEON_RELAY_URL = `https://${RELAY_HOST}:${relay.wtPort}`;
@@ -42,11 +38,11 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
   console.log(
     `[globalSetup] Local relay started on port ${relay.wtPort}, cert-hash=${relay.certHash}`,
   );
-}
 
-export async function globalTeardown(_config: FullConfig): Promise<void> {
-  if (stopRelay) {
-    stopRelay();
-    stopRelay = null;
-  }
+  // Playwright runs the function a globalSetup returns as its teardown.
+  // (The config used to name this module as globalTeardown too, which ran
+  // the setup a second time and stopped nothing: two relays outlived every run.)
+  return async () => {
+    relay.close();
+  };
 }
