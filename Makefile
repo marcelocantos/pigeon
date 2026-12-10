@@ -723,8 +723,15 @@ bullseye: bullseye-prereq
 	@( $(MAKE) --no-print-directory flood > $(BULLSEYE_OUT)/flood.log 2>&1 \
 	   && echo ok > $(BULLSEYE_OUT)/flood.status \
 	   || echo fail > $(BULLSEYE_OUT)/flood.status )
+	@# 🎯T99: the TypeScript, Swift and Kotlin clients against the hostile
+	@# relay (about 6 minutes), after everything else and alone: a process
+	@# client's waits are real time, and CPU the other steps hold turns them
+	@# into timeouts.
+	@( $(MAKE) --no-print-directory tamper-clients > $(BULLSEYE_OUT)/tamper-clients.log 2>&1 \
+	   && echo ok > $(BULLSEYE_OUT)/tamper-clients.status \
+	   || echo fail > $(BULLSEYE_OUT)/tamper-clients.status )
 	@fail=0; \
-	 for step in gofmt govet gobuild gotest swift-test kotlin web c-security test-wiring test-c tlc proverif interop journey tamper flood; do \
+	 for step in gofmt govet gobuild gotest swift-test kotlin web c-security test-wiring test-c tlc proverif interop journey tamper flood tamper-clients; do \
 	   status=$$(cat $(BULLSEYE_OUT)/$$step.status 2>/dev/null); \
 	   case "$$status" in \
 	     ok)         printf "✓ %s\n" "$$step" ;; \

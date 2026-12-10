@@ -112,6 +112,21 @@ func deliveredDatagrams(from, to *wlog) (got, sent int) {
 	return
 }
 
+// swiftDgRecvRounds is how many rounds the Swift tamper client receives
+// datagrams in (e2e/tamper-swift/main.swift, `j < 12`): a Swift receive has
+// no deadline, so the client drains as the datagrams arrive and cannot wait
+// for more than it knows will come.
+const swiftDgRecvRounds = 12
+
+// dgReceiveLimit is the most datagrams a client receives in a run, or 0
+// when it receives every one the peer sends.
+func dgReceiveLimit(client string) int {
+	if client == "swift" {
+		return swiftDgRecvRounds * len(wlChannels)
+	}
+	return 0
+}
+
 // want is what a tamper must end in.
 type want int
 
@@ -217,6 +232,13 @@ func verdict(sc *scenario, cc combo, r *runResult) []string {
 			}
 			g, s := deliveredDatagrams(from, to)
 			min := sc.minDg(s)
+			// A client that receives only its first rounds can deliver
+			// no more than that, whatever the peer sent.
+			if sc.recv == "c" {
+				if limit := dgReceiveLimit(cc.client); limit > 0 && min > limit {
+					min = limit
+				}
+			}
 			if g < min {
 				bad = append(bad, fmt.Sprintf("delivered %d of %d datagrams, want at least %d", g, s, min))
 			}
