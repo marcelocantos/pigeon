@@ -20,6 +20,7 @@ export ANDROID_HOME
         e2e e2e-go e2e-swift e2e-kotlin \
         test-live bench clean hygiene \
         build-vendor-deps build-vendor-deps-ios ios-device-e2e test-c test-c-only test-c-asan test-c-ngtcp2 \
+        test-c-ngtcp2-unit \
         test-go-race \
         bullseye bullseye-prereq bullseye-strict demo server
 
@@ -328,7 +329,13 @@ fuzz-seeds: amalgamate $(SODIUM_SENTINEL)
 # LeakSanitizer does not exist on macOS (🎯T97.11): NOISE_ASAN_LEAKS is 0
 # there, so the run still happens (ASan and UBSan on) and a leak check is
 # left to Linux CI, as in the noise, record and pairing runs.
-test-c-asan: amalgamate $(SODIUM_SENTINEL)
+test-c-asan: amalgamate test-c-asan-only
+
+# test-c-asan without the amalgamate prereq, for bullseye and CI (the
+# 🎯T99 gate step: test_pigeon.c under ASan + UBSan, with leak checks on
+# Linux).
+.PHONY: test-c-asan-only
+test-c-asan-only: $(SODIUM_SENTINEL)
 	clang -O1 -g -fno-omit-frame-pointer \
 		-fsanitize=address,undefined -fno-sanitize=function \
 		-DPIGEON_CRYPTO_LIBSODIUM -Idist -Ic/src $(SODIUM_CFLAGS) \
@@ -338,9 +345,11 @@ test-c-asan: amalgamate $(SODIUM_SENTINEL)
 		UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
 		./c/test/test_pigeon_asan
 
-# Go race detector on the cwire bridge (covers AEAD nonce races etc).
+# Go race detector on the cwire bridge (covers AEAD nonce races etc). The
+# root package alone takes about 80 s under -race (🎯T99: the old 120 s limit
+# timed out on a busy machine).
 test-go-race:
-	go test -race -count=1 -timeout=120s ./cwire/ ./crypto/ ./
+	go test -race -count=1 -timeout=600s ./cwire/ ./crypto/ ./
 
 # --- Vendored C dependencies (libsodium + ngtcp2 + OpenSSL 3.5) ---
 #
@@ -430,7 +439,10 @@ test-c-ngtcp2-seam:
 		$(NGTCP2_LDFLAGS) $(SODIUM_LDFLAGS) -o c/test/test_ngtcp2_fin
 	ASAN_OPTIONS=detect_leaks=$(NOISE_ASAN_LEAKS):abort_on_error=1 ./c/test/test_ngtcp2_fin
 
-test-c-ngtcp2: build-vendor-deps amalgamate
+# 🎯T99: the transport's unit tests (vtable wiring, struct layout, init
+# failure, close), no network. No prerequisites, like the seam target:
+# make bullseye runs it beside its other checks.
+test-c-ngtcp2-unit:
 	clang $(NGTCP2_CFLAGS) $(SODIUM_CFLAGS) \
 		c/src/ngtcp2_transport.c \
 		c/test/test_ngtcp2.c \
@@ -439,6 +451,9 @@ test-c-ngtcp2: build-vendor-deps amalgamate
 		$(NGTCP2_LDFLAGS) $(SODIUM_LDFLAGS) \
 		-o c/test/test_ngtcp2
 	./c/test/test_ngtcp2
+
+test-c-ngtcp2: build-vendor-deps amalgamate
+	$(MAKE) --no-print-directory test-c-ngtcp2-unit
 	$(MAKE) --no-print-directory test-c-ngtcp2-seam
 	@# 🎯T32.4: cgo-driven live round-trips through the C SDK
 	@# (pigeon_register / pigeon_connect / pigeon_listener_accept)
@@ -591,6 +606,19 @@ check-secrets:
 check-hardening-tests:
 	python3 -I scripts/tests/test_check_hardening.py
 
+# 🎯T99: every Makefile target that runs tests is called by `make bullseye`
+# or by a `make` call in a CI workflow, or is listed with a reason in
+# scripts/test-target-exclusions.txt; and the check fails on a planted
+# uncalled target (its own tests). A step of make bullseye and of CI.
+.PHONY: test-wiring check-test-targets check-test-targets-tests
+test-wiring: check-test-targets check-test-targets-tests
+
+check-test-targets:
+	python3 -I scripts/check-test-targets.py
+
+check-test-targets-tests:
+	python3 -I scripts/tests/test_check_test_targets.py
+
 # Line and branch coverage of c/src under the checked-in corpus, per file,
 # against c/fuzz/coverage-baseline.txt, in both directions. Needs clang
 # with libFuzzer (FUZZ_CC) and the vendored deps; run
@@ -646,7 +674,11 @@ bullseye: bullseye-prereq
 	 ( cd web && npm test > $(BULLSEYE_OUT)/web.log 2>&1 \
 	   && echo ok > $(BULLSEYE_OUT)/web.status \
 	   || echo fail > $(BULLSEYE_OUT)/web.status ) & \
-	 ( { $(MAKE) test-c-only && $(MAKE) test-c-ngtcp2-seam; } > $(BULLSEYE_OUT)/test-c.log 2>&1 \
+	 ( $(MAKE) -s test-wiring > $(BULLSEYE_OUT)/test-wiring.log 2>&1 \
+	   && echo ok > $(BULLSEYE_OUT)/test-wiring.status \
+	   || echo fail > $(BULLSEYE_OUT)/test-wiring.status ) & \
+	 ( { $(MAKE) test-c-only && $(MAKE) test-c-ngtcp2-seam && $(MAKE) test-c-ngtcp2-unit \
+	     && $(MAKE) test-c-asan-only; } > $(BULLSEYE_OUT)/test-c.log 2>&1 \
 	   && echo ok > $(BULLSEYE_OUT)/test-c.status \
 	   || echo fail > $(BULLSEYE_OUT)/test-c.status ) & \
 	 ( bash scripts/ci-run-tlc.sh > $(BULLSEYE_OUT)/tlc.log 2>&1 \
@@ -679,7 +711,7 @@ bullseye: bullseye-prereq
 	   && echo ok > $(BULLSEYE_OUT)/tamper.status \
 	   || echo fail > $(BULLSEYE_OUT)/tamper.status )
 	@fail=0; \
-	 for step in gofmt govet gobuild gotest swift-test kotlin web c-security test-c tlc proverif interop journey tamper; do \
+	 for step in gofmt govet gobuild gotest swift-test kotlin web c-security test-wiring test-c tlc proverif interop journey tamper; do \
 	   status=$$(cat $(BULLSEYE_OUT)/$$step.status 2>/dev/null); \
 	   case "$$status" in \
 	     ok)         printf "✓ %s\n" "$$step" ;; \

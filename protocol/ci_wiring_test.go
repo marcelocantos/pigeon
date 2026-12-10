@@ -344,18 +344,62 @@ func TestBullseyeRunsTheJourney(t *testing.T) {
 }
 
 // 🎯T99: the C transport's seam tests (c/test/test_ngtcp2_fin.c under
-// ASan and UBSan) ran in no gate for a while. They run in `make
+// ASan and UBSan) ran in no gate for a while, and the C core's tests ran
+// on macOS only, where LeakSanitizer does not exist. They run in `make
 // bullseye`'s test-c step, and in the CI job that builds the vendored
-// ngtcp2 and OpenSSL on Linux, where the run also checks for leaks.
-func TestTransportSeamTestsRunInTheGateAndInCI(t *testing.T) {
-	findStep(t, parseCIWorkflow(t), "fuzz", "make test-c-ngtcp2-seam")
+// ngtcp2 and OpenSSL on Linux, where the runs also check for leaks.
+func TestCTestsRunInTheGateAndInCI(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join(repoRoot(t), "Makefile"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	bullseye := makeTarget(t, string(b), "bullseye")
-	if !strings.Contains(bullseye, "$(MAKE) test-c-ngtcp2-seam") {
-		t.Fatal("make bullseye does not run test-c-ngtcp2-seam")
+	wf := parseCIWorkflow(t)
+	for _, target := range []string{"test-c-only", "test-c-asan-only", "test-c-ngtcp2-unit", "test-c-ngtcp2-seam"} {
+		if !strings.Contains(bullseye, "$(MAKE) "+target) {
+			t.Errorf("make bullseye does not run %s", target)
+		}
+		// The step is a bare `make <target>`: a `make a b` line would
+		// pass the substring check for b while hiding a failure of a.
+		st := findStep(t, wf, "fuzz", "make "+target)
+		if strings.TrimSpace(st.Run) != "make "+target {
+			t.Errorf("fuzz job step %q runs %q, want exactly make %s", st.Name, st.Run, target)
+		}
+	}
+}
+
+// 🎯T99: no test target is called by no gate. The check and its own tests
+// are one step of `make bullseye` and of CI's sdlc job.
+func TestTestTargetCheckIsAGateStepAndInCI(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join(repoRoot(t), "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	makefile := string(b)
+	bullseye := makeTarget(t, makefile, "bullseye")
+	if !strings.Contains(bullseye, "$(MAKE) -s test-wiring > $(BULLSEYE_OUT)/test-wiring.log") {
+		t.Fatal("make bullseye does not run test-wiring into its own step")
+	}
+	var steps string
+	for _, line := range strings.Split(bullseye, "\n") {
+		if _, after, ok := strings.Cut(line, "for step in "); ok {
+			steps, _, _ = strings.Cut(after, ";")
+		}
+	}
+	if !slicesContains(strings.Fields(steps), "test-wiring") {
+		t.Fatalf("bullseye's summary does not check the test-wiring step (steps: %q)", steps)
+	}
+	wiring := makeTarget(t, makefile, "test-wiring")
+	if !strings.Contains(wiring, "check-test-targets") || !strings.Contains(wiring, "check-test-targets-tests") {
+		t.Fatalf("test-wiring does not run the check and its tests: %q", wiring)
+	}
+	if !strings.Contains(makeTarget(t, makefile, "check-test-targets"), "python3 -I scripts/check-test-targets.py") ||
+		!strings.Contains(makeTarget(t, makefile, "check-test-targets-tests"), "python3 -I scripts/tests/test_check_test_targets.py") {
+		t.Fatal("the check-test-targets targets do not run the script and its tests")
+	}
+	st := findStep(t, parseCIWorkflow(t), "sdlc", "make test-wiring")
+	if strings.TrimSpace(st.Run) != "make test-wiring" {
+		t.Fatalf("sdlc step %q runs %q, want make test-wiring", st.Name, st.Run)
 	}
 }
 

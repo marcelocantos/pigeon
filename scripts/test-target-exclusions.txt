@@ -1,0 +1,24 @@
+# Makefile targets that run tests and are called by neither `make bullseye`
+# nor a `make` call in a CI workflow (scripts/check-test-targets.py,
+# 🎯T99). One per line: `target | reason`. The check fails on an entry
+# whose target is gone, no longer runs tests, or is called now.
+#
+# An entry is a decision: the check is not run anywhere by make, and the
+# reason says what runs it instead or why nothing should.
+
+bench | Benchmarks, not a correctness check. Run by hand when measuring performance.
+bullseye-strict | `make bullseye` plus test-go-race; a developer's slower run. test-c-asan-only is a step of bullseye now.
+e2e | Developer aggregate of e2e-go, e2e-swift and e2e-kotlin, none of which is a gate target (see them).
+e2e-go | Runs no test: -run TestStreamRoundTrip/local matches nothing and go test exits 0 (🎯T82). The root package's TestE2E* run in bullseye's gotest step and in CI's test job.
+e2e-kotlin | Two classes of the Kotlin suite, GoBackendPairingTest and NativeConnectionLifecycleTest; bullseye's kotlin step and CI's kotlin job run the whole suite (:pigeon:test).
+e2e-swift | A standalone tool (swift run pigeon-e2e-swift) that dials a fixed relay port (4433) unless told otherwise. The Swift client against a relay is PigeonRelayE2ETests in swift test (bullseye's swift-test step, CI's swift-test job) and the journey.
+tamper-mutations | Plants one defect per tamper class in c/src and restores it, so it cannot run beside the gate's other steps in one checkout. Run by hand when the tamper harness changes.
+test | Developer aggregate of test-go, test-swift, test-kotlin and test-web (see them).
+test-c | amalgamate then test-c-only: bullseye runs amalgamate up front (bullseye-prereq) and test-c-only as part of its test-c step.
+test-c-asan | amalgamate then test-c-asan-only: bullseye runs amalgamate up front (bullseye-prereq) and test-c-asan-only as part of its test-c step.
+test-c-ngtcp2 | The aggregate of test-c-ngtcp2-unit, test-c-ngtcp2-seam and the csdke2e Go tests, each of which is a bullseye step (test-c, interop). CI's fuzz job runs the unit and seam targets on Linux.
+test-go | `go test -count=1 -timeout=60s ./...` for a developer. bullseye's gotest step runs it with -short and CI's test job without, both directly.
+test-go-race | Red today, for a reason outside this check: the root package takes about 80 s under -race, and it fails whenever TestE2EWhatAPeerCanMakeASessionHold does (no data race reported). Wire it into bullseye and CI once that test is fixed.
+test-kotlin | `gradlew test` for a developer. bullseye's kotlin step runs :pigeon:test and CI's kotlin job runs scripts/ci-kotlin-test.sh.
+test-swift | `swift test` for a developer. bullseye's swift-test step and CI's swift-test job run it directly.
+test-web | `npm test` in web/ for a developer. bullseye's web step and CI's web-e2e job run it directly.

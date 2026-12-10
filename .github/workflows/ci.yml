@@ -198,9 +198,18 @@ jobs:
       # 🎯T97.5: no variable-time comparison and every key buffer wiped.
       - name: Secrets gate (constant-time comparisons, key material wiped)
         run: make check-secrets
-      # 🎯T99: the C transport's receive path, slot lifetime, deadlines and
-      # datagram queue through its test seam, under ASan + UBSan. On Linux
-      # the run also checks for leaks (macOS has no LeakSanitizer).
+      # 🎯T99: the C core's own tests, and the transport's, as make bullseye
+      # runs them. Linux is where the sanitiser runs also check for leaks
+      # (macOS has no LeakSanitizer): noise, record and pairing under ASan +
+      # UBSan, the record layer's concurrency tests under TSan, test_pigeon
+      # under ASan + UBSan, and the transport's receive path, slot lifetime,
+      # deadlines and datagram queue through its test seam.
+      - name: C core tests (plain, ASan + UBSan with leaks checked, TSan)
+        run: make test-c-only
+      - name: C core API test under ASan + UBSan, leaks checked
+        run: make test-c-asan-only
+      - name: C transport unit tests
+        run: make test-c-ngtcp2-unit
       - name: C transport seam tests under ASan + UBSan, leaks checked
         run: make test-c-ngtcp2-seam
       # Pull requests replay the committed corpus (seeds and every
@@ -434,6 +443,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: uv run --locked --script ./hygiene_check.py
+      # 🎯T99: no Makefile target that runs tests is called by no gate.
+      - name: Every target that runs tests is called by a gate (and the check fails on a planted one)
+        run: make test-wiring
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
