@@ -67,6 +67,13 @@ public final class PigeonConn: @unchecked Sendable {
     /// on `instanceID` must present (🎯T73.10). nil otherwise.
     public let listenCapability: Data?
 
+    /// For a `connect`: the relay's 32-byte admission challenge R
+    /// (docs/protocol-v2.md section 5.5). The relay bridges this
+    /// connection only once the backend admits a handshake message 1
+    /// that carries R, which this unencrypted pipe cannot produce; the
+    /// first frame sent must be such a message 1. nil otherwise.
+    public let admitChallenge: Data?
+
     private let connection: NWConnection
     private let queue: DispatchQueue
     private let datagramQueue: DispatchQueue
@@ -75,12 +82,13 @@ public final class PigeonConn: @unchecked Sendable {
     private let datagramContinuations = DatagramChannel()
 
     private init(connection: NWConnection, queue: DispatchQueue, instanceID: String,
-                 listenCapability: Data? = nil) {
+                 listenCapability: Data? = nil, admitChallenge: Data? = nil) {
         self.connection = connection
         self.queue = queue
         self.datagramQueue = DispatchQueue(label: "com.pigeon.datagram", target: queue)
         self.instanceID = instanceID
         self.listenCapability = listenCapability
+        self.admitChallenge = admitChallenge
     }
 
     // MARK: - Public API
@@ -189,8 +197,10 @@ public final class PigeonConn: @unchecked Sendable {
 
     /// Connect as a client to a specific backend instance.
     ///
-    /// Opens a raw QUIC connection (ALPN "pigeon") and sends the connect
-    /// handshake. Returns a `PigeonConn` ready for message exchange.
+    /// Opens a raw QUIC connection (ALPN "pigeon"), sends the connect
+    /// greeting and reads the relay's admission challenge
+    /// (`admitChallenge`). The bridge to the backend exists only once the
+    /// backend admits the first frame sent, a message 1 carrying it.
     ///
     /// - Parameters:
     ///   - host: Relay server hostname or IP.
@@ -212,17 +222,18 @@ public final class PigeonConn: @unchecked Sendable {
         // Send handshake.
         try await writeMessage(conn, handshake)
 
-        // T45: the relay writes an "ok" ack only once it has matched a
-        // parked backend `listen` and the end-to-end bridge is live, so
-        // the caller can begin the session handshake immediately after.
-        let ack = try await readMessage(conn)
-        guard String(decoding: ack, as: UTF8.self) == "ok" else {
+        // The relay answers with its admission challenge R
+        // (docs/protocol-v2.md section 5.5); it bridges only once the
+        // backend admits a message 1 carrying R.
+        let challenge = try await readMessage(conn)
+        guard challenge.count == 32 else {
             conn.cancel()
             throw PigeonRelayError.handshakeFailed(
-                "connect: unexpected ack \(String(decoding: ack, as: UTF8.self))")
+                "connect: admission challenge is \(challenge.count) bytes, want 32")
         }
 
-        let pigeonConn = PigeonConn(connection: conn, queue: queue, instanceID: instanceID)
+        let pigeonConn = PigeonConn(connection: conn, queue: queue, instanceID: instanceID,
+                                    admitChallenge: challenge)
         pigeonConn.startDatagramReceiver()
         return pigeonConn
     }

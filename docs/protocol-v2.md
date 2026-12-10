@@ -16,7 +16,7 @@ Contents:
 2. Primitives
 3. Identities and instance IDs
 4. Transport framing and the primary stream
-5. Relay authentication of register and listen
+5. Relay authentication of register and listen, and connect admission
 6. The handshake: Noise_IKpsk2_25519_ChaChaPoly_SHA256
 7. Key confirmation
 8. Pairing
@@ -164,24 +164,31 @@ fails the handshake.
 stream the endpoint opens on its connection to the relay. It carries,
 in order:
 
-1. The relay greeting and the relay's replies (unchanged from v1 apart
-   from section 5): `connect:<id>` answered by `ok`;
+1. The relay greeting and the relay's replies: `connect:<id>` answered
+   by the admission challenge `R` (section 5.5);
    `register[:<token>[:<id>]]` and `listen[:<token>[:<id>]]` answered by
    the instance ID, preceded by the relay-auth challenge and proof where
    section 5.1 requires them.
-2. Once the relay has bridged an initiator to a parked listen, the
-   initiator's primary stream and that listen's primary stream are one
-   end-to-end pipe. It carries handshake message 1 (initiator to
-   responder) and message 2 (responder to initiator), one frame each.
+2. On a connect, handshake message 1 (initiator to relay), which the
+   relay holds while the backend decides whether to admit it (section
+   5.5). Once the relay has admitted the initiator and matched it to a
+   parked listen, it delivers message 1 as that listen's first frame,
+   and the initiator's primary stream and the listen's primary stream
+   are one end-to-end pipe. It carries message 2 (responder to
+   initiator), one frame.
 3. Records of the primary stream (section 11.4).
 
 v1's empty "arrival marker" frame is gone: message 1 is the first
 frame the responder reads after bridging.
 
-After the relay's `ok`, the only cleartext bytes either peer sends are
-frame length prefixes, the two ephemeral public keys in the handshake,
-stream numbers, record type bytes and datagram sequence numbers.
-Nothing else is ever sent unencrypted on a session.
+After the relay's challenge, the only cleartext bytes either peer sends
+are frame length prefixes, the two ephemeral public keys in the
+handshake, stream numbers, record type bytes and datagram sequence
+numbers. Nothing else is ever sent unencrypted on a session.
+
+On a register's primary stream, after the ack, the relay sends admit
+requests and the backend answers them (section 5.5). Nothing else
+travels on it.
 
 ### 4.1 Relay TLS
 
@@ -222,9 +229,9 @@ host and are not used.
 
 ---
 
-## 5. Relay authentication of register and listen
+## 5. Relay authentication of register and listen, and connect admission
 
-This section is the proof of key possession for 🎯T73.10. It stops an
+Sections 5.1 to 5.4 are the proof of key possession for 🎯T73.10. It stops an
 endpoint from registering or parking listens on an instance ID unless
 it holds the private key the ID is derived from. It is between an
 endpoint and the relay; it is not part of the end-to-end protocol.
@@ -304,6 +311,100 @@ The info label separates this key from every Noise key: Noise mixes DH
 outputs only through `NOISE_HKDF` keyed by the chaining key. A relay
 that sends an initiator's ephemeral key as `R` therefore learns a MAC
 under a key no other part of the protocol uses.
+
+
+### 5.5 Connect admission
+
+A connect is matched to one of a backend's parked listens only after
+the backend has vouched for the connect's handshake message 1, which
+carries a challenge the relay chose for this connect (🎯T97.7). A
+stranger who knows an instance ID but holds no pairing therefore cannot
+occupy a listen or make the backend park a new one, and the relay holds
+no admission secret and learns nothing new.
+
+All frames are on primary streams (section 4).
+
+| Step | Direction | Frame payload |
+|---|---|---|
+| 1 | initiator to relay | `connect:<id>` |
+| 2 | relay to initiator | `R`: 32 fresh random bytes, or the connection closes (below) |
+| 3 | initiator to relay | handshake message 1; its payload starts with `R` (section 6.7) |
+| 4 | relay to backend, on the register's primary stream | admit request: `LE64(seq) \|\| R \|\| message 1` |
+| 5 | backend to relay, same stream | verdict: `LE64(seq) \|\| v`, 9 bytes; `v` is `0x01` accept, `0x00` reject |
+| 6 | relay | on accept: match a parked listen, deliver message 1 as its first frame, bridge |
+
+`seq` is a per-instance counter the relay chooses; it only pairs a
+verdict with its request.
+
+**The relay.**
+
+- It sends `R` only for a registered instance ID; otherwise it closes
+  the connection at once (the refusal below). There is no `ok`.
+- It allows `FirstMessageTimeout` (default 10 s) from sending `R` for
+  message 1, reads at most 512 bytes for it, and requires the exact
+  message 1 length for the instance's purpose (section 6.7): 128 bytes
+  on a relay-assigned (pairing) instance, 129 to 257 bytes on a
+  key-derived (session) instance. Until message 1 has arrived the
+  connect holds one of the relay's handshaking slots.
+- It sends the admit request and waits `AdmitTimeout` (default 5 s)
+  for the verdict with that `seq`. Waiting admit requests are bounded
+  per instance and in total (the waiter ceilings, counted
+  separately), and so is the queue of requests not yet written to the
+  backend; beyond them the connect is refused at once.
+- A verdict frame that is not exactly 9 bytes, or whose `seq` no
+  request is waiting for, is ignored. A verdict byte other than `0x01`
+  is a reject.
+- Until it has the verdict it touches no listen and does not count the
+  connect against its bridge ceiling.
+- **Refusal.** On reject, on no verdict within `AdmitTimeout`, on a
+  silent initiator, on a message 1 of the wrong length, and for an
+  unknown instance ID, the relay closes the initiator's connection with
+  QUIC application error `0x1` and the reason `connect refused`
+  (WebTransport: the session's close with the same code and reason).
+  The refusals are identical apart from their timing.
+- On accept it matches a parked listen as before and delivers message
+  1 as the listen's first frame, before any other bridged frame.
+
+**The backend's check** is stateless and costs at most two DH
+operations and one record lookup (one DH for a stranger who does not
+know the responder's static public key, since `ss` then fails to
+decrypt `s`):
+
+- Session instance: run the responder's message 1 processing (section
+  6.5) with the backend's static key and the session prologue, keeping
+  nothing; require that `s` and the payload decrypt, that the payload
+  is `R || RL || route` with this request's `R` and a valid route
+  (section 6.7), and that a pairing record with local role responder
+  exists for the decrypted initiator static key (section 10, step 3).
+- Pairing instance: require that the ceremony is open (the psk not
+  consumed, the token not expired, no handshake completed), that
+  message 1 is 128 bytes, and that it decrypts under the pairing
+  prologue and the responder's static key with a payload of exactly
+  `R`. The psk is not needed: psk2 uses it only in message 2.
+
+It answers `0x01` if every check passes and `0x00` otherwise. A request
+too short to hold `seq` gets no answer; one with `seq` but no `R` and
+message 1 gets `0x00`.
+
+**Afterwards nothing changes.** The responder on the matched listen
+processes the same message 1 again in full (section 6.5; two more DH
+operations for a genuine connect) and applies every check of sections
+6 to 10. It skips `R`, which it cannot know. A relay that skips
+admission, admits by itself or forwards a different message 1 gains
+nothing it could not do before.
+
+**What the relay learns.** Nothing it did not already know: `R` is its
+own, and message 1 is opaque to it (section 18). Which client
+connects, and whether a client is paired, stay encrypted to the
+backend; the relay sees only that a connect was admitted or refused,
+which it saw before as a handshake that did or did not proceed.
+
+**A captured message 1 cannot be replayed.** `R` is inside the payload
+that `ss` authenticates, so a message 1 recorded at one connect fails
+the check under any other connect's `R`.
+
+**No relay.** A transport with no relay (the in-memory test carriers)
+supplies its own `R`; the handshake does not depend on its value.
 
 ---
 
@@ -483,19 +584,23 @@ exactly what its fields imply aborts the handshake.
 
 | Offset | Length | Field |
 |---|---|---|
-| 0 | 1 | `RL`, route length, 0..128 |
-| 1 | `RL` | route, UTF-8; empty selects the default service |
+| 0 | 32 | `R`, the relay's admission challenge (section 5.5) |
+| 32 | 1 | `RL`, route length, 0..128 |
+| 33 | `RL` | route, UTF-8; empty selects the default service |
 
-`P1 = 1 + RL`; message 1 is 97..225 bytes. There is no client
+`P1 = 33 + RL`; message 1 is 129..257 bytes. There is no client
 instance ID or device ID field: the responder computes the initiator's
 instance ID as `InstanceID(rs)` from the authenticated static key, and
-finds the pairing record by `rs`.
+finds the pairing record by `rs`. The backend's admission check
+(section 5.5) compares `R`; the responder's handshake skips it.
 
 **Session, message 2** (`payload2`): empty. `P2 = 0`; message 2 is
 exactly 48 bytes.
 
-**Pairing, message 1** (`payload1`): empty. `P1 = 0`; message 1 is
-exactly 96 bytes.
+**Pairing, message 1** (`payload1`): `R`, the relay's 32-byte
+admission challenge (section 5.5). `P1 = 32`; message 1 is exactly 128
+bytes. The responder's admission check compares it; its handshake
+skips it.
 
 **Pairing, message 2** (`payload2`, responder to initiator):
 
@@ -506,8 +611,8 @@ exactly 96 bytes.
 `P2 = 32`; message 2 is exactly 80 bytes.
 
 A receiver MUST check the exact frame length before any DH: message 1
-is 96 bytes for pairing and 97..225 bytes for session; message 2 is 80
-bytes for pairing and 48 bytes for session.
+is 128 bytes for pairing and 129..257 bytes for session; message 2 is
+80 bytes for pairing and 48 bytes for session.
 
 ### 6.8 Split and the handshake hash
 
@@ -567,11 +672,14 @@ cannot compute.
 2. It builds the token (section 8.2) and shows it as a QR code or as
    text to paste.
 3. The initiator decodes the token, checks the version and the expiry,
-   and dials `connect:P` at the token's relay URL.
+   and dials `connect:P` at the token's relay URL. The relay answers
+   with its admission challenge `R` (section 5.5).
 4. Both sides run the handshake with purpose `pair`, relay instance ID
    `P`, `rs` = the token's responder static key and `psk` = the
-   token's psk. Message 1 has an empty payload; message 2 carries the
-   pairing secret.
+   token's psk. Message 1's payload is `R`; the relay delivers it to a
+   parked listen only once the responder has admitted it (the ceremony
+   is open and message 1 decrypts under the token). Message 2 carries
+   the pairing secret.
 5. The initiator sends the confirm record (section 7).
 6. Each side derives the confirmation code (section 8.5) and shows it.
    The responder shows it only after the confirm record verifies; the
@@ -714,7 +822,8 @@ recomputable from the key.
 ## 10. Session (reconnect)
 
 1. The initiator loads its record (local role `0x01`) and dials
-   `connect:<peer instance ID>` at the record's relay URL.
+   `connect:<peer instance ID>` at the record's relay URL. The relay
+   answers with its admission challenge `R` (section 5.5).
 2. Both sides run the handshake with purpose `session`, relay instance
    ID = the responder's instance ID, `rs` = the record's peer static
    key on the initiator, and `psk` = the record's pairing secret.
@@ -722,7 +831,9 @@ recomputable from the key.
    record whose peer static key equals `rs` and whose local role is
    `0x02`. If none exists it aborts silently (section 14). Otherwise it
    uses that record's pairing secret as the psk for message 2.
-4. Message 1 carries the route. Message 2 has an empty payload.
+4. Message 1 carries `R` and the route. The backend admits it at the
+   relay first (section 5.5); the responder on the matched listen then
+   runs steps 2 and 3 again in full. Message 2 has an empty payload.
 5. The initiator sends the confirm record. The responder delivers the
    session, with peer ID `InstanceID(rs)` and the route from message 1,
    only after the confirm record verifies (section 7).
@@ -1071,7 +1182,9 @@ each SDK uses its own idiom.
 | Payload fields out of range or with trailing bytes | abort | handshake failure |
 | Session: no record for `rs` with local role responder | abort | (responder) unknown peer; (initiator) handshake failure |
 | Pairing: psk consumed or expired | abort | handshake failure (initiator); token used or expired (responder) |
-| Handshake not complete, including the confirm record, within the deadline (default 10 s; on the responder from the first byte it reads after its listen is parked, since the relay does not signal a match; on the initiator from the relay's `ok`) | abort | timeout |
+| Handshake not complete, including the confirm record, within the deadline (default 10 s; on the responder from the first byte it reads after its listen is parked, since the relay does not signal a match; on the initiator from the relay's admission challenge) | abort | timeout |
+| Relay: no message 1 within `FirstMessageTimeout`, message 1 of the wrong length, the backend rejects it, no verdict within `AdmitTimeout`, a malformed verdict, or an unknown instance ID (section 5.5) | the relay closes the initiator's connection, code `0x1`, reason `connect refused`; no listen is touched | (initiator) handshake failure |
+| Backend: an admit request whose message 1 fails the check (section 5.5) | verdict `0x00`; no state kept | (backend) nothing |
 | Confirm record missing, malformed, or fails to verify | abort | handshake failure |
 | Stream or primary record tag fails | abort | authentication failure |
 | Unknown record type; close with non-empty plaintext; data after close; unexpected primary data record | abort | protocol error |
@@ -1128,6 +1241,7 @@ There is none. v2 speaks only v2.
 | 1. One handshake, `Noise_IKpsk2_25519_ChaChaPoly_SHA256`, implemented once in C on libsodium; ChaCha20-Poly1305 replaces AES-256-GCM | sections 2, 6 (message layouts 6.5, 6.6) |
 | 2. One long-term X25519 static key per endpoint; pairing psk and responder static key from the QR; fresh 32-byte pairing secret in message 2; both sides store {peer static key, pairing secret}; reconnect with psk = pairing secret; un-pairing deletes the record | sections 3, 6.7, 8.2, 9, 10 |
 | 3. Route, device identity and activation data in encrypted payloads; prologue = `pigeon/v2` \|\| purpose \|\| relay instance ID | sections 6.3, 6.7 |
+| 🎯T97.7: a connect occupies a listen only after the backend admits its message 1, which carries the relay's fresh challenge `R` first in its payload | sections 4, 5.5, 6.7, 8.1, 10, 14 |
 | 4. Responder established only after the first initiator transport record verifies; nothing delivered before | section 7 |
 | 5. Split gives two directional masters; stream key = KDF(master, `pigeon/v2/stream` \|\| opener role \|\| u64 stream number); receiver rejects seen numbers; name inside the first sealed record; record type in the AAD; FIN without close is an error; datagrams with their own key, explicit u64 sequence, 64-entry window; channel ID and fragment header inside the plaintext; replay state changes only after the tag verifies | sections 6.8, 11, 12 |
 | 6. The C core is the only handshake and AEAD implementation | section 2 |
@@ -1166,10 +1280,11 @@ against the relay and the network. It does not protect:
   direction of every frame and datagram, the number of streams, stream
   numbers, record types (so the relay sees when a stream closes),
   datagram sequence numbers, and which connections are pairing
-  ceremonies (relay-assigned hex IDs, and 96-byte versus 97-byte-or-more
-  message 1). The initiator's static key is encrypted, so the relay
-  does not learn which paired client connects except through network
-  metadata.
+  ceremonies (relay-assigned hex IDs, and 128-byte versus
+  129-byte-or-more message 1). The initiator's static key is
+  encrypted, so the relay does not learn which paired client connects
+  except through network metadata; connect admission (section 5.5)
+  shows it only whether the backend admitted a connect.
 - **Availability.** The relay or the network can drop, delay, reset
   or truncate anything. v2 turns that into errors (truncation, reset,
   timeout, session lost); it cannot prevent it. An honest relay bounds
@@ -1181,14 +1296,29 @@ against the relay and the network. It does not protect:
   (per instance and in total) and admitted connects each have a
   ceiling, beyond which requests are refused rather than queued; every
   role on both transports checks the instance ID (1 to 64 base64url
-  characters). Anyone who knows a responder's static public key, which
-  includes the relay, can make the responder do two DH operations and
-  a record lookup per message 1. The responder's handshake deadline
-  starts at the first byte, so a client the relay matches to a listen
-  must send message 1 within `FirstMessageTimeout` (10 s) or the relay
-  closes the bridge and the backend's listen with it. Connects are not
-  authenticated by the relay, so a stranger can still occupy a
-  backend's listens for up to that long per connect.
+  characters). Each source (an IPv4 address or an IPv6 /64) may hold
+  at most `MaxPerSource` connections that have not yet passed their
+  key proof or admission, and both listeners validate a source address
+  with a QUIC Retry before doing any handshake work for it. A connect
+  occupies a backend's listen only after the backend has admitted its
+  message 1 (section 5.5), so a stranger can no longer hold listens by
+  connecting and staying silent or sending garbage. What remains:
+  - A relay the backend is registered with can still deny service;
+    nothing here changes that.
+  - A hostile relay X that a backend also uses can pass relay Y's
+    challenge to a client connecting through X, and so get one
+    admitted connect at Y per genuine connect at X.
+  - Each attempt on a known instance ID costs the backend one small
+    frame on its control stream and one or two DH operations (one
+    when the attacker does not know the backend's static public key),
+    plus a record lookup. Per-source limits bound one address; a flood
+    from many validated addresses can still exceed an instance's
+    pending-admit ceiling and crowd out its clients. Only relay-side
+    verification would stop that, and it would give the relay a
+    stable per-client identifier, a group secret to redistribute, a
+    shared clock or client-held tickets, all rejected.
+  - The existence oracle is unchanged: an unknown instance ID is
+    refused at once, a registered one gets a challenge.
 - **The relay connection itself.** TLS verification of the relay
   (audit H2) protects the bearer token and relay authentication; v2's
   end-to-end guarantees do not depend on it, but relay admission does.
