@@ -320,6 +320,9 @@ type knownDefect struct {
 	id  string
 	sdk string
 	why string
+	// racy: the defect shows only when the receiver is still waiting
+	// when the session aborts, so a run that misses it is not a fix.
+	racy bool
 }
 
 // partition splits bad into real failures and the violations a known
@@ -344,7 +347,7 @@ func partition(sc *scenario, cc combo, bad []string) (fail, known []string) {
 		}
 		fail = append(fail, b)
 	}
-	if d != nil && excused == 0 {
+	if d != nil && excused == 0 && !d.racy {
 		fail = append(fail, fmt.Sprintf("known defect %s no longer reproduces on the %s receiver: remove it from the scenario (%s)", d.id, d.sdk, d.why))
 	}
 	return fail, known

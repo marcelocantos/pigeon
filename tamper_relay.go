@@ -58,10 +58,10 @@ type TamperRule struct {
 	// -1 means every frame from N on).
 	Count int `json:"count,omitempty"`
 	// Action: drop, dup, delay, reorder, truncate, flip, inject, replay,
-	// splice, fin, reset, clone.
+	// splice, splicein, fin, reset, clone.
 	Action string `json:"action"`
 	// Arg: delay in ms; truncate length (0 = half); flip byte offset
-	// (-1 = middle); inject length (0 = 32); replay index within the
+	// (-1 = middle, -2 = the last byte, -3 the one before); inject length (0 = 32); replay index within the
 	// same (Dir, Chan) recording.
 	Arg int `json:"arg,omitempty"`
 	// Target is the chan a spliced frame is delivered on (same Dir).
@@ -244,6 +244,25 @@ func (b *tamperBridge) rng(dir string) *rand.Rand {
 }
 
 func (b *tamperBridge) key(dir, ch string) string { return dir + "/" + ch }
+
+// recordedFrame returns the original frame idx of (dir, ch), waiting up
+// to wait for it to be seen.
+func (b *tamperBridge) recordedFrame(dir, ch string, idx int, wait time.Duration) []byte {
+	deadline := time.Now().Add(wait)
+	for {
+		b.mu.Lock()
+		fr := b.rec[b.key(dir, ch)]
+		var out []byte
+		if idx < len(fr) {
+			out = append([]byte(nil), fr[idx]...)
+		}
+		b.mu.Unlock()
+		if out != nil || time.Now().After(deadline) {
+			return out
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
 
 func (b *tamperBridge) pipeFor(dir, ch string) *tamperPipe {
 	b.mu.Lock()
@@ -586,6 +605,12 @@ func (p *tamperPipe) handle(msg []byte) bool {
 		case "flip":
 			for i := range out {
 				off := r.Arg
+				switch {
+				case off == -1:
+					off = len(out[i]) / 2
+				case off < -1:
+					off = len(out[i]) + off + 1 // -2 is the last byte
+				}
 				if off < 0 || off >= len(out[i]) {
 					off = len(out[i]) / 2
 				}
@@ -618,6 +643,20 @@ func (p *tamperPipe) handle(msg []byte) bool {
 				fire(r, "no such target "+r.Target+": dropped")
 			}
 			out = nil
+		case "splicein":
+			// Insert, before this frame, the original frame with the same
+			// index (or Arg, when > 0) of another stream (Target) of the
+			// same direction: a foreign frame in this stream's place.
+			idx := n
+			if r.Arg > 0 {
+				idx = r.Arg
+			}
+			if f := b.recordedFrame(p.dir, r.Target, idx, 2*time.Second); f != nil {
+				out = append([][]byte{f}, out...)
+				fire(r, fmt.Sprintf("frame %d of %s inserted before this frame", idx, r.Target))
+			} else {
+				fire(r, "no frame to insert from "+r.Target)
+			}
 		case "fin":
 			ended, endErr = true, io.EOF
 			fire(r, "stream ended after this frame")
