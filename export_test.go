@@ -35,3 +35,17 @@ func ProbeRelayWebTransport(ctx context.Context, relayURL string, tlsCfg *tls.Co
 // BufferedStreamCount is the number of unmatched incoming streams
 // currently parked for AcceptStream.
 func (s *Session) BufferedStreamCount() int { return s.bufferedStreamCount() }
+
+// Test hooks for 🎯T97.12: what a session holds per stream.
+
+// LiveStreams is the number of streams the session's core holds: opened or
+// accepted and not yet released.
+func (s *Session) LiveStreams() int { return s.core.StreamCount() }
+
+// TransportHandles is the number of stream handles the session's
+// transport holds (the primary stream's among them).
+func (s *Session) TransportHandles() int {
+	s.tr.mu.Lock()
+	defer s.tr.mu.Unlock()
+	return len(s.tr.handles)
+}

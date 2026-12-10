@@ -62,6 +62,7 @@ func newSessionTransport(ctx context.Context, carrier *transport) *sessionTransp
 
 var _ cwire.GoTransport = (*sessionTransport)(nil)
 var _ cwire.StreamReleaser = (*sessionTransport)(nil)
+var _ cwire.ReadStopper = (*sessionTransport)(nil)
 var _ cwire.Aborter = (*sessionTransport)(nil)
 
 // Abort closes the current carrier with the v2 abort code when the C core
@@ -244,15 +245,30 @@ func (t *sessionTransport) RecvDatagram() ([]byte, error) {
 	}
 }
 
+// StopReading stops reading the stream behind handle (STOP_SENDING) and
+// ends a Read blocked on it. The handle stays valid until ReleaseStream.
+func (t *sessionTransport) StopReading(handle unsafe.Pointer) {
+	if rwc := t.lookup(handle); rwc != nil {
+		cancelRead(rwc)
+	}
+}
+
+// ReleaseStream gives the stream behind handle up. It cancels the
+// stream's read side first, as the ngtcp2 transport's release does: an
+// incoming QUIC stream's slot returns to the peer only once its
+// application has read it to the end or stopped reading it, so a stream
+// the application finished with but did not read to its end would hold
+// one of the peer's allowance of streams for the life of the session.
 func (t *sessionTransport) ReleaseStream(handle unsafe.Pointer) {
 	if handle == nil {
 		return
 	}
 	t.mu.Lock()
-	_, ok := t.handles[handle]
+	rwc, ok := t.handles[handle]
 	delete(t.handles, handle)
 	t.mu.Unlock()
 	if ok {
+		cancelRead(rwc)
 		C.free(handle)
 	}
 }

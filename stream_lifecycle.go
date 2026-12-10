@@ -147,7 +147,7 @@ func (s *Session) sendGoAway() {
 		slog.Debug("session: go-away open", "err", err)
 		return
 	}
-	_ = st.CloseWrite()
+	_ = st.Close()
 }
 
 func (s *Session) bufferedStreamCount() int {

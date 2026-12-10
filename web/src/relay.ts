@@ -240,7 +240,14 @@ export class Carrier {
     this.enqueue(this.conn.primaryID, (w) => w.close());
   }
 
+  /**
+   * Gives stream id up: stops reading it (STOP_SENDING, so the peer's slot
+   * for the stream returns even if its direction was never read to the
+   * end) and releases the core's handle. The write side is left alone: a
+   * close record and FIN already queued are still delivered.
+   */
   release(id: number): void {
+    this.ios.get(id)?.reader?.cancel();
     this.ios.delete(id);
     this.conn.release(id);
   }
@@ -820,9 +827,24 @@ export class Stream {
     this.session.carrier.flush();
     if (r.kind === "data") return r.data;
     if (r.code === Status.EOF) {
-      this.readEnd = null;
-      this.maybeRelease();
-      return null;
+      // A verified close record. The peer's direction is not over until
+      // its FIN: read on, so bytes after the close record are seen (the
+      // core aborts the session on them, section 11.7) and are not left
+      // unread behind a cached end. An honest peer sends the FIN straight
+      // after the close record.
+      await this.session.carrier.pull(id);
+      this.live();
+      const after = this.core.recv();
+      this.session.carrier.flush();
+      if (after.kind === "error" && after.code === Status.EOF) {
+        this.readEnd = null;
+        this.maybeRelease();
+        return null;
+      }
+      const err = new PigeonError(after.kind === "error" ? after.code : Status.PROTOCOL,
+        `stream "${this.name}" recv after the close record`);
+      this.session.fail(err);
+      throw err;
     }
     const err = new PigeonError(r.code, `stream "${this.name}" recv`);
     if (r.code === Status.TRUNCATED || r.code === Status.RESET) {
@@ -851,9 +873,32 @@ export class Stream {
     this.maybeRelease();
   }
 
-  /** Same as closeWrite. */
-  close(): Promise<void> {
-    return this.closeWrite();
+  /**
+   * Finishes the stream in both directions: this side's close record and
+   * FIN go out if they have not, the stream stops reading (a peer still
+   * sending is told to stop, and its slot for the stream returns even if
+   * its direction was never read to the end), and the stream's keys and
+   * handle are released at once. A recv in progress rejects; later calls
+   * reject. Use closeWrite for the half-close. Safe to call more than
+   * once.
+   */
+  async close(): Promise<void> {
+    if (!this.core.ptr) return;
+    let failure: unknown;
+    if (!this.writeDone && !this.session.isEnded) {
+      try {
+        await this.closeWrite();
+      } catch (e) {
+        failure = e;
+      }
+    }
+    this.readEnd ??= new PigeonError(Status.STATE, `stream "${this.name}" is closed`);
+    this.writeDone = true;
+    this.release();
+    // A close record the peer's stop (or a lost connection) kept from being
+    // sent is not a failure of close: the stream is finished either way.
+    const benign = failure instanceof PigeonError && (failure.code === Status.STATE || failure.code === Status.ERR);
+    if (failure !== undefined && !benign) throw failure;
   }
 
   /** Aborts both directions (RESET_STREAM). */

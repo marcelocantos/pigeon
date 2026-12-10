@@ -8,7 +8,8 @@
 //
 // Multiplex, both directions: type u8 || stream id u32 BE || length u32
 // BE || payload. Types: 1 open, 2 data, 3 fin, 4 reset, 5 datagram,
-// 6 close (id = application error code). This side numbers the streams
+// 6 close (id = application error code), 7 stop (STOP_SENDING: this
+// side stops reading the stream; its write side is untouched). This side numbers the streams
 // it opens 1, 3, 5, ...; the bridge numbers the others 2, 4, 6, ...
 
 import net from "node:net";
@@ -21,6 +22,7 @@ const FIN = 3;
 const RESET = 4;
 const DATAGRAM = 5;
 const CLOSE = 6;
+const STOP = 7;
 const HEADER = 9;
 
 interface Remote {
@@ -77,7 +79,12 @@ class TcpTransport implements PigeonTransport {
   private makeStream(id: number): PigeonBidiStream {
     const readable = new ReadableStream<Uint8Array>({
       start: (c) => { this.remotes.set(id, { readable: c, ended: false }); },
-      cancel: () => { this.send(RESET, id, new Uint8Array(0)); },
+      cancel: () => {
+        // The reader stopped reading: what the bridge still sends is dropped.
+        const r = this.remotes.get(id);
+        if (r) r.ended = true;
+        try { this.send(STOP, id, new Uint8Array(0)); } catch { /* closed */ }
+      },
     });
     const writable = new WritableStream<Uint8Array>({
       write: (d) => this.send(DATA, id, d),

@@ -331,7 +331,14 @@ ciphertext.
 Stream lifecycle (Go Session): `CloseWrite()` sends a sealed close record
 and QUIC STREAM FIN (write half-close; the peer's `Recv` returns `io.EOF`,
 while a FIN without a close record is `ErrStreamTruncated`); `Reset()` is
-RESET_STREAM + STOP_SENDING; `Close()` is `CloseWrite()`, not abort. WebTransport Sessions and the C ngtcp2 transport emit
+RESET_STREAM + STOP_SENDING; `Close()` finishes the stream in both
+directions: it sends the close record and FIN if they have not gone, stops
+reading, wipes the stream's keys and returns its QUIC stream slot, whether
+or not the peer's direction was read to its end. Call it on every stream you
+are done with: a QUIC peer may have only 100 incoming streams open, and a
+stream's slot returns only once it is read to its end or closed. After the
+close record the receive that reads it goes on to the stream's FIN, and
+bytes after it abort the session. WebTransport Sessions and the C ngtcp2 transport emit
 the same signals on a live carrier (`RegisterArgs.WebTransport`,
 `pigeon_stream_close_write` / `pigeon_stream_reset`). `Session.GoAway()` refuses new streams and leaves
 in-flight ones up; `Session.Close()` still aborts the connection.
