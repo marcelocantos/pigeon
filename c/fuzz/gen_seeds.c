@@ -252,6 +252,48 @@ static void pairing_seeds(void)
     write_seed("pairing_ceremony", "initiator-reject", &s);
 }
 
+// Connect admission (fuzz_admission.c): [mode][R][message 1 or script].
+static void admission_seeds(void)
+{
+    uint8_t m[512], req[600];
+    uint8_t r[32];
+    memset(r, 0x52, sizeof(r));
+    uint8_t session_payload[36] = {0};
+    memcpy(session_payload, r, 32);
+    session_payload[32] = 3;
+    memcpy(session_payload + 33, "api", 3);
+    seed s = {0};
+
+    // The session check, a message 1 that carries R and a route.
+    put_u8(&s, 0x00);
+    put(&s, r, sizeof(r));
+    put(&s, m, message1(m, session_payload, sizeof(session_payload)));
+    write_seed("admission", "session", &s);
+
+    // The pairing check, a message 1 whose payload is R.
+    s.n = 0;
+    put_u8(&s, 0x01);
+    put(&s, r, sizeof(r));
+    put(&s, m, message1(m, r, sizeof(r)));
+    write_seed("admission", "pairing", &s);
+
+    // The serve loop: an admit request (seq || R || message 1), a short
+    // one, a malformed one, then the end of the control stream.
+    s.n = 0;
+    put_u8(&s, 0x02);
+    put(&s, r, sizeof(r));
+    size_t n1 = message1(m, session_payload, sizeof(session_payload));
+    memset(req, 0, 8);
+    req[0] = 7;
+    memcpy(req + 8, r, 32);
+    memcpy(req + 40, m, n1);
+    ev(&s, EV_PRIMARY, req, 40 + n1);
+    ev(&s, EV_PRIMARY, req, 5);
+    ev(&s, EV_PRIMARY, req, 12);
+    ev(&s, EV_FIN(0), NULL, 0);
+    write_seed("admission", "serve", &s);
+}
+
 static void noise_seeds(void)
 {
     uint8_t m[512];
@@ -667,6 +709,7 @@ int main(int argc, char **argv)
     fuzz_keypair(&g_eph, 0x70);
     session_seeds();
     pairing_seeds();
+    admission_seeds();
     noise_seeds();
     codec_seeds();
     record_seeds();
