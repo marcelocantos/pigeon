@@ -22,7 +22,10 @@
 
    Not here: a party in a session with itself. Pairing cannot produce a
    record whose peer key is the party's own, since the two keys come
-   from two devices. *)
+   from two devices.
+
+   Message 1 carries the relay's admission challenge R, which the
+   initiator reads from the network, as in session.pv. *)
 
 
 (* ---- Lemmas ---------------------------------------------------------- *)

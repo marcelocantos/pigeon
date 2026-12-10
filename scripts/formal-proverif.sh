@@ -75,6 +75,12 @@ KB3a kci-b true not (event(RespAccept(session,psk,exp(g,skA[]),exp(g,skB[]),r,p2
 KB3b kci-b true not (event(RespAccept(session,psk,exp(g,skA[]),exp(g,skB[]),r,p2,k1,k2)) && attacker(k2))
 KB3c kci-b true not (event(RespAccept(session,psk,exp(g,skA[]),exp(g,skB[]),r,p2,k1,k2)) && attacker_p1(k1))
 KB3d kci-b true not (event(RespAccept(session,psk,exp(g,skA[]),exp(g,skB[]),r,p2,k1,k2)) && attacker_p1(k2))
+AD1 admission true event(Admit(session,rid,exp(g,skB[]),ri,R,m,o)) ==> event(Made(session,rid,ri,exp(g,skB[]),R,m)) || event(PairedWith(ri))
+AD2 admission true event(Admit(pair,pid,exp(g,skB[]),exp(g,skA[]),R,m,o)) ==> event(Made(pair,pid,exp(g,skA[]),exp(g,skB[]),R,m))
+AX1 admission false not event(YMatch(ownAtt,exp(g,skA[]),R,m))
+AX2 admission true inj-event(YMatch(ownAtt,exp(g,skA[]),R,m)) ==> inj-event(Made(p,rid,exp(g,skA[]),exp(g,skB[]),R,m))
+AS1 admission false not event(Admit(session,rid,exp(g,skB[]),exp(g,skA[]),R,m,ownA))
+AS2 admission false not event(Admit(pair,pid,exp(g,skB[]),exp(g,skA[]),R,m,ownA))
 EOF
 }
 
@@ -109,6 +115,9 @@ M18 confirm PV3 B's user accepts without looking at A's screen
 M19 confirm PV1,PV2 the peer's verdict value is not checked
 M20 kci-a KA1,KA4 no es DH in message 1
 M21 kci-b KB1 no se DH in message 2
+M23 admission AD1,AD2 the backend does not compare message 1's R with the request's
+M24 admission AD1 the backend does not look up a pairing record for the initiator key
+M25 admission AX2 the relay reuses one admission challenge
 EOF
 }
 

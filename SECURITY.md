@@ -81,6 +81,17 @@ under `examples/`, and test fixtures and harnesses (`cmd/pigeon-journey`,
     (🎯T97.15), so a relay the endpoint also uses cannot forward another
     relay's challenge and register or listen as the endpoint there. The
     model assumes TLS 1.3 gives every handshake its own exporter.
+  - Connect admission: the backend admits a session message 1 only if
+    a holder of a key it is paired with made it, for that very relay
+    challenge; a captured message 1 is never admitted under another
+    challenge. Admission is not bound to the relay connection, and
+    section 18 concedes what follows: a relay X that a client connects
+    through can spend another relay Y's challenge, and gains one
+    connect admitted at Y, holding one of the backend's listens there,
+    for each genuine connect the client makes through X. It gains no
+    data, no pairing and no session. The binding was not made because
+    a browser client cannot read a TLS exporter, so it could not be
+    mandatory.
   The limits are listed at the top of `formal/proverif/pigeon-v2.pvl`:
   perfect cryptography; record counters and replay windows left to the
   TLA+ models; compromise of a static key with the pairing secrets

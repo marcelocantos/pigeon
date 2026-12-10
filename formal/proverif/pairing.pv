@@ -22,7 +22,12 @@
    attacker more.
 
    Phase 1 is total compromise of the long-term state that outlives a
-   ceremony: skA, skB and every QR psk go to the attacker. *)
+   ceremony: skA, skB and every QR psk go to the attacker.
+
+   Message 1's payload is exactly R, the relay's admission challenge
+   (sections 5.5, 6.7). The relay is the attacker here, so A reads R
+   from the network and B's handshake skips it; admission.pv models the
+   backend's check of R. *)
 
 table qrSecrets(key).    (* only so phase 1 can reveal them *)
 

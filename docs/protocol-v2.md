@@ -439,6 +439,16 @@ which it saw before as a handshake that did or did not proceed.
 that `ss` authenticates, so a message 1 recorded at one connect fails
 the check under any other connect's `R`.
 
+**`R` is not bound to the connection.** Unlike the relay-auth proof
+(section 5.3), message 1 does not cover a TLS exporter, because a
+browser client cannot read one and so the binding could not be
+mandatory. A relay that the client connects through can therefore
+spend another relay's `R`; section 18 says what that gains.
+`formal/proverif/admission.pv` checks the rest of this section: the
+backend admits a session message 1 only if a holder of a paired key
+made it for that `R` (AD1), and a pairing message 1 carrying a key only
+if that key's holder made it for that `R` (AD2).
+
 **No relay.** A transport with no relay (the in-memory test carriers)
 supplies its own `R`; the handshake does not depend on its value.
 
@@ -1345,9 +1355,23 @@ against the relay and the network. It does not protect:
   connecting and staying silent or sending garbage. What remains:
   - A relay the backend is registered with can still deny service;
     nothing here changes that.
-  - A hostile relay X that a backend also uses can pass relay Y's
-    challenge to a client connecting through X, and so get one
-    admitted connect at Y per genuine connect at X.
+  - **Admission is not bound to the relay connection (accepted).** A
+    relay X that a client connects through (whether or not the backend
+    uses X) can open its own connect to the backend's instance at
+    relay Y, give the client Y's challenge `R` as its own, and forward
+    the client's message 1 to Y. The backend admits it, and Y matches
+    one of the backend's parked listens to X's connection. What X
+    gains: one connect admitted at Y, holding one of the backend's
+    listens there, for each genuine connect the client makes through X
+    (`formal/proverif/admission.pv`: AX1 shows the trace, AX2 the
+    bound, since Y's `R` is fresh per connect). What it does not gain:
+    any data, a pairing or a session. Message 2 and everything after
+    are keyed by the client's ephemeral and static keys (and, for a
+    session, the pairing secret), which X never has, so X can only
+    forward the client's traffic, as any relay can, or let the listen
+    time out. Binding `R` to the TLS connection would remove this, but
+    a browser client has no TLS exporter, so the binding could not be
+    mandatory, and an optional one would not stop X.
   - Each attempt on a known instance ID costs the backend one small
     frame on its control stream and one or two DH operations (one
     when the attacker does not know the backend's static public key),

@@ -33,7 +33,9 @@
    Left out, relative to pairing.pv: tokens B shows only to attacker
    devices (a copied token gives the attacker the same, and there B's
    user has no honest screen to compare with), phase-1 compromise, and
-   expiry. Single use is over-approximated as in pairing.pv. *)
+   expiry. Single use is over-approximated as in pairing.pv. Message 1
+   carries the relay's admission challenge R, from the network, as in
+   pairing.pv. *)
 
 (* ---- Lemmas ---------------------------------------------------------- *)
 

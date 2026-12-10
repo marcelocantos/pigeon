@@ -19,7 +19,12 @@
    never leaves the encryption. Real routes are guessable strings; secrecy
    against guessing would need an equivalence query, which is not here.
    Composition with pairing is argued, not checked: this model starts
-   from the records pairing.pv shows pairing produces. *)
+   from the records pairing.pv shows pairing produces.
+
+   Message 1's payload is R || RL || route (section 6.7): R is the
+   relay's admission challenge (section 5.5). The relay is the attacker
+   here, so A reads R from the network and B's handshake skips it;
+   admission.pv models the backend's check of R. *)
 
 table pairingSecrets(key).    (* only so phase 1 can reveal them *)
 

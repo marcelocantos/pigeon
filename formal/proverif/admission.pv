@@ -1,0 +1,214 @@
+(* Copyright 2026 Marcelo Cantos
+   SPDX-License-Identifier: Apache-2.0
+
+   Pigeon v2 connect admission, docs/protocol-v2.md section 5.5 (🎯T97.7,
+   🎯T97.16). Run: proverif -lib pigeon-v2.pvl admission.pv
+
+   A connect reaches one of the backend's parked listens only after the
+   backend admits its handshake message 1. Relay Y answers connect:<id>
+   with a fresh challenge R, reads message 1 (whose payload starts with
+   R, section 6.7), and sends R || message 1 to the backend on the
+   backend's register control stream. The backend's check is stateless:
+   for a session instance, message 1 decrypts under its static key, a
+   pairing record exists for the initiator static key it carries, and
+   the payload starts with this request's R; for a pairing instance,
+   message 1 decrypts under the pairing prologue and its static key, and
+   the payload is exactly R.
+
+   Y is honest. Its connections from A, and B's control stream, are TLS
+   (private channels). The attacker (strangers who know the instance IDs)
+   opens any number of connections of its own to Y and sends any message
+   1 there. It also knows B's static public key (the relay sees it in
+   relay authentication, section 18) and B's pairing instance IDs.
+
+   B is paired with A, and with devices the attacker controls
+   (PairedWith). A connects to B through Y on its own TLS connections,
+   and also through relay X, which the attacker runs: there the attacker
+   chooses R and sees message 1. B also runs open pairing ceremonies; A
+   holds their tokens.
+
+   Events carry ghost arguments the real parties do not have: Admit
+   carries the owner of the Y connection the request came from (ownA or
+   ownAtt), which only Y knows, and B's verdict carries the initiator
+   static key B decrypted, which the real verdict does not and which Y
+   uses only in its event YMatch.
+
+   Not modelled: the handshake after admission (session.pv, pairing.pv
+   and the compromise models cover it, R included), the psk (pairing
+   admission does not use it), ceremony expiry and single use, deadlines
+   and the relay's ceilings (section 5.5's flood residue), and the
+   relay's listen matching after an accept. *)
+
+free relayY: bitstring.
+free relayX: bitstring.
+const ownA: bitstring.            (* a Y connection A opened *)
+const ownAtt: bitstring.          (* a Y connection the attacker opened *)
+const v_admit: bitstring.         (* verdict 0x01 *)
+free r_fixed: bitstring [private].    (* used only by mutant M25 *)
+
+(* B's session pairing records, by initiator static key. *)
+table bRecords(G).
+
+(* Made(purpose, instance ID, initiator static, responder static, R,
+   message 1): an honest initiator sent this message 1 for challenge R.
+   Admit(purpose, instance ID, responder static, initiator static, R,
+   message 1, owner): B admitted it on a request from a Y connection of
+   that owner. *)
+event Made(bitstring, bitstring, G, G, bitstring, bitstring).
+event Admit(bitstring, bitstring, G, G, bitstring, bitstring, bitstring).
+(* YMatch(owner, initiator static, R, message 1): Y got B's accept for a
+   connect on a connection of that owner, and so matches one of B's
+   listens to it. *)
+event YMatch(bitstring, G, bitstring, bitstring).
+event PairedWith(G).
+
+(* ---- Lemmas ---------------------------------------------------------- *)
+
+(* AD1: B admits a session message 1 only if a holder of a key B is
+   paired with made it, for that very R: A made exactly this message 1
+   for this R, or the initiator key is one of the attacker's paired
+   devices. A stranger (any other key) is never admitted, and A's
+   message 1 is never admitted under any R but its own. Mutants: M23
+   (B does not compare R: a message 1 A made for one R is admitted under
+   another), M24 (no record lookup: a stranger's key is admitted). *)
+query rid: bitstring, ri: G, R: bitstring, m: bitstring, o: bitstring;    (* @AD1 *)
+  event(Admit(session, rid, exp(g, skB), ri, R, m, o))
+  ==> event(Made(session, rid, ri, exp(g, skB), R, m)) || event(PairedWith(ri)).
+
+(* AD2: B admits a pairing message 1 that carries A's static key only if
+   A made exactly that message 1 for that R. The pairing check cannot
+   tell a stranger from A otherwise: anyone with the instance ID and
+   B's static public key makes a message 1 B admits, with its own key
+   (section 18); the psk stops it at message 2 (pairing.pv, L6). What
+   admission adds for pairing is that a message 1 is good for one R
+   only. Mutant: M23. *)
+query pid: bitstring, R: bitstring, m: bitstring, o: bitstring;    (* @AD2 *)
+  event(Admit(pair, pid, exp(g, skB), exp(g, skA), R, m, o))
+  ==> event(Made(pair, pid, exp(g, skA), exp(g, skB), R, m)).
+
+(* AX1, expected FALSE: section 18's accepted concession. A relay X that
+   A connects through can take a challenge from Y on its own connection,
+   give it to A as X's own, and forward A's message 1 to Y: B admits it,
+   and Y matches one of B's listens on X's connection. Binding R to the
+   TLS connection would stop this, but a browser client has no exporter,
+   so the binding could not be mandatory. *)
+query R: bitstring, m: bitstring;    (* @AX1 *)
+  event(YMatch(ownAtt, exp(g, skA), R, m)).
+
+(* AX2: what AX1 gains is bounded. Each connect on a connection the
+   attacker owns that Y matches with a message 1 carrying A's key
+   matches a distinct message 1 A made, for that R: one matched connect
+   at Y per genuine connect of A's. Y's fresh R per connect bounds it;
+   B's check is stateless. Mutant: M25 (Y reuses one challenge: one
+   message 1 of A's is matched on any number of the attacker's
+   connections). *)
+query p: bitstring, rid: bitstring, R: bitstring, m: bitstring;    (* @AX2 *)
+  inj-event(YMatch(ownAtt, exp(g, skA), R, m))
+  ==> inj-event(Made(p, rid, exp(g, skA), exp(g, skB), R, m)).
+
+(* AS1, AS2, expected FALSE (reachable): B admits A's session message 1
+   and A's pairing message 1 sent on A's own connections to Y. *)
+query rid: bitstring, R: bitstring, m: bitstring;    (* @AS1 *)
+  event(Admit(session, rid, exp(g, skB), exp(g, skA), R, m, ownA)).
+query pid: bitstring, R: bitstring, m: bitstring;    (* @AS2 *)
+  event(Admit(pair, pid, exp(g, skB), exp(g, skA), R, m, ownA)).
+
+(* ---- Processes ------------------------------------------------------- *)
+
+(* A builds message 1 to B (static rs) for instance rid with payload p
+   (section 6.5): e, es, s, ss, payload. *)
+letfun msg1(purpose: bitstring, rid: bitstring, si: privkey, rs: G, ei: privkey, p: bitstring) =
+  let e_i = exp(g, ei) in
+  let (ck3: key, k3: key, h2: bitstring) = msg1_es(purpose, rid, rs, e_i, exp(rs, ei)) in
+  let c_s = aead(k3, n0, h2, G2b(exp(g, si))) in
+  let (ck4: key, k4: key, h3: bitstring) = msg1_ss(ck3, h2, c_s, exp(rs, si)) in
+  (e_i, c_s, aead(k4, n0, h3, p)).
+
+(* A connects to B's session instance over ch: reads R, sends message 1
+   with payload R || RL || route. *)
+let ConnectSession(ch: channel) =
+  in(ch, R: bitstring);
+  new route[]: bitstring;
+  new ei[]: privkey;
+  let rid = instid(exp(g, skB)) in
+  let m = msg1(session, rid, skA, exp(g, skB), ei, p1(R, route)) in
+  event Made(session, rid, exp(g, skA), exp(g, skB), R, m);
+  out(ch, m).
+
+(* A connects to B's pairing instance pid over ch: payload exactly R. *)
+let ConnectPair(ch: channel, pid: bitstring) =
+  in(ch, R: bitstring);
+  new ei[]: privkey;
+  let m = msg1(pair, pid, skA, exp(g, skB), ei, R) in
+  event Made(pair, pid, exp(g, skA), exp(g, skB), R, m);
+  out(ch, m).
+
+(* Y serves one connect on ch, owned by o, for the instance whose
+   control stream is ctrl (section 5.5 steps 2 to 5). The verdict comes
+   back on a channel private to this request, which is what seq does. *)
+let RelayConnect(ch: channel, o: bitstring, ctrl: channel) =
+  new R[]: bitstring;                                         (* not:M25 *)
+  (*only:M25 let R = r_fixed in *)
+  out(ch, R);
+  in(ch, m: bitstring);
+  new v[m]: channel;                                          (* one per request *)
+  out(ctrl, (R, m, o, v));
+  in(v, (=v_admit, ri: G));
+  event YMatch(o, ri, R, m).
+
+(* B's admission check for its session instance. *)
+let AdmitSession(ctrl: channel) =
+  in(ctrl, (R: bitstring, m: bitstring, o: bitstring, v: channel));
+  let (e_i: G, c_s: bitstring, c_p1: bitstring) = m in
+  let rid = instid(exp(g, skB)) in
+  let (ck3: key, k3: key, h2: bitstring) =
+    msg1_es(session, rid, exp(g, skB), e_i, exp(e_i, skB)) in
+  let G2b(rs) = adec(k3, n0, h2, c_s) in
+  get bRecords(=rs) in                                        (* not:M24 *)
+  let (ck4: key, k4: key, h3: bitstring) = msg1_ss(ck3, h2, c_s, exp(rs, skB)) in
+  let p1(R1: bitstring, route: bitstring) = adec(k4, n0, h3, c_p1) in
+  if R1 = R then                                              (* not:M23 *)
+  event Admit(session, rid, exp(g, skB), rs, R, m, o);
+  out(v, (v_admit, rs)).
+
+(* B's admission check for its open pairing ceremony pid. *)
+let AdmitPair(ctrl: channel, pid: bitstring) =
+  in(ctrl, (R: bitstring, m: bitstring, o: bitstring, v: channel));
+  let (e_i: G, c_s: bitstring, c_p1: bitstring) = m in
+  let (ck3: key, k3: key, h2: bitstring) =
+    msg1_es(pair, pid, exp(g, skB), e_i, exp(e_i, skB)) in
+  let G2b(rs) = adec(k3, n0, h2, c_s) in
+  let (ck4: key, k4: key, h3: bitstring) = msg1_ss(ck3, h2, c_s, exp(rs, skB)) in
+  let R1: bitstring = adec(k4, n0, h3, c_p1) in
+  if R1 = R then                                              (* not:M23 *)
+  event Admit(pair, pid, exp(g, skB), rs, R, m, o);
+  out(v, (v_admit, rs)).
+
+process
+  out(c, exp(g, skA));
+  out(c, exp(g, skB));
+  (
+    (* B's session instance: its control stream at Y. *)
+    (new ctrlS: channel;
+     (  (! AdmitSession(ctrlS))
+        (* B is paired with A ... *)
+      | insert bRecords(exp(g, skA))
+        (* ... and with devices the attacker controls. *)
+      | (! in(c, x: privkey); event PairedWith(exp(g, x)); insert bRecords(exp(g, x)))
+        (* A connects through Y on its own TLS connections. *)
+      | (! new tls[]: channel; (RelayConnect(tls, ownA, ctrlS) | ConnectSession(tls)))
+        (* The attacker's own connections to Y. *)
+      | (! RelayConnect(c, ownAtt, ctrlS))
+        (* A connects through relay X, which the attacker runs. *)
+      | (! ConnectSession(c))
+     ))
+    (* B's open pairing ceremonies; the instance ID is public. *)
+  | (! new pid: bitstring;
+       out(c, pid);
+       new ctrlP: channel;
+       (  (! AdmitPair(ctrlP, pid))
+        | (! new tls[]: channel; (RelayConnect(tls, ownA, ctrlP) | ConnectPair(tls, pid)))
+        | (! RelayConnect(c, ownAtt, ctrlP))
+        | (! ConnectPair(c, pid))
+       ))
+  )

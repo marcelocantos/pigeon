@@ -165,6 +165,13 @@ falsified on a mutant, within the abstractions listed at the top of
   with the key holder on role, ID and challenge (RA1); the proof covers
   the TLS exporter of its connection, so a relay accepts only a proof
   made on a connection to it (RC1, 🎯T97.15).
+- `admission.pv`: connect admission (section 5.5). The backend admits a
+  session message 1 only from a holder of a paired key, for that relay
+  challenge R (AD1), and a pairing message 1 carrying A's key only if A
+  made it for that R (AD2). Accepted concession, expected false: a relay
+  the client connects through can spend another relay's R (AX1), one
+  admitted connect per genuine connect (AX2). Message 1 carries R in
+  every model.
 Not modelled: counters and replay windows (TLA+'s), a static key leaked
 with the pairing secrets intact, both parties compromised at once,
 token expiry, and composition of the models with each other.
