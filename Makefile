@@ -508,9 +508,11 @@ bullseye-prereq: $(SODIUM_SENTINEL)
 #   check-fuzz-surface   every attack-surface entry point has a fuzz harness
 #   check-secrets        no variable-time comparison; key material wiped
 #   check-hardening-tests  the hardening inspector fails on each missing flag
+#   check-fuzz-coverage  corpus coverage of c/src has not moved (ratchet)
 # check-hardening (below) inspects built artifacts and is not part of it.
-.PHONY: c-security check-fuzz-surface check-secrets check-hardening-tests check-hardening
-c-security: check-fuzz-surface check-secrets check-hardening-tests
+.PHONY: c-security check-fuzz-surface check-secrets check-hardening-tests check-fuzz-coverage \
+        check-hardening
+c-security: check-fuzz-surface check-secrets check-hardening-tests check-fuzz-coverage
 
 check-fuzz-surface:
 	python3 -I scripts/check-fuzz-surface.py
@@ -520,6 +522,20 @@ check-secrets:
 
 check-hardening-tests:
 	python3 -I scripts/tests/test_check_hardening.py
+
+# Line and branch coverage of c/src under the checked-in corpus, per file,
+# against c/fuzz/coverage-baseline.txt, in both directions. Needs clang
+# with libFuzzer (FUZZ_CC) and the vendored deps; run
+# `python3 scripts/fuzz-coverage.py update` to move the baseline, and
+# commit it with the change that moved coverage.
+# No prerequisites: bullseye-prereq has already amalgamated, and a make
+# that rebuilds dist/ under the parallel checks would race them.
+check-fuzz-coverage:
+	@if [ -f "$(VENDOR_SENTINEL)" ]; then \
+	   FUZZ_CC="$(FUZZ_CC)" python3 -I scripts/fuzz-coverage.py check; \
+	 else \
+	   echo "check-fuzz-coverage: vendored ngtcp2/quictls not built (run 'make build-vendor-deps')" >&2; exit 1; \
+	 fi
 
 # Builds the artifacts that ship (the relay, the C library, and the
 # Android .so per ABI that has its vendored deps) and inspects them.
