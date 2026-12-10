@@ -19,6 +19,7 @@ relay/pairing/crypto logic themselves.
 make bullseye                     # one-button validation: every SDK + TLC + ProVerif + journey
 make journey                      # v2 journey: every SDK through the relay binary
 make tamper                       # misbehaving relay: every tamper class, every SDK, lossy datagrams (🎯T97.4)
+make flood                        # connect-admission flood: in process and against the built relay binary (🎯T97.16)
 make tamper-mutations             # plant one defect per tamper class in the C core; the harness must go red
 go build -o pigeon ./cmd/pigeon   # build relay server
 go test ./...                     # all Go tests (relay, crypto, protocol, E2E)
@@ -38,7 +39,7 @@ core; `go test ./internal/cgostamp` fails on a stale stamp.
 `make bullseye` is the durable green signal: gofmt, go vet, go build, go test
 (all packages), swift test, kotlin :pigeon:test, web (npm test), the C
 suites, TLC (PairingCeremony, SessionMachine, PathSwitch), ProVerif, the C
-SDK E2E (csdke2e) and the journey. If anything goes red across SDKs, this
+SDK E2E (csdke2e), the journey and the admission flood against the relay binary. If anything goes red across SDKs, this
 is the first thing to run.
 
 ## Package Structure

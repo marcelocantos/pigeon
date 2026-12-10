@@ -617,6 +617,14 @@ check-hardening:
 formal-proverif:
 	bash scripts/formal-proverif.sh
 
+# 🎯T97.16: the connect-admission flood oracle (admission_test.go,
+# admission_binary_test.go) without -short: TestAdmissionFlood in process,
+# and TestAdmissionFloodRelayBinary against the built relay binary on
+# loopback ports. The gotest step of bullseye runs -short, which skips both.
+.PHONY: flood
+flood:
+	go test -count=1 -timeout=180s -run 'TestAdmissionFlood' .
+
 # 🎯T98: every step's log and status go under this checkout, so gates in
 # separate checkouts can run at once. Absolute, because steps change directory.
 BULLSEYE_OUT ?= $(CURDIR)/.build/bullseye
@@ -678,8 +686,13 @@ bullseye: bullseye-prereq
 	@( $(MAKE) --no-print-directory tamper-only > $(BULLSEYE_OUT)/tamper.log 2>&1 \
 	   && echo ok > $(BULLSEYE_OUT)/tamper.status \
 	   || echo fail > $(BULLSEYE_OUT)/tamper.status )
+	@# 🎯T97.16: the flood oracle against the relay binary, alone: it
+	@# floods loopback with 24 strangers and times the paired client.
+	@( $(MAKE) --no-print-directory flood > $(BULLSEYE_OUT)/flood.log 2>&1 \
+	   && echo ok > $(BULLSEYE_OUT)/flood.status \
+	   || echo fail > $(BULLSEYE_OUT)/flood.status )
 	@fail=0; \
-	 for step in gofmt govet gobuild gotest swift-test kotlin web c-security test-c tlc proverif interop journey tamper; do \
+	 for step in gofmt govet gobuild gotest swift-test kotlin web c-security test-c tlc proverif interop journey tamper flood; do \
 	   status=$$(cat $(BULLSEYE_OUT)/$$step.status 2>/dev/null); \
 	   case "$$status" in \
 	     ok)         printf "✓ %s\n" "$$step" ;; \

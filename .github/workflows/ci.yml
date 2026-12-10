@@ -38,6 +38,11 @@ jobs:
       - name: Increase UDP buffer size for QUIC
         run: sudo sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032
       - run: go test ./...
+      # 🎯T97.16: the connect-admission flood against the relay binary
+      # (and in process): strangers flood a backend while a paired client
+      # must connect. `go test ./...` runs it too; this step names it.
+      - name: Flood oracle (strangers flood a backend; the relay binary and in process)
+        run: make flood
       - name: Test published-module shape with private Go cache
         run: |
           sudo apt-get update
