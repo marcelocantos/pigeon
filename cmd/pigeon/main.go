@@ -301,6 +301,7 @@ func main() {
 	// Start the raw QUIC server sharing the same hub.
 	qAddr := ":" + listenQUICPort
 	qsrv := pigeon.NewQUICServer(qAddr, tlsConfig, auth, srv.Hub())
+	installTestSeams(srv) // a no-op in every build but the tamper relay (seams_tamper.go)
 
 	// When using certmagic, start a TCP/TLS listener on the same port
 	// for ACME TLS-ALPN-01 challenges and HTTPS health checks.
