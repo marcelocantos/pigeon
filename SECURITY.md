@@ -52,6 +52,15 @@ under `examples/`, and test fixtures and harnesses (`cmd/pigeon-journey`,
   ProVerif models in `formal/proverif`, within the abstractions those
   models list (perfect cryptography, one role per party, compromise only
   after the honest runs, a record layer reduced to the confirm record).
+- The record layer (`docs/protocol-v2.md` sections 11 and 12) is
+  model-checked by TLC in `formal/RecordLayer.tla` against an attacker
+  that owns the channel (drops, duplicates, reorders, truncates, replays
+  across streams, directions, sessions and between streams and
+  datagrams, and injects): streams deliver an in-order prefix, a clean
+  end only after the close record, no record on another stream or
+  channel, each stream opened once, each datagram at most once, and only
+  authentic datagrams move the replay window. Abstractions (symbolic
+  AEAD, one direction, small bounds) are listed at the top of the model.
 - The C core is fuzzed under AddressSanitizer and UndefinedBehaviorSanitizer
   (`make fuzz`, and in CI).
 - `make journey` runs every SDK against a Go backend through the relay

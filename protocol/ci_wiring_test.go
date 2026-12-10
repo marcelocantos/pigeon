@@ -6,6 +6,7 @@ package protocol_test
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -99,6 +100,48 @@ func TestTLCRunsThroughTheVacuityGate(t *testing.T) {
 	for _, f := range []string{"formal/CutoverProtocol.tla", "formal/CutoverProtocol.cfg"} {
 		if _, err := os.Stat(filepath.Join(root, f)); err == nil {
 			t.Fatalf("%s is back; it modelled a v1 cutover design and nothing ran it", f)
+		}
+	}
+}
+
+// Every TLA+ model in formal/ runs through the vacuity gate, or is named
+// here with the reason it does not. The *OracleBroken forks belong to
+// scripts/ci-oracle-negative-test.sh.
+var tlcModelsNotInTheGate = map[string]string{
+	"LANPath": "🎯T97.2: TLC finds NoSilentPath violated by the Go backend (formal/testdata/LANPath-NoSilentPath.trace.txt)",
+}
+
+func TestEveryTLAModelRunsInTheGate(t *testing.T) {
+	root := repoRoot(t)
+	b, err := os.ReadFile(filepath.Join(root, "scripts", "ci-run-tlc.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed []string
+	for _, line := range strings.Split(string(b), "\n") {
+		if rest, ok := strings.CutPrefix(line, "models=("); ok {
+			listed = strings.Fields(strings.TrimSuffix(rest, ")"))
+		}
+	}
+	if len(listed) == 0 {
+		t.Fatal("scripts/ci-run-tlc.sh has no models=(...) line")
+	}
+	files, err := filepath.Glob(filepath.Join(root, "formal", "*.tla"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		mod := strings.TrimSuffix(filepath.Base(f), ".tla")
+		if strings.HasSuffix(mod, "OracleBroken") || slices.Contains(listed, mod) {
+			continue
+		}
+		if _, ok := tlcModelsNotInTheGate[mod]; !ok {
+			t.Errorf("formal/%s.tla is not run by scripts/ci-run-tlc.sh and has no recorded reason", mod)
+		}
+	}
+	for mod := range tlcModelsNotInTheGate {
+		if slices.Contains(listed, mod) {
+			t.Errorf("%s runs in the gate now; drop it from tlcModelsNotInTheGate", mod)
 		}
 	}
 }

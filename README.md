@@ -752,6 +752,17 @@ Two kinds of model, with different jobs:
   premise of every checked implication (`cmd/tlcgate`), so an invariant
   cannot pass because the states it talks about never happen. These
   models have no attacker; they make no security claim.
+- **Record layer: TLA+ with an attacker.** `formal/RecordLayer.tla`
+  gives the channel to an attacker that drops, duplicates, reorders,
+  truncates, replays across streams, directions, sessions and between
+  streams and datagrams, and injects frames it cannot authenticate.
+  TLC checks that a stream delivers an in-order prefix of what was sent
+  and ends cleanly only after the sender's close record, that no record
+  surfaces on another stream or channel, that a stream opens once and a
+  datagram is delivered at most once, and that only authentic datagrams
+  move the replay window. Each property has a mutant TLC must reject,
+  and the model lists its abstractions (symbolic AEAD, one direction,
+  small bounds).
 
 ```bash
 bash scripts/formal-proverif.sh   # ProVerif lemmas and their mutants
