@@ -97,6 +97,12 @@ var (
 func tamperRelayBinary(t *testing.T) string {
 	t.Helper()
 	tamperBinOnce.Do(func() {
+		// The mutation runner builds the relay once and reuses it: the
+		// relay does not use the C record layer it mutates.
+		if bin := os.Getenv("TAMPER_RELAY_BIN"); bin != "" {
+			tamperBinPath = bin
+			return
+		}
 		dir, err := os.MkdirTemp("", "pigeon-tamper-relay-*")
 		if err != nil {
 			tamperBinErr = err
