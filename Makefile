@@ -588,7 +588,7 @@ check-fuzz-coverage:
 	@if [ -f "$(VENDOR_SENTINEL)" ]; then \
 	   FUZZ_CC="$(FUZZ_CC)" python3 -I scripts/fuzz-coverage.py check; \
 	 else \
-	   echo "check-fuzz-coverage: vendored ngtcp2/quictls not built (run 'make build-vendor-deps')" >&2; exit 1; \
+	   echo "check-fuzz-coverage: vendored ngtcp2/OpenSSL not built (run 'make build-vendor-deps')" >&2; exit 1; \
 	 fi
 
 # Builds the artifacts that ship (the relay, the C library, and the

@@ -124,7 +124,7 @@ def build(cc, cipher, work):
     core = [o for o in objs if not o.endswith("ngtcp2_transport.o")]
     transport_obj = [o for o in objs if o.endswith("ngtcp2_transport.o")]
     sodium = [f"{VENDOR}/lib/libsodium.a"]
-    ngtcp2 = [f"{VENDOR}/lib/libngtcp2_crypto_quictls.a", f"{VENDOR}/lib/libngtcp2.a",
+    ngtcp2 = [f"{VENDOR}/lib/libngtcp2_crypto_ossl.a", f"{VENDOR}/lib/libngtcp2.a",
               f"{VENDOR}/lib/libssl.a", f"{VENDOR}/lib/libcrypto.a"]
     if IS_DARWIN:
         ngtcp2 += ["-framework", "Security", "-framework", "CoreFoundation"]

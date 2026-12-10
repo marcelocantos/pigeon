@@ -220,8 +220,8 @@ jobs:
   # relay (host build, and the Dockerfile's image build), the core object
   # as cgo compiles it, libpigeon.a, and libpigeon-jni.so for each ABI.
   # The inspector's own tests build files with each flag removed and
-  # expect the failure. Not in deploy's needs: that list is pinned by
-  # protocol/ci_wiring_test.go; this job gates the pull request.
+  # expect the failure. deploy needs this job: the image it ships is one
+  # of the artifacts inspected.
   hardening:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -237,7 +237,7 @@ jobs:
         run: |
           {
             echo "libsodium=$(git ls-tree HEAD c/vendor/github.com/jedisct1/libsodium | awk '{print $3}')"
-            echo "openssl=$(git ls-tree HEAD c/vendor/github.com/quictls/openssl | awk '{print $3}')"
+            echo "openssl=$(git ls-tree HEAD c/vendor/github.com/openssl/openssl | awk '{print $3}')"
             echo "ngtcp2=$(git ls-tree HEAD c/vendor/github.com/ngtcp2/ngtcp2 | awk '{print $3}')"
           } >> "$GITHUB_OUTPUT"
       - name: Cache vendored libsodium build
@@ -245,7 +245,7 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: c/vendor/build
-          key: libsodium-${{ runner.os }}-${{ steps.vendor-shas.outputs.libsodium }}-${{ hashFiles('c/vendor/build.sh') }}
+          key: libsodium-${{ runner.os }}-${{ steps.vendor-shas.outputs.libsodium }}-${{ hashFiles('c/vendor/build.sh', 'c/vendor/pins.sh', 'c/vendor/pins.txt') }}
       - name: Build vendored libsodium
         if: steps.cache-libsodium.outputs.cache-hit != 'true'
         run: |
@@ -256,14 +256,14 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: c/vendor/build-android
-          key: vendor-android-${{ runner.os }}-sodium-${{ steps.vendor-shas.outputs.libsodium }}-ossl-${{ steps.vendor-shas.outputs.openssl }}-ngtcp2-${{ steps.vendor-shas.outputs.ngtcp2 }}-${{ hashFiles('c/vendor/build-android.sh') }}
+          key: vendor-android-${{ runner.os }}-sodium-${{ steps.vendor-shas.outputs.libsodium }}-ossl-${{ steps.vendor-shas.outputs.openssl }}-ngtcp2-${{ steps.vendor-shas.outputs.ngtcp2 }}-${{ hashFiles('c/vendor/build-android.sh', 'c/vendor/pins.sh', 'c/vendor/pins.txt') }}
       - name: Build vendored Android deps (both ABIs)
         if: steps.cache-android.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends autoconf automake libtool
           git submodule update --init --depth 1 c/vendor/github.com/jedisct1/libsodium
-          git submodule update --init --depth 1 c/vendor/github.com/quictls/openssl
+          git submodule update --init --depth 1 c/vendor/github.com/openssl/openssl
           git submodule update --init --depth 1 c/vendor/github.com/ngtcp2/ngtcp2
           bash c/vendor/build-android.sh all
       - name: Make dist current
@@ -370,7 +370,7 @@ jobs:
   # the oracle is on delivered application data and on the error each
   # side reports. Mutation runs (make tamper-mutations) prove it can fail.
   tamper:
-    runs-on: macos-latest
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -380,16 +380,16 @@ jobs:
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "21.0.13"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: "20"
+          node-version: "26.15.0"
       - name: Resolve vendor pinned SHAs
         id: vendor-shas
         run: |
           {
             echo "libsodium=$(git ls-tree HEAD c/vendor/github.com/jedisct1/libsodium | awk '{print $3}')"
-            echo "openssl=$(git ls-tree HEAD c/vendor/github.com/quictls/openssl | awk '{print $3}')"
+            echo "openssl=$(git ls-tree HEAD c/vendor/github.com/openssl/openssl | awk '{print $3}')"
             echo "ngtcp2=$(git ls-tree HEAD c/vendor/github.com/ngtcp2/ngtcp2 | awk '{print $3}')"
           } >> "$GITHUB_OUTPUT"
       - name: Cache vendored C deps
@@ -397,12 +397,12 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: c/vendor/build
-          key: vendor-${{ runner.os }}-sodium-${{ steps.vendor-shas.outputs.libsodium }}-ossl-${{ steps.vendor-shas.outputs.openssl }}-ngtcp2-${{ steps.vendor-shas.outputs.ngtcp2 }}-${{ hashFiles('c/vendor/build.sh') }}
+          key: vendor-${{ runner.os }}-sodium-${{ steps.vendor-shas.outputs.libsodium }}-ossl-${{ steps.vendor-shas.outputs.openssl }}-ngtcp2-${{ steps.vendor-shas.outputs.ngtcp2 }}-${{ hashFiles('c/vendor/build.sh', 'c/vendor/pins.sh', 'c/vendor/pins.txt') }}
       - name: Init vendored submodules
         if: steps.cache-vendor.outputs.cache-hit != 'true'
         run: |
           git submodule update --init --depth 1 c/vendor/github.com/jedisct1/libsodium
-          git submodule update --init --depth 1 c/vendor/github.com/quictls/openssl
+          git submodule update --init --depth 1 c/vendor/github.com/openssl/openssl
           git submodule update --init --depth 1 c/vendor/github.com/ngtcp2/ngtcp2
       - name: Build vendored C deps
         if: steps.cache-vendor.outputs.cache-hit != 'true'
@@ -456,7 +456,7 @@ jobs:
 
   deploy:
     name: Deploy to Fly.io
-    needs: [test, web-e2e, amalgamate, swift-test, fuzz, tlc, kotlin, journey, tamper, sdlc, image-scan]
+    needs: [test, web-e2e, amalgamate, swift-test, fuzz, hardening, tlc, kotlin, journey, tamper, sdlc, image-scan]
     if: github.ref == 'refs/heads/master' && github.event_name == 'push'
     runs-on: ubuntu-24.04
     steps:

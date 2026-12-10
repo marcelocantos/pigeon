@@ -72,7 +72,7 @@ jobs:
         run: |
           {
             echo "libsodium=$(git ls-tree HEAD c/vendor/github.com/jedisct1/libsodium | awk '{print $3}')"
-            echo "openssl=$(git ls-tree HEAD c/vendor/github.com/quictls/openssl | awk '{print $3}')"
+            echo "openssl=$(git ls-tree HEAD c/vendor/github.com/openssl/openssl | awk '{print $3}')"
             echo "ngtcp2=$(git ls-tree HEAD c/vendor/github.com/ngtcp2/ngtcp2 | awk '{print $3}')"
           } >> "$GITHUB_OUTPUT"
       - name: Cache vendored C deps
@@ -80,12 +80,12 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: c/vendor/build
-          key: vendor-${{ runner.os }}-sodium-${{ steps.vendor-shas.outputs.libsodium }}-ossl-${{ steps.vendor-shas.outputs.openssl }}-ngtcp2-${{ steps.vendor-shas.outputs.ngtcp2 }}-${{ hashFiles('c/vendor/build.sh') }}
+          key: vendor-${{ runner.os }}-sodium-${{ steps.vendor-shas.outputs.libsodium }}-ossl-${{ steps.vendor-shas.outputs.openssl }}-ngtcp2-${{ steps.vendor-shas.outputs.ngtcp2 }}-${{ hashFiles('c/vendor/build.sh', 'c/vendor/pins.sh', 'c/vendor/pins.txt') }}
       - name: Init vendored submodules
         if: steps.cache-vendor.outputs.cache-hit != 'true'
         run: |
           git submodule update --init --depth 1 c/vendor/github.com/jedisct1/libsodium
-          git submodule update --init --depth 1 c/vendor/github.com/quictls/openssl
+          git submodule update --init --depth 1 c/vendor/github.com/openssl/openssl
           git submodule update --init --depth 1 c/vendor/github.com/ngtcp2/ngtcp2
       - name: Build vendored C deps
         if: steps.cache-vendor.outputs.cache-hit != 'true'
