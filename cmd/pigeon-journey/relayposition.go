@@ -30,6 +30,13 @@ import (
 // client's greeting and forwards everything, recording each frame and
 // optionally rewriting one. It can also replay a recording to the real
 // relay as a fresh connection.
+//
+// The front stands before the real relay, so the relay's connect
+// admission (docs/protocol-v2.md section 5.5) still applies to what it
+// forwards: a replayed or tampered message 1 is refused there, before
+// it reaches the backend's listen. A relay that skipped admission would
+// hand it to the backend's handshake instead, which fails it as well
+// (the in-process relay tests, session_v2_test.go, cover that path).
 
 const pigeonALPN = "pigeon"
 
@@ -179,6 +186,7 @@ func (f *front) handle(client *quic.Conn) {
 	if err != nil {
 		return
 	}
+	// The relay's reply: the admission challenge for a connect.
 	if err := writeFrame(cs, ack); err != nil {
 		return
 	}
@@ -347,7 +355,7 @@ func replay(ctx context.Context, upstream string, pki *journeyPKI, rec *recordin
 		return 0, err
 	}
 	if _, err := readFrame(st); err != nil {
-		return 0, fmt.Errorf("relay ack: %w", err)
+		return 0, fmt.Errorf("relay admission challenge: %w", err)
 	}
 	for _, fr := range primary {
 		if writeFrame(st, fr) != nil {
@@ -414,25 +422,26 @@ func runRelayPosition(ctx context.Context, relay *relayProc, be *backend, runDir
 	}
 	v.pass("relay-position genuine session recorded: %d primary frames, %d streams, %d datagrams; backend saw a clean close", nPrimary, nStreams, nDgs)
 
-	// 2. Replay it to the real relay as a fresh connection.
+	// 2. Replay it to the real relay as a fresh connection. Its message 1
+	// carries the recorded connection's admission challenge, not this
+	// one's, so the backend refuses it at admission: nothing comes back
+	// and no parked listen is touched (section 5.5).
 	rctx, rcancel := context.WithTimeout(ctx, 30*time.Second)
 	back, rerr := replay(rctx, relay.quicAdr, relay.pki, rec1)
 	rcancel()
-	o, err := be.nextOutcome(ctx, 3*pigeon.DefaultHandshakeDeadline)
+	o, err := be.nextOutcome(ctx, 2*time.Second)
 	switch {
 	case rerr != nil:
 		v.failf("relay-position replay: %v", rerr)
-	case err != nil:
-		v.failf("relay-position replay: %v", err)
-	case o.sess != nil:
+	case err == nil && o.sess != nil:
 		_ = o.sess.Close()
 		v.failf("relay-position replay: the backend ACCEPTED a replayed session")
-	case !errors.Is(o.err, pigeon.ErrHandshake):
-		v.failf("relay-position replay: backend Accept error %v, want ErrHandshake", o.err)
-	case back > 1:
-		v.failf("relay-position replay: the backend sent %d frames to the replay (at most message 2)", back)
+	case err == nil:
+		v.failf("relay-position replay: the replay reached a parked listen (backend Accept error %v); admission must refuse it", o.err)
+	case back > 0:
+		v.failf("relay-position replay: %d frame(s) came back to the replay; admission must refuse it before any", back)
 	default:
-		v.pass("relay-position replay rejected: backend Accept = %v; %d frame(s) back (at most a fresh message 2), then the connection ended", o.err, back)
+		v.pass("relay-position replay refused at admission: no frame back, no parked listen touched")
 	}
 
 	// 3. One flipped byte in message 1, then in message 2.
@@ -446,13 +455,27 @@ func runRelayPosition(ctx context.Context, relay *relayProc, be *backend, runDir
 		sess, cerr := connect(cctx)
 		ccancel()
 		fr.setTamper(nil)
-		o, oerr := be.nextOutcome(ctx, 3*pigeon.DefaultHandshakeDeadline)
+		// A flipped message 1 fails the backend's admission check, so
+		// no listen is handed it; a flipped message 2 fails both
+		// handshakes.
+		within := 3 * pigeon.DefaultHandshakeDeadline
+		if c.toBackend {
+			within = 2 * time.Second
+		}
+		o, oerr := be.nextOutcome(ctx, within)
 		switch {
 		case !fr.flipped(t):
 			v.failf("relay-position tamper %s: no byte was flipped", c.name)
 		case cerr == nil:
 			_ = sess.Close()
 			v.failf("relay-position tamper %s: the client got a session", c.name)
+		case c.toBackend && oerr == nil:
+			if o.sess != nil {
+				_ = o.sess.Close()
+			}
+			v.failf("relay-position tamper %s: it reached a parked listen (backend Accept: %v); admission must refuse it", c.name, o.err)
+		case c.toBackend:
+			v.pass("relay-position tamper %s (1 byte): client failed (%v); refused at admission, no parked listen touched", c.name, cerr)
 		case oerr != nil:
 			v.failf("relay-position tamper %s: %v", c.name, oerr)
 		case o.sess != nil:
