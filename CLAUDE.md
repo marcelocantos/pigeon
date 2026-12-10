@@ -38,8 +38,14 @@ core; `go test ./internal/cgostamp` fails on a stale stamp.
 `make bullseye` is the durable green signal: gofmt, go vet, go build, go test
 (all packages), swift test, kotlin :pigeon:test, web (npm test), the C
 suites, TLC (PairingCeremony, SessionMachine, PathSwitch), ProVerif, the C
-SDK E2E (csdke2e) and the journey. If anything goes red across SDKs, this
-is the first thing to run.
+SDK E2E (csdke2e), the journey, the tamper harness (Go and C peers, then the
+TypeScript, Swift and Kotlin clients, about 6 minutes) and the test-wiring
+check (`scripts/check-test-targets.py`: every Makefile target that runs tests
+is called by a gate or CI, or listed with a reason in
+`scripts/test-target-exclusions.txt`). Each run writes its logs under
+`.build/bullseye` of the checkout it runs in, so gates in separate worktrees
+can run at once. If anything goes red across SDKs, this is the first thing to
+run.
 
 ## Package Structure
 
