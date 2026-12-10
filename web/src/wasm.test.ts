@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
-import { Identity, PigeonError, Status } from "./core.js";
+import { CoreToken, Identity, loadCore, PigeonError, Status } from "./core.js";
 import { Datagram, MAX_DATAGRAM_QUEUE, pair } from "./relay.js";
 
 const REPO = path.resolve(import.meta.dirname, "../..");
@@ -101,5 +101,46 @@ describe("Datagram queue", () => {
       d.deliver({ msgID: 0, index: 0, total: 1, payload: Uint8Array.of(i) });
     }
     assert.equal(d.dropped, 10);
+  });
+});
+
+// A failed _malloc returns 0, which is a live address in WASM memory.
+// Nothing may be written there: a secret copied to address 0 stays at
+// the start of the shared module, because pw_wipe_free ignores 0.
+// (Grok SDK review 2026-12, M3.)
+describe("allocation failure", () => {
+  it("writes no secret into WASM memory and fails with an error", async () => {
+    const m = await loadCore();
+    const id = await Identity.generate();
+    const blob = id.export();
+    const text = "pigeon-token-text-that-must-not-land-at-address-zero";
+    const window = Math.max(blob.length, text.length + 1);
+    const before = m.HEAPU8.slice(0, window);
+    const malloc = m._malloc;
+    const failures: string[] = [];
+    m._malloc = () => 0;
+    try {
+      for (const [what, call] of [
+        ["Identity.load", () => Identity.load(blob)],
+        ["CoreToken.decode", async () => CoreToken.decode(m, text)],
+        ["Identity.export", async () => id.export()],
+      ] as const) {
+        try {
+          await call();
+          failures.push(`${what} succeeded with no memory`);
+        } catch (e) {
+          if (!(e instanceof PigeonError)) failures.push(`${what} threw ${String(e)}, want a PigeonError`);
+        }
+      }
+    } finally {
+      m._malloc = malloc;
+    }
+    const after = m.HEAPU8.slice(0, window);
+    m.HEAPU8.set(before, 0);
+    assert.deepEqual(failures, []);
+    assert.deepEqual(after, before, "the start of WASM memory changed during failed allocations");
+    // The module still works afterwards.
+    const again = await Identity.load(blob);
+    assert.deepEqual(again.export(), blob);
   });
 });

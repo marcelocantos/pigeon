@@ -1448,8 +1448,13 @@ has no handshake, KDF or AEAD code of its own. `web/wasm/pigeon_wasm.c`
 gives the core an in-memory transport: TypeScript pushes whole frames read
 from WebTransport, calls the core's own pairing, session-handshake and
 session steps (which find their input already queued), and writes out what
-the core queued. Keys never leave WASM memory; TypeScript holds opaque
-handles. The client is the initiator only (it scans QR codes and connects
+the core queued. The core holds the keys it works with and TypeScript
+holds opaque handles to them, but two blobs do cross into JavaScript for
+the application to persist: `Identity.export()` returns the private key
+and `PairingCeremony.confirm()` returns the pairing record with its
+pairing secret. The application must protect both; IndexedDB under the
+origin is readable by every script that origin runs. The client is the
+initiator only (it scans QR codes and connects
 to backends). All exports go through `index.ts`.
 
 ```typescript

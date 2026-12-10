@@ -396,3 +396,21 @@ JDK on `PATH` is OpenJDK 21.0.13.1. The Gradle run used Temurin 21 at `/Library/
 ## Regressions
 
 The three commands above live under `docs/audit/regression-2026-12/`. They fail while the defect is present. They are not part of `swift test` or `npm test` at the package root. `close-behind-recv/.build/` is gitignored by the repo's `.build/` rule.
+
+## Status (2026-12-11, parent session)
+
+Each finding was checked against the code on master before it was
+accepted.
+
+| Finding | Status | Evidence |
+|---|---|---|
+| M1 macOS keychain drops the accessibility class | Confirmed by the reviewer's run; open under 🎯T97.8 | `KeychainCredentialStore.put` never asks for the data-protection keychain; the regression script stays in `docs/audit/regression-2026-12/` until the fix replaces it |
+| M2 Swift close waits behind a blocked receive; no local idle timeout | Confirmed by reading; open under 🎯T97.13 | `close` and `recv` share one `BigStackWorker`; `init_quic` never sets `max_idle_timeout`; `PigeonListener.close` closes only the control connection |
+| M3 a failed WASM allocation writes a secret at address 0 | Fixed in the commit that adds this section | Every allocation in `web/src/core.ts` goes through one checked `alloc`, and sites that make several allocations do so inside their `try`, so a later failure still wipes an earlier copy. `web/src/wasm.test.ts` "allocation failure" is in `npm test`; with the check removed it fails with "the start of WASM memory changed during failed allocations" |
+| L1 Kotlin `Identity` is never wiped | Confirmed by reading; open under 🎯T97.13 | `Identity.kt` holds the `ByteArray` with no `close` |
+| L2 STABILITY.md says web keys never leave WASM memory | Fixed in the same commit | The paragraph now says which two blobs cross into JavaScript. "No key handling" for PigeonCore is now "no cryptography" in README.md, Package.swift and CLAUDE.md |
+
+Not covered by any of the three reviews and still owed under 🎯T97.10:
+the iOS keychain and the Android Keystore store on a device, a
+browser's own WebTransport certificate check, and every JNI entry point
+against `NativeRef`.

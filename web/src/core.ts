@@ -174,8 +174,18 @@ export function loadCore(): Promise<CoreModule> {
 // Scratch helpers. Every buffer that held a secret, or plaintext, is
 // wiped before it is freed.
 
+// alloc returns n bytes of WASM memory or throws. A failed _malloc
+// returns 0, which is a live address in linear memory: writing a secret
+// there would leave it at the start of the shared module, where
+// pw_wipe_free (which ignores 0) never clears it.
+function alloc(m: CoreModule, n: number): number {
+  const p = m._malloc(n);
+  if (!p) throw new PigeonError(Status.ERR, "out of memory");
+  return p;
+}
+
 function copyIn(m: CoreModule, data: Uint8Array): number {
-  const p = m._malloc(Math.max(data.length, 1));
+  const p = alloc(m, Math.max(data.length, 1));
   m.HEAPU8.set(data, p);
   return p;
 }
@@ -186,7 +196,7 @@ function copyOut(m: CoreModule, p: number, n: number): Uint8Array {
 
 function stringIn(m: CoreModule, s: string): number {
   const n = m.lengthBytesUTF8(s) + 1;
-  const p = m._malloc(n);
+  const p = alloc(m, n);
   m.stringToUTF8(s, p, n);
   return p;
 }
@@ -196,7 +206,7 @@ function readI32(m: CoreModule, p: number): number {
 }
 
 function withErr<T>(m: CoreModule, fn: (errPtr: number) => T): [T, number] {
-  const e = m._malloc(4);
+  const e = alloc(m, 4);
   try {
     new Int32Array(m.HEAPU8.buffer, e, 1)[0] = Status.ERR;
     const r = fn(e);
@@ -250,7 +260,7 @@ export class Identity {
 
   /** The opaque blob to persist. */
   export(): Uint8Array {
-    const out = this.m._malloc(IDENTITY_BLOB_LEN);
+    const out = alloc(this.m, IDENTITY_BLOB_LEN);
     try {
       const n = check(this.m._pw_identity_export(this.live(), out, IDENTITY_BLOB_LEN), "identity export");
       return copyOut(this.m, out, n);
@@ -287,10 +297,13 @@ export class Identity {
 /** The non-secret fields of a stored pairing record, for dialling. */
 export function recordInfo(identity: Identity, record: Uint8Array): { peerInstanceID: string; relayURL: string } {
   const m = identity.m;
-  const b = copyIn(m, record);
-  const id = m._malloc(INSTANCE_ID_BUF);
-  const url = m._malloc(RELAY_URL_BUF);
+  // Allocations happen inside the try so that one failing still wipes
+  // and frees the ones before it (free and pw_wipe_free ignore 0).
+  let b = 0, id = 0, url = 0;
   try {
+    b = copyIn(m, record);
+    id = alloc(m, INSTANCE_ID_BUF);
+    url = alloc(m, RELAY_URL_BUF);
     const role = check(m._pw_record_info(identity.live(), b, record.length, id, url), "pairing record");
     if (role !== ROLE_INITIATOR) throw new PigeonError(Status.MALFORMED, "pairing record is not an initiator record");
     return { peerInstanceID: m.UTF8ToString(id), relayURL: m.UTF8ToString(url) };
@@ -448,7 +461,7 @@ export class CorePairing {
   readMessage2(): void { check(this.m._pigeon_pairing_read_message2(this.ptr), "pairing message 2"); }
 
   code(): string {
-    const out = this.m._malloc(CODE_BUF);
+    const out = alloc(this.m, CODE_BUF);
     try {
       check(this.m._pw_pair_code(this.ptr, out), "pairing code");
       return this.m.UTF8ToString(out, CODE_BUF);
@@ -468,7 +481,7 @@ export class CorePairing {
 
   /** The stored record (section 9) as an opaque blob. */
   record(): Uint8Array {
-    const out = this.m._malloc(RECORD_MAX);
+    const out = alloc(this.m, RECORD_MAX);
     try {
       const n = check(this.m._pw_pair_record(this.ptr, out, RECORD_MAX), "pairing record");
       return copyOut(this.m, out, n);
@@ -508,11 +521,12 @@ export class CoreConnect {
   constructor(conn: CoreConn, identity: Identity, record: Uint8Array, route: string,
     datagrams: Map<string, bigint>) {
     const m = (this.m = conn.m);
-    const rec = copyIn(m, record);
-    const rt = stringIn(m, route);
     const dg = packDatagrams(datagrams);
-    const dgp = copyIn(m, dg);
+    let rec = 0, rt = 0, dgp = 0;
     try {
+      rec = copyIn(m, record);
+      rt = stringIn(m, route);
+      dgp = copyIn(m, dg);
       const [p, err] = withErr(m, (e) =>
         m._pw_connect_new(conn.ptr, identity.live(), rec, record.length, rt, dgp, dg.length, e));
       if (!p) throw new PigeonError(err, "session handshake");
@@ -597,9 +611,10 @@ export class CoreSession {
   }
 
   datagramSend(name: string, payload: Uint8Array): void {
-    const n = stringIn(this.m, name);
-    const p = copyIn(this.m, payload);
+    let n = 0, p = 0;
     try {
+      n = stringIn(this.m, name);
+      p = copyIn(this.m, payload);
       check(this.m._pw_datagram_send(this.ptr, n, p, payload.length), `datagram "${name}"`);
     } finally {
       this.m._free(n);
@@ -610,9 +625,10 @@ export class CoreSession {
   /** Opens the pushed datagram; null when the core dropped it. */
   datagramRecv(): CoreDatagram | null {
     const m = this.m;
-    const out = m._malloc(4);
-    const meta = m._malloc(16);
+    let out = 0, meta = 0;
     try {
+      out = alloc(m, 4);
+      meta = alloc(m, 16);
       const rv = m._pw_datagram_recv(this.ptr, out, meta);
       if (rv === Status.ERR) return null;
       check(rv, "datagram");
@@ -670,7 +686,7 @@ export class CoreStream {
   /** Opens the pushed frame (or end). Status.EOF after the close record. */
   recv(): CoreRecv {
     const m = this.m;
-    const out = m._malloc(4);
+    const out = alloc(m, 4);
     try {
       const rv = m._pw_stream_recv(this.ptr, out);
       if (rv < 0) return { kind: "error", code: rv };

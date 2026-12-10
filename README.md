@@ -153,7 +153,7 @@ https://github.com/marcelocantos/pigeon
 
 The package provides two libraries (iOS 16+, macOS 13+):
 
-- **PigeonCore** — pure Swift, no key handling: opaque pairing-record
+- **PigeonCore** — pure Swift, no cryptography: opaque pairing-record
   and artifact types, credential stores, generated machines and wire
   helpers, and the deprecated, unencrypted `PigeonConn` relay pipe.
   Links on iOS without host-only vendor `.a` files.

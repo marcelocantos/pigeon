@@ -133,7 +133,7 @@ that cannot go red fails); one model alone: `cd formal && ./tlc PairingCeremony`
 
 ### Swift Package (`Package.swift`, `Sources/PigeonCore/`, `Sources/Pigeon/`)
 
-SPM targets **`PigeonCore`** (pure Swift, no key handling: opaque
+SPM targets **`PigeonCore`** (pure Swift, no cryptography: opaque
 pairing record and artifact types, credential stores, generated machines
 and wire helpers, and the deprecated unencrypted `PigeonConn` relay pipe)
 and **`Pigeon`** (full stack: PigeonCore + CPigeon + ngtcp2: identities,

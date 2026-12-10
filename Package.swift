@@ -33,7 +33,7 @@ import PackageDescription
 // (Xcode) may depend on this package; pure SPM library dependents may not.
 //
 // Products:
-//   * PigeonCore — pure Swift, no key handling: value types that hold
+//   * PigeonCore — pure Swift, no cryptography: value types that hold
 //     opaque bytes the C core produced (PairingRecord, PairingArtifact,
 //     StoredIdentity), credential stores, generated machines and wire
 //     helpers, and the unencrypted legacy PigeonConn relay pipe. Links on
