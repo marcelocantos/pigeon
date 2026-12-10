@@ -267,7 +267,7 @@ func TestTamperPairing(t *testing.T) {
 	for _, ps := range pairingScenarios() {
 		for _, cc := range tamperCombos() {
 			name := "pair-" + ps.name + "/" + cc.client + "-" + cc.resp
-			if only != "" && !strings.Contains(name, only) {
+			if !tamperSelected(only, name) {
 				continue
 			}
 			t.Run(name, func(t *testing.T) {
@@ -366,7 +366,7 @@ func TestTamperReplaySession(t *testing.T) {
 	only := os.Getenv("TAMPER_ONLY")
 	for _, cc := range tamperCombos() {
 		name := "replay-session/" + cc.client + "-" + cc.resp
-		if only != "" && !strings.Contains(name, only) {
+		if !tamperSelected(only, name) {
 			continue
 		}
 		t.Run(name, func(t *testing.T) {

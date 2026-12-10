@@ -73,7 +73,7 @@ func dataScenarios(dir string, rng *rand.Rand) []*scenario {
 		mk("flip-type", wantAbort, "flip", ra(dir, s1, f(j), "flip", 0)),
 		mk("flip-tag", wantAbort, "flip", ra(dir, s1, f(j), "flip", -2)),
 		// Truncated payload (a record cut short, re-framed).
-		mk("truncate-data", wantAbort, "truncate", ra(dir, s1, f(j), "truncate", 10)),
+		mk("truncate-data", wantAbort, "truncate", ra(dir, s1, f(j), "truncate", 20)),
 		// Injected bytes in the middle of a stream.
 		mk("inject-data", wantAbort, "inject", ra(dir, s1, f(j), "inject", 40)),
 		// Dropped record in the middle: the next one no longer verifies.
@@ -235,6 +235,27 @@ func allScenarios() []*scenario {
 	return tamperRegistry.list
 }
 
+// tamperSelected reports whether name is selected by TAMPER_ONLY: a
+// comma-separated list of alternatives, each a '+'-joined list of
+// substrings that must all occur. Empty selects everything.
+func tamperSelected(only, name string) bool {
+	if only == "" {
+		return true
+	}
+	for _, alt := range strings.Split(only, ",") {
+		all := true
+		for _, part := range strings.Split(alt, "+") {
+			if !strings.Contains(name, part) {
+				all = false
+			}
+		}
+		if all {
+			return true
+		}
+	}
+	return false
+}
+
 // tamperCombos are the SDK pairs: client over responder.
 func tamperCombos() []combo {
 	return []combo{{sdkGo, sdkGo}, {sdkC, sdkC}, {sdkGo, sdkC}, {sdkC, sdkGo}}
@@ -248,7 +269,7 @@ func TestTamper(t *testing.T) {
 	for _, sc := range allScenarios() {
 		for _, cc := range tamperCombos() {
 			name := sc.name + "/" + cc.client + "-" + cc.resp
-			if only != "" && !strings.Contains(name, only) {
+			if !tamperSelected(only, name) {
 				continue
 			}
 			t.Run(name, func(t *testing.T) {
