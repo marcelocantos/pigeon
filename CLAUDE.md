@@ -18,6 +18,8 @@ relay/pairing/crypto logic themselves.
 ```bash
 make bullseye                     # one-button validation: every SDK + TLC + ProVerif + journey
 make journey                      # v2 journey: every SDK through the relay binary
+make tamper                       # misbehaving relay: every tamper class, every SDK, lossy datagrams (🎯T97.4)
+make tamper-mutations             # plant one defect per tamper class in the C core; the harness must go red
 go build -o pigeon ./cmd/pigeon   # build relay server
 go test ./...                     # all Go tests (relay, crypto, protocol, E2E)
 go test -run TestE2E              # E2E integration test only
@@ -113,6 +115,23 @@ outputs (`make generate`, then `make amalgamate` for `dist/`).
 ### QR Helper (`qr/`)
 
 Terminal QR code rendering and LAN IP detection for device pairing flows.
+
+### Misbehaving relay (`tamper_relay.go`, `c/test/csdke2e/tamper_*_test.go`)
+
+A relay built with `-tags pigeon_tamper` (`go build -tags pigeon_tamper ./cmd/pigeon`)
+taps every bridge and, steered by a seeded JSON plan posted to its
+`-tamper-control` endpoint, drops, duplicates, reorders, delays, truncates,
+flips, injects, splices, replays (in a session and from a recorded one),
+ends and resets frames on the primary stream, every other stream and
+datagrams, and runs seeded datagram loss, duplication and reordering. The
+shipped relay has no such code (`cmd/pigeon/seams_test.go` proves it). The
+harness runs one workload through it between every pair of Go and C peers
+(`make tamper-only`, a step of `make bullseye`) and against the TypeScript,
+Swift and Kotlin clients (`make tamper-clients`), and compares what each side
+sent with what its SDK delivered, per stream and datagram channel, and how
+each end ended against `docs/protocol-v2.md` section 14. A failure prints the
+seed and the command that reruns it. `make tamper-mutations` plants one defect
+per tamper class in the C core and requires the harness to go red.
 
 ### Formal Model (`formal/`)
 
