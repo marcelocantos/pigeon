@@ -39,7 +39,7 @@ func TestDatagramTunnelRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	go serveDatagramTunnel(ln, echo.LocalAddr().(*net.UDPAddr), 4)
+	go serveDatagramTunnel(ln, echo.LocalAddr().(*net.UDPAddr), 4, 4)
 
 	roundTrip := func(c net.Conn, payload []byte) {
 		t.Helper()
@@ -113,7 +113,7 @@ func TestDatagramTunnelClosesOnZeroLengthFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	go serveDatagramTunnel(ln, quic.LocalAddr().(*net.UDPAddr), 2)
+	go serveDatagramTunnel(ln, quic.LocalAddr().(*net.UDPAddr), 2, 2)
 
 	c, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
@@ -132,5 +132,93 @@ func TestDatagramTunnelClosesOnZeroLengthFrame(t *testing.T) {
 	case n := <-forwarded:
 		t.Fatalf("the tunnel forwarded a %d-byte datagram for a zero-length frame", n)
 	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// Liveness is keyed on what the QUIC listener sends back (🎯T97.7): a peer
+// that streams non-empty junk the listener never answers is closed after
+// tunnelFirstReply, however busy it keeps its side.
+func TestDatagramTunnelClosesWithoutListenerReplies(t *testing.T) {
+	prevFirst, prevIdle := tunnelFirstReply, tunnelIdle
+	tunnelFirstReply, tunnelIdle = 300*time.Millisecond, 300*time.Millisecond
+	defer func() { tunnelFirstReply, tunnelIdle = prevFirst, prevIdle }()
+
+	quic, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer quic.Close()
+	go func() { // a listener that reads and never answers
+		buf := make([]byte, tunnelMaxDatagram)
+		for {
+			if _, _, err := quic.ReadFromUDP(buf); err != nil {
+				return
+			}
+		}
+	}()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go serveDatagramTunnel(ln, quic.LocalAddr().(*net.UDPAddr), 2, 2)
+
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	closed := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, c)
+		close(closed)
+	}()
+	junk := binary.BigEndian.AppendUint16(nil, 8)
+	junk = append(junk, "junkjunk"...)
+	start := time.Now()
+	for {
+		select {
+		case <-closed:
+			if d := time.Since(start); d > 2*time.Second {
+				t.Fatalf("closed only after %v", d)
+			}
+			return
+		case <-time.After(20 * time.Millisecond):
+		}
+		if time.Since(start) > 3*time.Second {
+			t.Fatal("a peer the listener never answered kept its tunnel connection for 3 s")
+		}
+		_, _ = c.Write(junk)
+	}
+}
+
+// One source holds at most maxPerSource tunnel connections.
+func TestDatagramTunnelPerSourceLimit(t *testing.T) {
+	quic, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer quic.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go serveDatagramTunnel(ln, quic.LocalAddr().(*net.UDPAddr), 8, 1)
+
+	first, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	time.Sleep(100 * time.Millisecond) // the first is accepted and counted
+	second, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	second.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := second.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("a second connection from one source: read gave %v, want EOF", err)
 	}
 }
