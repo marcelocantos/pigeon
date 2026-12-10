@@ -8,6 +8,7 @@
 #include "ctl_transport.h"
 #include <assert.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1581,6 +1582,113 @@ static void test_listener_unknown_client(void)
     PASS();
 }
 
+// --- Admission ends (🎯T97.16) ---
+//
+// When the admission thread ends because the register control stream
+// did, the relay can admit no more connects. An accept parked on a
+// listen would never be matched: it must be woken and fail, and so must
+// every later accept.
+
+typedef struct {
+    ctl_pair *listen;    // the pair the dialer hands out, backend side end[1]
+    int       dials;
+    int       owner_closes;
+} admission_dial_ctx;
+
+static int admission_test_dial(void *userdata, pigeon_transport *out_transport,
+                               pigeon_stream_handle **out_primary, void **out_owner)
+{
+    admission_dial_ctx *d = (admission_dial_ctx *)userdata;
+    d->dials++;
+    *out_transport = d->listen->end[1].vt;
+    if (d->listen->end[1].vt.accept_stream(d->listen->end[1].vt.userdata, out_primary) != 0) return -1;
+    *out_owner = d;
+    return 0;
+}
+
+static void admission_test_owner_close(void *owner)
+{
+    ((admission_dial_ctx *)owner)->owner_closes++;
+}
+
+typedef struct {
+    pigeon_listener *l;
+    pigeon_session  *s;
+    int              rv;
+    atomic_bool      done;
+} admission_accept_job;
+
+static void *run_admission_accept(void *p)
+{
+    admission_accept_job *j = (admission_accept_job *)p;
+    j->rv = pigeon_listener_accept(j->l, &j->s);
+    atomic_store(&j->done, true);
+    return NULL;
+}
+
+static void test_listener_admission_ended(void)
+{
+    TEST("listener: accept fails once the admission thread has ended (🎯T97.16)");
+    paired_couple c;
+    if (make_couple(&c) != 0) { FAIL("keys"); return; }
+    ctl_pair *control = ctl_pair_new();
+    ctl_pair *listen = ctl_pair_new();
+    pigeon_stream_handle *control_primary = NULL;
+    control->end[1].vt.accept_stream(control->end[1].vt.userdata, &control_primary);
+    admission_dial_ctx dctx = {.listen = listen};
+    pigeon_listener_args la = {
+        .control = &control->end[1].vt,
+        .control_primary = control_primary,
+        .identity = &c.backend_key,
+        .dial_listen = admission_test_dial,
+        .dial_userdata = &dctx,
+        .owner_close = admission_test_owner_close,
+        .owner_free = listener_test_owner_noop,
+        .lookup = no_lookup,
+    };
+    pigeon_listener *l = NULL;
+    if (pigeon_listener_init(&la, &l) != 0) { FAIL("listener_init"); return; }
+
+    // An accept parks on a listen nobody connects to.
+    admission_accept_job job = {.l = l};
+    atomic_init(&job.done, false);
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, run_admission_accept, &job) != 0) { FAIL("pthread_create"); return; }
+    for (int i = 0; i < 5000 && dctx.dials == 0; i++) usleep(1000);
+    usleep(100000); // let it reach the read on the listen's primary stream
+    if (atomic_load(&job.done)) { FAIL("accept returned before admission ended"); return; }
+
+    // The relay ends the control stream.
+    control->end[0].vt.close_stream(control->end[0].vt.userdata, NULL);
+    bool woke = false;
+    for (int i = 0; i < 5000; i++) {
+        if (atomic_load(&job.done)) { woke = true; break; }
+        usleep(1000);
+    }
+    if (!woke) {
+        ctl_abort(&listen->end[1], 0); // free the stuck accept so the test can end
+    }
+    pthread_join(tid, NULL);
+    bool listen_aborted = listen->aborted && listen->abort_code == PIGEON_ABORT_ERROR_CODE;
+    bool ok = woke && job.rv == PIGEON_ERR_ADMISSION_ENDED && job.s == NULL && listen_aborted &&
+              dctx.owner_closes == 1;
+
+    // A later accept fails the same way without dialling a listen.
+    pigeon_session *s2 = NULL;
+    int rv2 = pigeon_listener_accept(l, &s2);
+    ok = ok && rv2 == PIGEON_ERR_ADMISSION_ENDED && s2 == NULL && dctx.dials == 1;
+    pigeon_listener_close(l);
+    ctl_pair_free(listen);
+    ctl_pair_free(control);
+    if (!ok) {
+        printf("(woke=%d rv=%d aborted=%d closes=%d rv2=%d dials=%d) ", woke, job.rv, listen_aborted,
+               dctx.owner_closes, rv2, dctx.dials);
+        FAIL("expected the parked accept woken with PIGEON_ERR_ADMISSION_ENDED, its listen aborted, and the next accept refused");
+        return;
+    }
+    PASS();
+}
+
 // --- Connection control: handshake deadline and abort (🎯T73.12) ---
 //
 // On ctl_transport.h: blocking reads with real (scaled) deadlines.
@@ -1886,6 +1994,7 @@ int main(void)
     test_session_tamper_handshake();
     test_listener_two_clients();
     test_listener_unknown_client();
+    test_listener_admission_ended();
     test_pairing_driver_fsm_conformance();
     test_deadline_responder_silent_after_message1();
     test_deadline_initiator_silent_backend();

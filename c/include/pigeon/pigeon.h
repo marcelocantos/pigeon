@@ -299,6 +299,7 @@ int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out);
 #define PIGEON_ERR_STATE          (-18) // a call out of order (e.g. a pairing code before the handshake)
 #define PIGEON_ERR_UNKNOWN_PEER   (-19) // session handshake: no pairing record for the initiator's key
 #define PIGEON_ERR_TIMEOUT        (-20) // the handshake deadline passed (section 14; the connection is aborted)
+#define PIGEON_ERR_ADMISSION_ENDED (-21) // listener: the register control stream ended, so the relay can admit no more connects for the instance
 
 // --- Sessions (protocol v2) ---
 //

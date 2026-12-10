@@ -243,6 +243,16 @@ const char *pigeon_listener_instance_id(const pigeon_listener *l);
 // client's confirm record verified; on any failure the listen connection
 // is torn down and the call returns the failure (-1 for a dial failure
 // or a closed listener).
+//
+// Once the admission thread has ended on its own (the register control
+// stream ended, a read on it failed, or the relay sent a frame it could
+// not hold), the relay can admit no more connects for the instance and
+// a parked accept would never be matched. A blocked accept then aborts
+// its listen transport (with PIGEON_ABORT_ERROR_CODE, through the
+// transport's abort hook; a transport without one is not interrupted)
+// and returns, and this and every later call fails with
+// PIGEON_ERR_ADMISSION_ENDED. The listener is then of no more use: close
+// it and register again. A session built before then is unaffected.
 int pigeon_listener_accept(pigeon_listener *l, pigeon_session **out_session);
 
 // Close the register control transport (an owned one is closed, a
