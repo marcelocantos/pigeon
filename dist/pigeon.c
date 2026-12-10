@@ -2873,6 +2873,10 @@ struct pigeon_session {
     pigeon_record_window  dg_window;
     pigeon_dg_part       *dg_queue_head;
     pigeon_dg_part       *dg_queue_tail;
+    // One reader at a time is inside the transport's datagram read
+    // (dg_reading); the others wait on dg_cv, under dg_recv_mu.
+    bool                  dg_reading;
+    pthread_cond_t        dg_cv;
     atomic_uint_fast64_t  dg_dropped;
 
     // An adopted listen transport (pigeon_listener_accept): closed and
@@ -3084,6 +3088,7 @@ static void session_abort(pigeon_session *s)
     pthread_mutex_lock(&s->dg_recv_mu);
     sodium_memzero(s->dg_recv_key, sizeof(s->dg_recv_key));
     dg_queue_clear(s);
+    pthread_cond_broadcast(&s->dg_cv); // a receiver waiting for the reader sees the abort
     pthread_mutex_unlock(&s->dg_recv_mu);
 }
 
@@ -3743,6 +3748,7 @@ static void session_destroy(pigeon_session *s)
     pthread_mutex_destroy(&s->accept_mu);
     pthread_mutex_destroy(&s->dg_send_mu);
     pthread_mutex_destroy(&s->dg_recv_mu);
+    pthread_cond_destroy(&s->dg_cv);
     sodium_memzero(s, sizeof(*s));
     free(s);
 }
@@ -3769,6 +3775,7 @@ int pigeon_session_new_from_masters(const pigeon_session_masters_args *a,
     pthread_mutex_init(&s->accept_mu, NULL);
     pthread_mutex_init(&s->dg_send_mu, NULL);
     pthread_mutex_init(&s->dg_recv_mu, NULL);
+    pthread_cond_init(&s->dg_cv, NULL);
     atomic_init(&s->aborted, false);
     atomic_init(&s->dg_dropped, 0);
 
@@ -4019,22 +4026,21 @@ int pigeon_datagram_send(pigeon_datagram *d, const uint8_t *payload, size_t payl
 }
 
 // Takes the oldest held part of this channel (of any channel when `any`).
-// Returns false when none is held; otherwise *rv is the chunk length, or
-// PIGEON_ERR_TOO_LARGE when buf cannot hold it (the part is consumed).
+// Called with dg_recv_mu held. Returns false when none is held; otherwise
+// *rv is the chunk length, or PIGEON_ERR_TOO_LARGE when buf cannot hold it
+// (the part is consumed).
 static bool dg_take_held(pigeon_session *s, bool any, uint64_t channel,
                          uint8_t *buf, size_t buf_len,
                          pigeon_record_datagram_header *hdr, int *rv)
 {
-    pthread_mutex_lock(&s->dg_recv_mu);
     pigeon_dg_part *prev = NULL;
     pigeon_dg_part *p = s->dg_queue_head;
     while (p && !any && p->hdr.channel_id != channel) {
         prev = p;
         p = p->next;
     }
-    if (p) p = dg_queue_unlink(s, prev);
-    pthread_mutex_unlock(&s->dg_recv_mu);
     if (!p) return false;
+    p = dg_queue_unlink(s, prev);
     if (p->len > buf_len) {
         *rv = PIGEON_ERR_TOO_LARGE;
     } else {
@@ -4050,34 +4056,49 @@ static bool dg_take_held(pigeon_session *s, bool any, uint64_t channel,
 // passes every check (section 12.5), then returns its chunk length and
 // header. A valid datagram of another declared channel is held for that
 // channel's receive, not consumed.
+//
+// One reader at a time reads the transport (dg_reading). A receiver that
+// finds a reader at work waits on dg_cv instead of entering the transport
+// behind it, and re-checks the held parts every time the reader holds one
+// for another channel or finishes: it never blocks in the transport with
+// its own part already held. An abort wakes every waiter (session_abort).
 static int session_datagram_recv(pigeon_session *s, bool any, uint64_t channel,
                                  uint8_t *buf, size_t buf_len,
                                  pigeon_record_datagram_header *hdr)
 {
     if (!s->transport.recv_datagram) return PIGEON_ERR;
-    if (session_is_aborted(s)) return PIGEON_ERR_ABORTED;
-    int held_rv = PIGEON_ERR;
-    if (dg_take_held(s, any, channel, buf, buf_len, hdr, &held_rv)) return held_rv;
-
-    uint8_t *in = (uint8_t *)malloc(SESSION_DATAGRAM_CAP);
-    if (!in) return PIGEON_ERR;
     int rv = PIGEON_ERR;
+    pthread_mutex_lock(&s->dg_recv_mu);
     for (;;) {
+        if (session_is_aborted(s)) {
+            rv = PIGEON_ERR_ABORTED;
+            pthread_mutex_unlock(&s->dg_recv_mu);
+            return rv;
+        }
+        if (dg_take_held(s, any, channel, buf, buf_len, hdr, &rv)) {
+            pthread_mutex_unlock(&s->dg_recv_mu);
+            return rv;
+        }
+        if (!s->dg_reading) break;
+        pthread_cond_wait(&s->dg_cv, &s->dg_recv_mu);
+    }
+    s->dg_reading = true;
+    pthread_mutex_unlock(&s->dg_recv_mu);
+
+    rv = PIGEON_ERR;
+    uint8_t *in = (uint8_t *)malloc(SESSION_DATAGRAM_CAP);
+    bool done = in == NULL;
+    while (!done) {
         size_t got = 0;
         if (s->transport.recv_datagram(s->transport.userdata, in, SESSION_DATAGRAM_CAP, &got) != 0) {
-            rv = PIGEON_ERR;
             break;
         }
         // The plaintext cannot be longer than the datagram, so a scratch
         // of `got` bytes always holds the chunk; it is checked against the
         // caller's buffer only once the datagram is known to be theirs.
         uint8_t *chunk = (uint8_t *)malloc(got > 0 ? got : 1);
-        if (!chunk) {
-            rv = PIGEON_ERR;
-            break;
-        }
+        if (!chunk) break;
         size_t chunk_len = 0;
-        bool done = false;
         pthread_mutex_lock(&s->dg_recv_mu);
         bool aborted = session_is_aborted(s);
         int r = aborted ? PIGEON_RECORD_ERR_ARGUMENT
@@ -4100,14 +4121,21 @@ static int session_datagram_recv(pigeon_session *s, bool any, uint64_t channel,
             }
             done = true;
         } else {
-            dg_queue_put(s, hdr, chunk, chunk_len); // another channel's: keep it for its receive
+            // Another channel's: keep it for its receive, and wake a
+            // receiver that is waiting for exactly this.
+            dg_queue_put(s, hdr, chunk, chunk_len);
+            pthread_cond_broadcast(&s->dg_cv);
         }
         pthread_mutex_unlock(&s->dg_recv_mu);
         sodium_memzero(chunk, got > 0 ? got : 1);
         free(chunk);
-        if (done) break;
     }
     free(in);
+
+    pthread_mutex_lock(&s->dg_recv_mu);
+    s->dg_reading = false;
+    pthread_cond_broadcast(&s->dg_cv);
+    pthread_mutex_unlock(&s->dg_recv_mu);
     return rv;
 }
 
