@@ -2772,6 +2772,17 @@ int pigeon_record_datagram_open(const uint8_t key[PIGEON_RECORD_KEY_LEN],
 #include <stddef.h>
 #include <stdint.h>
 
+// A verified datagram part held for the receive of its own channel
+// (section 12.5). The chunk is application plaintext; it is wiped when it
+// is delivered, dropped or freed with the session.
+typedef struct pigeon_dg_part pigeon_dg_part;
+struct pigeon_dg_part {
+    pigeon_dg_part               *next;
+    pigeon_record_datagram_header hdr;
+    size_t                        len;
+    uint8_t                       data[];
+};
+
 struct pigeon_stream {
     pigeon_session       *session;
     pigeon_stream_handle *handle;
@@ -2854,9 +2865,14 @@ struct pigeon_session {
     uint64_t              dg_next_seq;
     uint32_t              dg_next_msg_id; // per-session, from 1, skips 0
 
+    // Receive: dg_recv_mu guards the key, the window and the queue of
+    // parts a receive of one channel drew for another (oldest first, at
+    // most PIGEON_SESSION_DATAGRAM_QUEUE per channel).
     pthread_mutex_t       dg_recv_mu;
     uint8_t               dg_recv_key[PIGEON_RECORD_KEY_LEN];
     pigeon_record_window  dg_window;
+    pigeon_dg_part       *dg_queue_head;
+    pigeon_dg_part       *dg_queue_tail;
     atomic_uint_fast64_t  dg_dropped;
 
     // An adopted listen transport (pigeon_listener_accept): closed and
@@ -2926,7 +2942,8 @@ const uint8_t *pigeon_stream_name_bytes(const pigeon_stream *st, size_t *out_len
 // pigeon_stream_free).
 pigeon_stream_handle *pigeon_stream_transport_handle(const pigeon_stream *st);
 
-// Receive the next valid datagram on any declared channel. Datagrams
+// Receive the next valid datagram on any declared channel (parts held by
+// earlier per-channel receives first, oldest first). Datagrams
 // that fail the replay window, the tag or plaintext checks, or name an
 // undeclared channel, are dropped and counted. Returns the chunk length
 // and fills *channel_id and *part, PIGEON_ERR_TOO_LARGE when buf cannot
@@ -2967,6 +2984,79 @@ int pigeon_session_datagram_recv_any(pigeon_session *s,
 // Datagrams up to this size are read from the transport.
 #define SESSION_DATAGRAM_CAP (PIGEON_MAX_MSG + PIGEON_RECORD_DATAGRAM_OVERHEAD)
 
+// --- Held datagram parts (section 12.5) ---
+//
+// A receive of one channel that draws another channel's datagram keeps it
+// for that channel's receive instead of consuming it. Every function here
+// runs with dg_recv_mu held.
+
+static void dg_part_free(pigeon_dg_part *p)
+{
+    sodium_memzero(p->data, p->len);
+    free(p);
+}
+
+// Frees every held part. Called with dg_recv_mu held.
+static void dg_queue_clear(pigeon_session *s)
+{
+    pigeon_dg_part *p = s->dg_queue_head;
+    while (p) {
+        pigeon_dg_part *next = p->next;
+        dg_part_free(p);
+        p = next;
+    }
+    s->dg_queue_head = NULL;
+    s->dg_queue_tail = NULL;
+}
+
+// Unlinks the held part after `prev` (the head when prev is NULL).
+static pigeon_dg_part *dg_queue_unlink(pigeon_session *s, pigeon_dg_part *prev)
+{
+    pigeon_dg_part *p = prev ? prev->next : s->dg_queue_head;
+    if (prev) prev->next = p->next;
+    else s->dg_queue_head = p->next;
+    if (s->dg_queue_tail == p) s->dg_queue_tail = prev;
+    p->next = NULL;
+    return p;
+}
+
+// Holds a verified part of another channel. When that channel already
+// holds PIGEON_SESSION_DATAGRAM_QUEUE parts the oldest is dropped, the
+// way a full transport queue drops its oldest; a dropped part is counted.
+static void dg_queue_put(pigeon_session *s, const pigeon_record_datagram_header *hdr,
+                         const uint8_t *chunk, size_t len)
+{
+    pigeon_dg_part *p = (pigeon_dg_part *)malloc(sizeof(*p) + len);
+    if (!p) {
+        atomic_fetch_add(&s->dg_dropped, 1);
+        return;
+    }
+    p->next = NULL;
+    p->hdr = *hdr;
+    p->len = len;
+    if (len > 0) memcpy(p->data, chunk, len);
+
+    size_t held = 0;
+    pigeon_dg_part *oldest_prev = NULL;
+    bool have_oldest = false;
+    pigeon_dg_part *prev = NULL;
+    for (pigeon_dg_part *q = s->dg_queue_head; q; prev = q, q = q->next) {
+        if (q->hdr.channel_id != hdr->channel_id) continue;
+        if (!have_oldest) {
+            have_oldest = true;
+            oldest_prev = prev;
+        }
+        held++;
+    }
+    if (held >= PIGEON_SESSION_DATAGRAM_QUEUE) {
+        dg_part_free(dg_queue_unlink(s, oldest_prev));
+        atomic_fetch_add(&s->dg_dropped, 1);
+    }
+    if (s->dg_queue_tail) s->dg_queue_tail->next = p;
+    else s->dg_queue_head = p;
+    s->dg_queue_tail = p;
+}
+
 // --- Abort (section 14) ---
 
 // Marks the session aborted, wipes every session-level key and closes
@@ -2993,6 +3083,7 @@ static void session_abort(pigeon_session *s)
     pthread_mutex_unlock(&s->dg_send_mu);
     pthread_mutex_lock(&s->dg_recv_mu);
     sodium_memzero(s->dg_recv_key, sizeof(s->dg_recv_key));
+    dg_queue_clear(s);
     pthread_mutex_unlock(&s->dg_recv_mu);
 }
 
@@ -3297,8 +3388,17 @@ static int session_accept(pigeon_session *s, const uint8_t *name, size_t name_le
         pigeon_stream_handle *h = NULL;
         if (s->transport.accept_stream(s->transport.userdata, &h) != 0) { rv = PIGEON_ERR; break; }
         size_t got = 0;
-        if (s->transport.recv_on_stream(s->transport.userdata, h, frame,
-                                        SESSION_FRAME_CAP, &got) != 0) {
+        int t = s->transport.recv_on_stream(s->transport.userdata, h, frame,
+                                            SESSION_FRAME_CAP, &got);
+        if (t == PIGEON_TRANSPORT_FRAME_TOO_LARGE) {
+            // A length over 1 MiB (section 4) aborts the session, whatever
+            // stream carries it.
+            transport_discard(s, h);
+            session_abort(s);
+            rv = PIGEON_ERR_PROTOCOL;
+            break;
+        }
+        if (t != 0) {
             // The stream ended before its first frame was complete:
             // discard it without touching the seen-number state.
             transport_discard(s, h);
@@ -3412,7 +3512,12 @@ int pigeon_stream_recv(pigeon_stream *st, uint8_t *buf, size_t buf_len)
         size_t got = 0;
         int t = s->transport.recv_on_stream(s->transport.userdata, st->handle,
                                             frame, SESSION_FRAME_CAP, &got);
-        if (t != 0) {
+        if (t == PIGEON_TRANSPORT_FRAME_TOO_LARGE) {
+            // A length over 1 MiB (section 4): an abort, not a reset of
+            // this stream (section 14).
+            rv = PIGEON_ERR_PROTOCOL;
+            abort_session = true;
+        } else if (t != 0) {
             // The transport ended the stream. Only a verified close
             // record makes that a clean end (section 11.7).
             if (st->recv_closed) {
@@ -3556,7 +3661,8 @@ static int primary_recv_empty(pigeon_session *s, uint8_t want_type)
         rv = PIGEON_ERR_ABORTED;
     } else if ((t = s->transport.recv_on_stream(s->transport.userdata, s->primary,
                                                 frame, SESSION_FRAME_CAP, &got)) != 0) {
-        rv = t == PIGEON_TRANSPORT_TIMEOUT ? PIGEON_ERR_TIMEOUT : PIGEON_ERR_SESSION_LOST;
+        if (t == PIGEON_TRANSPORT_FRAME_TOO_LARGE) rv = PIGEON_ERR_PROTOCOL; // section 4: abort
+        else rv = t == PIGEON_TRANSPORT_TIMEOUT ? PIGEON_ERR_TIMEOUT : PIGEON_ERR_SESSION_LOST;
     } else if (got == SESSION_CONFIRM_FRAME_LEN) {
         uint8_t type = 0;
         size_t p_len = 0;
@@ -3629,6 +3735,7 @@ static bool datagram_defs_valid(const pigeon_dgchannel_def *defs, size_t count)
 
 static void session_destroy(pigeon_session *s)
 {
+    dg_queue_clear(s);
     pthread_mutex_destroy(&s->masters_mu);
     pthread_mutex_destroy(&s->primary_send_mu);
     pthread_mutex_destroy(&s->primary_recv_mu);
@@ -3705,6 +3812,11 @@ int pigeon_session_new_from_masters(const pigeon_session_masters_args *a,
     if (rv != PIGEON_OK) {
         session_destroy(s);
         return rv;
+    }
+    if (s->role == PIGEON_RECORD_ROLE_RESPONDER && s->transport.discard_datagrams) {
+        // Every datagram that arrived before the confirm record verified
+        // is dropped (section 7), not delivered once the session exists.
+        s->transport.discard_datagrams(s->transport.userdata);
     }
     *out = s;
     return PIGEON_OK;
@@ -3906,12 +4018,47 @@ int pigeon_datagram_send(pigeon_datagram *d, const uint8_t *payload, size_t payl
     return rv;
 }
 
-// Reads datagrams until one passes every check (section 12.5), then
-// returns its chunk length and header.
-static int session_datagram_recv(pigeon_session *s, uint8_t *buf, size_t buf_len,
+// Takes the oldest held part of this channel (of any channel when `any`).
+// Returns false when none is held; otherwise *rv is the chunk length, or
+// PIGEON_ERR_TOO_LARGE when buf cannot hold it (the part is consumed).
+static bool dg_take_held(pigeon_session *s, bool any, uint64_t channel,
+                         uint8_t *buf, size_t buf_len,
+                         pigeon_record_datagram_header *hdr, int *rv)
+{
+    pthread_mutex_lock(&s->dg_recv_mu);
+    pigeon_dg_part *prev = NULL;
+    pigeon_dg_part *p = s->dg_queue_head;
+    while (p && !any && p->hdr.channel_id != channel) {
+        prev = p;
+        p = p->next;
+    }
+    if (p) p = dg_queue_unlink(s, prev);
+    pthread_mutex_unlock(&s->dg_recv_mu);
+    if (!p) return false;
+    if (p->len > buf_len) {
+        *rv = PIGEON_ERR_TOO_LARGE;
+    } else {
+        if (p->len > 0) memcpy(buf, p->data, p->len);
+        *hdr = p->hdr;
+        *rv = (int)p->len;
+    }
+    dg_part_free(p);
+    return true;
+}
+
+// Reads datagrams until one for this channel (any channel when `any`)
+// passes every check (section 12.5), then returns its chunk length and
+// header. A valid datagram of another declared channel is held for that
+// channel's receive, not consumed.
+static int session_datagram_recv(pigeon_session *s, bool any, uint64_t channel,
+                                 uint8_t *buf, size_t buf_len,
                                  pigeon_record_datagram_header *hdr)
 {
     if (!s->transport.recv_datagram) return PIGEON_ERR;
+    if (session_is_aborted(s)) return PIGEON_ERR_ABORTED;
+    int held_rv = PIGEON_ERR;
+    if (dg_take_held(s, any, channel, buf, buf_len, hdr, &held_rv)) return held_rv;
+
     uint8_t *in = (uint8_t *)malloc(SESSION_DATAGRAM_CAP);
     if (!in) return PIGEON_ERR;
     int rv = PIGEON_ERR;
@@ -3921,21 +4068,44 @@ static int session_datagram_recv(pigeon_session *s, uint8_t *buf, size_t buf_len
             rv = PIGEON_ERR;
             break;
         }
+        // The plaintext cannot be longer than the datagram, so a scratch
+        // of `got` bytes always holds the chunk; it is checked against the
+        // caller's buffer only once the datagram is known to be theirs.
+        uint8_t *chunk = (uint8_t *)malloc(got > 0 ? got : 1);
+        if (!chunk) {
+            rv = PIGEON_ERR;
+            break;
+        }
         size_t chunk_len = 0;
+        bool done = false;
         pthread_mutex_lock(&s->dg_recv_mu);
         bool aborted = session_is_aborted(s);
         int r = aborted ? PIGEON_RECORD_ERR_ARGUMENT
                         : pigeon_record_datagram_open(s->dg_recv_key, &s->dg_window, in, got,
-                                                      hdr, buf, buf_len, &chunk_len);
-        pthread_mutex_unlock(&s->dg_recv_mu);
-        if (aborted) { rv = PIGEON_ERR_ABORTED; break; }
-        if (r == PIGEON_RECORD_ERR_ARGUMENT) { rv = PIGEON_ERR_TOO_LARGE; break; }
-        if (r != PIGEON_RECORD_OK || !datagram_channel_declared(s, hdr->channel_id)) {
-            atomic_fetch_add(&s->dg_dropped, 1);
-            continue; // dropped silently and counted (section 12.5)
+                                                      hdr, chunk, got, &chunk_len);
+        if (aborted) {
+            rv = PIGEON_ERR_ABORTED;
+            done = true;
+        } else if (r == PIGEON_RECORD_ERR_ARGUMENT) {
+            rv = PIGEON_ERR; // an allocation failed inside the record layer
+            done = true;
+        } else if (r != PIGEON_RECORD_OK || !datagram_channel_declared(s, hdr->channel_id)) {
+            atomic_fetch_add(&s->dg_dropped, 1); // dropped silently and counted (section 12.5)
+        } else if (any || hdr->channel_id == channel) {
+            if (chunk_len > buf_len) {
+                rv = PIGEON_ERR_TOO_LARGE; // consumed: it was this receiver's
+            } else {
+                if (chunk_len > 0) memcpy(buf, chunk, chunk_len);
+                rv = (int)chunk_len;
+            }
+            done = true;
+        } else {
+            dg_queue_put(s, hdr, chunk, chunk_len); // another channel's: keep it for its receive
         }
-        rv = (int)chunk_len;
-        break;
+        pthread_mutex_unlock(&s->dg_recv_mu);
+        sodium_memzero(chunk, got > 0 ? got : 1);
+        free(chunk);
+        if (done) break;
     }
     free(in);
     return rv;
@@ -3946,9 +4116,8 @@ int pigeon_datagram_recv(pigeon_datagram *d, uint8_t *buf, size_t buf_len,
 {
     if (!d || !d->session || !part || (buf_len > 0 && !buf)) return PIGEON_ERR;
     pigeon_record_datagram_header hdr;
-    int rv = session_datagram_recv(d->session, buf, buf_len, &hdr);
+    int rv = session_datagram_recv(d->session, false, d->channel_id, buf, buf_len, &hdr);
     if (rv < 0) return rv;
-    if (hdr.channel_id != d->channel_id) return PIGEON_ERR_WRONG_CHANNEL;
     part->msg_id = hdr.msg_id;
     part->index = hdr.index;
     part->total = hdr.total;
@@ -3962,7 +4131,7 @@ int pigeon_session_datagram_recv_any(pigeon_session *s,
 {
     if (!s || !channel_id || !part || (buf_len > 0 && !buf)) return PIGEON_ERR;
     pigeon_record_datagram_header hdr;
-    int rv = session_datagram_recv(s, buf, buf_len, &hdr);
+    int rv = session_datagram_recv(s, true, 0, buf, buf_len, &hdr);
     if (rv < 0) return rv;
     *channel_id = hdr.channel_id;
     part->msg_id = hdr.msg_id;
@@ -4427,6 +4596,16 @@ static uint64_t pairing_now(void)
     return t < 0 ? 0 : (uint64_t)t;
 }
 
+#define PAIRING_MS_PER_SECOND 1000u
+
+// Wall-clock milliseconds, for the time left to a token's expiry.
+static uint64_t pairing_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * PAIRING_MS_PER_SECOND + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
 static bool relay_id_valid(const char *id, size_t len)
 {
     if (len < 1 || len > PIGEON_PAIRING_RELAY_ID_MAX) return false;
@@ -4791,6 +4970,34 @@ static void pairing_deadline(pigeon_pairing *p, uint32_t timeout_ms, unsigned fl
     }
 }
 
+// Bounds the responder's blocking reads by the token's expiry (section
+// 8.3): a listen parked before the first byte, or a handshake waiting for
+// its next message, wakes when the token expires and fails with
+// PIGEON_ERR_TOKEN_EXPIRED. This is independent of the handshake
+// deadline, which does not start before the first byte (section 14).
+// timeout_ms is clamped to what the hook takes; a wake before the expiry
+// (a clamped wait) is a timeout, not an expiry (see pairing_recv).
+static void pairing_arm_expiry(pigeon_pairing *p)
+{
+    if (!p->transport.set_read_cap) return;
+    uint64_t now_ms = pairing_now_ms();
+    uint64_t expiry = p->token->expiry;
+    uint64_t left_ms = 0;
+    if (expiry >= UINT64_MAX / PAIRING_MS_PER_SECOND) {
+        left_ms = UINT32_MAX;
+    } else if (expiry * PAIRING_MS_PER_SECOND > now_ms) {
+        left_ms = expiry * PAIRING_MS_PER_SECOND - now_ms;
+    }
+    if (left_ms == 0) left_ms = 1; // already due: wake at once
+    if (left_ms > UINT32_MAX) left_ms = UINT32_MAX;
+    (void)p->transport.set_read_cap(p->transport.userdata, (uint32_t)left_ms);
+}
+
+static void pairing_clear_expiry(pigeon_pairing *p)
+{
+    if (p->transport.set_read_cap) (void)p->transport.set_read_cap(p->transport.userdata, 0);
+}
+
 // Aborts (section 14): wipes every key, steps the generated machine to
 // Aborted, closes the connection with application error 0x1 through the
 // transport's abort hook, and makes every later call fail. Returns rv
@@ -4800,6 +5007,7 @@ static int pairing_abort(pigeon_pairing *p, int rv)
     if (!p->aborted) {
         p->aborted = true;
         pairing_deadline(p, 0, 0);
+        pairing_clear_expiry(p);
         if (p->transport.abort) p->transport.abort(p->transport.userdata, PIGEON_ABORT_ERROR_CODE);
         if (p->role == PIGEON_PAIRING_ROLE_RESPONDER) {
             (void)pigeon_pair_driver_responder_abort(&p->responder_fsm);
@@ -4836,14 +5044,19 @@ static int pairing_send(pigeon_pairing *p, const uint8_t *frame, size_t len)
 }
 
 // Reads one frame. A clean end of stream is PIGEON_ERR_SESSION_LOST, the
-// deadline passing PIGEON_ERR_TIMEOUT; a reset, a failure or a frame
-// over PAIR_FRAME_CAP is PIGEON_ERR.
+// deadline passing PIGEON_ERR_TIMEOUT (PIGEON_ERR_TOKEN_EXPIRED on a
+// responder whose token has expired, section 8.3); a reset, a failure or
+// a frame over PAIR_FRAME_CAP is PIGEON_ERR.
 static int pairing_recv(pigeon_pairing *p, uint8_t frame[PAIR_FRAME_CAP], size_t *len)
 {
     int rv = p->transport.recv_on_stream(p->transport.userdata, p->primary,
                                          frame, PAIR_FRAME_CAP, len);
     if (rv == PIGEON_TRANSPORT_STREAM_END) return PIGEON_ERR_SESSION_LOST;
-    if (rv == PIGEON_TRANSPORT_TIMEOUT) return PIGEON_ERR_TIMEOUT;
+    if (rv == PIGEON_TRANSPORT_TIMEOUT) {
+        bool expired = p->role == PIGEON_PAIRING_ROLE_RESPONDER &&
+                       pigeon_pairing_token_expired(p->token, pairing_now());
+        return expired ? PIGEON_ERR_TOKEN_EXPIRED : PIGEON_ERR_TIMEOUT;
+    }
     return rv == 0 ? PIGEON_OK : PIGEON_ERR;
 }
 
@@ -4984,6 +5197,7 @@ int pigeon_pairing_read_message1(pigeon_pairing *p)
     // The relay does not signal a match: the responder's deadline runs
     // from the first byte it reads (section 14).
     pairing_deadline(p, PIGEON_PAIRING_DEADLINE_MS, PIGEON_TRANSPORT_DEADLINE_FROM_FIRST_BYTE);
+    pairing_arm_expiry(p);
     uint8_t frame[PAIR_FRAME_CAP];
     size_t n = 0;
     int rv = pairing_recv(p, frame, &n);
@@ -5096,6 +5310,7 @@ int pigeon_pairing_read_confirm(pigeon_pairing *p)
     }
     p->handshake_done = true;
     pairing_deadline(p, 0, 0); // the verdicts wait on people, not the network
+    pairing_clear_expiry(p);
     return PIGEON_OK;
 }
 
@@ -6116,6 +6331,19 @@ static int lb_recv_datagram(void *ud, uint8_t *buf, size_t buf_len, size_t *out_
     return 0;
 }
 
+static int lb_set_read_cap(void *ud, uint32_t timeout_ms)
+{
+    (void)timeout_ms; // loopback reads never block
+    return ud ? 0 : -1;
+}
+
+static void lb_discard_datagrams(void *ud)
+{
+    pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
+    if (!e) return;
+    e->dgram_head = e->dgram_tail = e->dgram_count = 0;
+}
+
 static int lb_set_read_deadline(void *ud, uint32_t timeout_ms, unsigned flags)
 {
     pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
@@ -6178,6 +6406,8 @@ void pigeon_loopback_fill_transport(pigeon_transport *t,
     t->recv_datagram   = lb_recv_datagram;
     t->set_read_deadline = lb_set_read_deadline;
     t->abort           = lb_abort;
+    t->set_read_cap    = lb_set_read_cap;
+    t->discard_datagrams = lb_discard_datagrams;
 }
 
 void pigeon_loopback_free(pigeon_loopback_endpoint *e)
