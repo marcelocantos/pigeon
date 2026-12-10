@@ -113,7 +113,7 @@ func TestAcceptStreamNeverDeliversAfterTheSessionEnded(t *testing.T) {
 		backend.afterWaiter = func() {
 			backend.afterWaiter = nil
 			backend.deliverIncomingStream("x", core) // into the waiter's channel
-			backend.end(ErrSessionLost)               // and the session is over
+			backend.end(ErrSessionLost)              // and the session is over
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		st, err := backend.AcceptStream(ctx, "x")
