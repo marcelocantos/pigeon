@@ -459,12 +459,12 @@ items:
 
   - id: build.dockerfile
     dim: build
-    desc: Multi-stage Dockerfile builds the relay with vendored libsodium
+    desc: Multi-stage Dockerfile builds the relay with vendored libsodium, from digest-pinned bases, running as non-root
     state: present
     cadence: once-must-hold
     enforce: informational
     tier: 2
-    evidence: {file: {path: Dockerfile, matches: 'FROM golang:1.27-alpine'}}
+    evidence: {file: {path: Dockerfile, matches: '(?m)^FROM golang:[0-9.]+-alpine[0-9.]*@sha256:[0-9a-f]{64} AS build'}}
 
   - id: build.amalgamate
     dim: build

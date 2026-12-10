@@ -65,6 +65,12 @@ primary_region = "syd"
   [[services.ports]]
     port = 4434
 
+# The relay runs as uid 65532 (Dockerfile, 🎯T97.6) and must own this
+# volume, which Fly mounts as root. Once per volume, before the first
+# deploy of the non-root image and while the old (alpine, root) image is
+# still running: fly ssh console -a carrier-pigeon -C "chown -R 65532:65532 /data/certmagic"
+# A new volume: attach it to a one-off root machine that runs the same
+# chown before the relay first mounts it.
 [mounts]
   source = "certdata"
   destination = "/data/certmagic"
