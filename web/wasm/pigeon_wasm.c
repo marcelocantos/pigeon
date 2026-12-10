@@ -128,6 +128,7 @@ typedef enum {
     PW_END_NONE = 0,
     PW_END_FIN = 1,   // the peer's direction ended (STREAM FIN)
     PW_END_RESET = 2, // RESET_STREAM, or the carrier failed
+    PW_END_OVERSIZE = 3, // the next frame's length prefix is over 1 MiB (section 4)
 } pw_end;
 
 // The transport's view of one stream. pigeon_stream_handle is opaque to
@@ -262,6 +263,9 @@ static int t_recv_on_stream(void *ud, pigeon_stream_handle *h, uint8_t *buf, siz
     pw_frame *f = h->in_head;
     if (!f) {
         if (h->in_end == PW_END_FIN) return PIGEON_TRANSPORT_STREAM_END;
+        // The core aborts the session on this (section 14), whatever
+        // stream carries it; a reset affects only that stream.
+        if (h->in_end == PW_END_OVERSIZE) return PIGEON_TRANSPORT_FRAME_TOO_LARGE;
         if (h->in_end == PW_END_NONE) c->starved++;
         return -1;
     }
@@ -310,6 +314,18 @@ static int t_recv_datagram(void *ud, uint8_t *buf, size_t buf_len, size_t *out_l
     return rv;
 }
 
+// Drops every datagram queued so far (section 7). The core calls it
+// through the vtable on a responder when the confirm record verifies. The
+// web SDK only ever initiates, so the core never calls it here; it is
+// implemented so that a responder driver on this transport is correct.
+static void t_discard_datagrams(void *ud)
+{
+    pw_conn *c = (pw_conn *)ud;
+    frames_free(c->dg_head);
+    c->dg_head = c->dg_tail = NULL;
+    c->dg_count = 0;
+}
+
 PW_EXPORT pw_conn *pw_conn_new(void)
 {
     pw_conn *c = (pw_conn *)calloc(1, sizeof(*c));
@@ -328,6 +344,7 @@ PW_EXPORT pw_conn *pw_conn_new(void)
     c->vt.reset_stream = t_reset_stream;
     c->vt.send_datagram = t_send_datagram;
     c->vt.recv_datagram = t_recv_datagram;
+    c->vt.discard_datagrams = t_discard_datagrams;
     return c;
 }
 
@@ -371,6 +388,18 @@ PW_EXPORT int pw_conn_push_end(pw_conn *c, uint32_t id, int reset)
     return PIGEON_OK;
 }
 
+// The next frame on stream id has a length prefix over 1 MiB (section 4):
+// once the frames pushed before it are read, the core's read reports
+// PIGEON_TRANSPORT_FRAME_TOO_LARGE and aborts the session.
+PW_EXPORT int pw_conn_push_oversize(pw_conn *c, uint32_t id)
+{
+    if (!c) return PIGEON_ERR;
+    pw_handle *h = conn_find(c, id);
+    if (!h) return PIGEON_ERR;
+    if (h->in_end == PW_END_NONE) h->in_end = PW_END_OVERSIZE;
+    return PIGEON_OK;
+}
+
 PW_EXPORT int pw_conn_queue_accept(pw_conn *c, uint32_t id)
 {
     if (!c) return PIGEON_ERR;
@@ -396,6 +425,15 @@ PW_EXPORT int pw_conn_push_datagram(pw_conn *c, const uint8_t *data, size_t len)
     c->dg_count++;
     return PIGEON_OK;
 }
+
+// For a responder driver and the tests: the transport's own
+// discard_datagrams, and how many datagrams are queued.
+PW_EXPORT void pw_conn_discard_datagrams(pw_conn *c)
+{
+    if (c) c->vt.discard_datagrams(c);
+}
+
+PW_EXPORT uint32_t pw_conn_datagrams_queued(const pw_conn *c) { return c ? (uint32_t)c->dg_count : 0; }
 
 // The outbox, oldest event first. kind 0 = empty.
 PW_EXPORT int pw_conn_out_kind(const pw_conn *c) { return c && c->out_head ? (int)c->out_head->kind : PW_OUT_NONE; }

@@ -236,6 +236,9 @@ export class Carrier {
         case "frame": this.conn.pushFrame(id, r.data); break;
         // A FIN inside a frame is a truncation too (section 11.7).
         case "fin": this.conn.pushEnd(id, false); break;
+        // A length over 1 MiB aborts the session, not just this stream
+        // (section 4): the core reads it and reports a protocol error.
+        case "oversize": this.conn.pushOversize(id); break;
         default: this.conn.pushEnd(id, true); break;
       }
     } catch {
@@ -659,7 +662,8 @@ export class Session {
     } finally {
       this.pendingIncoming--;
     }
-    if (this.endReason || !first || first.kind !== "frame") {
+    const oversize = first?.kind === "oversize";
+    if (this.endReason || !first || (first.kind !== "frame" && !oversize)) {
       // Discarded without delivery and without touching the seen-number
       // state (section 11.7).
       reader.cancel();
@@ -669,7 +673,10 @@ export class Session {
     const conn = this.carrier.conn;
     const id = conn.incoming();
     this.carrier.bindIncoming(id, bidi, reader);
-    conn.pushFrame(id, first.data);
+    // A length over 1 MiB where the first frame should be aborts the
+    // session (section 4): the core reads it in accept below.
+    if (first.kind === "frame") conn.pushFrame(id, first.data);
+    else conn.pushOversize(id);
     conn.queueAccept(id);
     let core: CoreStream | null;
     try {

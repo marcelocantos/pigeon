@@ -91,6 +91,116 @@ function stripCloseRecords(src: ReadableStream<Uint8Array>): ReadableStream<Uint
   });
 }
 
+// --- A hostile relay that puts a length over 1 MiB on the wire (section 4) ---
+
+const OVERSIZE = Uint8Array.of(0x00, 0x10, 0x00, 0x01); // L = 1 MiB + 1
+const ABORT = 1;
+
+/** Passes the first n frames of src, then a length over 1 MiB in place of the next. */
+function oversizeAfter(src: ReadableStream<Uint8Array>, n: number): ReadableStream<Uint8Array> {
+  const reader = src.getReader();
+  let buf = new Uint8Array(0);
+  let passed = 0;
+  return new ReadableStream<Uint8Array>({
+    async pull(c) {
+      for (;;) {
+        if (passed >= n) {
+          c.enqueue(OVERSIZE);
+          c.close();
+          return;
+        }
+        if (buf.length >= 4) {
+          const len = new DataView(buf.buffer, buf.byteOffset).getUint32(0, false);
+          if (buf.length >= 4 + len) {
+            c.enqueue(buf.slice(0, 4 + len));
+            buf = buf.slice(4 + len);
+            passed++;
+            return;
+          }
+        }
+        const r = await reader.read().catch(() => null);
+        if (!r || r.done) { c.close(); return; }
+        const next = new Uint8Array(buf.length + r.value.length);
+        next.set(buf);
+        next.set(r.value, buf.length);
+        buf = next;
+      }
+    },
+  });
+}
+
+/** A stream that yields what src does until fire(), then a length over 1 MiB. */
+function fireable(src: ReadableStream<Uint8Array>): { stream: ReadableStream<Uint8Array>; fire(): void } {
+  const reader = src.getReader();
+  let fire!: () => void;
+  const fired = new Promise<"fire">((res) => { fire = () => res("fire"); });
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(c) {
+      const r = await Promise.race([reader.read().catch(() => null), fired]);
+      if (r === "fire") { c.enqueue(OVERSIZE); return; }
+      if (!r || r.done) c.close();
+      else c.enqueue(r.value);
+    },
+  });
+  return { stream, fire };
+}
+
+interface OversizeHostile {
+  dial: Dialer;
+  /** The application error code the carrier was closed with, once closed. */
+  closeCode(): number | null;
+  /** A new peer stream whose first frame has a length over 1 MiB. */
+  injectStream(): void;
+  /** The primary stream's next frame has a length over 1 MiB. */
+  injectPrimary(): void;
+}
+
+/**
+ * tailAfter: peer-opened streams end with a length over 1 MiB after that
+ * many frames (their open frame and "bye n"), in place of the close record.
+ */
+function oversizeHostile(dial: Dialer, tailAfter?: number): OversizeHostile {
+  let code: number | null = null;
+  let injectStream = () => {};
+  let injectPrimary = () => {};
+  const wrapped: Dialer = async (url) => {
+    const t = await dial(url);
+    const inner = t.incomingBidirectionalStreams.getReader();
+    let ctl!: ReadableStreamDefaultController<PigeonBidiStream>;
+    const incoming = new ReadableStream<PigeonBidiStream>({
+      start(c) { ctl = c; },
+      async pull(c) {
+        const r = await inner.read();
+        if (r.done) { c.close(); return; }
+        const readable = tailAfter === undefined ? r.value.readable : oversizeAfter(r.value.readable, tailAfter);
+        c.enqueue({ readable, writable: r.value.writable });
+      },
+    });
+    injectStream = () => ctl.enqueue({
+      readable: new ReadableStream<Uint8Array>({ start: (c) => c.enqueue(OVERSIZE) }),
+      writable: new WritableStream<Uint8Array>(),
+    });
+    let primary = true;
+    const out: PigeonTransport = {
+      ready: t.ready,
+      closed: t.closed,
+      createBidirectionalStream: async () => {
+        const b = await t.createBidirectionalStream();
+        if (!primary) return b;
+        primary = false;
+        const f = fireable(b.readable);
+        injectPrimary = f.fire;
+        return { readable: f.stream, writable: b.writable };
+      },
+      incomingBidirectionalStreams: incoming,
+      datagrams: t.datagrams,
+      close: (info) => { code = info?.closeCode ?? 0; return t.close(info); },
+    };
+    return out;
+  };
+  return { dial: wrapped, closeCode: () => code, injectStream: () => injectStream(), injectPrimary: () => injectPrimary() };
+}
+
 async function datagramRoundTrip(d: { send(p: Uint8Array): void; recv(): Promise<{ payload: Uint8Array }> }): Promise<string> {
   const got = d.recv();
   for (let i = 0; i < 25; i++) {
@@ -181,6 +291,57 @@ describe("web SDK interop with the Go SDK", { timeout: 120_000 }, () => {
 
     await fixture.expect("SESSION 2 OK");
     await session.close();
+    identity.dispose();
+  });
+
+  // 🎯T97.11 L1: a length over 1 MiB aborts the session with application
+  // error 0x1, whichever stream carries it. Each case runs one full
+  // session first (the fixture backend expects the usual dance), then the
+  // hostile relay puts the length on the wire.
+  async function danceThrough(session: Awaited<ReturnType<typeof connect>>, n: number): Promise<{ recv(): Promise<Uint8Array | null> }> {
+    const chat = await session.openStream("chat");
+    await chat.send(enc.encode("hi"));
+    assert.equal(dec.decode((await chat.recv())!), "echo: hi");
+    await chat.closeWrite();
+    assert.equal(await chat.recv(), null);
+    const notify = await session.acceptStream("notify");
+    assert.equal(dec.decode((await notify.recv())!), `bye ${n}`);
+    return notify;
+  }
+
+  it("aborts the session on a length over 1 MiB on an established stream", async () => {
+    const identity = await Identity.load(identityBlob);
+    const h = oversizeHostile(dial, 2);
+    const session = await connect({ identity, record, route: ROUTE, datagrams: DATAGRAMS, dial: h.dial });
+    // The relay replaced the close record of every peer-opened stream.
+    const notify = await danceThrough(session, 3);
+    await assert.rejects(notify.recv(), (e: unknown) => e instanceof PigeonError && e.code === Status.PROTOCOL);
+    assert.equal(await session.ended, "aborted");
+    assert.equal(h.closeCode(), ABORT, "the connection closed with application error 0x1");
+    identity.dispose();
+  });
+
+  it("aborts the session on a length over 1 MiB in a peer stream's first frame", async () => {
+    const identity = await Identity.load(identityBlob);
+    const h = oversizeHostile(dial);
+    const session = await connect({ identity, record, route: ROUTE, datagrams: DATAGRAMS, dial: h.dial });
+    const notify = await danceThrough(session, 4);
+    assert.equal(await notify.recv(), null);
+    h.injectStream();
+    assert.equal(await session.ended, "aborted");
+    assert.equal(h.closeCode(), ABORT, "the connection closed with application error 0x1");
+    identity.dispose();
+  });
+
+  it("aborts the session on a length over 1 MiB on the primary stream", async () => {
+    const identity = await Identity.load(identityBlob);
+    const h = oversizeHostile(dial);
+    const session = await connect({ identity, record, route: ROUTE, datagrams: DATAGRAMS, dial: h.dial });
+    const notify = await danceThrough(session, 5);
+    assert.equal(await notify.recv(), null);
+    h.injectPrimary();
+    assert.equal(await session.ended, "aborted");
+    assert.equal(h.closeCode(), ABORT, "the connection closed with application error 0x1");
     identity.dispose();
   });
 

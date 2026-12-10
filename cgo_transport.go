@@ -63,6 +63,21 @@ func newSessionTransport(ctx context.Context, carrier *transport) *sessionTransp
 var _ cwire.GoTransport = (*sessionTransport)(nil)
 var _ cwire.StreamReleaser = (*sessionTransport)(nil)
 var _ cwire.Aborter = (*sessionTransport)(nil)
+var _ cwire.DatagramDiscarder = (*sessionTransport)(nil)
+
+// DiscardDatagrams drops every datagram the pumps queued so far. The C
+// core calls it once on the responder when the confirm record verifies:
+// datagrams received before key confirmation are dropped, not delivered
+// afterwards (docs/protocol-v2.md section 7).
+func (t *sessionTransport) DiscardDatagrams() {
+	for {
+		select {
+		case <-t.datagrams:
+		default:
+			return
+		}
+	}
+}
 
 // Abort closes the current carrier with the v2 abort code when the C core
 // aborts the session or its handshake (docs/protocol-v2.md section 14).
