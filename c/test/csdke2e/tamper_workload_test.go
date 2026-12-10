@@ -1,0 +1,353 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build csdke2e
+
+package csdke2e
+
+// 🎯T97.4: the workload every peer runs through the misbehaving relay,
+// and the log it keeps. Both sides log what they handed to the SDK to
+// send (SEND) and what the SDK handed back to the application (RECV),
+// per stream and per datagram channel, and how each stream and the
+// session ended (END, SESSION). tamper_check_test.go compares the logs;
+// the oracle never looks at "no crash".
+//
+// The workload is the same for every SDK (the process clients of
+// tamper_client.go run it too): two streams s1 and s2, WL_MSGS messages
+// each way on each, then a close; two datagram channels d1 and d2,
+// WL_DGS datagrams each way on each, paced. A payload names its sender,
+// its stream or channel and its index, so the checker can tell a forged
+// payload from a misplaced, repeated or reordered one.
+
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	wlMsgs = 8  // messages per stream per direction
+	wlDgs  = 48 // datagrams per channel per direction
+)
+
+var (
+	wlStreams  = []string{"s1", "s2"}
+	wlChannels = []string{"d1", "d2"}
+	wlDgIDs    = map[string]uint64{"d1": 1, "d2": 2}
+)
+
+// wlBarrier names the barrier stream (see runWorkload); responders admit it.
+const wlBarrier = "sync"
+
+var wlAllStreams = []string{"s1", "s2", wlBarrier}
+
+// filler is deterministic text of n bytes.
+func filler(n, seed int) string {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte('a' + (i*7+seed)%26)
+	}
+	return string(b)
+}
+
+// streamPayload is message j sent by sender ("c" or "b") on a stream.
+func streamPayload(sender, stream string, j int) string {
+	return fmt.Sprintf("%s|%s|%d|%s", sender, stream, j, filler(20+(j*53)%600, j))
+}
+
+// dgPayload is datagram j sent by sender on a channel.
+func dgPayload(sender, ch string, j int) string {
+	return fmt.Sprintf("%s|%s|%d|%s", sender, ch, j, filler(20+(j%30)*8, j))
+}
+
+// parsePayload splits a payload into sender, stream or channel, index.
+func parsePayload(p string) (sender, ch string, idx int, ok bool) {
+	parts := strings.SplitN(p, "|", 4)
+	if len(parts) != 4 {
+		return "", "", 0, false
+	}
+	n, err := strconv.Atoi(parts[2])
+	if err != nil {
+		return "", "", 0, false
+	}
+	return parts[0], parts[1], n, true
+}
+
+// logEntry is one thing a peer did or saw.
+type logEntry struct {
+	at      time.Time
+	kind    string // SEND SENDCLOSE SENDERR RECV END EXTRA CONNECT SESSION DGSEND DGRECV
+	ch      string // stream or channel
+	payload string // payload, or the kind of an END / SENDERR / SESSION / CONNECT
+}
+
+type wlog struct {
+	side string
+	mu   sync.Mutex
+	ents []logEntry
+}
+
+func (l *wlog) add(kind, ch, payload string) {
+	l.mu.Lock()
+	l.ents = append(l.ents, logEntry{time.Now(), kind, ch, payload})
+	l.mu.Unlock()
+}
+
+func (l *wlog) of(kind, ch string) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for _, e := range l.ents {
+		if e.kind == kind && (ch == "" || e.ch == ch) {
+			out = append(out, e.payload)
+		}
+	}
+	return out
+}
+
+// first returns the payload of the first entry of kind (and ch), or "".
+func (l *wlog) first(kind, ch string) string {
+	if v := l.of(kind, ch); len(v) > 0 {
+		return v[0]
+	}
+	return ""
+}
+
+func (l *wlog) dump() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var b strings.Builder
+	sent := map[string]int{}
+	for _, e := range l.ents {
+		if e.kind == "SEND" || e.kind == "DGSEND" || e.kind == "DGRECV" || e.kind == "RECV" {
+			sent[e.kind+" "+e.ch]++
+			continue
+		}
+		p := e.payload
+		if len(p) > 40 {
+			p = p[:40] + "…"
+		}
+		fmt.Fprintf(&b, "  %s +%5dms %-9s %-3s %s\n", l.side, e.at.Sub(l.ents[0].at).Milliseconds(), e.kind, e.ch, p)
+	}
+	keys := make([]string, 0, len(sent))
+	for k := range sent {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		fmt.Fprintf(&b, "  %s %s x%d\n", l.side, k, sent[k])
+	}
+	return b.String()
+}
+
+// The kinds a peer reports for the end of a stream, a read and a session.
+const (
+	kEOF       = "eof"       // the peer's verified close record
+	kTruncated = "truncated" // the stream ended without a close record
+	kReset     = "reset"
+	kAuth      = "auth" // a record failed authentication (session aborted)
+	kProtocol  = "protocol"
+	kAborted   = "aborted"
+	kLost      = "lost" // the connection ended without a close record
+	kTimeout   = "timeout"
+
+	kPeerClosed  = "peer-closed"  // session: the peer's verified close record
+	kLocalClosed = "local-closed" // session: this side closed first
+	kStillOpen   = "still-open"   // session: not ended within the bound
+)
+
+// peer is one end of a session, over the Go or the C SDK (or, for the
+// process clients, nothing: they run the same workload themselves).
+type peer interface {
+	open(name string) (pstream, string)
+	accept(name string, within time.Duration) (pstream, string)
+	dgSend(ch string, payload []byte) string
+	dgRecv(ch string, within time.Duration) ([]byte, string) // kind "" = data
+	// finish ends the session: an initiator closes it (the close record);
+	// a responder waits for the peer's. Returns how the session ended.
+	finish(initiator bool, within time.Duration) string
+	free()
+}
+
+type pstream interface {
+	send(payload []byte) string // "" or a kind
+	closeWrite() string
+	recv(within time.Duration) ([]byte, string) // kind "" = data
+}
+
+// WorkloadBudget bounds every wait of one peer's run.
+type workloadBudget struct {
+	stream time.Duration // phase D: reading the streams to their ends
+	accept time.Duration // phase A: accepting a stream
+	finish time.Duration // phase F
+}
+
+var defaultBudget = workloadBudget{stream: 6 * time.Second, accept: 6 * time.Second, finish: 4 * time.Second}
+
+// runWorkload is one peer's whole run, after its session exists.
+func runWorkload(initiator bool, p peer, lg *wlog, bud workloadBudget) {
+	me := "b"
+	if initiator {
+		me = "c"
+	}
+	streams := map[string]pstream{}
+	for _, name := range wlStreams {
+		var st pstream
+		var kind string
+		if initiator {
+			st, kind = p.open(name)
+		} else {
+			st, kind = p.accept(name, bud.accept)
+		}
+		if kind != "" {
+			lg.add("END", name, "open:"+kind)
+			continue
+		}
+		streams[name] = st
+	}
+
+	// A barrier stream, so the initiator does not close the session
+	// before the responder has read everything: the responder says "done"
+	// on it once it has.
+	var barrier pstream
+	{
+		var kind string
+		if initiator {
+			barrier, kind = p.open(wlBarrier)
+		} else {
+			barrier, kind = p.accept(wlBarrier, bud.accept)
+		}
+		if kind != "" {
+			lg.add("END", wlBarrier, "open:"+kind)
+			barrier = nil
+		}
+	}
+
+	// B: the streams' messages, interleaved, then each stream's close.
+	sendOK := map[string]bool{}
+	for name := range streams {
+		sendOK[name] = true
+	}
+	for j := 0; j < wlMsgs; j++ {
+		for _, name := range wlStreams {
+			st := streams[name]
+			if st == nil || !sendOK[name] {
+				continue
+			}
+			pl := streamPayload(me, name, j)
+			lg.add("SEND", name, pl)
+			if kind := st.send([]byte(pl)); kind != "" {
+				lg.add("SENDERR", name, kind)
+				sendOK[name] = false
+			}
+		}
+	}
+	for _, name := range wlStreams {
+		if st := streams[name]; st != nil && sendOK[name] {
+			if kind := st.closeWrite(); kind != "" {
+				lg.add("SENDERR", name, "close:"+kind)
+			} else {
+				lg.add("SENDCLOSE", name, "")
+			}
+		}
+	}
+
+	// C: the datagrams, paced, receiving as it goes.
+	// recvDg drains each channel until it is quiet for within. A C peer
+	// delivers only while it is inside a call, and its datagram queue
+	// is short, so the sender paces and the receiver polls every round.
+	recvDg := func(within time.Duration) {
+		for _, ch := range wlChannels {
+			for {
+				b, kind := p.dgRecv(ch, within)
+				if kind != "" {
+					break
+				}
+				lg.add("DGRECV", ch, string(b))
+			}
+		}
+	}
+	for j := 0; j < wlDgs; j++ {
+		for _, ch := range wlChannels {
+			pl := dgPayload(me, ch, j)
+			lg.add("DGSEND", ch, pl)
+			if kind := p.dgSend(ch, []byte(pl)); kind != "" {
+				lg.add("SENDERR", ch, "dg:"+kind)
+			}
+		}
+		recvDg(3 * time.Millisecond)
+	}
+
+	// D: read every stream to its end.
+	deadline := time.Now().Add(bud.stream)
+	for _, name := range wlStreams {
+		st := streams[name]
+		if st == nil {
+			continue
+		}
+		for {
+			left := time.Until(deadline)
+			if left <= 0 {
+				lg.add("END", name, kTimeout)
+				break
+			}
+			if left > 3*time.Second {
+				left = 3 * time.Second
+			}
+			b, kind := st.recv(left)
+			if kind == "" {
+				lg.add("RECV", name, string(b))
+				continue
+			}
+			lg.add("END", name, kind)
+			if kind == kEOF {
+				// Anything after the close record aborts the session
+				// (section 11.7), but only a read looks: read once more.
+				b, k := st.recv(300 * time.Millisecond)
+				if k == "" {
+					lg.add("RECV", name, string(b))
+				} else {
+					lg.add("AFTER", name, k)
+				}
+			}
+			break
+		}
+	}
+
+	// E: the datagrams still in flight, and any stream the relay made up.
+	for i := 0; i < 8; i++ {
+		recvDg(50 * time.Millisecond)
+	}
+	if !initiator {
+		for _, name := range wlStreams {
+			if st, kind := p.accept(name, 200*time.Millisecond); kind == "" {
+				lg.add("EXTRA", name, "a second stream named "+name+" was delivered")
+				_ = st
+			}
+		}
+	}
+
+	// The barrier: the responder is done reading; the initiator waits for
+	// that before it closes the session.
+	if barrier != nil {
+		if initiator {
+			b, kind := barrier.recv(bud.stream)
+			if kind == "" {
+				lg.add("RECV", wlBarrier, string(b))
+			} else {
+				lg.add("END", wlBarrier, kind)
+			}
+		} else {
+			if kind := barrier.send([]byte("done")); kind != "" {
+				lg.add("SENDERR", wlBarrier, kind)
+			}
+			_ = barrier.closeWrite()
+		}
+	}
+
+	// F: the session's end.
+	lg.add("SESSION", "", p.finish(initiator, bud.finish))
+}

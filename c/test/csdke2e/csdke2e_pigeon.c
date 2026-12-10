@@ -314,6 +314,16 @@ int csdke2e_session_drive(pigeon_session *s, int ms)
     return rv;
 }
 
+// Bounds every later blocking read on s's transport (stream recv,
+// accept, datagram recv) by ms milliseconds; 0 clears the bound.
+// Returns 0, or -1 if the transport has no read deadline (🎯T97.4: the
+// tamper harness bounds every wait).
+int csdke2e_session_set_deadline(pigeon_session *s, int ms)
+{
+    if (!s->transport.set_read_deadline) return -1;
+    return s->transport.set_read_deadline(s->transport.userdata, (uint32_t)ms, 0);
+}
+
 // 1 while s's connection is up: an accept that found no stream is then
 // worth retrying (ACCEPT_IDLE_MS), unlike one that failed with it.
 int csdke2e_session_alive(pigeon_session *s)
