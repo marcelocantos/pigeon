@@ -19,7 +19,7 @@ real c/src/pairingceremony_gen.c 168 195 122 162
 real c/src/pigeon.c 44 44 14 18
 real c/src/record.c 341 368 180 270
 real c/src/record_internal.h 26 26 0 0
-real c/src/session.c 680 915 289 590
+real c/src/session.c 687 929 288 588
 real c/src/session_gen.c 201 637 170 640
 real c/src/session_handshake.c 253 277 97 176
 real c/src/tls_trust_apple.c 0 84 0 88
@@ -36,7 +36,7 @@ identity c/src/pairingceremony_gen.c 168 195 122 162
 identity c/src/pigeon.c 44 44 14 18
 identity c/src/record.c 352 376 203 276
 identity c/src/record_internal.h 26 26 0 0
-identity c/src/session.c 779 915 360 590
+identity c/src/session.c 794 929 358 588
 identity c/src/session_gen.c 201 637 170 640
 identity c/src/session_handshake.c 257 277 103 176
 identity c/src/tls_trust_apple.c 0 84 0 88

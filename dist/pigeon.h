@@ -412,7 +412,8 @@ int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out);
 
 #define PIGEON_OK                  0
 #define PIGEON_ERR                (-1)  // bad argument, allocation or transport failure
-#define PIGEON_ERR_WRONG_CHANNEL  (-2)  // no longer returned: another channel's datagram is queued for its own receiver
+// (-2 was PIGEON_ERR_WRONG_CHANNEL: removed, nothing returns it; a receive on one
+// channel holds another channel's datagram for its own receiver)
 #define PIGEON_ERR_EOF            (-3)  // the peer closed its direction with a verified close record
 #define PIGEON_ERR_TRUNCATED      (-4)  // the stream ended (FIN) without a close record
 #define PIGEON_ERR_RESET          (-5)  // the stream was reset, or the transport failed
@@ -450,8 +451,9 @@ int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out);
 //     inside the ciphertext.
 //
 // Threading: send-side calls (open, send, close, datagram send) may run
-// concurrently from any thread; each stream's receive side and the
-// datagram receive side each accept one caller at a time, which may run
+// concurrently from any thread; each stream's receive side accepts one
+// caller at a time, and datagram receives of different channels may run on
+// different threads (one reads the transport at a time); receives may run
 // concurrently with senders. Free streams before their session.
 
 #define PIGEON_MAX_DATAGRAM_CHANNELS 16
@@ -631,9 +633,11 @@ int pigeon_datagram_send(pigeon_datagram *d,
 // session holds it (at most PIGEON_SESSION_DATAGRAM_QUEUE per channel,
 // the oldest dropped and counted beyond that) for a receive on that
 // channel, and this call reads on. Returns the chunk length and fills
-// *part, or an error from the transport. Datagram receives accept one
-// caller at a time, so a receiver of one channel is not woken by a
-// datagram that arrives for another.
+// *part, or an error from the transport. Receivers of different channels
+// may run on different threads: one reads the transport at a time and the
+// others wait for it, and are handed the parts it holds for them (an
+// abort ends them all). Two receivers of the same channel are not
+// ordered against each other.
 int pigeon_datagram_recv(pigeon_datagram *d,
                          uint8_t *buf, size_t buf_len,
                          pigeon_datagram_part *part);
