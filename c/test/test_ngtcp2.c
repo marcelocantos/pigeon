@@ -1,18 +1,14 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 //
-// Tests for pigeon_ngtcp2_transport.
+// Unit tests for pigeon_ngtcp2_transport: vtable wiring and struct layout.
+// No network. (An optional "connect to a relay on :4433" test used to be
+// here; it dialled a fixed port that any other process could hold, and
+// passed when nothing answered. The live connect, with a relay on a port
+// of its own, is c/test/csdke2e; the receive path is test_ngtcp2_fin.c.)
 //
-// Two test groups:
-//   1. Unit tests: vtable wiring and struct layout (always run, no network).
-//   2. Integration test: connect to a local relay (skipped if not running).
-//
-// Build:
-//   make test-c-ngtcp2
-//
-// Integration test requires a running relay:
-//   go run ./cmd/pigeon --quic-port 4433 &
-//   make test-c-ngtcp2
+// Build and run:
+//   make test-c-ngtcp2-unit
 
 #include "pigeon/ngtcp2_transport.h"
 
@@ -103,43 +99,6 @@ static void test_as_transport(void)
     PASS();
 }
 
-// ---- Integration test (optional) ----
-//
-// Starts a connection to a local relay.  Skipped if the relay isn't running.
-
-static void test_integration_connect(void)
-{
-    TEST("integration: connect to local relay (skipped if not running)");
-
-    // First check if the relay is reachable via a quick UDP probe.
-    // We just try to init — if it times out quickly it means no relay.
-    // Use a very short timeout to avoid hanging the test suite.
-    pigeon_ngtcp2_config cfg = {
-        .host        = "127.0.0.1",
-        .port        = "4433",
-        .instance_id = "test-instance-does-not-exist",
-        // A local development relay's self-signed certificate: an
-        // explicit opt-out (verification is covered by csdke2e).
-        .tls         = { .insecure_skip_verify = true },
-        .timeout_ms  = 2000,  // 2 s — fail fast if relay is absent
-    };
-
-    pigeon_ngtcp2_transport t;
-    int rv = pigeon_ngtcp2_transport_init(&t, &cfg);
-    if (rv != 0) {
-        // Not a test failure — relay probably isn't running.
-        printf("SKIP (no relay: %s)\n", t.last_error);
-        tests_passed++;  // count as passed (optional test)
-        return;
-    }
-
-    // If we got here, relay accepted the connection.
-    // The instance "test-instance-does-not-exist" won't actually exist,
-    // so the relay will close the stream, but the QUIC handshake succeeded.
-    pigeon_ngtcp2_transport_close(&t);
-    PASS();
-}
-
 // ---- Main ----
 
 int main(void)
@@ -152,7 +111,6 @@ int main(void)
     test_vtable_zeroed_on_bad_init();
     test_close_idempotent();
     test_as_transport();
-    test_integration_connect();
 
     printf("=================================\n");
     printf("Results: %d/%d passed\n", tests_passed, tests_run);
