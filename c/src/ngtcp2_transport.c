@@ -958,11 +958,12 @@ static int raw_accept_stream(pigeon_ngtcp2_transport *t, pigeon_stream_handle **
             return 0;
         }
         if (deadline_passed(t)) return PIGEON_TRANSPORT_TIMEOUT;
-        if (t->read_deadline_ns == 0 && now_ns() >= idle_until) {
+        uint64_t limit = wait_bound_ns(t);
+        if (limit == 0 && now_ns() >= idle_until) {
             set_error(t, "no stream to accept");
             return -1;
         }
-        if (pump(t, t->read_deadline_ns != 0 ? t->read_deadline_ns : idle_until) != 0) return -1;
+        if (pump(t, limit != 0 ? limit : idle_until) != 0) return -1;
     }
 }
 
@@ -1058,7 +1059,6 @@ static int raw_send_datagram(pigeon_ngtcp2_transport *t, const uint8_t *data, si
     return accepted ? 0 : -1;
 }
 
-static int raw_recv_datagram(pigeon_ngtcp2_transport *t, uint8_t *buf, size_t buf_len, size_t *out_len)
 // Drops every queued datagram (io_mu held).
 static void dgram_clear(pigeon_ngtcp2_transport *t)
 {
@@ -1070,6 +1070,7 @@ static void dgram_clear(pigeon_ngtcp2_transport *t)
     }
 }
 
+static int raw_recv_datagram(pigeon_ngtcp2_transport *t, uint8_t *buf, size_t buf_len, size_t *out_len)
 {
     for (;;) {
         if (t->closed || t->broken) return -1;
@@ -1477,6 +1478,14 @@ static int init_quic(pigeon_ngtcp2_transport *t)
     params.initial_max_stream_data_bidi_remote = PIGEON_NGTCP2_STREAM_WINDOW;
     params.initial_max_data              = PIGEON_NGTCP2_CONN_WINDOW;
     params.max_datagram_frame_size       = 1200;   // enable datagrams
+    // A peer or relay that goes silent ends the connection after this
+    // long, so a blocked read fails with session lost instead of waiting
+    // for ever (docs/protocol-v2.md section 14). ngtcp2 uses the smaller
+    // non-zero of the two endpoints' values, so a peer that advertises 0
+    // (no timeout) still leaves this one in force.
+    params.max_idle_timeout = (t->idle_timeout_ms != 0 ? t->idle_timeout_ms
+                                                       : PIGEON_NGTCP2_IDLE_TIMEOUT_MS) *
+                              NGTCP2_MILLISECONDS;
 
     ngtcp2_conn *conn = NULL;
     int rv = ngtcp2_conn_client_new(&conn, &dcid, &scid, &path,
@@ -1739,15 +1748,6 @@ static int transport_recv_datagram(void *userdata, uint8_t *buf, size_t len, siz
     return rv;
 }
 
-static int transport_open_stream(void *userdata, pigeon_stream_handle **out)
-{
-    pigeon_ngtcp2_transport *t = userdata;
-    if (io_enter(t) != 0) return -1;
-    int rv = raw_open_stream(t, out);
-    io_leave(t);
-    return rv;
-}
-
 // Drops the datagrams that arrived before key confirmation (section 7).
 static void transport_discard_datagrams(void *userdata)
 {
@@ -1755,6 +1755,15 @@ static void transport_discard_datagrams(void *userdata)
     if (io_enter(t) != 0) return;
     dgram_clear(t);
     io_leave(t);
+}
+
+static int transport_open_stream(void *userdata, pigeon_stream_handle **out)
+{
+    pigeon_ngtcp2_transport *t = userdata;
+    if (io_enter(t) != 0) return -1;
+    int rv = raw_open_stream(t, out);
+    io_leave(t);
+    return rv;
 }
 
 static int transport_accept_stream(void *userdata, pigeon_stream_handle **out)
@@ -1853,15 +1862,6 @@ static int transport_set_read_deadline(void *userdata, uint32_t timeout_ms, unsi
     return 0;
 }
 
-// Writes CONNECTION_CLOSE with an application error code, once.
-static void send_connection_close(pigeon_ngtcp2_transport *t, uint64_t app_error_code)
-{
-    if (!t->conn || t->close_sent) return;
-    t->close_sent = true;
-    uint8_t buf[PKT_BUF_LEN];
-    ngtcp2_path_storage ps;
-    ngtcp2_pkt_info pi;
-    ngtcp2_ccerr ccerr;
 static int transport_set_read_cap(void *userdata, uint32_t timeout_ms)
 {
     pigeon_ngtcp2_transport *t = userdata;
@@ -1871,6 +1871,15 @@ static int transport_set_read_cap(void *userdata, uint32_t timeout_ms)
     return 0;
 }
 
+// Writes CONNECTION_CLOSE with an application error code, once.
+static void send_connection_close(pigeon_ngtcp2_transport *t, uint64_t app_error_code)
+{
+    if (!t->conn || t->close_sent) return;
+    t->close_sent = true;
+    uint8_t buf[PKT_BUF_LEN];
+    ngtcp2_path_storage ps;
+    ngtcp2_pkt_info pi;
+    ngtcp2_ccerr ccerr;
     ngtcp2_ccerr_default(&ccerr);
     ngtcp2_ccerr_set_application_error(&ccerr, app_error_code, NULL, 0);
     ngtcp2_path_storage_zero(&ps);
@@ -1938,6 +1947,7 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
     }
     t->insecure_skip_verify = cfg->tls.insecure_skip_verify;
     t->role        = cfg->role;
+    t->idle_timeout_ms = cfg->idle_timeout_ms;
     if (cfg->role == PIGEON_ROLE_LAN) {
         memcpy(t->lan_cert_hash, cfg->lan_cert_hash, PIGEON_LAN_CERT_HASH_LEN);
         memcpy(t->lan_greeting, cfg->greeting, cfg->greeting_len);
@@ -1991,6 +2001,8 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
     t->transport.set_read_deadline = transport_set_read_deadline;
     t->transport.abort             = transport_abort;
     t->transport.release_stream    = transport_release_stream;
+    t->transport.discard_datagrams = transport_discard_datagrams;
+    t->transport.set_read_cap      = transport_set_read_cap;
     return 0;
 }
 
@@ -2001,8 +2013,6 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
 // application has not read yet: a clean close would reach the peer as a
 // lost session. So wait, at most CLOSE_LINGER_MS:
 //   - the side that ended its primary first waits for the other end of
-    t->transport.discard_datagrams = transport_discard_datagrams;
-    t->transport.set_read_cap      = transport_set_read_cap;
 //     it (the peer's answering close record and FIN, which the relay
 //     forwards once the peer has read ours);
 //   - the side whose peer had already ended (it answered) waits for the
