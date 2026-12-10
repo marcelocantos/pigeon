@@ -24,8 +24,10 @@ formats:
   # L1 model:
   #
   #   register[:<token>[:<id>]]  — backend announces its identity.
-  #                                Control plane; no traffic flows on
-  #                                this connection.
+  #                                Control plane: after the ack it
+  #                                carries only the relay's admit
+  #                                requests and the backend's verdicts
+  #                                (docs/protocol-v2.md section 5.5).
   #   listen[:<token>[:<id>]]    — backend parks a fresh QUIC connection
   #                                for the relay to match against an
   #                                arriving client.

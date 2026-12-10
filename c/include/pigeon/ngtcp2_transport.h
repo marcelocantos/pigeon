@@ -122,8 +122,9 @@ typedef enum {
     // Backend control side: send "register[:<token>[:<instance_id>]]".
     // instance_id is the (optional) self-assigned ID; the relay echoes
     // back the actual assigned ID on the same stream and holds the
-    // connection open for the instance's lifetime (no traffic flows on
-    // it). token is an (optional) bearer token. Either or both may be
+    // connection open for the instance's lifetime; after the ack the
+    // stream carries only admit requests and verdicts
+    // (docs/protocol-v2.md section 5.5). token is an (optional) bearer token. Either or both may be
     // NULL/empty; the wire form collapses accordingly.
     PIGEON_ROLE_REGISTER = 1,
 

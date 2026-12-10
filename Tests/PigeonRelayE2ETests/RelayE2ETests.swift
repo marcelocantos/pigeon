@@ -375,7 +375,8 @@ final class RelayE2ETests: XCTestCase {
 
     /// Open the backend control connection (T45 `register`). The relay
     /// assigns / echoes the instance ID and holds the connection open for
-    /// the instance's lifetime; no client traffic flows on it. Returns the
+    /// the instance's lifetime; it carries admit requests (section 5.5),
+    /// never client traffic. Returns the
     /// control connection (kept alive for the duration of the test) and the
     /// assigned ID.
     private func register() async throws -> (NWConnection, String) {

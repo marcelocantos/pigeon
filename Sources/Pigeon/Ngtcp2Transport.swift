@@ -71,8 +71,9 @@ public enum Ngtcp2Role: Sendable {
 
     /// Backend control connection. Runs the `register` handshake; the
     /// relay assigns (or echoes) the instance ID and holds this
-    /// connection open for the instance's lifetime (no client traffic
-    /// flows on it). After init, read the ID via
+    /// connection open for the instance's lifetime; after the ack it
+    /// carries only the relay's admit requests and the backend's verdicts
+    /// (docs/protocol-v2.md section 5.5). After init, read the ID via
     /// `Ngtcp2Transport.instanceID`.
     ///
     /// Ownership proof (🎯T73.10): a non-empty `selfInstanceID` must be
