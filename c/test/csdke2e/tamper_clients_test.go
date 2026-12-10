@@ -20,9 +20,7 @@ package csdke2e
 
 import (
 	"bufio"
-	"context"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -147,13 +145,7 @@ var processClients = []processClient{
 
 // processScenarios are the session classes the process clients run: every
 // data, datagram and primary-stream class, in both directions.
-func processScenarios() []*scenario {
-	var out []*scenario
-	for _, sc := range allScenarios() {
-		out = append(out, sc)
-	}
-	return out
-}
+func processScenarios() []*scenario { return allScenarios() }
 
 func writeFile(t *testing.T, dir, name, text string) {
 	t.Helper()
@@ -378,6 +370,4 @@ func runProcessClient(t *testing.T, pc processClient, rsdk, only string) {
 	if len(failed) > 0 {
 		t.Errorf("%d scenario(s) failed: %v", len(failed), failed)
 	}
-	_ = context.Background
-	_ = errors.New
 }
