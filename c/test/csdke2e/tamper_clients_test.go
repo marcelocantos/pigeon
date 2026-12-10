@@ -205,16 +205,33 @@ func TestTamperProcessClients(t *testing.T) {
 			continue
 		}
 		for _, rsdk := range []string{sdkGo, sdkC} {
-			pc, rsdk := pc, rsdk
-			t.Run(pc.name+"-"+rsdk, func(t *testing.T) {
-				t.Parallel()
-				runProcessClient(t, pc, rsdk, only)
-			})
+			var scs []*scenario
+			for _, sc := range processScenarios() {
+				if tamperSelected(only, sc.name+"/"+pc.name+"-"+rsdk) {
+					scs = append(scs, sc)
+				}
+			}
+			// A client process, a relay and a responder serve a chunk of
+			// sessions, not the whole list: state that builds up across
+			// dozens of aborted sessions (a wedged bridge, a spent listen
+			// pool) would otherwise fail every later scenario for a reason
+			// that is not the tamper's.
+			for k := 0; k*processChunk < len(scs); k++ {
+				chunk := scs[k*processChunk : min((k+1)*processChunk, len(scs))]
+				pc, rsdk := pc, rsdk
+				t.Run(fmt.Sprintf("%s-%s/chunk%02d", pc.name, rsdk, k), func(t *testing.T) {
+					t.Parallel()
+					runProcessClient(t, pc, rsdk, chunk)
+				})
+			}
 		}
 	}
 }
 
-func runProcessClient(t *testing.T, pc processClient, rsdk, only string) {
+// processChunk is how many sessions one client process serves.
+const processChunk = 8
+
+func runProcessClient(t *testing.T, pc processClient, rsdk string, scs []*scenario) {
 	relay := startTamperRelay(t)
 	dir := t.TempDir()
 	_, certPEM := testRelayCert(t)
@@ -281,12 +298,6 @@ func runProcessClient(t *testing.T, pc processClient, rsdk, only string) {
 	}
 	writeFile(t, dir, "ready", "ready\n")
 
-	var scs []*scenario
-	for _, sc := range processScenarios() {
-		if tamperSelected(only, sc.name+"/"+pc.name+"-"+rsdk) {
-			scs = append(scs, sc)
-		}
-	}
 	respLogs := make([]*wlog, len(scs))
 	for i := range respLogs {
 		respLogs[i] = &wlog{side: "responder"}
@@ -350,6 +361,9 @@ func runProcessClient(t *testing.T, pc processClient, rsdk, only string) {
 			time.Sleep(50 * time.Millisecond)
 		}
 		res := &runResult{cli: cli, resp: respLogs[i], report: relay.report(), plan: plan}
+		if b, err := os.ReadFile(relay.log); err == nil {
+			res.relayLog = string(b)
+		}
 		fail, known := partition(sc, cc, verdict(sc, cc, res))
 		for _, k := range known {
 			t.Log(k)

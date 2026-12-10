@@ -19,6 +19,7 @@ import kotlin.test.Test
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -125,16 +126,16 @@ class TamperClientTest {
 
     private suspend fun runScenario(
         lg: Log, record: PairingRecord, identity: Identity, tls: RelayTLS, chans: List<DatagramChannelDef>,
-    ) {
+    ) = coroutineScope scenario@{
         val me = "c"
         val session: Session = try {
             withTimeoutOrNull(30_000) { connectPaired(record, identity, tls = tls, datagramChannels = chans) }
         } catch (e: Throwable) {
             lg.add("CONNECT", "", kind(e))
-            return
+            return@scenario
         } ?: run {
             lg.add("CONNECT", "", "timeout")
-            return
+            return@scenario
         }
         lg.add("CONNECT", "", "ok")
         var aborted = false

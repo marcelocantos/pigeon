@@ -209,7 +209,20 @@ var (
 	// Nothing is delivered. The C core aborts when the stream is read
 	// again.
 	defectDataAfterClose = knownDefect{"D2", sdkGo, "bytes after a close record are not read, so the session does not abort", false}
+	// The TypeScript SDK does the same: Stream.recv keeps the end it has
+	// read (readEnd) and returns it without reading the stream again.
+	defectDataAfterCloseTS = knownDefect{"D2", "typescript", "bytes after a close record are not read, so the session does not abort", false}
 )
+
+// D3: the Swift and Kotlin SDKs read the primary stream only when the
+// application waits for the peer's close (the C core's await_close), so a
+// record a relay puts after message 2 (docs/protocol-v2.md section 11.4: an
+// unexpected primary record aborts the session) is found only then, if at
+// all. The Go and TypeScript SDKs read it from the start. Nothing is
+// delivered; the abort is late.
+func defectPrimaryUnread(sdk string) knownDefect {
+	return knownDefect{"D3", sdk, "the primary stream is read only at close, so a stray primary record aborts late or never", false}
+}
 
 var tamperRegistry struct {
 	sync.Once
@@ -230,8 +243,10 @@ func allScenarios() []*scenario {
 			switch base {
 			case "drop-open", "flip-open-name", "flip-open-number":
 				sc.known = []knownDefect{defectAcceptStream}
+			case "m2-dup":
+				sc.known = []knownDefect{defectPrimaryUnread("swift"), defectPrimaryUnread("kotlin")}
 			case "data-after-close":
-				sc.known = []knownDefect{defectDataAfterClose}
+				sc.known = []knownDefect{defectDataAfterClose, defectDataAfterCloseTS}
 			}
 		}
 	})
