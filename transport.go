@@ -331,7 +331,7 @@ func dialRelayWebTransport(ctx context.Context, relayURL string, c Config) (*web
 	if tlsConfig == nil {
 		tlsConfig = &tls.Config{}
 	}
-	d := webtransport.Dialer{TLSClientConfig: tlsConfig, DialAddr: dialAddrEarly}
+	d := webtransport.Transport{TLSClientConfig: tlsConfig, DialAddr: dialAddrEarly}
 	hdr := http.Header{}
 	if c.Token != "" {
 		hdr.Set("Authorization", "Bearer "+c.Token)

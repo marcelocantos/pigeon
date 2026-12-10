@@ -202,11 +202,16 @@ func NewWebTransportServerWithHub(addr string, tlsConfig *tls.Config, auth Auth,
 			Handler:         mux,
 			TLSConfig:       serverTLS,
 			EnableDatagrams: true,
+			// webtransport-go (v0.14+) refuses a QUIC connection without
+			// datagrams, stream resets with partial delivery and stream
+			// credit release.
 			QUICConfig: &quic.Config{
-				EnableDatagrams:      true,
-				MaxIdleTimeout:       60 * time.Second,
-				KeepAlivePeriod:      10 * time.Second,
-				HandshakeIdleTimeout: 30 * time.Second,
+				EnableDatagrams:                  true,
+				EnableStreamResetPartialDelivery: true,
+				RequireStreamCreditRelease:       true,
+				MaxIdleTimeout:                   60 * time.Second,
+				KeepAlivePeriod:                  10 * time.Second,
+				HandshakeIdleTimeout:             30 * time.Second,
 			},
 		},
 		CheckOrigin: func(r *http.Request) bool { return true },

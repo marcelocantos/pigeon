@@ -419,7 +419,7 @@ func bridgeConn(ctx context.Context, tcp net.Conn, wtURL string, relayTLS *tls.C
 	if relayTLS == nil {
 		relayTLS = &tls.Config{}
 	}
-	d := webtransport.Dialer{
+	d := webtransport.Transport{
 		TLSClientConfig: relayTLS.Clone(),
 		DialAddr: func(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config) (*quic.Conn, error) {
 			return quicdial.DialAddr(ctx, addr, tlsConf, conf, true) // loopback bind: see package quicdial
