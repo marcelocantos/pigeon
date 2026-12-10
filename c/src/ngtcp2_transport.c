@@ -4,7 +4,7 @@
 // ngtcp2_transport.c — QUIC transport implementation for pigeon C client.
 //
 // Linking:
-//   Requires libngtcp2, libngtcp2_crypto_quictls, libssl, libcrypto from
+//   Requires libngtcp2, libngtcp2_crypto_ossl, libssl, libcrypto from
 //   the vendored build (vendor/build/), and libsodium (the core's).  See
 //   vendor/build.sh and the Makefile target build-vendor-deps.
 //
@@ -43,9 +43,10 @@
 // ngtcp2 headers (built from vendor/build/).
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
-#include <ngtcp2/ngtcp2_crypto_quictls.h>
+#include <ngtcp2/ngtcp2_crypto_ossl.h>
 
-// OpenSSL headers (from vendored quictls build).
+// OpenSSL headers (vendored OpenSSL 3.5, whose QUIC TLS API ngtcp2's
+// ossl backend drives).
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
@@ -1219,17 +1220,17 @@ static int platform_explicit_trust_configure(pigeon_ngtcp2_transport *t, SSL_CTX
 #include "tls_trust_openssl.c"
 #endif
 
+// ngtcp2_crypto_ossl_init is optional but recommended (it avoids a
+// per-handshake cost in OpenSSL's QUIC TLS path); once per process.
+static pthread_once_t ossl_init_once = PTHREAD_ONCE_INIT;
+static void ossl_init(void) { (void)ngtcp2_crypto_ossl_init(); }
+
 static int init_ssl(pigeon_ngtcp2_transport *t, const pigeon_ngtcp2_config *cfg)
 {
+    pthread_once(&ossl_init_once, ossl_init);
     SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_client_method());
     if (!ssl_ctx) {
         set_error(t, "SSL_CTX_new failed");
-        return -1;
-    }
-
-    if (ngtcp2_crypto_quictls_configure_client_context(ssl_ctx) != 0) {
-        SSL_CTX_free(ssl_ctx);
-        set_error(t, "ngtcp2_crypto_quictls_configure_client_context failed");
         return -1;
     }
 
@@ -1258,6 +1259,20 @@ static int init_ssl(pigeon_ngtcp2_transport *t, const pigeon_ngtcp2_config *cfg)
         set_error(t, "SSL_new failed");
         return -1;
     }
+    ngtcp2_crypto_ossl_ctx *ossl_ctx = NULL;
+    if (ngtcp2_crypto_ossl_ctx_new(&ossl_ctx, ssl) != 0) {
+        SSL_free(ssl);
+        SSL_CTX_free(ssl_ctx);
+        set_error(t, "ngtcp2_crypto_ossl_ctx_new failed");
+        return -1;
+    }
+    if (ngtcp2_crypto_ossl_configure_client_session(ssl) != 0) {
+        ngtcp2_crypto_ossl_ctx_del(ossl_ctx);
+        SSL_free(ssl);
+        SSL_CTX_free(ssl_ctx);
+        set_error(t, "ngtcp2_crypto_ossl_configure_client_session failed");
+        return -1;
+    }
 
     // The certificate must name the host dialled: a DNS name (no partial
     // wildcards), or an IP address SAN for an IP literal. A platform
@@ -1273,6 +1288,7 @@ static int init_ssl(pigeon_ngtcp2_transport *t, const pigeon_ngtcp2_config *cfg)
             ok = X509_VERIFY_PARAM_set1_host(param, cfg->host, 0);
         }
         if (ok != 1) {
+            ngtcp2_crypto_ossl_ctx_del(ossl_ctx);
             SSL_free(ssl);
             SSL_CTX_free(ssl_ctx);
             set_error(t, "relay TLS: cannot set the host to verify");
@@ -1300,8 +1316,9 @@ static int init_ssl(pigeon_ngtcp2_transport *t, const pigeon_ngtcp2_config *cfg)
         SSL_set_tlsext_host_name(ssl, cfg->host);
     }
 
-    t->ssl_ctx = ssl_ctx;
-    t->ssl     = ssl;
+    t->ssl_ctx  = ssl_ctx;
+    t->ssl      = ssl;
+    t->ossl_ctx = ossl_ctx;
     return 0;
 }
 
@@ -1447,7 +1464,7 @@ static int init_quic(pigeon_ngtcp2_transport *t)
         return -1;
     }
 
-    ngtcp2_conn_set_tls_native_handle(conn, t->ssl);
+    ngtcp2_conn_set_tls_native_handle(conn, t->ossl_ctx);
     t->conn = conn;
     return 0;
 }
@@ -1989,8 +2006,14 @@ void pigeon_ngtcp2_transport_close(pigeon_ngtcp2_transport *t)
     }
 
     if (t->ssl) {
+        // The conn is gone; detach it from the TLS callbacks first.
+        SSL_set_app_data((SSL *)t->ssl, NULL);
         SSL_free((SSL *)t->ssl);
         t->ssl = NULL;
+    }
+    if (t->ossl_ctx) {
+        ngtcp2_crypto_ossl_ctx_del((ngtcp2_crypto_ossl_ctx *)t->ossl_ctx);
+        t->ossl_ctx = NULL;
     }
     if (t->ssl_ctx) {
         SSL_CTX_free((SSL_CTX *)t->ssl_ctx);

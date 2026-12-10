@@ -5,7 +5,7 @@ package csdke2e
 
 // This untagged Go peer oracle keeps the relay/package in the default
 // post-merge test set. The tagged C peers in this directory require vendored
-// ngtcp2/quictls and are separately exercised by c/test/full-duplex.mk.
+// ngtcp2/OpenSSL and are separately exercised by c/test/full-duplex.mk.
 
 import (
 	"context"

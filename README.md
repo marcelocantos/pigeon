@@ -581,9 +581,19 @@ packages:
 One-time on each machine that builds the C stack from source:
 
 ```bash
-make build-vendor-deps       # macOS: libsodium + quictls + ngtcp2 static libs
+make build-vendor-deps       # macOS: libsodium + OpenSSL + ngtcp2 static libs
 make build-vendor-deps-ios   # iOS: the same, for iphoneos + iphonesimulator
 ```
+
+The vendored C sources (libsodium, OpenSSL 3.5 LTS, ngtcp2) are git
+submodules pinned to release commits listed in `c/vendor/pins.txt`.
+Every vendor build script (`c/vendor/build.sh`, `build-android.sh`,
+`build-ios.sh`) refuses to build unless the submodule gitlink, the
+checked-out commit and the pin all agree and no tracked file differs;
+outside a git checkout (a Docker build) it fetches each source by its
+pinned commit. `go run ./scripts/vendorosv` checks the pinned commits
+against the OSV database, as `.github/workflows/vendor-scan.yml` does
+weekly.
 
 `make build-vendor-deps-ios` (`bash c/vendor/build-ios.sh`) cross-compiles
 the five libraries for iOS device (arm64) and the Apple-silicon simulator

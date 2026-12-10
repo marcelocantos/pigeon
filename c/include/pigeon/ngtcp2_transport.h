@@ -3,8 +3,8 @@
 //
 // ngtcp2_transport — QUIC transport for the pigeon C client library.
 //
-// Implements the pigeon_transport vtable using ngtcp2 (QUIC) + quictls
-// (OpenSSL with QUIC extensions) as TLS backend.
+// Implements the pigeon_transport vtable using ngtcp2 (QUIC) with OpenSSL
+// 3.5's QUIC TLS API (ngtcp2's ossl crypto backend) as TLS backend.
 //
 // Protocol
 // --------
@@ -228,6 +228,7 @@ typedef struct pigeon_ngtcp2_transport {
 
     pigeon_ssl_ctx_handle    *ssl_ctx;        // SSL_CTX*
     pigeon_ssl_handle        *ssl;            // SSL*
+    void                     *ossl_ctx;       // ngtcp2_crypto_ossl_ctx* (TLS native handle)
     pigeon_ngtcp2_conn_handle *conn;          // ngtcp2_conn*
 
     // ngtcp2 connection-id ref (used as app-data for TLS callbacks)

@@ -1,13 +1,14 @@
 FROM golang:1.27-alpine AS build
 WORKDIR /src
 
-# Build deps for libsodium's autotools chain + cgo.
-RUN apk add --no-cache build-base autoconf automake libtool bash pkgconf
+# Build deps for libsodium's autotools chain + cgo, and git to fetch it.
+RUN apk add --no-cache build-base autoconf automake libtool bash pkgconf git
 
-# Build the vendored static libsodium that cwire links against.
-# Cached when the submodule SHA and build.sh are unchanged.
-COPY c/vendor/build.sh c/vendor/build.sh
-COPY c/vendor/github.com/jedisct1/libsodium c/vendor/github.com/jedisct1/libsodium
+# Build the vendored static libsodium that cwire links against. The
+# build context carries no submodule (.dockerignore): c/vendor/pins.sh
+# fetches libsodium by its pinned commit and checks it out exactly.
+# Cached when the pin and the build scripts are unchanged.
+COPY c/vendor/build.sh c/vendor/pins.sh c/vendor/pins.txt c/vendor/
 RUN bash c/vendor/build.sh libsodium
 ENV PKG_CONFIG_PATH=/src/c/vendor/build/lib/pkgconfig
 

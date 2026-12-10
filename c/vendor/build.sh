@@ -2,7 +2,9 @@
 # Copyright 2026 Marcelo Cantos
 # SPDX-License-Identifier: Apache-2.0
 #
-# Build vendored C dependencies: libsodium, quictls/openssl, and ngtcp2.
+# Build vendored C dependencies: libsodium, OpenSSL 3.5 (LTS), and ngtcp2
+# (with its ossl crypto backend). Every source is checked against its pin
+# in c/vendor/pins.txt first (c/vendor/pins.sh).
 # Outputs static libraries under c/vendor/build/.
 #
 # Usage:
@@ -16,7 +18,7 @@
 #   c/vendor/build/lib/libssl.a
 #   c/vendor/build/lib/libcrypto.a
 #   c/vendor/build/lib/libngtcp2.a
-#   c/vendor/build/lib/libngtcp2_crypto_quictls.a
+#   c/vendor/build/lib/libngtcp2_crypto_ossl.a
 #   c/vendor/build/include/  (merged headers)
 #
 # Requirements: cmake, make, perl (for openssl Configure), autoconf +
@@ -25,35 +27,21 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=c/vendor/pins.sh
+source "$SCRIPT_DIR/pins.sh"
 
 VENDOR="$SCRIPT_DIR"
 BUILD="$VENDOR/build"
-LIBSODIUM_SRC="$VENDOR/github.com/jedisct1/libsodium"
-OPENSSL_SRC="$VENDOR/github.com/quictls/openssl"
-NGTCP2_SRC="$VENDOR/github.com/ngtcp2/ngtcp2"
 
 JOBS="$(sysctl -n hw.logicalcpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
-
-# bin/gate -clean checks out the superproject without populating submodules.
-# Initialise only the pinned native sources needed by the requested build;
-# otherwise ./autogen.sh appears missing despite a valid superproject HEAD.
-ensure_source() {
-    local marker="$1" path="$2"
-    if [ ! -f "$marker" ]; then
-        git -C "$VENDOR/../.." submodule update --init "$path"
-    fi
-    if [ ! -f "$marker" ]; then
-        echo "error: vendored source missing: $marker" >&2
-        exit 1
-    fi
-}
 
 mkdir -p "$BUILD/lib" "$BUILD/include"
 
 build_libsodium() {
     echo "==> Building libsodium..."
-    ensure_source "$LIBSODIUM_SRC/autogen.sh" c/vendor/github.com/jedisct1/libsodium
-    cd "$LIBSODIUM_SRC"
+    local src
+    src="$(pinned_source libsodium)"
+    cd "$src"
     if [ ! -x ./configure ]; then
         ./autogen.sh -s
     fi
@@ -77,9 +65,10 @@ build_libsodium() {
 }
 
 build_openssl() {
-    echo "==> Building quictls/openssl..."
-    ensure_source "$OPENSSL_SRC/Configure" c/vendor/github.com/quictls/openssl
-    cd "$OPENSSL_SRC"
+    echo "==> Building OpenSSL..."
+    local src
+    src="$(pinned_source openssl)"
+    cd "$src"
     # Configure for the current host, static libs only.
     ./Configure \
         --prefix="$BUILD" \
@@ -87,20 +76,20 @@ build_openssl() {
         --libdir=lib \
         no-shared \
         no-tests \
-        enable-quic \
         -fPIC
-    make build_libs
+    make -j"$JOBS" build_libs
     make install_dev   # installs headers + static libs to $BUILD
-    echo "==> quictls/openssl built."
+    echo "==> OpenSSL built."
 }
 
 build_ngtcp2() {
     echo "==> Building ngtcp2..."
-    ensure_source "$NGTCP2_SRC/CMakeLists.txt" c/vendor/github.com/ngtcp2/ngtcp2
+    local src
+    src="$(pinned_source ngtcp2)"
     local bdir="$BUILD/ngtcp2-build"
     mkdir -p "$bdir"
     cd "$bdir"
-    cmake "$NGTCP2_SRC" \
+    cmake "$src" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="$BUILD" \
         -DENABLE_SHARED_LIB=OFF \

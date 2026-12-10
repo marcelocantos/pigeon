@@ -18,7 +18,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
 fi
 clang -Ic/vendor/build/include -Ic/include -Idist \
   c/test/test_ngtcp2_fin.c dist/pigeon.c -DPIGEON_CRYPTO_LIBSODIUM \
-  c/vendor/build/lib/libngtcp2_crypto_quictls.a \
+  c/vendor/build/lib/libngtcp2_crypto_ossl.a \
   c/vendor/build/lib/libngtcp2.a c/vendor/build/lib/libssl.a \
   c/vendor/build/lib/libcrypto.a c/vendor/build/lib/libsodium.a \
   ${platform_libs[@]+"${platform_libs[@]}"} \

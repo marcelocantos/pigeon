@@ -1,0 +1,52 @@
+# Copyright 2026 Marcelo Cantos
+# SPDX-License-Identifier: Apache-2.0
+#
+# 🎯T97.6: the vendored C sources (libsodium, OpenSSL, ngtcp2) are pinned
+# to exact upstream commits in c/vendor/pins.txt. This checks each commit
+# against the OSV database weekly, and whenever the pins change, and
+# fails on any advisory that names a pinned commit (or if OSV cannot be
+# reached). The fix is a pin move to a patched release tag.
+
+name: vendor-scan
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  push:
+    branches: [master]
+    paths:
+      - c/vendor/pins.txt
+      - scripts/vendorosv/**
+      - .github/workflows/vendor-scan.yml
+  pull_request:
+    paths:
+      - c/vendor/pins.txt
+      - scripts/vendorosv/**
+      - .github/workflows/vendor-scan.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  osv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      # The gitlinks must agree with the table this job checks.
+      - name: Pins match the submodule gitlinks
+        run: |
+          while read -r name path _ commit _; do
+            case "$name" in ''|'#'*) continue ;; esac
+            gitlink="$(git ls-files -s -- "$path" | awk '$1 == "160000" { print $2 }')"
+            if [ "$gitlink" != "$commit" ]; then
+              echo "::error::$name: gitlink ${gitlink:-none} != pin $commit"
+              exit 1
+            fi
+          done < c/vendor/pins.txt
+      - name: OSV advisories against the pinned commits
+        run: go run ./scripts/vendorosv -pins c/vendor/pins.txt

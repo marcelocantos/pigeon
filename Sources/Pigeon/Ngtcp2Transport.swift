@@ -95,7 +95,7 @@ public enum Ngtcp2Role: Sendable {
 }
 
 /// QUIC transport for PigeonSession, backed by the vendored ngtcp2 +
-/// quictls (OpenSSL) stack. Each Ngtcp2Transport owns one QUIC
+/// OpenSSL 3.5 stack. Each Ngtcp2Transport owns one QUIC
 /// connection.
 public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
     // Heap-allocated C transport struct. We own its lifetime; the

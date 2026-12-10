@@ -13,7 +13,7 @@
 //     handshake on it (pigeon_session_connect).
 //
 // Lives in its own compilation unit because both wrappers depend on
-// pigeon_ngtcp2_transport (which links against ngtcp2 + quictls /
+// pigeon_ngtcp2_transport (which links against ngtcp2 + OpenSSL /
 // libsodium). The amalgamated build (dist/pigeon.c) does NOT include
 // this file; the ngtcp2 transport is opt-in at link time (see
 // test-c-ngtcp2 in the Makefile).
