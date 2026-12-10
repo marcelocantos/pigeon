@@ -113,6 +113,12 @@ func relayTunnelConn(c net.Conn, quicAddr *net.UDPAddr) {
 			break
 		}
 		n := int(binary.BigEndian.Uint16(hdr[:]))
+		if n == 0 {
+			// No QUIC packet is empty. Forwarding it would let a peer
+			// keep the slot, and the idle deadline, alive for free.
+			slog.Warn("tcp tunnel: zero-length frame", "remote", remote)
+			break
+		}
 		if _, err := io.ReadFull(r, buf[:n]); err != nil {
 			break
 		}

@@ -85,3 +85,52 @@ func TestDatagramTunnelRoundTrip(t *testing.T) {
 		t.Fatalf("two tunnel connections shared UDP source %s", srcA1)
 	}
 }
+
+// A zero-length frame is not a QUIC datagram. The tunnel must drop the
+// connection instead of forwarding an empty datagram: otherwise a peer
+// that writes 00 00 forever holds a tunnel slot and never reaches the
+// QUIC greeting deadline (docs/audit/grok-2026-12.md, L1).
+func TestDatagramTunnelClosesOnZeroLengthFrame(t *testing.T) {
+	quic, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer quic.Close()
+	forwarded := make(chan int, 16)
+	go func() {
+		buf := make([]byte, tunnelMaxDatagram)
+		for {
+			n, _, err := quic.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			forwarded <- n
+		}
+	}()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go serveDatagramTunnel(ln, quic.LocalAddr().(*net.UDPAddr), 2)
+
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Write([]byte{0, 0}); err != nil {
+		t.Fatal(err)
+	}
+
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("after a zero-length frame the tunnel read gave %v, want the connection closed (EOF)", err)
+	}
+	select {
+	case n := <-forwarded:
+		t.Fatalf("the tunnel forwarded a %d-byte datagram for a zero-length frame", n)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
