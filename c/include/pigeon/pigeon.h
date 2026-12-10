@@ -479,6 +479,14 @@ int pigeon_stream_reset(pigeon_stream *st);
 // (release_stream). Does not close or reset the stream: do that first. On
 // a transport with release_stream, call it before the transport is
 // freed. NULL is ignored.
+//
+// To finish with a stream in both directions, call pigeon_stream_close_write
+// and then this: the close record and FIN go out, the transport stops
+// reading the stream (STOP_SENDING for a read half the peer has not ended),
+// and the stream's keys, handle and QUIC stream slot are released at once,
+// whether or not the peer's direction was read to its end. A QUIC peer may
+// have only 100 incoming streams open (🎯T97.12); a stream's slot returns
+// only once it has been read to its end or freed.
 void pigeon_stream_free(pigeon_stream *st);
 
 // Look up a pre-declared datagram channel by name. Returns 0 on
