@@ -106,10 +106,10 @@ func TestTLCRunsThroughTheVacuityGate(t *testing.T) {
 
 // Every TLA+ model in formal/ runs through the vacuity gate, or is named
 // here with the reason it does not. The *OracleBroken forks belong to
-// scripts/ci-oracle-negative-test.sh.
-var tlcModelsNotInTheGate = map[string]string{
-	"LANPath": "🎯T97.2: TLC finds NoSilentPath violated by the Go backend (formal/testdata/LANPath-NoSilentPath.trace.txt)",
-}
+// scripts/ci-oracle-negative-test.sh. *Mutant modules are the copies
+// scripts/ci-run-tlc.sh writes while it runs and removes when it ends;
+// `make bullseye` runs that script beside this test.
+var tlcModelsNotInTheGate = map[string]string{}
 
 func TestEveryTLAModelRunsInTheGate(t *testing.T) {
 	root := repoRoot(t)
@@ -132,7 +132,7 @@ func TestEveryTLAModelRunsInTheGate(t *testing.T) {
 	}
 	for _, f := range files {
 		mod := strings.TrimSuffix(filepath.Base(f), ".tla")
-		if strings.HasSuffix(mod, "OracleBroken") || slices.Contains(listed, mod) {
+		if strings.HasSuffix(mod, "OracleBroken") || strings.HasSuffix(mod, "Mutant") || slices.Contains(listed, mod) {
 			continue
 		}
 		if _, ok := tlcModelsNotInTheGate[mod]; !ok {

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -45,19 +46,21 @@ func (s *Session) offerLAN() {
 		return
 	}
 
-	type verifiedLAN struct {
-		tr      *transport
-		control io.ReadWriteCloser
-	}
-	verified := make(chan verifiedLAN, 1)
+	handoff := newLANHandoff()
 	s.lanServer.RegisterPending(s.peerID, challenge, func(stream io.ReadWriteCloser, conn *quic.Conn) {
-		select {
-		case verified <- verifiedLAN{tr: lanTransport(conn, stream, s.peerID), control: stream}:
-		default:
+		if !handoff.deliver(verifiedLAN{tr: lanTransport(conn, stream, s.peerID), control: stream}) {
 			conn.CloseWithError(abortErrorCode, "")
 		}
 	})
 	defer s.lanServer.UnregisterPending(s.peerID)
+	// However this function ends, a connection the LAN server verified is
+	// either swapped in or closed. The server writes "ok" before it hands
+	// the connection over, so the client may already be on it.
+	defer func() {
+		if v, ok := handoff.giveUp(); ok {
+			s.swapTransport(v.tr, v.control)
+		}
+	}()
 
 	ctx, cancel := context.WithTimeout(s.ctx, lanUpgradeTimeout)
 	defer cancel()
@@ -86,11 +89,62 @@ func (s *Session) offerLAN() {
 	}
 
 	select {
-	case v := <-verified:
+	case v := <-handoff.verified:
 		s.swapTransport(v.tr, v.control)
 		slog.Info("session: backend upgraded to LAN", "peer", s.peerID, "addr", s.lanServer.Addr())
 	case <-ctx.Done():
 		slog.Debug("session: LAN upgrade timed out (backend)", "peer", s.peerID)
+	}
+}
+
+// verifiedLAN is a direct connection the LAN server has verified.
+type verifiedLAN struct {
+	tr      *transport
+	control io.ReadWriteCloser
+}
+
+// lanHandoff passes one verified connection from the LAN server's
+// goroutine to offerLAN. The server has already told the client "ok"
+// when it delivers, so the client may be using the connection: it must
+// end up as the session's carrier or closed, never open with no owner
+// (formal/LANPath.tla, NoSilentPath). After giveUp, deliver refuses.
+type lanHandoff struct {
+	verified chan verifiedLAN // capacity 1
+	mu       sync.Mutex
+	gaveUp   bool
+}
+
+func newLANHandoff() *lanHandoff {
+	return &lanHandoff{verified: make(chan verifiedLAN, 1)}
+}
+
+// deliver offers v to offerLAN. It returns false if offerLAN has given
+// up or already has a connection; the caller then closes v's connection.
+func (h *lanHandoff) deliver(v verifiedLAN) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.gaveUp {
+		return false
+	}
+	select {
+	case h.verified <- v:
+		return true
+	default:
+		return false
+	}
+}
+
+// giveUp ends the hand-off. It returns a connection that was delivered
+// and not yet taken, which the caller now owns.
+func (h *lanHandoff) giveUp() (verifiedLAN, bool) {
+	h.mu.Lock()
+	h.gaveUp = true
+	h.mu.Unlock()
+	select {
+	case v := <-h.verified:
+		return v, true
+	default:
+		return verifiedLAN{}, false
 	}
 }
 

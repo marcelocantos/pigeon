@@ -71,8 +71,9 @@ Relay == 0                               \* the relay connection, as a carrier
 
 \* Server end of a connection to B's LAN server: "accepted" (awaiting the
 \* verify), "verified" ("ok" written, the hand-off to the session still to
-\* run), "owned" (the session's carrier), "orphaned" (open, held by no
-\* one), "closed".
+\* run), "owned" (the session's carrier), "closed". "orphaned" (open,
+\* held by no one) is the state the hand-off must never produce; only
+\* the NoSilentPath mutant in scripts/ci-run-tlc.sh reaches it.
 NoConn == [dialer |-> "none", server |-> "none", verify |-> "none",
            cend |-> "none", send |-> "none", ok |-> FALSE]
 
@@ -134,18 +135,20 @@ BServerVerify(i) ==
             /\ UNCHANGED pending
     /\ UNCHANGED <<backend_state, client_state, b_carrier, c_carrier, relayUp, offer, attKnows>>
 
-\* handleConn then calls the pending entry's onVerify, which sends the
-\* connection on offerLAN's channel (buffered, capacity 1). If offerLAN
-\* is still waiting it swaps the carrier. If offerLAN has returned the
-\* send still succeeds into the buffer and nobody receives it: the
-\* connection stays open with no owner (lan_upgrade.go, offerLAN).
+\* handleConn then calls the pending entry's onVerify, which offers the
+\* connection to offerLAN (lan_upgrade.go, lanHandoff). If offerLAN is
+\* still waiting, or takes it as it gives up, it swaps the carrier. Once
+\* offerLAN has given up the offer is refused and the connection is
+\* closed, which C notices. Until 2026-12 the offer went into a buffer
+\* nobody read and the connection stayed open with no owner; TLC found
+\* that as a violation of NoSilentPath.
 BOnVerify(i) ==
     /\ conns[i].send = "verified"
     /\ IF backend_state = backend_Offered
        THEN /\ backend_state' = backend_LAN
             /\ b_carrier' = i
             /\ conns' = [conns EXCEPT ![i].send = "owned"]
-       ELSE /\ conns' = [conns EXCEPT ![i].send = "orphaned"]
+       ELSE /\ conns' = [conns EXCEPT ![i].send = "closed"] \* late hand-off
             /\ UNCHANGED <<backend_state, b_carrier>>
     /\ UNCHANGED <<client_state, c_carrier, relayUp, pending, offer, attKnows>>
 
@@ -274,7 +277,7 @@ ChallengeSecret == "chB" \notin attKnows
 \* Traffic is not lost without an error across a switch: while C is on a
 \* direct connection, B's end of it is B's carrier, about to become it,
 \* or closed (which C notices and reports as a lost session). An open
-\* end that nobody owns swallows C's traffic and never closes.
+\* end that nobody owns would swallow C's traffic and never close.
 NoSilentPath ==
     client_state = client_LAN => conns[c_carrier].send /= "orphaned"
 

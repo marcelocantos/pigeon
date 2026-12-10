@@ -245,3 +245,33 @@ func TestLANUnverifiedConnectionCap(t *testing.T) {
 		t.Fatalf("a verified connection still holds an unverified slot: %d", n)
 	}
 }
+
+// The LAN server tells the client "ok" before it hands the verified
+// connection to offerLAN, so a hand-off that arrives after offerLAN has
+// given up must be refused (and the connection closed), and one that
+// arrived just before must come back from giveUp. Otherwise the client
+// sits on a connection that keep-alives hold open and nobody serves
+// (formal/LANPath.tla, NoSilentPath; found by TLC, 2026-12).
+func TestLANHandoffNeverOrphansAConnection(t *testing.T) {
+	late := newLANHandoff()
+	if _, ok := late.giveUp(); ok {
+		t.Fatal("giveUp returned a connection nobody delivered")
+	}
+	if late.deliver(verifiedLAN{}) {
+		t.Fatal("a hand-off after giveUp was accepted: its connection would stay open with no owner")
+	}
+
+	early := newLANHandoff()
+	if !early.deliver(verifiedLAN{}) {
+		t.Fatal("the first hand-off was refused")
+	}
+	if early.deliver(verifiedLAN{}) {
+		t.Fatal("a second hand-off was accepted")
+	}
+	if _, ok := early.giveUp(); !ok {
+		t.Fatal("giveUp lost a connection delivered before it: it would stay open with no owner")
+	}
+	if _, ok := early.giveUp(); ok {
+		t.Fatal("giveUp returned the same connection twice")
+	}
+}

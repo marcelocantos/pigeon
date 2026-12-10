@@ -763,6 +763,15 @@ Two kinds of model, with different jobs:
   move the replay window. Each property has a mutant TLC must reject,
   and the model lists its abstractions (symbolic AEAD, one direction,
   small bounds).
+- **LAN upgrade: TLA+ with an attacker.** `formal/LANPath.tla` gives the
+  relay and the LAN to an attacker that withholds the offer, answers for
+  the offered address, dials the backend's LAN listener itself and cuts
+  any connection. TLC checks that the session never moves to a path the
+  attacker terminates, that the backend's challenge never reaches the
+  attacker, and that a client is never left on a direct connection
+  nobody serves. The last one found a race in the Go backend, since
+  fixed; each property has a mutant TLC must reject. Traffic is not
+  modelled record by record there (that is `RecordLayer.tla`).
 
 ```bash
 bash scripts/formal-proverif.sh   # ProVerif lemmas and their mutants

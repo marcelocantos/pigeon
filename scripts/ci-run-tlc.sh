@@ -31,11 +31,9 @@ cleanup() {
 trap cleanup EXIT
 go build -o "$gate/tlcgate" ./cmd/tlcgate
 
-# Every model in formal/ is listed here, except LANPath (🎯T97.2), which
-# TLC finds violating NoSilentPath against the current Go backend; see
-# formal/testdata/LANPath-NoSilentPath.trace.txt. Add it once the race
-# is fixed. protocol/ci_wiring_test.go keeps this list complete.
-models=(PairingCeremony SessionMachine PathSwitch RecordLayer)
+# Every model in formal/ is listed here; protocol/ci_wiring_test.go keeps
+# this list complete.
+models=(PairingCeremony SessionMachine PathSwitch RecordLayer LANPath)
 model_files=()
 for mod in "${models[@]}"; do model_files+=("formal/$mod.tla"); done
 "$gate/tlcgate" -jar formal/tla2tools.jar "${model_files[@]}"
@@ -115,5 +113,19 @@ check_mutant RecordLayer StreamOpenedOnce \
 # A datagram whose tag fails still moves the replay window.
 check_mutant RecordLayer WindowFollowsAccepted \
     "/\\ dgWin' = dgWin \\* the tag failed" "/\\ dgWin' = WCommit(dgWin, DatagramWindow, q) \\* the tag failed"
+
+# LANPath (🎯T97.2): each invariant against an upgrade with one check
+# removed.
+# B's LAN server accepts any challenge: the attacker's own dial becomes
+# the session's path.
+check_mutant LANPath NoAttackerPath \
+    'ChallengeMatches(ch) == pending /= "none" /\ ch = pending' 'ChallengeMatches(ch) == pending /= "none"'
+# C does not check the certificate against the offer's hash: it sends the
+# challenge to the attacker's server.
+check_mutant LANPath ChallengeSecret 'CertMatches(server) == server = "B"' 'CertMatches(server) == TRUE'
+# A connection handed over after offerLAN gave up is left open with no
+# owner (the Go backend before 2026-12).
+check_mutant LANPath NoSilentPath \
+    '![i].send = "closed"] \* late hand-off' '![i].send = "orphaned"] \* late hand-off'
 
 echo "tlc: ${#models[@]} models passed the vacuity gate; the March 2026 model was rejected; ${#mutants[@]} mutants failed as they must"

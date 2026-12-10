@@ -129,12 +129,10 @@ honest-run invariants of the pairing flow (`PairingCeremony.tla`), the
 session transport and path lifecycle (`SessionMachine.tla`) and path
 switching (`PathSwitch.tla`). Two hand-written models have an attacker
 (🎯T97.2), each listing its abstractions at the top:
-`RecordLayer.tla` (sections 11 and 12 against a channel attacker; run by
-the gate with a mutant per invariant) and `LANPath.tla` (the LAN upgrade
-in lan_upgrade.go / lan.go against an attacker on the relay and the LAN).
-LANPath is not run by the gate yet: TLC finds NoSilentPath violated by a
-race between offerLAN's timeout and LANServer.handleConn's onVerify
-(trace in `formal/testdata/LANPath-NoSilentPath.trace.txt`).
+`RecordLayer.tla` (sections 11 and 12 against a channel attacker) and
+`LANPath.tla` (the LAN upgrade in lan_upgrade.go / lan.go against an
+attacker on the relay and the LAN). Both run in the gate with a mutant
+per invariant.
 `bash scripts/ci-run-tlc.sh` runs every model through the vacuity gate
 (`cmd/tlcgate`, 🎯T97.1): TLC must pass the model, and the same run must
 reach every state of every honest actor (each `X_state` variable's
