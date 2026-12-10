@@ -432,6 +432,15 @@ func TestAdmissionFlood(t *testing.T) {
 		FirstMessageTimeout: 500 * time.Millisecond,
 		MaxPerSource:        4096,
 	})
+	runAdmissionFlood(t, relays)
+}
+
+// runAdmissionFlood is the flood of TestAdmissionFlood against relays,
+// which may be in this process or the relay binary
+// (TestAdmissionFloodRelayBinary). Their first-message timeout must be
+// short and their per-source ceiling high.
+func runAdmissionFlood(t *testing.T, relays []authTestRelay) {
+	t.Helper()
 	bid, cid := testIdentity(t, "backend"), testIdentity(t, "client")
 	crec, brec := testRecords(t, cid, bid, relays[0].url)
 	_, outcomes := v2Backend(t, relays[0].url, bid, map[string]*crypto.PairingRecord{cid.InstanceID(): brec}, nil)

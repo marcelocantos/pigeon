@@ -343,6 +343,41 @@ func TestBullseyeRunsTheJourney(t *testing.T) {
 	}
 }
 
+// 🎯T97.16: `make bullseye` runs the admission flood against the relay
+// binary as its own step with no skip path; `make flood` runs it without
+// -short; and the CI test job runs `make flood` as a step of its own.
+func TestBullseyeAndCIRunTheFlood(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join(repoRoot(t), "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	makefile := string(b)
+	bullseye := makeTarget(t, makefile, "bullseye")
+	const run = "$(MAKE) --no-print-directory flood > $(BULLSEYE_OUT)/flood.log"
+	if !strings.Contains(bullseye, run) {
+		t.Fatal("bullseye does not run flood into its flood step")
+	}
+	var steps string
+	for _, line := range strings.Split(bullseye, "\n") {
+		if _, after, ok := strings.Cut(line, "for step in "); ok {
+			steps, _, _ = strings.Cut(after, ";")
+		}
+	}
+	if !slicesContains(strings.Fields(steps), "flood") {
+		t.Fatalf("bullseye's summary does not check the flood step (steps: %q)", steps)
+	}
+	start := strings.Index(bullseye, run)
+	end := strings.Index(bullseye[start:], "flood.status )")
+	if end < 0 || strings.Contains(bullseye[start:start+end], "skipped") {
+		t.Fatal("bullseye's flood step has a skip path")
+	}
+	flood := makeTarget(t, makefile, "flood")
+	if !strings.Contains(flood, "TestAdmissionFlood") || strings.Contains(flood, "-short") {
+		t.Fatalf("make flood must run TestAdmissionFlood (which includes the relay binary variant) without -short:\n%s", flood)
+	}
+	findStep(t, parseCIWorkflow(t), "test", "make flood")
+}
+
 func slicesContains(xs []string, x string) bool {
 	for _, v := range xs {
 		if v == x {
