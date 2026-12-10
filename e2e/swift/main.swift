@@ -186,8 +186,9 @@ func test(_ name: String, _ body: @escaping () async throws -> Void) async {
 }
 
 // T45 remote-Listen L1 wire (docs/DESIGN.md §3 L1): the backend opens a
-// `register` control connection (kept open for the instance lifetime, no
-// traffic) plus a pool of `listen` connections; the relay matches each
+// `register` control connection (kept open for the instance lifetime; it
+// carries only admit requests and verdicts) plus a pool of `listen`
+// connections; the relay matches each
 // client to a parked listen and bridges the two connections end-to-end.
 // Greetings go through the generated PigeonWire encoders.
 
@@ -218,12 +219,28 @@ func listen(_ host: String, _ port: UInt16, _ id: String) async throws -> NWConn
     return c
 }
 
-func connect(_ host: String, _ port: UInt16, _ id: String) async throws -> NWConnection {
+// Connect through admission (docs/protocol-v2.md section 5.5): the relay
+// answers with a 32-byte challenge R; the client sends a message 1 (a
+// pairing-length stand-in: the instance is relay-assigned); the relay
+// asks on the control connection with seq || R || message 1; this test
+// backend accepts, and the listen's first frame is message 1.
+func connect(_ host: String, _ port: UInt16, _ id: String,
+             control: NWConnection, backend: NWConnection) async throws -> NWConnection {
     let c = try await quicConnect(host, port)
     try await writeMsg(c, PigeonWire.encodeRelayGreetingConnect(instanceId: id))
-    let ack = try await readMsg(c)
-    guard String(decoding: ack, as: UTF8.self) == "ok" else {
-        throw NSError(domain: "", code: 0, userInfo: [NSLocalizedDescriptionKey: "connect: expected ok ack, got \(ack.count) bytes"])
+    let challenge = try await readMsg(c)
+    guard challenge.count == 32 else {
+        throw NSError(domain: "", code: 0, userInfo: [NSLocalizedDescriptionKey: "connect: expected a 32-byte challenge, got \(challenge.count) bytes"])
+    }
+    let message1 = Data(repeating: 0x5a, count: 128)
+    try await writeMsg(c, message1)
+    let request = try await readMsg(control)
+    guard request.count == 8 + 32 + message1.count, request.subdata(in: 8..<40) == challenge else {
+        throw NSError(domain: "", code: 0, userInfo: [NSLocalizedDescriptionKey: "admit request is not seq || R || message 1"])
+    }
+    try await writeMsg(control, request.prefix(8) + Data([0x01]))
+    guard try await readMsg(backend) == message1 else {
+        throw NSError(domain: "", code: 0, userInfo: [NSLocalizedDescriptionKey: "the listen's first frame is not message 1"])
     }
     return c
 }
@@ -241,7 +258,7 @@ func runTests(_ host: String, _ port: UInt16) async {
         let (control, id) = try await register(host, port)
         defer { control.cancel() }
         let backend = try await listen(host, port, id)
-        let client = try await connect(host, port, id)
+        let client = try await connect(host, port, id, control: control, backend: backend)
 
         try await client.send("hello from swift", writeMsg)
         let msg = try await readMsg(backend)
@@ -262,7 +279,7 @@ func runTests(_ host: String, _ port: UInt16) async {
         let (control, id) = try await register(host, port)
         defer { control.cancel() }
         let backend = try await listen(host, port, id)
-        let client = try await connect(host, port, id)
+        let client = try await connect(host, port, id, control: control, backend: backend)
 
         for i in 0..<10 { try await writeMsg(client, Data("msg-\(i)".utf8)) }
         for i in 0..<10 {
