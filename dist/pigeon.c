@@ -1430,6 +1430,7 @@ static int noise_decrypt_and_hash(noise_symmetric *ss,
     int rv = pigeon_noise_cs_decrypt(&ss->cs, ss->h, NOISE_HASHLEN, c, c_len,
                                      out, out_cap, out_len);
     if (rv == PIGEON_NOISE_OK) memcpy(ss->h, next_h, NOISE_HASHLEN);
+    sodium_memzero(next_h, sizeof(next_h)); // a hash of the psk-mixed state: wiped on every path
     return rv;
 }
 
@@ -3721,7 +3722,11 @@ int pigeon_session_new(const pigeon_session_args *args, pigeon_session **out)
     uint8_t recv_master[PIGEON_RECORD_KEY_LEN];
     if (pigeon_noise_result_take_split_keys(args->handshake, send_master, recv_master) !=
         PIGEON_NOISE_OK) {
-        return PIGEON_ERR; // a handshake result builds at most one session
+        // A handshake result builds at most one session. Nothing was
+        // taken, but the buffers are wiped on this path as on every other.
+        sodium_memzero(send_master, sizeof(send_master));
+        sodium_memzero(recv_master, sizeof(recv_master));
+        return PIGEON_ERR;
     }
     pigeon_session_masters_args m = {
         .role = initiator ? PIGEON_RECORD_ROLE_INITIATOR : PIGEON_RECORD_ROLE_RESPONDER,
@@ -3868,7 +3873,10 @@ int pigeon_datagram_send(pigeon_datagram *d, const uint8_t *payload, size_t payl
         memcpy(key, s->dg_send_key, sizeof(key));
     }
     pthread_mutex_unlock(&s->dg_send_mu);
-    if (rv != PIGEON_OK) return rv;
+    if (rv != PIGEON_OK) {
+        sodium_memzero(key, sizeof(key)); // never filled on this path; wiped like every other
+        return rv;
+    }
 
     size_t cap = chunk_max + PIGEON_RECORD_DATAGRAM_OVERHEAD;
     uint8_t *wire = (uint8_t *)malloc(cap);

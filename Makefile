@@ -558,15 +558,17 @@ bullseye-prereq: $(SODIUM_SENTINEL)
 	@bash scripts/formal-fetch-proverif.sh >/dev/null
 	@$(MAKE) -s amalgamate >/dev/null
 
-# 🎯T97.5: the C core's hardening checks that need no build: every
-# attack-surface entry point derived from the source has a fuzz harness.
-# Later pieces of the target add their checks as prerequisites of
-# c-security, which make bullseye runs.
-.PHONY: c-security check-fuzz-surface
-c-security: check-fuzz-surface
+# 🎯T97.5: the C core's hardening checks, which make bullseye runs:
+#   check-fuzz-surface   every attack-surface entry point has a fuzz harness
+#   check-secrets        no variable-time comparison; key material wiped
+.PHONY: c-security check-fuzz-surface check-secrets
+c-security: check-fuzz-surface check-secrets
 
 check-fuzz-surface:
 	python3 -I scripts/check-fuzz-surface.py
+
+check-secrets:
+	python3 -I scripts/check-secrets.py
 
 # Symbolic models of the v2 handshake (formal/proverif/): every lemma
 # proved on the base models and falsified on its mutant. Needs OCaml to

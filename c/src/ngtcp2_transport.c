@@ -2040,6 +2040,10 @@ void pigeon_ngtcp2_transport_close(pigeon_ngtcp2_transport *t)
     }
     sodium_memzero(t->listen_capability, sizeof(t->listen_capability));
     t->has_listen_capability = false;
+    // The relay bearer token is a credential: it lives in the struct for
+    // the connection's life and not a moment past its close (a failed
+    // init closes too, so no path leaves it behind).
+    sodium_memzero(t->token, sizeof(t->token));
     if (t->io_ready) pthread_mutex_unlock(&t->io_mu);
 }
 
