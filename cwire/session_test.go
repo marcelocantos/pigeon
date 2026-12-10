@@ -159,11 +159,20 @@ func TestSessionDatagramRoundTripViaCgo(t *testing.T) {
 		t.Fatalf("ping recv: got %q", got)
 	}
 
-	// The channel ID travels inside the ciphertext; the receiver sorts.
+	// The channel ID travels inside the ciphertext; the receiver sorts. A
+	// receive on another channel does not consume the datagram (🎯T97.14):
+	// it finds nothing of its own and leaves the ping datagram for ping.
 	if err := pingA.Send([]byte("p3")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := metricB.Recv(); !errors.Is(err, cwire.ErrWrongChannel) {
-		t.Fatalf("metric recv of a ping datagram: got %v, want ErrWrongChannel", err)
+	if _, err := metricB.Recv(); err == nil || errors.Is(err, cwire.ErrWrongChannel) {
+		t.Fatalf("metric recv with only a ping datagram pending: got %v, want a plain no-datagram error", err)
+	}
+	got, err = pingB.Recv()
+	if err != nil {
+		t.Fatalf("ping recv after a metric recv drew its datagram: %v", err)
+	}
+	if !bytes.Equal(got, []byte("p3")) {
+		t.Fatalf("ping recv: got %q, want p3", got)
 	}
 }
