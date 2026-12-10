@@ -40,8 +40,8 @@ type chanTransport struct {
 
 	lastOpened unsafe.Pointer
 	aborted    []uint64
-	released map[unsafe.Pointer]int
-	stops    map[unsafe.Pointer]int
+	released   map[unsafe.Pointer]int
+	stops      map[unsafe.Pointer]int
 }
 
 func newChanTransports() (a, b *chanTransport) {

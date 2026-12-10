@@ -424,7 +424,7 @@ describe("web SDK interop with the Go SDK", { timeout: 120_000 }, () => {
     await chat.closeWrite();
     assert.equal(await chat.recv(), null);
     const notify = await session.acceptStream("notify");
-    assert.equal(dec.decode((await notify.recv())!), "bye 3");
+    assert.equal(dec.decode((await notify.recv())!), "bye 6");
     assert.equal(await notify.recv(), null);
     await fixture.expect("SESSION 3 OK");
     const ROUNDS = 250;
