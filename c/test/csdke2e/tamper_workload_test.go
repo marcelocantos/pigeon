@@ -34,6 +34,9 @@ const (
 	// wlDgSettle is how long a C peer keeps reading a channel after its
 	// last round of datagrams before it calls the channel quiet.
 	wlDgSettle = 100 * time.Millisecond
+	// wlResponderReady bounds how long an initiator waits for the
+	// responder's first stream message before it sends datagrams.
+	wlResponderReady = 2 * time.Second
 )
 
 var (
@@ -261,6 +264,32 @@ func runWorkload(initiator bool, p peer, lg *wlog, bud workloadBudget) {
 		}
 	}
 
+	// A responder drops every datagram until its confirm record verifies
+	// (section 7), so an initiator that sends the moment it connects can
+	// lose its first ones to the race with the relay. A stream message from
+	// the responder exists only once the responder's session does: wait for
+	// the first before any datagram goes out. The wait is bounded, and a
+	// stream that never delivers one (a tampered scenario) is read again in D.
+	streamDone := map[string]bool{}
+	if initiator {
+		for _, name := range wlStreams {
+			st := streams[name]
+			if st == nil {
+				continue
+			}
+			b, kind := st.recv(wlResponderReady)
+			switch kind {
+			case "":
+				lg.add("RECV", name, string(b))
+			case kTimeout:
+			default:
+				lg.add("END", name, kind)
+				streamDone[name] = true
+			}
+			break
+		}
+	}
+
 	// C: the datagrams, paced, receiving as it goes.
 	// recvDg drains each channel until it is quiet for within. A C peer
 	// delivers only while it is inside a call, and its datagram queue
@@ -295,7 +324,7 @@ func runWorkload(initiator bool, p peer, lg *wlog, bud workloadBudget) {
 	deadline := time.Now().Add(bud.stream)
 	for _, name := range wlStreams {
 		st := streams[name]
-		if st == nil {
+		if st == nil || streamDone[name] {
 			continue
 		}
 		for {
