@@ -59,6 +59,30 @@ func resetStream(rwc io.ReadWriteCloser) error {
 	}
 }
 
+// readCanceller is a stream that can stop its read side by itself: a
+// transport other than QUIC and WebTransport (a test carrier) implements
+// it so a stream's release can stop the peer's sending.
+type readCanceller interface {
+	CancelRead()
+}
+
+// cancelRead stops reading a stream: the peer is told to stop sending
+// (STOP_SENDING), the stream's QUIC slot can return to the peer, and a
+// Read blocked on the stream returns an error. It is a no-op once the
+// stream has been read to its end. It leaves the write side alone, so a
+// close record and FIN already queued are still delivered.
+func cancelRead(rwc io.ReadWriteCloser) {
+	switch s := rwc.(type) {
+	case nil:
+	case *quic.Stream:
+		s.CancelRead(0)
+	case *webtransport.Stream:
+		s.CancelRead(0)
+	case readCanceller:
+		s.CancelRead()
+	}
+}
+
 // IsStreamReset reports whether err is a stream reset (ErrStreamReset
 // from a Stream, or a QUIC/WebTransport RESET_STREAM), as opposed to a
 // clean end (io.EOF) or a truncation.

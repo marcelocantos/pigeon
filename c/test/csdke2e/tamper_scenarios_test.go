@@ -195,23 +195,6 @@ func primaryScenarios() []*scenario {
 
 // Defects the harness found in the product (see the report of 🎯T97.4).
 var (
-	// D1: Session.AcceptStream (api.go) waits on the caller's context or
-	// on Session.Close, never on the session's own end. A session that
-	// aborted on a forged open frame (protocol-v2 section 14: abort,
-	// reported as an authentication failure or protocol error) leaves
-	// every pending AcceptStream blocked until the application's own
-	// timeout, with no error naming the abort.
-	defectAcceptStream = knownDefect{"D1", sdkGo, "AcceptStream does not return when the session aborts", true}
-	// D2: after the close record the Go SDK caches the end of the stream
-	// (cwire Stream.Recv returns the stored io.EOF) and frees the
-	// stream, so bytes the relay appends after a close record are never
-	// read and the session does not abort (protocol-v2 section 11.7).
-	// Nothing is delivered. The C core aborts when the stream is read
-	// again.
-	defectDataAfterClose = knownDefect{"D2", sdkGo, "bytes after a close record are not read, so the session does not abort", false}
-	// The TypeScript SDK does the same: Stream.recv keeps the end it has
-	// read (readEnd) and returns it without reading the stream again.
-	defectDataAfterCloseTS = knownDefect{"D2", "typescript", "bytes after a close record are not read, so the session does not abort", false}
 )
 
 // D3: the Swift and Kotlin SDKs read the primary stream only when the
@@ -241,12 +224,8 @@ func allScenarios() []*scenario {
 			sc.seed = scenarioSeed(sc.name)
 			base := sc.name[:strings.Index(sc.name, "/")]
 			switch base {
-			case "drop-open", "flip-open-name", "flip-open-number":
-				sc.known = []knownDefect{defectAcceptStream}
 			case "m2-dup":
 				sc.known = []knownDefect{defectPrimaryUnread("swift"), defectPrimaryUnread("kotlin")}
-			case "data-after-close":
-				sc.known = []knownDefect{defectDataAfterClose, defectDataAfterCloseTS}
 			}
 		}
 	})

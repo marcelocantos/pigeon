@@ -242,6 +242,15 @@ func NewLoopbackSessionPair(datagrams []DatagramChannel) (initiator, responder *
 	return si, sr, nil
 }
 
+// StreamCount is the number of streams the session holds: opened or
+// accepted and not yet freed. A stream the application has finished with
+// (Close) is not counted.
+func (s *Session) StreamCount() int {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+	return len(s.streams)
+}
+
 // PeerStatic is the peer's authenticated static public key.
 func (s *Session) PeerStatic() []byte { return append([]byte(nil), s.peerStatic...) }
 
@@ -374,9 +383,11 @@ func (s *Session) releaseHandle(h unsafe.Pointer) {
 // Stream wraps a pigeon_stream. Send may run concurrently with Recv;
 // the session's caller serialises receives on one stream.
 //
-// The C stream is freed once both of its directions have ended (this
-// side closed or reset it, and a receive returned the end), or when the
-// session closes. Calls after that return the stream's final error.
+// The C stream is freed (its keys wiped, its transport handle and QUIC
+// stream slot returned) once both of its directions have ended (this
+// side closed or reset it, and a receive returned the end), when Close
+// finishes it in both directions at once, or when the session closes.
+// Calls after that return the stream's final error.
 type Stream struct {
 	session *Session
 	name    string
@@ -387,6 +398,7 @@ type Stream struct {
 
 	mu       sync.Mutex
 	sendDone bool
+	closed   bool  // Close ran
 	recvErr  error // the terminal receive result, once one happened
 }
 
@@ -529,9 +541,13 @@ func (st *Stream) Send(msg []byte) error {
 const MaxRecordPlaintext = C.PIGEON_MAX_RECORD_PLAINTEXT
 
 // Recv reads and opens the next message. It returns io.EOF after the
-// peer's verified close record, ErrStreamTruncated if the stream ended
-// without one, and ErrStreamReset for a reset. Do not run two Recv calls
-// on one stream at once.
+// peer's verified close record and the end of the stream that must
+// follow it, ErrStreamTruncated if the stream ended without a close
+// record, and ErrStreamReset for a reset. Anything on the stream after
+// the close record aborts the session (docs/protocol-v2.md section
+// 11.7): the receive that reads the close record goes on to read the
+// stream's end, so it returns that abort, not io.EOF, when the peer sent
+// more. Do not run two Recv calls on one stream at once.
 func (st *Stream) Recv() ([]byte, error) {
 	st.mu.Lock()
 	if err := st.recvErr; err != nil {
@@ -540,10 +556,26 @@ func (st *Stream) Recv() ([]byte, error) {
 	}
 	st.mu.Unlock()
 	if !st.enter() {
-		return nil, ErrClosed
+		return nil, st.finalError()
 	}
 	out := make([]byte, MaxRecordPlaintext)
 	n := C.pigeon_stream_recv(st.c, (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)))
+	if n == C.PIGEON_ERR_EOF {
+		// A verified close record. The peer's direction is not over until
+		// its FIN: read on, so bytes after the close record are seen (the
+		// core aborts the session on them) and a transport error after it
+		// is the same end of stream. An honest peer sends the FIN straight
+		// after the close record.
+		n = C.pigeon_stream_recv(st.c, (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)))
+		if n >= 0 {
+			// Not the end of the stream, and not a failure the core
+			// reported: bytes the core opened as data cannot follow a close
+			// record, so this does not happen. Treat it as a protocol break.
+			n = C.PIGEON_ERR_PROTOCOL
+		} else if n != C.PIGEON_ERR_PROTOCOL && n != C.PIGEON_ERR_AUTH && n != C.PIGEON_ERR_ABORTED {
+			n = C.PIGEON_ERR_EOF
+		}
+	}
 	st.leave()
 	if n >= 0 {
 		return append([]byte(nil), out[:int(n)]...), nil
@@ -551,7 +583,10 @@ func (st *Stream) Recv() ([]byte, error) {
 	// Every failure ends this side's receive direction.
 	err := recordError("stream recv", n)
 	st.mu.Lock()
-	st.recvErr = err
+	if st.recvErr == nil {
+		st.recvErr = err
+	}
+	err = st.recvErr
 	done := st.sendDone
 	st.mu.Unlock()
 	if done {
@@ -560,8 +595,24 @@ func (st *Stream) Recv() ([]byte, error) {
 	return nil, err
 }
 
-// Close ends this side's direction with a close record and FIN.
-func (st *Stream) Close() error {
+// finalError is what a call on a freed stream returns: the stream's
+// terminal receive result if it has one (a stream this side closed
+// returns ErrClosed), else ErrClosed.
+func (st *Stream) finalError() error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.recvErr != nil {
+		return st.recvErr
+	}
+	return ErrClosed
+}
+
+// CloseWrite ends this side's direction with a close record and FIN. The
+// stream stays readable: Recv returns what the peer still sends. The
+// stream is not released until it has also been read to its end (or
+// closed with Close, reset or freed), so a caller that does not intend
+// to read to the end calls Close instead.
+func (st *Stream) CloseWrite() error {
 	if !st.enter() {
 		return nil
 	}
@@ -572,6 +623,56 @@ func (st *Stream) Close() error {
 		return recordError("stream close", rv)
 	}
 	return nil
+}
+
+// Close finishes the stream in both directions: it sends this side's
+// close record and FIN if that has not been done, stops reading (the
+// peer's sends fail with a stop, and the stream's QUIC slot returns to
+// the peer even when the peer's direction was never read to its end),
+// wipes the stream's keys and releases its transport handle. A Recv in
+// progress returns ErrClosed; later calls return ErrClosed. A close record
+// that cannot be delivered because the peer stopped reading or the
+// transport failed is not an error. Safe to call more than once.
+func (st *Stream) Close() error {
+	if st == nil {
+		return nil
+	}
+	st.mu.Lock()
+	if st.closed {
+		st.mu.Unlock()
+		return nil
+	}
+	st.closed = true
+	st.mu.Unlock()
+
+	var err error
+	if st.enter() {
+		// A close record that cannot be sent because the peer already
+		// stopped reading, or the connection is gone, is not a failure of
+		// Close: the stream is finished either way. A generic transport
+		// failure (PIGEON_ERR) is therefore dropped; aborts and counter
+		// exhaustion are not.
+		if rv := C.pigeon_stream_close_write(st.c); rv != 0 && rv != C.PIGEON_ERR {
+			err = recordError("stream close", rv)
+		}
+		st.leave()
+	}
+	st.mu.Lock()
+	st.sendDone = true
+	if st.recvErr == nil {
+		st.recvErr = fmt.Errorf("cwire: stream recv: %w", ErrClosed)
+	}
+	st.mu.Unlock()
+	// A Recv blocked on the stream holds its lifetime lock: stop the read
+	// so it returns, and free (which waits for it) can run.
+	if r, ok := st.session.transport.(ReadStopper); ok && st.handle != nil {
+		if st.session.enter() {
+			r.StopReading(st.handle)
+			st.session.leave()
+		}
+	}
+	st.free()
+	return err
 }
 
 // Reset aborts the stream (RESET_STREAM) in both directions.

@@ -60,6 +60,70 @@ function hostile(dial: Dialer): Dialer {
   };
 }
 
+/** What a QUIC peer's stream allowance sees of the streams the carrier delivers. */
+interface SlotStats {
+  /** Streams delivered whose readable has been neither read to its end nor cancelled. */
+  outstanding: number;
+  /** The most that were ever outstanding at once. */
+  max: number;
+}
+
+/**
+ * A carrier wrapper that models the peer's allowance of incoming streams
+ * (100 in QUIC): a stream's slot returns only when its readable is read to
+ * the end or cancelled, so a stream the application finishes with but
+ * neither reads to the end nor cancels stays outstanding.
+ */
+function countingSlots(dial: Dialer, stats: SlotStats): Dialer {
+  return async (url) => {
+    const t = await dial(url);
+    const inner = t.incomingBidirectionalStreams.getReader();
+    const incoming = new ReadableStream<PigeonBidiStream>({
+      async pull(c) {
+        const r = await inner.read();
+        if (r.done) {
+          c.close();
+          return;
+        }
+        stats.outstanding++;
+        stats.max = Math.max(stats.max, stats.outstanding);
+        let returned = false;
+        const giveBack = () => {
+          if (!returned) {
+            returned = true;
+            stats.outstanding--;
+          }
+        };
+        const src = r.value.readable.getReader();
+        const readable = new ReadableStream<Uint8Array>({
+          async pull(rc) {
+            const x = await src.read();
+            if (x.done) {
+              giveBack();
+              rc.close();
+            } else {
+              rc.enqueue(x.value);
+            }
+          },
+          cancel(reason) {
+            giveBack();
+            return src.cancel(reason);
+          },
+        }, { highWaterMark: 0 }); // read only on demand, as a slot's credit requires
+        c.enqueue({ readable, writable: r.value.writable });
+      },
+    });
+    return {
+      ready: t.ready,
+      closed: t.closed,
+      createBidirectionalStream: () => t.createBidirectionalStream(),
+      incomingBidirectionalStreams: incoming,
+      datagrams: t.datagrams,
+      close: (info) => t.close(info),
+    };
+  };
+}
+
 function stripCloseRecords(src: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
   const reader = src.getReader();
   let buf = new Uint8Array(0);
@@ -342,6 +406,62 @@ describe("web SDK interop with the Go SDK", { timeout: 120_000 }, () => {
     h.injectPrimary();
     assert.equal(await session.ended, "aborted");
     assert.equal(h.closeCode(), ABORT, "the connection closed with application error 0x1");
+    identity.dispose();
+  });
+
+  it("runs more request/response streams than a QUIC peer allows open, closing each", async () => {
+    // 🎯T97.12. The Go backend replies on each "rpc" stream and closes it
+    // without reading the web client's end; the web client reads the reply
+    // and closes. Neither side may run out of stream slots at the 100th.
+    const identity = await Identity.load(identityBlob);
+    const slots: SlotStats = { outstanding: 0, max: 0 };
+    const session = await connect({ identity, record, route: ROUTE, datagrams: DATAGRAMS, dial: countingSlots(dial, slots) });
+    // The fixture's backend serves every session's "chat" and "notify"
+    // first.
+    const chat = await session.openStream("chat");
+    await chat.send(enc.encode("hi"));
+    assert.equal(dec.decode((await chat.recv())!), "echo: hi");
+    await chat.closeWrite();
+    assert.equal(await chat.recv(), null);
+    const notify = await session.acceptStream("notify");
+    assert.equal(dec.decode((await notify.recv())!), "bye 3");
+    assert.equal(await notify.recv(), null);
+    await fixture.expect("SESSION 3 OK");
+    const ROUNDS = 250;
+    for (let i = 0; i < ROUNDS; i++) {
+      const rpc = await session.openStream("rpc");
+      await rpc.send(enc.encode(`req ${i}`));
+      await rpc.closeWrite();
+      assert.equal(dec.decode((await rpc.recv())!), `rpc: req ${i}`);
+      assert.equal(await rpc.recv(), null, "the backend's close record ends the stream");
+      await rpc.close();
+    }
+    // A stream the client abandons after the reply, never reading its end.
+    for (let i = 0; i < ROUNDS; i++) {
+      const rpc = await session.openStream("rpc");
+      await rpc.send(enc.encode(`abandon ${i}`));
+      assert.equal(dec.decode((await rpc.recv())!), `rpc: abandon ${i}`);
+      await rpc.close();
+      await assert.rejects(rpc.recv(), (e: unknown) => e instanceof PigeonError && e.code === Status.STATE);
+    }
+    // Streams the backend opens and the client abandons after one message,
+    // never reading to the end: the client stops reading them, so their
+    // slots return and the backend can open the 250th.
+    for (let i = 0; i < ROUNDS; i++) {
+      const rpc = await session.openStream("rpc");
+      await rpc.send(enc.encode("tick"));
+      const tick = await Promise.race([
+        session.acceptStream("tick"),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`no tick stream ${i}`)), 10_000)),
+      ]);
+      assert.equal(dec.decode((await tick.recv())!), "tick");
+      await tick.close();
+      assert.equal(dec.decode((await rpc.recv())!), "rpc: tick");
+      await rpc.close();
+    }
+    // 250 streams were abandoned, and the allowance was never near used up.
+    assert.ok(slots.max <= 10, `${slots.max} of the carrier's incoming streams were outstanding at once`);
+    await session.close();
     identity.dispose();
   });
 

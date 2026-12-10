@@ -124,6 +124,10 @@ func (s *memStream) Read(p []byte) (int, error)  { return s.in.read(p) }
 func (s *memStream) Write(p []byte) (int, error) { return s.out.write(p) }
 func (s *memStream) Close() error                { s.out.finish(); return nil }
 func (s *memStream) CloseWrite() error           { s.out.finish(); return nil }
+
+// CancelRead stops reading, as a QUIC stream's CancelRead does: a Read
+// blocked on the stream returns an error.
+func (s *memStream) CancelRead() { s.in.fail(io.ErrClosedPipe) }
 func (s *memStream) Reset() error {
 	s.out.fail(errMemReset)
 	s.in.fail(errMemReset)

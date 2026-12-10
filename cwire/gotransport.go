@@ -104,6 +104,15 @@ type StreamReleaser interface {
 	ReleaseStream(handle unsafe.Pointer)
 }
 
+// ReadStopper is implemented by a GoTransport that can stop reading a
+// stream (STOP_SENDING toward the peer) and fail a RecvOnStream blocked
+// on it. Stream.Close uses it to end a receive in progress before it
+// frees the stream; a transport without it makes Close wait for the
+// receive to return on its own.
+type ReadStopper interface {
+	StopReading(handle unsafe.Pointer)
+}
+
 // GoTransportRef ties a GoTransport to a cgo.Handle. The C-side
 // transport vtable holds a pointer to a small heap-allocated box
 // (cwire_go_udata) that carries the cgo.Handle bit-pattern; the
@@ -163,7 +172,15 @@ func NewGoSessionPair(initiator, responder *GoTransportRef, datagrams []Datagram
 	var ti, tr C.pigeon_transport
 	C.cwire_make_go_transport(unsafe.Pointer(initiator.cudata), &ti)
 	C.cwire_make_go_transport(unsafe.Pointer(responder.cudata), &tr)
-	return newSessionPair(&ti, &tr, datagrams)
+	si, sr, err := newSessionPair(&ti, &tr, datagrams)
+	if err != nil {
+		return nil, nil, err
+	}
+	// The sessions release stream handles through their transports, as
+	// sessions made by Connect and Accept do.
+	si.transport = initiator.transport()
+	sr.transport = responder.transport()
+	return si, sr, nil
 }
 
 // --- //export'd trampolines ---

@@ -501,7 +501,7 @@ func TestE2EManySequentialStreams(t *testing.T) {
 						errCh <- fmt.Errorf("backend send %d: %w", i, err)
 						return
 					}
-					if err := st.Close(); err != nil {
+					if err := st.CloseWrite(); err != nil {
 						errCh <- fmt.Errorf("backend close %d: %w", i, err)
 						return
 					}
@@ -587,7 +587,9 @@ func TestE2EBridgeForwardsAgainAfterStreamExhaustion(t *testing.T) {
 					if err := st.Send(req); err != nil {
 						return fmt.Errorf("backend send: %w", err)
 					}
-					return st.Close()
+					// Half-close: Close would stop reading the stream and return
+					// its slot, and this test holds the slots on purpose.
+					return st.CloseWrite()
 				}
 				draining := false
 				for {

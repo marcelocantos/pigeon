@@ -156,7 +156,7 @@ func run(ctx context.Context) error {
 			return record, nil
 		},
 		Datagrams: map[string]uint64{datagramChannel: datagramChannelID},
-		Streams:   []string{"chat"},
+		Streams:   []string{"chat", "rpc"},
 	})
 	if err != nil {
 		return fmt.Errorf("backend register: %w", err)
@@ -276,6 +276,8 @@ func serveSession(ctx context.Context, n int, sess *pigeon.Session, record *cryp
 		}
 	}()
 
+	go serveRPC(ctx, sess)
+
 	chat, err := sess.AcceptStream(ctx, "chat")
 	if err != nil {
 		return fmt.Errorf("accept chat: %w", err)
@@ -303,6 +305,37 @@ func serveSession(ctx context.Context, n int, sess *pigeon.Session, record *cryp
 		return fmt.Errorf("notify send: %w", err)
 	}
 	return notify.CloseWrite()
+}
+
+// serveRPC answers each "rpc" stream with one reply and closes the stream,
+// never reading the client's end: the shape of a request/response
+// responder (🎯T97.12). A session runs far more of them than a QUIC peer
+// allows open at once, so the stream must release its slot on close.
+func serveRPC(ctx context.Context, sess *pigeon.Session) {
+	for {
+		st, err := sess.AcceptStream(ctx, "rpc")
+		if err != nil {
+			return
+		}
+		req, err := st.Recv(ctx)
+		if err == nil && string(req) == "tick" {
+			// The client wants a stream from this side: open "tick", send one
+			// message and finish it, never reading the client's end. The
+			// client's reading it to the end is not required.
+			var tick *pigeon.Stream
+			if tick, err = sess.OpenStream(ctx, "tick"); err == nil {
+				if err = tick.Send([]byte("tick")); err == nil {
+					err = tick.Close()
+				}
+			}
+		}
+		if err == nil {
+			err = st.Send(append([]byte("rpc: "), req...))
+		}
+		if cerr := st.Close(); err != nil || cerr != nil {
+			return
+		}
+	}
 }
 
 // --- Relay ---------------------------------------------------------------
@@ -381,6 +414,7 @@ const (
 	muxReset    = 4
 	muxDatagram = 5
 	muxClose    = 6
+	muxStop     = 7
 
 	muxHeaderLen = 9
 	// Larger than any v2 frame (1 MiB + prefix) or QUIC datagram.
@@ -504,6 +538,11 @@ func (b *bridge) tcpLoop() error {
 		case muxFin:
 			if s := b.stream(id); s != nil {
 				_ = s.Close()
+			}
+		case muxStop:
+			// The client stopped reading: STOP_SENDING, write side untouched.
+			if s := b.stream(id); s != nil {
+				s.CancelRead(resetCode)
 			}
 		case muxReset:
 			if s := b.stream(id); s != nil {

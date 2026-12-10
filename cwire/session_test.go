@@ -87,7 +87,7 @@ func TestStreamCloseIsEOFResetIsNot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cleanB.Free()
-	if err := clean.Close(); err != nil {
+	if err := clean.CloseWrite(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := cleanB.Recv(); !errors.Is(err, io.EOF) {

@@ -842,6 +842,11 @@ func (s *Session) watchClose() {
 		_ = s.core.SendClose()
 	case s.ctx.Err() != nil:
 		s.end(ErrSessionClosed)
+	case s.core.Aborted():
+		// The core aborts before it closes the connection (section 14), so
+		// a primary stream that ended because of the abort finds the flag
+		// set: the session aborted, it was not lost.
+		s.abortIfAborted(err)
 	case errors.Is(err, cwire.ErrSessionLost):
 		s.end(ErrSessionLost)
 	default:
@@ -868,6 +873,11 @@ func (s *Session) abortIfAborted(err error) {
 	if c := s.tr.current(); c != nil {
 		_ = c.abortConn()
 	}
+	// The session is over: report it now, with the abort as its cause,
+	// instead of leaving that to the primary watcher (which may see only
+	// the connection's end), so a call waiting on the session returns the
+	// abort. The first cause wins: a local Close that came first stays.
+	s.end(fmt.Errorf("%w: %w", ErrSessionAborted, err))
 }
 
 // validStreamName reports whether name is an application stream name:
@@ -944,11 +954,28 @@ func (s *Session) AcceptStream(ctx context.Context, name string) (*Stream, error
 		s.removePending(name, w)
 		s.abandonWaiter(w)
 		return nil, ctx.Err()
+	case <-s.done:
+		// The session ended (an abort, the peer's close, a lost
+		// connection, a local Close): no stream will arrive.
+		s.removePending(name, w)
+		s.abandonWaiter(w)
+		return nil, s.endedError()
 	case <-s.ctx.Done():
 		s.removePending(name, w)
 		s.abandonWaiter(w)
-		return nil, io.ErrClosedPipe
+		return nil, s.endedError()
 	}
+}
+
+// endedError is what a call that was waiting for the session returns when
+// the session has ended: the session's own end (Err), which wraps
+// ErrSessionAborted when the session aborted and, whatever the cause,
+// io.ErrClosedPipe, as these calls returned before the end was reported.
+func (s *Session) endedError() error {
+	if err := s.Err(); err != nil {
+		return fmt.Errorf("%w: %w", io.ErrClosedPipe, err)
+	}
+	return io.ErrClosedPipe
 }
 
 func (s *Session) removePending(name string, w *streamWaiter) {
@@ -1198,15 +1225,28 @@ func (s *Stream) Name() string { return s.name }
 
 // CloseWrite ends this side's direction: a close record, then QUIC
 // STREAM FIN. The peer's Recv returns io.EOF after queued messages. This
-// is the RPC-shaped "I am done sending" signal.
-func (s *Stream) CloseWrite() error { return s.core.Close() }
+// is the RPC-shaped "I am done sending" signal. The stream stays open for
+// reading, and its QUIC stream slot is not returned to the peer until
+// Recv has read the peer's direction to its end (or Close finishes the
+// stream), so a caller that will not read to the end uses Close.
+func (s *Stream) CloseWrite() error { return s.core.CloseWrite() }
 
 // Reset aborts the stream (QUIC RESET_STREAM + STOP_SENDING). The peer's
 // Recv returns ErrStreamReset.
 func (s *Stream) Reset() error { return s.core.Reset() }
 
-// Close is CloseWrite. Use Reset to abort.
-func (s *Stream) Close() error { return s.CloseWrite() }
+// Close finishes the stream in both directions: this side's close record
+// and FIN go out if they have not, the stream stops reading (a peer still
+// sending is told to stop, and a Recv in progress returns ErrClosed), and
+// its keys, transport handle and QUIC stream slot are released at once,
+// whether or not the peer's direction was read to its end. A stream the
+// application has finished with is closed with Close; CloseWrite is the
+// half-close. Use Reset to abort. Safe to call more than once.
+func (s *Stream) Close() error {
+	err := s.core.Close()
+	s.session.abortIfAborted(err)
+	return err
+}
 
 // Datagram is an unreliable, unordered message channel keyed by a
 // pre-agreed channel ID.
