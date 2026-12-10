@@ -68,14 +68,13 @@ func (d *datagramHandle) recvInto(buf []byte) int {
 
 // The PIGEON_ERR_* codes the harness maps to kinds.
 const (
-	cErrWrongChannel = int(C.PIGEON_ERR_WRONG_CHANNEL)
-	cErrTruncated    = int(C.PIGEON_ERR_TRUNCATED)
-	cErrReset        = int(C.PIGEON_ERR_RESET)
-	cErrAuth         = int(C.PIGEON_ERR_AUTH)
-	cErrProtocol     = int(C.PIGEON_ERR_PROTOCOL)
-	cErrAborted      = int(C.PIGEON_ERR_ABORTED)
-	cErrHandshake    = int(C.PIGEON_ERR_HANDSHAKE)
-	cErrSessionLost  = int(C.PIGEON_ERR_SESSION_LOST)
-	cErrTimeout      = int(C.PIGEON_ERR_TIMEOUT)
-	cErrUnknownPeer  = int(C.PIGEON_ERR_UNKNOWN_PEER)
+	cErrTruncated   = int(C.PIGEON_ERR_TRUNCATED)
+	cErrReset       = int(C.PIGEON_ERR_RESET)
+	cErrAuth        = int(C.PIGEON_ERR_AUTH)
+	cErrProtocol    = int(C.PIGEON_ERR_PROTOCOL)
+	cErrAborted     = int(C.PIGEON_ERR_ABORTED)
+	cErrHandshake   = int(C.PIGEON_ERR_HANDSHAKE)
+	cErrSessionLost = int(C.PIGEON_ERR_SESSION_LOST)
+	cErrTimeout     = int(C.PIGEON_ERR_TIMEOUT)
+	cErrUnknownPeer = int(C.PIGEON_ERR_UNKNOWN_PEER)
 )

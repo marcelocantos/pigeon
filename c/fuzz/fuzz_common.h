@@ -389,13 +389,20 @@ static inline void fuzz_drive_session(pigeon_session *s, uint8_t knobs)
         }
     } else if (pigeon_session_get_datagram(s, "a", &dg) == PIGEON_OK) {
         (void)pigeon_datagram_send(&dg, (const uint8_t *)"x", 1);
-        for (int k = 0; k < FT_MAX_DATAGRAMS + 1; k++) {
-            pigeon_datagram_part part;
-            int n = pigeon_datagram_recv(&dg, buf, cap, &part);
-            if (n < 0 && n != PIGEON_ERR_WRONG_CHANNEL && n != PIGEON_ERR_TOO_LARGE) break;
-            if (n >= 0) {
-                FUZZ_ASSERT((size_t)n <= cap);
-                FUZZ_ASSERT(part.total >= 1 && part.index < part.total);
+        // Channel a, then channel b: the receive of one never consumes the
+        // other's datagrams, so b still finds what a drew past (🎯T97.14).
+        static const char *const k_channels[] = {"a", "b"};
+        for (size_t c = 0; c < 2; c++) {
+            if (pigeon_session_get_datagram(s, k_channels[c], &dg) != PIGEON_OK) break;
+            for (int k = 0; k < FT_MAX_DATAGRAMS + 1; k++) {
+                pigeon_datagram_part part;
+                int n = pigeon_datagram_recv(&dg, buf, cap, &part);
+                FUZZ_ASSERT(n != PIGEON_ERR_WRONG_CHANNEL); // never returned any more
+                if (n < 0 && n != PIGEON_ERR_TOO_LARGE) break;
+                if (n >= 0) {
+                    FUZZ_ASSERT((size_t)n <= cap);
+                    FUZZ_ASSERT(part.total >= 1 && part.index < part.total);
+                }
             }
         }
     }
