@@ -221,16 +221,23 @@ func (p *cPeerImpl) dgSend(ch string, payload []byte) string {
 
 func (p *cPeerImpl) dgRecv(ch string, within time.Duration) ([]byte, string) {
 	defer slow("dgRecv", time.Now())
-	p.s.setDeadline(within)
-	n := p.dgs[ch].recvInto(p.buf)
-	if n >= 0 {
-		return append([]byte(nil), p.buf[:n]...), ""
+	deadline := time.Now().Add(within)
+	// pigeon_datagram_recv consumes a datagram of the other channel and
+	// reports PIGEON_ERR_WRONG_CHANNEL: the next one may be this channel's.
+	for {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return nil, kTimeout
+		}
+		p.s.setDeadline(left)
+		n := p.dgs[ch].recvInto(p.buf)
+		if n >= 0 {
+			return append([]byte(nil), p.buf[:n]...), ""
+		}
+		if n != cErrWrongChannel {
+			return nil, cKind(n)
+		}
 	}
-	if n == cErrWrongChannel {
-		// A datagram for the other channel was consumed; the loop reads on.
-		return nil, kTimeout
-	}
-	return nil, cKind(n)
 }
 
 func (p *cPeerImpl) finish(initiator bool, within time.Duration) string {
