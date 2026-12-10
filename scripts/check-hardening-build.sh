@@ -92,6 +92,16 @@ for abi in ${ANDROID_ABIS:-arm64-v8a x86_64}; do
         -DPIGEON_REPO_ROOT="$repo" -DCMAKE_BUILD_TYPE=Release >/dev/null
     cmake --build "$out/android-$abi" >/dev/null
     inspect "libpigeon-jni.so $abi" "$out/android-$abi/libpigeon-jni.so"
+    # The .so also holds libsodium, OpenSSL and ngtcp2, whose objects bring
+    # stack-check and fortified imports of their own, so inspect the core's
+    # object too: it is built with the flags this repository sets.
+    core_obj="$(find "$out/android-$abi" -name pigeon.c.o | head -n 1)"
+    if [[ -z "$core_obj" ]]; then
+        echo "check-hardening: no pigeon.c.o in the $abi build" >&2
+        failed=1
+    else
+        inspect "core object $abi (dist/pigeon.c as the NDK build compiles it)" "$core_obj"
+    fi
 done
 
 # --- The relay image's binary ---
