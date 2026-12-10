@@ -33,12 +33,14 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/marcelocantos/pigeon/cwire"
@@ -62,7 +64,15 @@ type TamperRule struct {
 	// -1 means every frame from N on).
 	Count int `json:"count,omitempty"`
 	// Action: drop, dup, delay, reorder, truncate, flip, inject, replay,
-	// splice, splicein, fin, reset, clone.
+	// splice, splicein, fin, reset, clone, stall, delayfin.
+	//
+	// stall waits before the relay reads frame N: what the peer sent
+	// meanwhile sits unread, and a connection that closes during the wait
+	// takes it along (🎯T97.13). It first waits until the chan Target of
+	// the other direction has handled Count frames (so the stall starts
+	// when the traffic it is meant to hold back is about to arrive), then
+	// Arg ms. delayfin waits Arg ms before the relay reports the end of
+	// the chan to the bridge, so the far end's FIN is late.
 	Action string `json:"action"`
 	// Arg: delay in ms; truncate length (0 = half); flip byte offset
 	// (-1 = middle, -2 = the last byte, -3 the one before); inject length (0 = 32); replay index within the
@@ -510,7 +520,8 @@ type tamperPipe struct {
 	out     chan item
 	start   sync.Once
 	n       int
-	held    [][]byte // reordered frames, released after the next frame
+	handled atomic.Int64 // n, readable from other pipes
+	held    [][]byte     // reordered frames, released after the next frame
 	rng     *rand.Rand
 	stopped bool
 }
@@ -562,8 +573,10 @@ func (p *tamperPipe) pump() {
 		ctx = context.Background()
 	}
 	for {
+		p.stallBeforeRead()
 		msg, err := p.read(ctx)
 		if err != nil {
+			p.delayEnd(err)
 			for _, h := range p.held {
 				p.push(item{msg: h})
 			}
@@ -577,12 +590,54 @@ func (p *tamperPipe) pump() {
 	}
 }
 
+// stallBeforeRead waits before the relay reads frame p.n when a "stall"
+// rule says so.
+func (p *tamperPipe) stallBeforeRead() {
+	plan := p.b.plan
+	if plan == nil {
+		return
+	}
+	for _, r := range plan.Rules {
+		if r.Action == "stall" && r.Dir == p.dir && p.is(r.Chan) && r.N == p.n {
+			if r.Target != "" {
+				other := "b2c"
+				if p.dir == "b2c" {
+					other = "c2b"
+				}
+				for give := time.Now().Add(10 * time.Second); time.Now().Before(give); time.Sleep(2 * time.Millisecond) {
+					if q := p.b.pipeFor(other, r.Target); q != nil && q.handled.Load() >= int64(r.Count) {
+						break
+					}
+				}
+			}
+			p.b.t.fire(TamperEvent{Bridge: p.b.ordinal, Dir: p.dir, Chan: p.ch, N: p.n, Action: r.Action, Detail: fmt.Sprintf("%dms before the read", r.Arg)})
+			time.Sleep(time.Duration(r.Arg) * time.Millisecond)
+		}
+	}
+}
+
+// delayEnd waits before an end of the chan (the peer's FIN, or its
+// connection going away) reaches the bridge when a "delayfin" rule says so.
+func (p *tamperPipe) delayEnd(err error) {
+	plan := p.b.plan
+	if plan == nil || !errors.Is(err, io.EOF) {
+		return
+	}
+	for _, r := range plan.Rules {
+		if r.Action == "delayfin" && r.Dir == p.dir && p.is(r.Chan) {
+			p.b.t.fire(TamperEvent{Bridge: p.b.ordinal, Dir: p.dir, Chan: p.ch, N: p.n, Action: r.Action, Detail: fmt.Sprintf("%dms", r.Arg)})
+			time.Sleep(time.Duration(r.Arg) * time.Millisecond)
+		}
+	}
+}
+
 // handle applies the plan to one frame. It returns false when the pipe
 // has ended (fin, reset).
 func (p *tamperPipe) handle(msg []byte) bool {
 	b := p.b
 	n := p.n
 	p.n++
+	p.handled.Add(1)
 	// The opener's first frame starts with its stream number in the clear.
 	if p.pair != nil && n == 0 && len(msg) >= 8 && p.dir == openerDir(p.pair.name) {
 		p.pair.mu.Lock()

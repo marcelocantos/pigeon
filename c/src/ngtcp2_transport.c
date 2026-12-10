@@ -458,6 +458,7 @@ static int recv_stream_data_cb(ngtcp2_conn *conn, uint32_t flags,
         return NGTCP2_ERR_CALLBACK_FAILURE;
     }
     if (fin) s->fin_received = true;
+    s->rx_total += datalen;
     s->data_mark = t->dgram_arrivals;
     // A FROM_FIRST_BYTE deadline starts with the first byte that arrives.
     if (datalen > 0 && t->deadline_pending_ns != 0) {
@@ -733,6 +734,27 @@ static void unlink_unsent_tail(pigeon_ngtcp2_stream_slot *s, pigeon_ngtcp2_chunk
     free(c);
 }
 
+// This side ended its direction of the stream (its FIN went out).
+static void note_write_closed(pigeon_ngtcp2_stream_slot *s)
+{
+    s->write_closed = true;
+    s->fin_first = s->fin_received;
+    s->rx_at_close = s->rx_total;
+}
+
+// Whether this side answered the peer's close rather than opened it
+// (docs/protocol-v2.md section 13), once the peer's FIN has arrived. The
+// peer's FIN may reach this side after its own FIN left (the relay forwards
+// a close record and the FIN as separate packets), so the order of the two
+// FINs does not say who closed first. What does: a peer that answered this
+// side's close sent something after it (its own close record); a peer whose
+// FIN follows no bytes since this side closed had already sent its close
+// record, and this side's is the answer.
+static bool close_answered(const pigeon_ngtcp2_stream_slot *s)
+{
+    return s->fin_first || (s->fin_received && s->rx_total == s->rx_at_close);
+}
+
 // Queues len bytes (owned: freed by this function or kept until acked)
 // on the stream and hands them to ngtcp2, waiting for credit as needed;
 // fin ends the stream after them. Returns 0 or -1. A failure after part
@@ -826,10 +848,7 @@ static int slot_send(pigeon_ngtcp2_transport *t, pigeon_ngtcp2_stream_slot *s,
     }
     // stream_close_cb left the chunks to us while we were inside.
     if (s->quic_closed && s->senders == 0) slot_free_chunks(s);
-    if (rv == 0 && fin) {
-        s->write_closed = true;
-        s->fin_first = s->fin_received;
-    }
+    if (rv == 0 && fin) note_write_closed(s);
     return rv;
 }
 
@@ -2060,10 +2079,15 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
 //   - the side that ended its primary first waits for the other end of
 //     it (the peer's answering close record and FIN, which the relay
 //     forwards once the peer has read ours);
-//   - the side whose peer had already ended (it answered) waits for the
-//     relay to close the connection, which the relay does once the
+//   - the side that answered (the peer's close record was already in,
+//     whatever order the two FINs arrive in: close_answered) waits for
+//     the relay to close the connection, which the relay does once the
 //     first side has gone and it has read this side's primary to the
 //     end.
+// This is where every graceful close ends, whether the application
+// frees a session, closes a connection or stops a listener, so a caller
+// that closes and frees gets the wait without knowing about it. An abort
+// (broken) never waits.
 // Called with io_mu held, before teardown starts.
 static void linger_for_primary_end(pigeon_ngtcp2_transport *t)
 {
@@ -2072,12 +2096,14 @@ static void linger_for_primary_end(pigeon_ngtcp2_transport *t)
     if (idx < 0) return;
     const pigeon_ngtcp2_stream_slot *s = &t->slots[idx];
     if (!s->write_closed || s->peer_reset) return;
-    bool answering = s->fin_first;
     uint64_t until = now_ns() + CLOSE_LINGER_MS * NS_PER_MS;
     for (;;) {
         s = &t->slots[idx];
         if (!s->in_use || s->stream_id != t->stream_id || s->peer_reset) return;
-        if (!answering && s->fin_received) return;
+        // The peer's FIN after an answer to our close: it read our record.
+        // The peer's FIN with nothing since our close: we answered it, and
+        // only the relay closing the connection says it read ours.
+        if (s->fin_received && !close_answered(s)) return;
         if (now_ns() >= until) return;
         // Fails once the relay has closed the connection (or it broke).
         if (pump(t, until) != 0) return;

@@ -215,6 +215,8 @@ typedef struct {
     bool                  closing;      // reset locally: reads and writes fail
     bool                  write_closed; // local FIN sent; the read half stays usable
     bool                  fin_first;    // the peer's FIN arrived before ours (we answered it)
+    uint64_t              rx_total;     // bytes the peer has sent on the stream so far
+    uint64_t              rx_at_close;  // rx_total when we ended our direction
     bool                  write_broken; // a send failed part-way: no frame may follow
     bool                  read_done;    // the application saw the end of the read half
     bool                  released;     // the core gave the handle up (release_stream)

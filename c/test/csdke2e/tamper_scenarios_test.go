@@ -50,6 +50,14 @@ func ra(dir, ch string, n int, action string, arg int) tamperRule {
 	return tamperRule{Dir: dir, Chan: ch, N: n, Action: action, Arg: arg}
 }
 
+// stallUntilClose holds back the relay's read of the responder's close
+// record (frame 1 of the primary, b2c) for ms, counted from the moment the
+// client's close record has gone through (frame 2 of the primary, c2b),
+// which is what makes the responder send its own.
+func stallUntilClose(ms int) tamperRule {
+	return tamperRule{Dir: "b2c", Chan: "primary", N: 1, Action: "stall", Arg: ms, Target: "primary", Count: 3}
+}
+
 func fixedDg(f float64) func(int) int { return func(s int) int { return int(f * float64(s)) } }
 
 // dataScenarios are the classes that tamper with an established session.
@@ -190,6 +198,16 @@ func primaryScenarios() []*scenario {
 		{name: "close-flip/c2b", rules: []tamperRule{ra("c2b", p, 2, "flip", -1)}, want: wantAbort, recv: "b", fires: []string{"flip"}},
 		{name: "close-drop/c2b", rules: []tamperRule{r("c2b", p, 2, "drop")}, want: wantSessionLost, recv: "b", fires: []string{"drop"}},
 		{name: "close-drop/b2c", rules: []tamperRule{r("b2c", p, 1, "drop")}, want: wantSessionLost, recv: "c", fires: []string{"drop"}},
+		// Late, not lost, at the close (🎯T97.13). The relay does not read the
+		// responder's close record for 400 ms. A responder that closed its
+		// connection meanwhile would take the unread record with it (a closed
+		// QUIC connection discards what its application has not read), and
+		// the client would see a lost session.
+		{name: "close-stall/b2c", rules: []tamperRule{stallUntilClose(400)}, want: wantClean, recv: "c", fires: []string{"stall"}},
+		// The same, with the client's FIN reaching the responder after the
+		// responder has sent its own close record and FIN: the responder
+		// must still know it answered, and wait for the relay to close.
+		{name: "close-late-fin/b2c", rules: []tamperRule{ra("c2b", p, 0, "delayfin", 300), stallUntilClose(600)}, want: wantClean, recv: "c", fires: []string{"delayfin", "stall"}},
 	}
 }
 

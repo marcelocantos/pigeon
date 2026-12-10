@@ -1165,6 +1165,38 @@ session close. A connection that ends without one is reported as a
 lost session, never as a clean close. Streams still open at that point
 end with their own truncation errors unless they were closed.
 
+**Between the close record and the connection close.** A QUIC connection
+that closes discards the stream data its far end's application has not
+read yet, and a relay's application reads a stream some time after the
+data arrives, so a connection closed right after the close record can
+take the record with it: the peer then sees a lost session although the
+close was clean. An endpoint therefore sends its close record, ends its
+primary stream (FIN), and then waits, for at most one second, before it
+closes the connection (`CLOSE_LINGER_MS` in the C transport, which the C,
+Swift and Kotlin SDKs close through; `closeLinger` in the Go SDK;
+`SESSION_CLOSE_LINGER_MS` in the web SDK):
+
+- an endpoint that closed first waits for the peer's answer: the peer's
+  close record and FIN on the primary stream. That answer exists only if
+  the peer read this endpoint's record;
+- an endpoint that closed in answer to the peer's close record waits for
+  the connection to be closed by the other end (the relay closes it once
+  the first closer has left and it has read this endpoint's stream to its
+  end). Which of the two an endpoint is does not depend on the order in
+  which the two FINs arrive (a relay forwards a close record and the FIN
+  that follows it as separate packets): the endpoint that had already
+  received the peer's close record answered.
+
+The wait ends early when the condition holds or the connection is closed
+or broken, and never takes place on an abort (section 14), which closes
+the connection at once. An SDK does it wherever its connection is
+closed, so an application that closes a session and then frees it gets
+it without calling anything else. A peer that sees the connection end
+without a close record cannot tell a closer that did not send one from one
+whose record did not get through; it reports a lost session (section 14)
+either way, and a close record that does arrive is verified like any
+other.
+
 ---
 
 ## 14. Errors and aborts

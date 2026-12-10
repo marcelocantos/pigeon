@@ -11,7 +11,7 @@ real c/src/crypto.c 81 93 30 56
 real c/src/listener.c 0 157 0 114
 real c/src/listener_ngtcp2.c 129 492 142 308
 real c/src/loopback.c 77 291 24 194
-real c/src/ngtcp2_transport.c 688 1488 322 926
+real c/src/ngtcp2_transport.c 689 1493 322 932
 real c/src/noise.c 428 472 174 296
 real c/src/pairing.c 465 764 212 530
 real c/src/pairing_driver_fsm.c 58 77 24 60
@@ -28,7 +28,7 @@ identity c/src/crypto.c 66 93 24 56
 identity c/src/listener.c 0 157 0 114
 identity c/src/listener_ngtcp2.c 129 492 142 308
 identity c/src/loopback.c 0 291 0 194
-identity c/src/ngtcp2_transport.c 688 1488 322 926
+identity c/src/ngtcp2_transport.c 689 1493 322 932
 identity c/src/noise.c 443 480 183 302
 identity c/src/pairing.c 690 764 340 530
 identity c/src/pairing_driver_fsm.c 58 77 24 60

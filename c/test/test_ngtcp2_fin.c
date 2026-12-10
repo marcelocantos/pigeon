@@ -393,6 +393,55 @@ static void check_no_early_data(void)
     seam_free(t);
 }
 
+// docs/protocol-v2.md section 13, 🎯T97.13: a side that closed after its
+// peer's close record answered it, and its own record is safe only once the
+// relay has read it, which the relay shows by closing the connection. The
+// peer's FIN reaches this side after its close record, and may reach it
+// after this side's own FIN left (the relay forwards them as separate
+// packets); the order of the two FINs must not decide who answered.
+static void check_close_answered(void)
+{
+    pigeon_ngtcp2_transport *t = seam_new();
+    t->stream_id = 0;
+    bind_primary(t);
+    pigeon_ngtcp2_stream_slot *s = &t->slots[PRIMARY_SLOT];
+
+    // The peer's close record arrives, we close, then the peer's FIN: we answered.
+    deliver(t, 0, k_frame, sizeof(k_frame), false);
+    note_write_closed(s);
+    CHECK(!close_answered(s)); // no FIN yet: not known
+    deliver(t, 0, NULL, 0, true);
+    CHECK(s->fin_received && !s->fin_first && close_answered(s));
+
+    // Reset the slot: we close, the peer answers with its record, then its FIN: we were first.
+    memset(s, 0, sizeof(*s));
+    s->stream_id = 0;
+    s->in_use = true;
+    deliver(t, 0, k_frame, sizeof(k_frame), false); // the stream's earlier traffic
+    note_write_closed(s);
+    deliver(t, 0, k_frame, sizeof(k_frame), false); // the peer's answer
+    CHECK(!close_answered(s));
+    deliver(t, 0, NULL, 0, true);
+    CHECK(s->fin_received && !close_answered(s));
+
+    // The peer's record and FIN both arrive before we close: we answered.
+    memset(s, 0, sizeof(*s));
+    s->stream_id = 0;
+    s->in_use = true;
+    deliver(t, 0, k_frame, sizeof(k_frame), true);
+    note_write_closed(s);
+    CHECK(s->fin_first && close_answered(s));
+
+    // The peer's FIN with nothing in or since: it ended first, we answered.
+    memset(s, 0, sizeof(*s));
+    s->stream_id = 0;
+    s->in_use = true;
+    note_write_closed(s);
+    deliver(t, 0, NULL, 0, true);
+    CHECK(close_answered(s));
+    seam_free(t);
+}
+
 int main(void)
 {
     if (sodium_init() < 0) return 1;
@@ -410,6 +459,7 @@ int main(void)
     check_discard_datagrams();
     check_read_cap();
     check_no_early_data();
+    check_close_answered();
     printf("ngtcp2 receive path, slots, deadline and datagram regressions: OK (%d checks)\n", checks);
     return 0;
 }
