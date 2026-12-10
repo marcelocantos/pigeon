@@ -96,10 +96,15 @@ typedef struct {
                           const uint8_t *data, size_t len);
     // Receive the next length-prefixed message on a specific stream.
     // Returns 0 with a message, PIGEON_TRANSPORT_STREAM_END when the
-    // peer ended its direction (FIN) at a message boundary, or -1 on a
-    // reset or failure. A transport that cannot tell FIN from reset may
-    // return -1 for both; the session then reports PIGEON_ERR_RESET
-    // rather than PIGEON_ERR_TRUNCATED, and never a clean end.
+    // peer ended its direction (FIN) at a message boundary,
+    // PIGEON_TRANSPORT_FRAME_TOO_LARGE when the peer's length prefix is
+    // over PIGEON_MAX_MSG (section 4: the transport reads and allocates
+    // nothing of that frame), or -1 on a reset or failure. A transport
+    // that cannot tell FIN from reset may return -1 for both; the session
+    // then reports PIGEON_ERR_RESET rather than PIGEON_ERR_TRUNCATED, and
+    // never a clean end. A transport that cannot tell an oversized frame
+    // from any other failure may return -1 for it: on an established
+    // session that ends only the stream, not the session.
     int (*recv_on_stream)(void *userdata, pigeon_stream_handle *handle,
                           uint8_t *buf, size_t buf_len, size_t *out_len);
     // Close a specific stream with a write-side FIN (peer Recv sees EOF).
@@ -140,6 +145,22 @@ typedef struct {
     // primary stream. With this hook, free every stream before freeing
     // its transport (closing the transport first is fine).
     void (*release_stream)(void *userdata, pigeon_stream_handle *handle);
+
+    // A second bound on every later blocking read (recv_on_stream,
+    // accept_stream, recv_datagram) until the next call, independent of
+    // set_read_deadline: a read still blocked timeout_ms from now returns
+    // PIGEON_TRANSPORT_TIMEOUT, even one whose FROM_FIRST_BYTE deadline
+    // has not started. timeout_ms == 0 clears it. Returns 0, or -1 if
+    // unsupported. The pairing responder arms it at the token's expiry so
+    // a listen parked before the first byte wakes then (section 8.3).
+    int (*set_read_cap)(void *userdata, uint32_t timeout_ms);
+
+    // Drop every datagram this transport has received and not yet handed
+    // to recv_datagram. The core calls it once, on the responder, when the
+    // confirm record verifies: datagrams that arrived before key
+    // confirmation are dropped, not delivered later (section 7). Optional;
+    // a transport that queues no datagrams leaves it NULL.
+    void (*discard_datagrams)(void *userdata);
 } pigeon_transport;
 
 // recv_on_stream's return value for a clean transport-level end of the
@@ -149,6 +170,12 @@ typedef struct {
 // A blocking read's return value once the set_read_deadline deadline
 // has passed.
 #define PIGEON_TRANSPORT_TIMEOUT 2
+
+// recv_on_stream's return value for a frame whose length prefix is over
+// PIGEON_MAX_MSG (section 4). On an established session the core aborts
+// it (section 14: "Frame length over 1 MiB | abort"); during a handshake
+// it fails the handshake like any other bad frame.
+#define PIGEON_TRANSPORT_FRAME_TOO_LARGE 3
 
 // set_read_deadline flag: start the clock at the next byte received.
 #define PIGEON_TRANSPORT_DEADLINE_FROM_FIRST_BYTE 0x1u

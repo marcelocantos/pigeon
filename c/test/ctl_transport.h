@@ -50,6 +50,12 @@ typedef struct {
     int       deadline_arms;   // set_read_deadline calls with timeout_ms > 0
     int       deadline_clears; // calls with 0
     int       timeouts;        // reads that returned PIGEON_TRANSPORT_TIMEOUT
+    // set_read_cap (🎯T97.11 L4): an independent bound, in real time (not
+    // scaled like the deadline), on every blocked read.
+    uint64_t  cap_ns;
+    uint32_t  cap_ms;          // the last cap armed (0 = none armed yet)
+    int       cap_arms;        // set_read_cap calls with timeout_ms > 0
+    int       cap_clears;      // calls with 0
     bool      block_sends;
     bool      sender_blocked;
     pigeon_transport vt;
@@ -158,12 +164,14 @@ static int ctl_recv(void *ud, pigeon_stream_handle *h, uint8_t *buf, size_t cap,
             break;
         }
         if (e->peer_fin) { rv = PIGEON_TRANSPORT_STREAM_END; break; }
-        if (e->deadline_ns != 0 && ctl_now_ns() >= e->deadline_ns) {
+        uint64_t limit = e->deadline_ns;
+        if (e->cap_ns != 0 && (limit == 0 || e->cap_ns < limit)) limit = e->cap_ns;
+        if (limit != 0 && ctl_now_ns() >= limit) {
             e->timeouts++;
             rv = PIGEON_TRANSPORT_TIMEOUT;
             break;
         }
-        ctl_wait(p, e->deadline_ns);
+        ctl_wait(p, limit);
     }
     pthread_mutex_unlock(&p->mu);
     return rv;
@@ -217,6 +225,22 @@ static int ctl_set_deadline(void *ud, uint32_t timeout_ms, unsigned flags)
     return 0;
 }
 
+static int ctl_set_cap(void *ud, uint32_t timeout_ms)
+{
+    ctl_end *e = (ctl_end *)ud;
+    pthread_mutex_lock(&e->pair->mu);
+    e->cap_ns = timeout_ms > 0 ? ctl_now_ns() + (uint64_t)timeout_ms * 1000000ull : 0;
+    if (timeout_ms > 0) {
+        e->cap_ms = timeout_ms;
+        e->cap_arms++;
+    } else {
+        e->cap_clears++;
+    }
+    pthread_cond_broadcast(&e->pair->cv);
+    pthread_mutex_unlock(&e->pair->mu);
+    return 0;
+}
+
 static void ctl_abort(void *ud, uint64_t code)
 {
     ctl_end *e = (ctl_end *)ud;
@@ -264,6 +288,7 @@ static ctl_pair *ctl_pair_new(void)
         t->send_datagram = ctl_send_datagram;
         t->recv_datagram = ctl_no_datagram;
         t->set_read_deadline = ctl_set_deadline;
+        t->set_read_cap = ctl_set_cap;
         t->abort = ctl_abort;
     }
     return p;

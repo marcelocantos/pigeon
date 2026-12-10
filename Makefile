@@ -320,13 +320,16 @@ fuzz-seeds: amalgamate $(SODIUM_SENTINEL)
 #
 # UBSan settles for -fno-sanitize=function on Apple silicon where the
 # function-type check trips on libsodium's call-into-C pattern.
+# LeakSanitizer does not exist on macOS (🎯T97.11): NOISE_ASAN_LEAKS is 0
+# there, so the run still happens (ASan and UBSan on) and a leak check is
+# left to Linux CI, as in the noise, record and pairing runs.
 test-c-asan: amalgamate $(SODIUM_SENTINEL)
 	clang -O1 -g -fno-omit-frame-pointer \
 		-fsanitize=address,undefined -fno-sanitize=function \
 		-DPIGEON_CRYPTO_LIBSODIUM -Idist -Ic/src $(SODIUM_CFLAGS) \
 		dist/pigeon.c c/test/test_pigeon.c $(SODIUM_LDFLAGS) \
 		-o c/test/test_pigeon_asan
-	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1:halt_on_error=1 \
+	ASAN_OPTIONS=detect_leaks=$(NOISE_ASAN_LEAKS):abort_on_error=1:halt_on_error=1 \
 		UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
 		./c/test/test_pigeon_asan
 

@@ -361,8 +361,17 @@ static int session_accept(pigeon_session *s, const uint8_t *name, size_t name_le
         pigeon_stream_handle *h = NULL;
         if (s->transport.accept_stream(s->transport.userdata, &h) != 0) { rv = PIGEON_ERR; break; }
         size_t got = 0;
-        if (s->transport.recv_on_stream(s->transport.userdata, h, frame,
-                                        SESSION_FRAME_CAP, &got) != 0) {
+        int t = s->transport.recv_on_stream(s->transport.userdata, h, frame,
+                                            SESSION_FRAME_CAP, &got);
+        if (t == PIGEON_TRANSPORT_FRAME_TOO_LARGE) {
+            // A length over 1 MiB (section 4) aborts the session, whatever
+            // stream carries it.
+            transport_discard(s, h);
+            session_abort(s);
+            rv = PIGEON_ERR_PROTOCOL;
+            break;
+        }
+        if (t != 0) {
             // The stream ended before its first frame was complete:
             // discard it without touching the seen-number state.
             transport_discard(s, h);
@@ -476,7 +485,12 @@ int pigeon_stream_recv(pigeon_stream *st, uint8_t *buf, size_t buf_len)
         size_t got = 0;
         int t = s->transport.recv_on_stream(s->transport.userdata, st->handle,
                                             frame, SESSION_FRAME_CAP, &got);
-        if (t != 0) {
+        if (t == PIGEON_TRANSPORT_FRAME_TOO_LARGE) {
+            // A length over 1 MiB (section 4): an abort, not a reset of
+            // this stream (section 14).
+            rv = PIGEON_ERR_PROTOCOL;
+            abort_session = true;
+        } else if (t != 0) {
             // The transport ended the stream. Only a verified close
             // record makes that a clean end (section 11.7).
             if (st->recv_closed) {
@@ -620,7 +634,8 @@ static int primary_recv_empty(pigeon_session *s, uint8_t want_type)
         rv = PIGEON_ERR_ABORTED;
     } else if ((t = s->transport.recv_on_stream(s->transport.userdata, s->primary,
                                                 frame, SESSION_FRAME_CAP, &got)) != 0) {
-        rv = t == PIGEON_TRANSPORT_TIMEOUT ? PIGEON_ERR_TIMEOUT : PIGEON_ERR_SESSION_LOST;
+        if (t == PIGEON_TRANSPORT_FRAME_TOO_LARGE) rv = PIGEON_ERR_PROTOCOL; // section 4: abort
+        else rv = t == PIGEON_TRANSPORT_TIMEOUT ? PIGEON_ERR_TIMEOUT : PIGEON_ERR_SESSION_LOST;
     } else if (got == SESSION_CONFIRM_FRAME_LEN) {
         uint8_t type = 0;
         size_t p_len = 0;
@@ -845,6 +860,11 @@ int pigeon_session_peer_static(const pigeon_session *s, uint8_t out[32])
 {
     if (!s || !out) return PIGEON_ERR;
     memcpy(out, s->peer_static, sizeof(s->peer_static));
+    if (s->role == PIGEON_RECORD_ROLE_RESPONDER && s->transport.discard_datagrams) {
+        // Every datagram that arrived before the confirm record verified
+        // is dropped (section 7), not delivered once the session exists.
+        s->transport.discard_datagrams(s->transport.userdata);
+    }
     return PIGEON_OK;
 }
 

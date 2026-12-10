@@ -68,6 +68,14 @@ typedef struct {
     capture_frame frames[CAPTURE_MAX_FRAMES];
     size_t frame_count;
     int opens;
+    // When nonzero, recv_on_stream returns it instead of reading (for the
+    // handle in override_handle, or any handle when that is NULL): the
+    // transport's own failures, which the loopback cannot produce.
+    int recv_override;
+    pigeon_stream_handle *override_handle;
+    // The abort hook: how many times the core called it, and with what.
+    int aborts;
+    uint64_t abort_code;
 } wrap;
 
 static void capture(wrap *w, capture_kind kind, pigeon_stream_handle *h,
@@ -115,7 +123,12 @@ static int w_recv(void *ud, pigeon_stream_handle *h, uint8_t *b, size_t cap, siz
 {
     wrap *w = ud;
     pthread_mutex_lock(w->mu);
-    int rv = w->inner.recv_on_stream(w->inner.userdata, h, b, cap, got);
+    int rv;
+    if (w->recv_override != 0 && (!w->override_handle || w->override_handle == h)) {
+        rv = w->recv_override;
+    } else {
+        rv = w->inner.recv_on_stream(w->inner.userdata, h, b, cap, got);
+    }
     pthread_mutex_unlock(w->mu);
     return rv;
 }
@@ -157,6 +170,24 @@ static int w_recv_dg(void *ud, uint8_t *b, size_t cap, size_t *got)
     return rv;
 }
 
+static void w_abort(void *ud, uint64_t code)
+{
+    wrap *w = ud;
+    pthread_mutex_lock(w->mu);
+    w->aborts++;
+    w->abort_code = code;
+    w->inner.abort(w->inner.userdata, code);
+    pthread_mutex_unlock(w->mu);
+}
+
+static void w_discard(void *ud)
+{
+    wrap *w = ud;
+    pthread_mutex_lock(w->mu);
+    w->inner.discard_datagrams(w->inner.userdata);
+    pthread_mutex_unlock(w->mu);
+}
+
 // A connected pair: initiator side `a`, responder side `b`.
 typedef struct {
     pigeon_loopback_endpoint *ea, *eb;
@@ -182,6 +213,8 @@ static void wrap_init(wrap *w, pthread_mutex_t *mu, pigeon_loopback_endpoint *e,
     out->reset_stream = w_reset;
     out->send_datagram = w_send_dg;
     out->recv_datagram = w_recv_dg;
+    out->abort = w_abort;
+    out->discard_datagrams = w_discard;
 }
 
 static const pigeon_dgchannel_def k_dgs[] = { { "ping", 1 }, { "metric", 2 } };
@@ -1169,6 +1202,301 @@ static void test_datagram_exhaustion(void)
     PASS();
 }
 
+// 🎯T97.11 L3, section 7: datagrams that arrive before the confirm record
+// verifies are dropped, not delivered once the session exists. Built from
+// masters so the test can send a datagram between the initiator's confirm
+// and the responder's verification.
+static void early_datagram_run(bool responder_discards, bool *early_delivered, bool *late_delivered)
+{
+    fixture f;
+    fixture_transports(&f);
+    if (!responder_discards) f.tb.discard_datagrams = NULL; // control: a transport with no hook
+    uint8_t m1[PIGEON_RECORD_KEY_LEN], m2[PIGEON_RECORD_KEY_LEN];
+    randombytes_buf(m1, sizeof(m1));
+    randombytes_buf(m2, sizeof(m2));
+    pigeon_stream_handle *ini_primary = NULL, *res_primary = NULL;
+    f.ta.open_stream(f.ta.userdata, &ini_primary);
+    f.tb.accept_stream(f.tb.userdata, &res_primary);
+
+    pigeon_session_masters_args ia = {
+        .role = PIGEON_RECORD_ROLE_INITIATOR, .send_master = m1, .recv_master = m2,
+        .transport = &f.ta, .primary = ini_primary, .datagrams = k_dgs, .datagram_count = K_DG_COUNT,
+    };
+    pigeon_session *si = NULL, *sr = NULL;
+    int rv = pigeon_session_new_from_masters(&ia, &si); // sends the confirm record
+    pigeon_datagram tx;
+    if (rv == 0) rv = pigeon_session_get_datagram(si, "ping", &tx);
+    // Sent after the confirm record, but the responder has not verified
+    // it yet: the datagram is early (section 7).
+    if (rv == 0) rv = pigeon_datagram_send(&tx, (const uint8_t *)"early", 5);
+    pigeon_session_masters_args ra = {
+        .role = PIGEON_RECORD_ROLE_RESPONDER, .send_master = m2, .recv_master = m1,
+        .transport = &f.tb, .primary = res_primary, .datagrams = k_dgs, .datagram_count = K_DG_COUNT,
+    };
+    if (rv == 0) rv = pigeon_session_new_from_masters(&ra, &sr); // verifies the confirm record
+    *early_delivered = *late_delivered = false;
+    if (rv == 0) {
+        pigeon_datagram rx;
+        uint8_t buf[16];
+        pigeon_datagram_part part;
+        pigeon_session_get_datagram(sr, "ping", &rx);
+        *early_delivered = pigeon_datagram_recv(&rx, buf, sizeof(buf), &part) == 5;
+        if (pigeon_datagram_send(&tx, (const uint8_t *)"later", 5) == 0) {
+            *late_delivered = pigeon_datagram_recv(&rx, buf, sizeof(buf), &part) == 5 &&
+                              memcmp(buf, "later", 5) == 0;
+        }
+    }
+    sodium_memzero(m1, sizeof(m1));
+    sodium_memzero(m2, sizeof(m2));
+    f.sa = si;
+    f.sb = sr;
+    fixture_free(&f); // frees both sessions (NULL is ignored)
+}
+
+static void test_early_datagrams_dropped(void)
+{
+    TEST("datagrams: one that arrives before the confirm record verifies is dropped");
+    bool early = false, late = false;
+    early_datagram_run(true, &early, &late);
+    CHECK(!early, "an early datagram is never delivered");
+    CHECK(late, "one sent after the session exists is delivered");
+    // The control: with no discard hook the same datagram comes out, so
+    // the check above is the hook's doing.
+    early_datagram_run(false, &early, &late);
+    CHECK(early, "control: without the hook the early datagram is delivered");
+    PASS();
+}
+
+// 🎯T97.11 L1, section 4 and the section 14 row "Frame length over 1 MiB |
+// abort": a transport that reports an oversized length prefix aborts the
+// session on every read path; a reset or a clean end still affects only
+// the stream.
+static void test_oversized_frame_aborts_session(void)
+{
+    TEST("frames: a length over 1 MiB aborts the session (stream, accept, primary)");
+    uint8_t buf[8];
+
+    // An established stream.
+    {
+        fixture f;
+        CHECK(fixture_init(&f) == 0, "handshake");
+        pigeon_stream *a, *b;
+        CHECK(open_pair(&f, "chat", &a, &b) == 0, "open");
+        f.wb.recv_override = PIGEON_TRANSPORT_FRAME_TOO_LARGE;
+        f.wb.override_handle = b->handle;
+        CHECK(pigeon_stream_recv(b, buf, sizeof(buf)) == PIGEON_ERR_PROTOCOL, "protocol error");
+        CHECK(pigeon_session_aborted(f.sb), "session aborted");
+        CHECK(f.wb.aborts == 1 && f.wb.abort_code == PIGEON_ABORT_ERROR_CODE,
+              "connection closed with application error 0x1");
+        CHECK(pigeon_stream_recv(b, buf, sizeof(buf)) == PIGEON_ERR_ABORTED, "later calls fail");
+        pigeon_stream_free(a);
+        pigeon_stream_free(b);
+        fixture_free(&f);
+    }
+    // The same transport reporting a reset or a clean end: that stream only.
+    {
+        fixture f;
+        CHECK(fixture_init(&f) == 0, "handshake");
+        pigeon_stream *a, *b;
+        CHECK(open_pair(&f, "chat", &a, &b) == 0, "open");
+        f.wb.override_handle = b->handle;
+        f.wb.recv_override = -1;
+        CHECK(pigeon_stream_recv(b, buf, sizeof(buf)) == PIGEON_ERR_RESET, "reset");
+        CHECK(!pigeon_session_aborted(f.sb) && f.wb.aborts == 0, "a reset does not abort");
+        f.wb.recv_override = PIGEON_TRANSPORT_STREAM_END;
+        CHECK(pigeon_stream_recv(b, buf, sizeof(buf)) == PIGEON_ERR_TRUNCATED, "end without close");
+        CHECK(!pigeon_session_aborted(f.sb) && f.wb.aborts == 0, "nor does a bare end");
+        pigeon_stream_free(a);
+        pigeon_stream_free(b);
+        fixture_free(&f);
+    }
+    // The first frame of a peer-opened stream.
+    {
+        fixture f;
+        CHECK(fixture_init(&f) == 0, "handshake");
+        pigeon_stream *a = NULL, *b = NULL;
+        CHECK(pigeon_session_open_stream(f.sa, "chat", &a) == 0, "open");
+        f.wb.recv_override = PIGEON_TRANSPORT_FRAME_TOO_LARGE;
+        CHECK(pigeon_session_accept_next_stream(f.sb, &b) == PIGEON_ERR_PROTOCOL, "protocol error");
+        CHECK(b == NULL && pigeon_session_aborted(f.sb), "session aborted");
+        CHECK(f.wb.aborts == 1 && f.wb.abort_code == PIGEON_ABORT_ERROR_CODE, "closed with 0x1");
+        pigeon_stream_free(a);
+        fixture_free(&f);
+    }
+    {
+        fixture f;
+        CHECK(fixture_init(&f) == 0, "handshake");
+        pigeon_stream *a = NULL, *b = NULL;
+        CHECK(pigeon_session_open_stream(f.sa, "chat", &a) == 0, "open");
+        f.wb.recv_override = -1; // a failed first read: discarded, no abort
+        CHECK(pigeon_session_accept_next_stream(f.sb, &b) == PIGEON_ERR, "nothing to accept");
+        CHECK(!pigeon_session_aborted(f.sb) && f.wb.aborts == 0, "a failed first read does not abort");
+        pigeon_stream_free(a);
+        fixture_free(&f);
+    }
+    // The primary stream.
+    {
+        fixture f;
+        CHECK(fixture_init(&f) == 0, "handshake");
+        f.wb.recv_override = PIGEON_TRANSPORT_FRAME_TOO_LARGE;
+        f.wb.override_handle = f.sb->primary;
+        CHECK(pigeon_session_await_close(f.sb) == PIGEON_ERR_PROTOCOL, "protocol error");
+        CHECK(pigeon_session_aborted(f.sb), "session aborted");
+        CHECK(f.wb.aborts == 1 && f.wb.abort_code == PIGEON_ABORT_ERROR_CODE, "closed with 0x1");
+        fixture_free(&f);
+    }
+    {
+        fixture f;
+        CHECK(fixture_init(&f) == 0, "handshake");
+        f.wb.recv_override = -1;
+        f.wb.override_handle = f.sb->primary;
+        CHECK(pigeon_session_await_close(f.sb) == PIGEON_ERR_SESSION_LOST, "lost");
+        CHECK(!pigeon_session_aborted(f.sb), "a lost connection is not an abort");
+        fixture_free(&f);
+    }
+    PASS();
+}
+
+// 🎯T97.11 L2, section 11.5. The review feared an empty authenticated
+// open body (a read of body[0] with nothing written). It cannot reach
+// pigeon_record_open_frame_open: a frame must be at least 26 bytes (one
+// byte of body) before anything is decrypted, so the body it opens is
+// never empty. This test seals the empty body the review had in mind and
+// checks that it is a protocol error, and that the length gate is what
+// stops it before the cipher moves.
+static void test_empty_open_body(void)
+{
+    TEST("streams: an empty open body is a protocol error, refused before decryption");
+    uint8_t m1[PIGEON_RECORD_KEY_LEN], m2[PIGEON_RECORD_KEY_LEN];
+    randombytes_buf(m1, sizeof(m1));
+    randombytes_buf(m2, sizeof(m2));
+    pigeon_record_cipher opener_send, opener_recv, recv_send, recv_recv;
+    CHECK(pigeon_record_stream_ciphers(m1, m2, PIGEON_RECORD_ROLE_INITIATOR, 7,
+                                       &opener_send, &opener_recv) == PIGEON_RECORD_OK, "opener");
+    CHECK(pigeon_record_stream_ciphers(m2, m1, PIGEON_RECORD_ROLE_INITIATOR, 7,
+                                       &recv_send, &recv_recv) == PIGEON_RECORD_OK, "receiver");
+
+    uint8_t frame[PIGEON_RECORD_STREAM_NUMBER_LEN + PIGEON_RECORD_OVERHEAD];
+    pigeon_record_put_le64(frame, 7);
+    size_t n = 0;
+    CHECK(pigeon_record_seal(&opener_send, PIGEON_RECORD_TYPE_DATA, NULL, 0,
+                             frame + PIGEON_RECORD_STREAM_NUMBER_LEN,
+                             sizeof(frame) - PIGEON_RECORD_STREAM_NUMBER_LEN, &n) == PIGEON_RECORD_OK,
+          "seal an empty open body");
+    CHECK(PIGEON_RECORD_STREAM_NUMBER_LEN + n == sizeof(frame), "25 bytes");
+    uint8_t name[PIGEON_RECORD_NAME_MAX];
+    size_t name_len = 99;
+    CHECK(pigeon_record_open_frame_open(&recv_recv, frame, sizeof(frame), name, &name_len) ==
+          PIGEON_RECORD_ERR_PROTOCOL, "an empty open body is a protocol error");
+    CHECK(name_len == 99, "no name was produced");
+    CHECK(recv_recv.counter == 0, "refused before the cipher moved: the length gate");
+
+    // One body byte is the smallest a frame can carry; with the length byte
+    // naming 1 byte that is not there, it is still a protocol error.
+    pigeon_record_cipher s2, r2, sx, rx;
+    CHECK(pigeon_record_stream_ciphers(m1, m2, PIGEON_RECORD_ROLE_INITIATOR, 8, &s2, &r2) == 0, "o2");
+    CHECK(pigeon_record_stream_ciphers(m2, m1, PIGEON_RECORD_ROLE_INITIATOR, 8, &sx, &rx) == 0, "r2");
+    uint8_t frame2[PIGEON_RECORD_STREAM_NUMBER_LEN + PIGEON_RECORD_OVERHEAD + 1];
+    pigeon_record_put_le64(frame2, 8);
+    const uint8_t lying_body[1] = { 1 };
+    CHECK(pigeon_record_seal(&s2, PIGEON_RECORD_TYPE_DATA, lying_body, 1,
+                             frame2 + PIGEON_RECORD_STREAM_NUMBER_LEN,
+                             sizeof(frame2) - PIGEON_RECORD_STREAM_NUMBER_LEN, &n) == PIGEON_RECORD_OK, "seal");
+    CHECK(pigeon_record_open_frame_open(&rx, frame2, sizeof(frame2), name, &name_len) ==
+          PIGEON_RECORD_ERR_PROTOCOL, "a length byte that disagrees with the body");
+    sodium_memzero(m1, sizeof(m1));
+    sodium_memzero(m2, sizeof(m2));
+    PASS();
+}
+
+// Section 11: a peer stream that ends before its first frame is complete
+// is discarded without touching the seen-number window, so the number it
+// would have used is still free.
+static void test_stream_ending_before_first_frame(void)
+{
+    TEST("streams: one that ends before its first frame leaves the seen window alone");
+    fixture f;
+    CHECK(fixture_init(&f) == 0, "handshake");
+    pigeon_stream_handle *h = NULL;
+    CHECK(f.wa.inner.open_stream(f.wa.inner.userdata, &h) == 0, "a raw stream, never written");
+    f.wb.recv_override = PIGEON_TRANSPORT_STREAM_END;
+    pigeon_stream *none = NULL;
+    CHECK(pigeon_session_accept_next_stream(f.sb, &none) == PIGEON_ERR, "nothing delivered");
+    CHECK(none == NULL && !pigeon_session_aborted(f.sb), "no abort");
+    for (uint64_t n = 1; n < 4; n++) {
+        CHECK(pigeon_record_window_check(&f.sb->seen, n), "no number was marked seen");
+    }
+    f.wb.recv_override = 0;
+    pigeon_stream *a, *b;
+    CHECK(open_pair(&f, "chat", &a, &b) == 0, "stream number 1 is still usable");
+    pigeon_stream_free(a);
+    pigeon_stream_free(b);
+    fixture_free(&f);
+    PASS();
+}
+
+// Section 12.6: MaxDatagramPayload defaults to 1200 bytes per datagram, so
+// 1160 payload bytes (1200 less the 40-byte overhead) go whole and one more
+// byte splits.
+static void test_default_max_datagram_payload(void)
+{
+    TEST("datagrams: the default MaxDatagramPayload is 1200 (1160 payload bytes)");
+    fixture f;
+    CHECK(fixture_init(&f) == 0, "handshake");
+    pigeon_datagram da;
+    CHECK(pigeon_session_get_datagram(f.sa, "ping", &da) == 0, "get");
+    uint8_t payload[1161];
+    memset(payload, 0x5a, sizeof(payload));
+    size_t before = f.wa.frame_count;
+    CHECK(pigeon_datagram_send(&da, payload, 1160) == 0, "send 1160");
+    CHECK(f.wa.frame_count == before + 1, "one datagram");
+    const capture_frame *w = &f.wa.frames[f.wa.frame_count - 1];
+    CHECK(w->kind == CAP_DATAGRAM && w->len == 1200, "exactly 1200 bytes on the wire");
+    before = f.wa.frame_count;
+    CHECK(pigeon_datagram_send(&da, payload, 1161) == 0, "send 1161");
+    CHECK(f.wa.frame_count == before + 2, "split in two");
+    CHECK(f.wa.frames[before].len <= 1200 && f.wa.frames[before + 1].len <= 1200, "each within 1200");
+    fixture_free(&f);
+    PASS();
+}
+
+// Section 11.5: an open body whose name is invalid, correctly sealed with
+// the stream key, aborts the session. The sender-side tests refuse to send
+// such a name; this seals one by hand.
+static void test_sealed_illegal_names_abort(void)
+{
+    TEST("streams: a correctly sealed open body with an illegal name aborts");
+    struct { const char *what; uint8_t body[8]; size_t len; } cases[] = {
+        { "length byte over the body",   { 5, 'a', 'b' },       3 },
+        { "length byte under the body",  { 1, 'a', 'b' },       3 },
+        { "zero-length name",            { 0 },                 1 },
+        { "embedded NUL",                { 3, 'a', 0, 'b' },    4 },
+        { "overlong UTF-8 NUL",          { 2, 0xC0, 0x80 },     3 },
+        { "truncated UTF-8",             { 2, 'a', 0xE2 },      3 },
+        { "unknown reserved name",       { 2, 0x00, 'x' },      3 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        fixture f;
+        CHECK(fixture_init(&f) == 0, "handshake");
+        const uint64_t number = 40 + i;
+        pigeon_record_cipher send, recv;
+        CHECK(pigeon_record_stream_ciphers(f.sa->send_master, f.sa->recv_master,
+                                           PIGEON_RECORD_ROLE_INITIATOR, number, &send, &recv) ==
+              PIGEON_RECORD_OK, "ciphers");
+        uint8_t frame[PIGEON_RECORD_OPEN_FRAME_MAX + 16];
+        pigeon_record_put_le64(frame, number);
+        size_t n = 0;
+        CHECK(pigeon_record_seal(&send, PIGEON_RECORD_TYPE_DATA, cases[i].body, cases[i].len,
+                                 frame + 8, sizeof(frame) - 8, &n) == PIGEON_RECORD_OK, "seal");
+        CHECK(inject_stream(&f, frame, 8 + n) != NULL, cases[i].what);
+        pigeon_stream *st = NULL;
+        CHECK(pigeon_session_accept_next_stream(f.sb, &st) == PIGEON_ERR_PROTOCOL, cases[i].what);
+        CHECK(st == NULL && pigeon_session_aborted(f.sb), "session aborted");
+        fixture_free(&f);
+    }
+    PASS();
+}
+
 static void test_session_close(void)
 {
     TEST("session close: verified primary close vs lost connection");
@@ -1308,6 +1636,12 @@ int main(int argc, char **argv)
         test_datagram_reordered_and_old();
         test_datagram_plaintext_rules();
         test_datagram_exhaustion();
+        test_early_datagrams_dropped();
+        test_oversized_frame_aborts_session();
+        test_empty_open_body();
+        test_stream_ending_before_first_frame();
+        test_default_max_datagram_payload();
+        test_sealed_illegal_names_abort();
         test_session_close();
     }
     for (int i = 0; i < (only_concurrency ? 20 : 1); i++) test_concurrent_senders();

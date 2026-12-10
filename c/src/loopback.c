@@ -205,6 +205,19 @@ static int lb_recv_datagram(void *ud, uint8_t *buf, size_t buf_len, size_t *out_
     return 0;
 }
 
+static int lb_set_read_cap(void *ud, uint32_t timeout_ms)
+{
+    (void)timeout_ms; // loopback reads never block
+    return ud ? 0 : -1;
+}
+
+static void lb_discard_datagrams(void *ud)
+{
+    pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
+    if (!e) return;
+    e->dgram_head = e->dgram_tail = e->dgram_count = 0;
+}
+
 static int lb_set_read_deadline(void *ud, uint32_t timeout_ms, unsigned flags)
 {
     pigeon_loopback_endpoint *e = (pigeon_loopback_endpoint *)ud;
@@ -267,6 +280,8 @@ void pigeon_loopback_fill_transport(pigeon_transport *t,
     t->recv_datagram   = lb_recv_datagram;
     t->set_read_deadline = lb_set_read_deadline;
     t->abort           = lb_abort;
+    t->set_read_cap    = lb_set_read_cap;
+    t->discard_datagrams = lb_discard_datagrams;
 }
 
 void pigeon_loopback_free(pigeon_loopback_endpoint *e)

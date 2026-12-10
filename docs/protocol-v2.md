@@ -155,7 +155,10 @@ from any wire field.
 
 `L` MUST NOT exceed 1 048 576 (`MaxMessageSize` in `session_gen.go`,
 1 MiB). A receiver that reads a larger `L` aborts the session (section
-14) without allocating.
+14) without allocating. This holds for every stream, the primary stream
+and a peer-opened stream's first frame included; it is not the reset of
+one stream that a `RESET_STREAM` is. During a handshake the same length
+fails the handshake.
 
 **Primary stream.** The primary stream is the first bidirectional
 stream the endpoint opens on its connection to the relay. It carries,
@@ -617,7 +620,11 @@ logged, or stored after the ceremony.
 The initiator rejects an expired token before any network I/O. The
 responder enforces its own expiry from the time it minted the token:
 at expiry it discards the psk, aborts any handshake in progress and
-stops parking listens on `P`. The responder's clock is authoritative.
+stops parking listens on `P`. The responder's clock is authoritative. A
+responder blocked in a read when the token expires, including a listen
+parked before any byte has arrived (when the handshake deadline of
+section 14 has not started), is woken at the expiry and fails with the
+token-expired error.
 
 ### 8.4 Single use
 

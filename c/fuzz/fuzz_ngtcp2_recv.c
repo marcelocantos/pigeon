@@ -96,7 +96,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         int64_t id = stream_id_of(arg);
         pigeon_stream_handle **slot_h = &handles[(arg >> 5) % FUZZ_HANDLES];
         // Bits 6 and 7 of op are flags (FIN, app error, deadline mode).
-        switch ((op & 0x3f) % 17) {
+        switch ((op & 0x3f) % 19) {
         case 0:
             (void)stream_open_cb(NULL, id, t);
             break;
@@ -134,7 +134,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             size_t n = 0;
             int rv = transport_recv_on_stream(t, *slot_h, buf, cap, &n);
             FUZZ_ASSERT(rv == -1 || rv == 0 || rv == PIGEON_TRANSPORT_STREAM_END ||
-                        rv == PIGEON_TRANSPORT_TIMEOUT);
+                        rv == PIGEON_TRANSPORT_TIMEOUT || rv == PIGEON_TRANSPORT_FRAME_TOO_LARGE);
             if (rv == 0) FUZZ_ASSERT(n <= cap);
             break;
         }
@@ -199,6 +199,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             FUZZ_ASSERT(answer_relay_challenge(t, &cfg) == -1);
             break;
         }
+        case 17:
+            // The cap (🎯T97.11 L4) is independent of the deadline.
+            FUZZ_ASSERT(transport_set_read_cap(t, (op & 0x80) ? 0 : arg) == 0);
+            break;
+        case 18:
+            // Datagrams that arrived before key confirmation (section 7).
+            transport_discard_datagrams(t);
+            FUZZ_ASSERT(t->dgram_count == 0);
+            break;
         default:
             // MAX_STREAMS from the peer. With no connection the callback
             // must not run (it opens a stream through ngtcp2), so only the

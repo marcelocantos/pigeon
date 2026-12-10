@@ -322,6 +322,18 @@ static int t_recv_datagram(void *ud, uint8_t *buf, size_t cap, size_t *out_len)
     return rv;
 }
 
+// The responder's key confirmation (section 7): datagrams already queued
+// toward this side are dropped.
+static void t_discard_datagrams(void *ud)
+{
+    endpoint *e = (endpoint *)ud;
+    frame *f;
+    while ((f = q_pop(&e->n->dg_in[e->side])) != NULL) {
+        free(f->data);
+        free(f);
+    }
+}
+
 static int t_set_read_deadline(void *ud, uint32_t ms, unsigned flags)
 {
     (void)ud; (void)ms; (void)flags;
@@ -356,6 +368,7 @@ static void transport_for(pigeon_transport *t, endpoint *e)
     t->set_read_deadline = t_set_read_deadline;
     t->abort = t_abort;
     t->release_stream = t_release_stream;
+    t->discard_datagrams = t_discard_datagrams;
 }
 
 // --- The application's messages and the model of what was sent ---

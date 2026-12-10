@@ -118,6 +118,16 @@ static uint64_t pairing_now(void)
     return t < 0 ? 0 : (uint64_t)t;
 }
 
+#define PAIRING_MS_PER_SECOND 1000u
+
+// Wall-clock milliseconds, for the time left to a token's expiry.
+static uint64_t pairing_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * PAIRING_MS_PER_SECOND + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
 static bool relay_id_valid(const char *id, size_t len)
 {
     if (len < 1 || len > PIGEON_PAIRING_RELAY_ID_MAX) return false;
@@ -482,6 +492,34 @@ static void pairing_deadline(pigeon_pairing *p, uint32_t timeout_ms, unsigned fl
     }
 }
 
+// Bounds the responder's blocking reads by the token's expiry (section
+// 8.3): a listen parked before the first byte, or a handshake waiting for
+// its next message, wakes when the token expires and fails with
+// PIGEON_ERR_TOKEN_EXPIRED. This is independent of the handshake
+// deadline, which does not start before the first byte (section 14).
+// timeout_ms is clamped to what the hook takes; a wake before the expiry
+// (a clamped wait) is a timeout, not an expiry (see pairing_recv).
+static void pairing_arm_expiry(pigeon_pairing *p)
+{
+    if (!p->transport.set_read_cap) return;
+    uint64_t now_ms = pairing_now_ms();
+    uint64_t expiry = p->token->expiry;
+    uint64_t left_ms = 0;
+    if (expiry >= UINT64_MAX / PAIRING_MS_PER_SECOND) {
+        left_ms = UINT32_MAX;
+    } else if (expiry * PAIRING_MS_PER_SECOND > now_ms) {
+        left_ms = expiry * PAIRING_MS_PER_SECOND - now_ms;
+    }
+    if (left_ms == 0) left_ms = 1; // already due: wake at once
+    if (left_ms > UINT32_MAX) left_ms = UINT32_MAX;
+    (void)p->transport.set_read_cap(p->transport.userdata, (uint32_t)left_ms);
+}
+
+static void pairing_clear_expiry(pigeon_pairing *p)
+{
+    if (p->transport.set_read_cap) (void)p->transport.set_read_cap(p->transport.userdata, 0);
+}
+
 // Aborts (section 14): wipes every key, steps the generated machine to
 // Aborted, closes the connection with application error 0x1 through the
 // transport's abort hook, and makes every later call fail. Returns rv
@@ -491,6 +529,7 @@ static int pairing_abort(pigeon_pairing *p, int rv)
     if (!p->aborted) {
         p->aborted = true;
         pairing_deadline(p, 0, 0);
+        pairing_clear_expiry(p);
         if (p->transport.abort) p->transport.abort(p->transport.userdata, PIGEON_ABORT_ERROR_CODE);
         if (p->role == PIGEON_PAIRING_ROLE_RESPONDER) {
             (void)pigeon_pair_driver_responder_abort(&p->responder_fsm);
@@ -527,14 +566,19 @@ static int pairing_send(pigeon_pairing *p, const uint8_t *frame, size_t len)
 }
 
 // Reads one frame. A clean end of stream is PIGEON_ERR_SESSION_LOST, the
-// deadline passing PIGEON_ERR_TIMEOUT; a reset, a failure or a frame
-// over PAIR_FRAME_CAP is PIGEON_ERR.
+// deadline passing PIGEON_ERR_TIMEOUT (PIGEON_ERR_TOKEN_EXPIRED on a
+// responder whose token has expired, section 8.3); a reset, a failure or
+// a frame over PAIR_FRAME_CAP is PIGEON_ERR.
 static int pairing_recv(pigeon_pairing *p, uint8_t frame[PAIR_FRAME_CAP], size_t *len)
 {
     int rv = p->transport.recv_on_stream(p->transport.userdata, p->primary,
                                          frame, PAIR_FRAME_CAP, len);
     if (rv == PIGEON_TRANSPORT_STREAM_END) return PIGEON_ERR_SESSION_LOST;
-    if (rv == PIGEON_TRANSPORT_TIMEOUT) return PIGEON_ERR_TIMEOUT;
+    if (rv == PIGEON_TRANSPORT_TIMEOUT) {
+        bool expired = p->role == PIGEON_PAIRING_ROLE_RESPONDER &&
+                       pigeon_pairing_token_expired(p->token, pairing_now());
+        return expired ? PIGEON_ERR_TOKEN_EXPIRED : PIGEON_ERR_TIMEOUT;
+    }
     return rv == 0 ? PIGEON_OK : PIGEON_ERR;
 }
 
@@ -675,6 +719,7 @@ int pigeon_pairing_read_message1(pigeon_pairing *p)
     // The relay does not signal a match: the responder's deadline runs
     // from the first byte it reads (section 14).
     pairing_deadline(p, PIGEON_PAIRING_DEADLINE_MS, PIGEON_TRANSPORT_DEADLINE_FROM_FIRST_BYTE);
+    pairing_arm_expiry(p);
     uint8_t frame[PAIR_FRAME_CAP];
     size_t n = 0;
     int rv = pairing_recv(p, frame, &n);
@@ -787,6 +832,7 @@ int pigeon_pairing_read_confirm(pigeon_pairing *p)
     }
     p->handshake_done = true;
     pairing_deadline(p, 0, 0); // the verdicts wait on people, not the network
+    pairing_clear_expiry(p);
     return PIGEON_OK;
 }
 

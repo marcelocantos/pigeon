@@ -267,6 +267,7 @@ typedef struct pigeon_ngtcp2_transport {
     int       closed;           // teardown began (pigeon_ngtcp2_transport_close)
     bool      broken;           // aborted, or ngtcp2 reported a fatal error: every call fails
     bool      close_sent;       // a CONNECTION_CLOSE was written (abort or close)
+    uint64_t  read_cap_ns;         // set_read_cap: CLOCK_MONOTONIC; 0 = none
     char      last_error[128];  // human-readable error string
 
     // ---- configuration (retained for reconnect / diagnostics) ----
