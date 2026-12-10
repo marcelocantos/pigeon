@@ -302,6 +302,7 @@ static int noise_decrypt_and_hash(noise_symmetric *ss,
     int rv = pigeon_noise_cs_decrypt(&ss->cs, ss->h, NOISE_HASHLEN, c, c_len,
                                      out, out_cap, out_len);
     if (rv == PIGEON_NOISE_OK) memcpy(ss->h, next_h, NOISE_HASHLEN);
+    sodium_memzero(next_h, sizeof(next_h)); // a hash of the psk-mixed state: wiped on every path
     return rv;
 }
 

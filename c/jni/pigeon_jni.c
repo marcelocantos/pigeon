@@ -237,6 +237,7 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_keypair(JNIEnv *env, jclass cls)
     (void)cls;
     pigeon_keypair kp;
     if (pigeon_generate_keypair(&kp) != 0) {
+        pigeon_secure_zero(&kp, sizeof(kp)); // the generator wipes on failure; so does this path
         throw_runtime(env, "pigeon_generate_keypair failed");
         return NULL;
     }
@@ -267,10 +268,10 @@ JNIEXPORT jstring JNICALL
 Java_com_marcelocantos_pigeon_jni_PigeonNative_instanceId(JNIEnv *env, jclass cls, jbyteArray pub)
 {
     (void)cls;
-    uint8_t key[PIGEON_NOISE_KEY_LEN];
-    if (copy_exact(env, pub, key, sizeof(key), "public key must be 32 bytes") != 0) return NULL;
+    uint8_t public_key[PIGEON_NOISE_KEY_LEN];
+    if (copy_exact(env, pub, public_key, sizeof(public_key), "public key must be 32 bytes") != 0) return NULL;
     char id[PIGEON_INSTANCE_ID_LEN + 1];
-    if (pigeon_instance_id_from_public_key(key, id, sizeof(id)) != 0) {
+    if (pigeon_instance_id_from_public_key(public_key, id, sizeof(id)) != 0) {
         throw_runtime(env, "pigeon_instance_id_from_public_key failed");
         return NULL;
     }
@@ -1018,7 +1019,10 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionOpen(
     memset(&identity, 0, sizeof(identity));
     bool have_identity = false;
     if (identityPrivateKey) {
-        if (identity_from_jba(env, identityPrivateKey, &identity) != 0) return 0;
+        if (identity_from_jba(env, identityPrivateKey, &identity) != 0) {
+            pigeon_secure_zero(&identity, sizeof(identity)); // identity_from_jba wipes on failure too
+            return 0;
+        }
         have_identity = true;
     }
     uint8_t capability[PIGEON_LISTEN_CAPABILITY_LEN];
@@ -1111,6 +1115,7 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_connectionClose(
         return;
     }
     pigeon_ngtcp2_transport_close(&c->transport);
+    pigeon_secure_zero(c, sizeof(*c)); // the transport struct held the relay token and capability
     free(c);
 }
 

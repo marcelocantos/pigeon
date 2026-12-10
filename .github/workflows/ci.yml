@@ -189,6 +189,9 @@ jobs:
       # has a harness or a reasoned exclusion (c/fuzz/surface-exclusions.txt).
       - name: Every attack-surface entry point has a fuzz harness
         run: make check-fuzz-surface
+      # 🎯T97.5: no variable-time comparison and every key buffer wiped.
+      - name: Secrets gate (constant-time comparisons, key material wiped)
+        run: make check-secrets
       # Pull requests replay the committed corpus (seeds and every
       # regression reproducer) once per harness: seconds. The deep run,
       # 30 minutes per harness with a persisted corpus, is
