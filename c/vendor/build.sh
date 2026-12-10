@@ -87,6 +87,13 @@ build_ngtcp2() {
     local src
     src="$(pinned_source ngtcp2)"
     local bdir="$BUILD/ngtcp2-build"
+    # Always configure from nothing. A CMake cache left by a build against
+    # another TLS library keeps that library's feature checks, and ngtcp2
+    # then compiles the old backend against the new headers (seen moving
+    # from quictls to OpenSSL 3.5). The old backend's library goes too, so
+    # nothing can link it by accident.
+    rm -rf "$bdir"
+    rm -f "$BUILD/lib/libngtcp2_crypto_quictls.a" "$BUILD/lib/pkgconfig/libngtcp2_crypto_quictls.pc"
     mkdir -p "$bdir"
     cd "$bdir"
     cmake "$src" \
