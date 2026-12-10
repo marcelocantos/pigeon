@@ -1,0 +1,97 @@
+(* Copyright 2026 Marcelo Cantos
+   SPDX-License-Identifier: Apache-2.0
+
+   Pigeon v2 relay authentication of register and listen,
+   docs/protocol-v2.md section 5. Run: proverif -lib pigeon-v2.pvl relayauth.pv
+
+   An endpoint registers or listens on its key-derived instance ID
+   InstanceID(S). The relay answers the greeting with a fresh X25519
+   challenge R; the endpoint replies S || tag with
+   tag = HMAC(KDF(DH(s, R), "pigeon/v2/relay-auth"), role || id || R || S);
+   the relay checks id = InstanceID(S) and the tag (section 5.4).
+
+   Y is an honest relay. Its connections from A and B are TLS connections
+   that the client has authenticated (section 4.1): a private channel per
+   connection. The attacker opens any number of connections of its own to
+   Y, on the public channel, with any role, ID, key and tag.
+
+   X is a relay the attacker runs. A and B also register and listen at X,
+   so X sees their greetings and can send them any challenge, including
+   one Y issued to the attacker's own connection.
+
+   Not modelled: bearer tokens (5.1 orders the challenge after them; they
+   add nothing the attacker lacks here), the 10-second deadline, and
+   listens on relay-assigned IDs, whose 32-byte capability is a bearer
+   secret delivered over TLS: its security is TLS's, not this proof's. *)
+
+free relayY: bitstring.      (* the honest relay *)
+free relayX: bitstring.      (* a relay the attacker runs *)
+free r_fixed: privkey [private].    (* used only by mutant M10 *)
+
+(* Arguments: the relay the endpoint (or relay) is, role, instance ID,
+   challenge R, static key S. *)
+event EndpointProve(bitstring, bitstring, bitstring, G, G).
+event RelayAccept(bitstring, bitstring, bitstring, G, G).
+
+(* ---- Lemmas ---------------------------------------------------------- *)
+
+(* RA1: only the holder of skB registers or listens as B at Y. Each time
+   Y accepts a register or listen for InstanceID(B), B answered that very
+   challenge, for that role, in a distinct run (injective agreement on
+   role, ID, R and S). *)
+query role: bitstring, R: G, S: G, rel: bitstring;    (* @RA1 *)
+  inj-event(RelayAccept(relayY, role, instid(exp(g, skB)), R, S))
+  ==> inj-event(EndpointProve(rel, role, instid(exp(g, skB)), R, S)).
+
+(* RC1, expected FALSE: the proof is not bound to the relay it is given
+   to. Relay X forwards a challenge from Y to B and B's answer back to Y,
+   and Y accepts B's ID on X's connection. Section 5.3's msg names no
+   relay, and B answers X with the same key it uses at Y. *)
+query role: bitstring, R: G, S: G;    (* @RC1 *)
+  event(RelayAccept(relayY, role, instid(exp(g, skB)), R, S))
+  ==> event(EndpointProve(relayY, role, instid(exp(g, skB)), R, S)).
+
+(* RS1, expected FALSE (reachable): Y accepts a listen from B. *)
+query R: G, S: G;    (* @RS1 *)
+  event(RelayAccept(relayY, role_listen, instid(exp(g, skB)), R, S)).
+
+(* ---- Processes ------------------------------------------------------- *)
+
+(* An endpoint with static key s greets relay rel with role on its own
+   key-derived ID over ch, and answers whatever challenge comes back. *)
+let Endpoint(s: privkey, rel: bitstring, role: bitstring, ch: channel) =
+  let S = exp(g, s) in
+  out(ch, (role, instid(S)));
+  in(ch, R: G);
+  event EndpointProve(rel, role, instid(S), R, S);
+  out(ch, (S, ra_tag(s, role, R))).
+
+(* Relay Y on one connection ch (section 5.4). *)
+let RelayY(ch: channel) =
+  in(ch, (role: bitstring, id: bitstring));
+  new r[]: privkey;                                           (* not:M10 *)
+  (*only:M10 let r = r_fixed in *)
+  let R = exp(g, r) in
+  out(ch, R);
+  in(ch, (S: G, tag: bitstring));
+  if id = instid(S) then                                      (* not:M7 *)
+  if tag = hmac(ra_key_relay(S, r), ra_msg(ra_role(role), id, R, S)) then
+  event RelayAccept(relayY, role, id, R, S).
+
+process
+  out(c, exp(g, skA));
+  out(c, exp(g, skB));
+  (
+    (* A and B at Y over authenticated TLS. *)
+    (! new tls[]: channel; (RelayY(tls) | Endpoint(skB, relayY, role_register, tls)))
+  | (! new tls[]: channel; (RelayY(tls) | Endpoint(skB, relayY, role_listen, tls)))
+  | (! new tls[]: channel; (RelayY(tls) | Endpoint(skA, relayY, role_register, tls)))
+  | (! new tls[]: channel; (RelayY(tls) | Endpoint(skA, relayY, role_listen, tls)))
+    (* The attacker's own connections to Y. *)
+  | (! RelayY(c))
+    (* A and B at X, which the attacker runs. *)
+  | (! Endpoint(skB, relayX, role_register, c))
+  | (! Endpoint(skB, relayX, role_listen, c))
+  | (! Endpoint(skA, relayX, role_register, c))
+  | (! Endpoint(skA, relayX, role_listen, c))
+  )

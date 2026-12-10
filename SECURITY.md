@@ -48,10 +48,43 @@ under `examples/`, and test fixtures and harnesses (`cmd/pigeon-journey`,
 
 ## What is verified, and how
 
-- The handshakes' security properties are checked symbolically by the
-  ProVerif models in `formal/proverif`, within the abstractions those
-  models list (perfect cryptography, one role per party, compromise only
-  after the honest runs, a record layer reduced to the confirm record).
+- Protocol v2's security properties are checked symbolically by the
+  ProVerif models in `formal/proverif` (`bash scripts/formal-proverif.sh`,
+  in CI); every lemma is also run against a mutant of the model that
+  must falsify it. What holds, against an attacker that controls the
+  relay and the network:
+  - Handshakes: the session master keys and the pairing secret are
+    secret, also after every long-term key leaks (forward secrecy); the
+    responder accepts each session or pairing from a distinct run of the
+    initiator (replay resistance); the route is secret; nobody pairs
+    with the responder without the token's psk, and a token copied in
+    transit does not reveal the pairing secret of the real pairing.
+  - Compromise before a run (one party's static key and all of its
+    pairing secrets): the attacker still cannot pose as the other party
+    to it (no key-compromise impersonation), its session keys stay
+    secret, and stay secret when the other party's key leaks later. The
+    route is exposed by the responder's static key and by nothing else.
+  - Pairing confirmation: verdicts cannot be forged, moved or flipped.
+    A holder of a token copied in transit can get the responder to store
+    its key only if the responder's user does not compare the
+    confirmation code with the initiator's screen. The model treats the
+    code as collision-free; a real 6-digit code matches by chance with
+    probability 10^-6 per ceremony.
+  - Record layer: a stream record, close record or datagram is accepted
+    only as the peer sealed it, for that stream, direction, datagram
+    channel and record type, so a truncated stream never reads as a
+    clean close; record contents are secret.
+  - Relay authentication: each register or listen the relay accepts for
+    a key-derived instance ID matches a distinct proof by the key's
+    holder for that challenge and role. The proof does not name the
+    relay, so a relay the endpoint also uses can forward another relay's
+    challenge and register or listen as the endpoint there.
+  The limits are listed at the top of `formal/proverif/pigeon-v2.pvl`:
+  perfect cryptography; record counters and replay windows left to the
+  TLA+ models; compromise of a static key with the pairing secrets
+  intact, of both parties at once, or of ephemeral keys, not modelled;
+  the uncompromised party plays both roles only in the compromise
+  models; the models are checked separately, not composed.
 - The C core is fuzzed under AddressSanitizer and UndefinedBehaviorSanitizer
   (`make fuzz`, and in CI).
 - `make journey` runs every SDK against a Go backend through the relay

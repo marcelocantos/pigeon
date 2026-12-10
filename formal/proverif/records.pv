@@ -1,0 +1,124 @@
+(* Copyright 2026 Marcelo Cantos
+   SPDX-License-Identifier: Apache-2.0
+
+   Pigeon v2 record layer: stream records, close records and datagrams,
+   docs/protocol-v2.md sections 11, 12 and 13.
+   Run: proverif -lib pigeon-v2.pvl records.pv
+
+   Starting point. A and B hold the two directional master keys of a
+   completed session: the initiator sends under k1 and receives under k2,
+   the responder the reverse (section 6.8). session.pv shows the
+   handshake gives them such keys: secret (L1), agreed in the same
+   positions by both sides (L2, L3). Composition is argued, not checked.
+   Either party may be the initiator. Sessions with devices the attacker
+   controls have keys the attacker knows and that are independent of
+   these, so they are left out: they give the attacker nothing it cannot
+   compute.
+
+   The attacker chooses, for every record a party seals or opens, the
+   opener role O, the stream number N, the record type and the nonce; and
+   for every datagram the sequence number (which is the AAD and the
+   nonce) and the channel ID. That over-approximates the wire: it lets a
+   receiver be told any O, and lets a datagram's 8-byte sequence equal a
+   record's 1-byte type. Every separation proved here therefore rests on
+   the keys and the sealed plaintext, not on lengths or on QUIC.
+
+   Not here: record counters, the seen-stream-number rule and the replay
+   window (order and replay are TLA+'s; this model lets the attacker
+   replay and reorder records freely, so its lemmas are non-injective);
+   names in open records (they are plaintext of a data record, so RL1
+   covers them); fragment headers beyond the channel ID. *)
+
+(* Arguments: the party, its peer, the directional master key, opener
+   role, stream number, record type, plaintext. Datagrams: party, peer,
+   master, channel ID, payload. *)
+event SentRec(G, G, key, bitstring, bitstring, bitstring, bitstring).
+event RecvRec(G, G, key, bitstring, bitstring, bitstring, bitstring).
+event SentDg(G, G, key, bitstring, bitstring).
+event RecvDg(G, G, key, bitstring, bitstring).
+event SentFresh(G, G, key, bitstring).    (* fresh data content *)
+
+(* ---- Lemmas ---------------------------------------------------------- *)
+
+(* RL1: a stream record a party accepts was sealed by its peer, in this
+   session, in the peer's sending direction, for the same opener role
+   and stream number, with the same type and plaintext. So a record
+   sealed for one stream, one direction or one session is never accepted
+   on another, and a party never accepts its own records reflected. *)
+query x: G, y: G, k: key, o: bitstring, n: bitstring, t: bitstring, m: bitstring;    (* @RL1 *)
+  event(RecvRec(x, y, k, o, n, t, m)) ==> event(SentRec(y, x, k, o, n, t, m)).
+
+(* RL2: a close record is accepted only if the peer sent a close record
+   for that stream in that direction. Nothing else (a data record, a
+   record of another stream, a FIN) reads as a clean close, so a
+   truncation never passes as one (section 11.7); on the primary stream
+   this is the clean session close of section 13. *)
+query x: G, y: G, k: key, o: bitstring, n: bitstring, m: bitstring;    (* @RL2 *)
+  event(RecvRec(x, y, k, o, n, rec_close, m)) ==> event(SentRec(y, x, k, o, n, rec_close, m)).
+
+(* RL3: a datagram a party accepts was sent by its peer, in this session
+   and direction, on the same channel, with the same payload. Since
+   stream records never parse as datagrams under RL3 and datagrams never
+   as stream records under RL1, the two key families are separate. *)
+query x: G, y: G, k: key, ch: bitstring, m: bitstring;    (* @RL3 *)
+  event(RecvDg(x, y, k, ch, m)) ==> event(SentDg(y, x, k, ch, m)).
+
+(* RL4: the content of data records and datagrams stays secret. *)
+query x: G, y: G, k: key, m: bitstring;    (* @RL4 *)
+  event(SentFresh(x, y, k, m)) && attacker(m).
+
+(* RS4, RS5, expected FALSE (reachable): a close record and a datagram
+   are accepted. *)
+query x: G, y: G, k: key, o: bitstring, n: bitstring, m: bitstring;    (* @RS4 *)
+  event(RecvRec(x, y, k, o, n, rec_close, m)).
+query x: G, y: G, k: key, ch: bitstring, m: bitstring;    (* @RS5 *)
+  event(RecvDg(x, y, k, ch, m)).
+
+(* ---- Processes ------------------------------------------------------- *)
+
+(* One party of a session: me, talking to peer, sending under send and
+   receiving under recv. *)
+let Party(me: G, peer: G, send: key, recv: key) =
+    (* A data record with fresh content, or an empty one (the confirm
+       record and empty application messages are both empty data). *)
+    (! in(c, (o: bitstring, n: bitstring, nv: nonce));
+       new m: bitstring;
+       event SentFresh(me, peer, send, m);
+       event SentRec(me, peer, send, o, n, rec_data, m);
+       out(c, (rec_data, aead(skey(send, o, n), nv, rec_ad(rec_data), m))))
+  | (! in(c, (o: bitstring, n: bitstring, nv: nonce));
+       event SentRec(me, peer, send, o, n, rec_data, empty);
+       out(c, (rec_data, aead(skey(send, o, n), nv, rec_ad(rec_data), empty))))
+  | (! in(c, (o: bitstring, n: bitstring, nv: nonce));
+       event SentRec(me, peer, send, o, n, rec_close, empty);
+       out(c, (rec_close, aead(skey(send, o, n), nv, rec_ad(rec_close), empty))))
+    (* Open a record: the type byte is cleartext, and is the AAD. *)
+  | (! in(c, (o: bitstring, n: bitstring, nv: nonce, t: bitstring, x: bitstring));
+       if t = rec_data || t = rec_close then
+       let m = adec(skey(recv, o, n), nv, rec_ad(t), x) in
+       event RecvRec(me, peer, recv, o, n, t, m))
+    (* Datagrams: the channel ID is inside the sealed plaintext. *)
+  | (! in(c, (q: bitstring, ch: bitstring));
+       new m: bitstring;
+       event SentFresh(me, peer, send, m);
+       event SentDg(me, peer, send, ch, m);
+       out(c, aead(dkey(send), dg_nonce(q), q, dg_plain(ch, m))))      (* not:M16 *)
+       (*only:M16 out(c, (ch, aead(dkey(send), dg_nonce(q), q, m)))) *)
+  | (! in(c, (q: bitstring, x: bitstring));
+       let dg_plain(ch, m) = adec(dkey(recv), dg_nonce(q), q, x) in    (* not:M16 *)
+       (*only:M16 in(c, ch: bitstring); let m = adec(dkey(recv), dg_nonce(q), q, x) in *)
+       event RecvDg(me, peer, recv, ch, m)).
+
+process
+  out(c, exp(g, skA));
+  out(c, exp(g, skB));
+  (
+    (* A initiates to B, and B to A: each session has fresh masters. *)
+    (! new k1: key; new k2: key;
+       (
+         Party(exp(g, skA), exp(g, skB), k1, k2)                       (* not:M14 *)
+         (*only:M14 Party(exp(g, skA), exp(g, skB), k2, k2) *)
+       | Party(exp(g, skB), exp(g, skA), k2, k1)))
+  | (! new k1: key; new k2: key;
+       (Party(exp(g, skB), exp(g, skA), k1, k2) | Party(exp(g, skA), exp(g, skB), k2, k1)))
+  )

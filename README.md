@@ -655,21 +655,26 @@ go run ./cmd/protogen protocol/pairing.yaml
 
 Two kinds of model, with different jobs:
 
-- **Security: ProVerif.** The pairing and session handshakes
-  (`Noise_IKpsk2`, docs/protocol-v2.md sections 6-10) are modelled
-  symbolically in [`formal/proverif`](formal/proverif) against a
-  Dolev-Yao attacker that controls the relay and the network. Its lemmas
-  cover secrecy of the session master keys and the pairing secret
-  (forward secrecy included), injective agreement where the backend
-  accepts a session (so a replayed handshake is never accepted), secrecy
-  of the route, and that without the token's psk nobody can pair with the
-  responder; each lemma is also run against a mutant of the model that
-  must falsify it. The models state their limits: perfect cryptography,
-  one role per party, compromise only after the honest runs, a record
-  layer reduced to the confirm record (streams, close records, datagrams
-  and relay authentication are not modelled), the confirmation code,
-  verdicts and token expiry not modelled, and composition of pairing with
-  reconnect argued rather than checked.
+- **Security: ProVerif.** Protocol v2 is modelled symbolically in
+  [`formal/proverif`](formal/proverif) against a Dolev-Yao attacker that
+  controls the relay and the network: the pairing and session handshakes
+  (`Noise_IKpsk2`, docs/protocol-v2.md sections 6-10), the same with one
+  party compromised before the run, the pairing confirmation code and
+  verdicts, the record layer (streams, close records, datagrams) and
+  relay authentication. Its lemmas cover secrecy of the session master
+  keys and the pairing secret (forward secrecy included), injective
+  agreement where the backend accepts a session (so a replayed handshake
+  is never accepted), no key-compromise impersonation, secrecy of the
+  route, that without the token's psk nobody can pair with the
+  responder, what a holder of a copied token can do with and without a
+  code comparison, that a record is accepted only for the stream,
+  direction and type it was sealed for, and that only the key holder
+  passes relay authentication. Each lemma is also run against a mutant
+  of the model that must falsify it. The models state their limits at
+  the top of `formal/proverif/pigeon-v2.pvl`: perfect cryptography,
+  record counters and replay windows left to TLA+, a limited set of
+  compromise scenarios, and composition between the models argued rather
+  than checked.
 - **Lifecycle: TLA+.** TLC checks honest-run invariants of the pairing
   flow (`formal/PairingCeremony.tla`), the session transport and path
   lifecycle (`formal/SessionMachine.tla`) and path switching

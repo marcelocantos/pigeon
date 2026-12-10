@@ -210,7 +210,7 @@ jobs:
         run: bash scripts/ci-run-tlc.sh
       - name: Install OCaml (builds the pinned ProVerif)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ocaml-nox
-      - name: ProVerif 2.05 (sha256-pinned source) - v2 handshake lemmas and their mutants
+      - name: ProVerif 2.05 (sha256-pinned source) - protocol v2 lemmas and their mutants
         run: bash scripts/formal-proverif.sh
 
   kotlin:

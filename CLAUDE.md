@@ -116,13 +116,31 @@ Terminal QR code rendering and LAN IP detection for device pairing flows.
 
 ### Formal Model (`formal/`)
 
-Security of the v2 handshakes is checked symbolically by ProVerif in
-`formal/proverif/` (`bash scripts/formal-proverif.sh`): key and pairing
-secret secrecy, injective agreement (replay resistance), route secrecy,
-and pairing only with the token's psk, each lemma also falsified on its
-mutant, within the abstractions the models list (perfect crypto, one role
-per party, compromise after the honest runs, record layer reduced to the
-confirm record; the confirmation code and verdicts are not modelled).
+Security of protocol v2 is checked symbolically by ProVerif in
+`formal/proverif/` (`bash scripts/formal-proverif.sh`), every lemma also
+falsified on a mutant, within the abstractions listed at the top of
+`pigeon-v2.pvl`. One model per concern:
+- `session.pv`, `pairing.pv`: handshake key and pairing-secret secrecy,
+  forward secrecy, injective agreement (replay resistance), route
+  secrecy, pairing only with the token's psk (also when the token was
+  copied in transit).
+- `kci-a.pv`, `kci-b.pv`: one party's static key and pairing secrets
+  leaked before any run. No key-compromise impersonation of the other
+  party, keys secret and forward-secret, route exposed only by the
+  responder's static key; the uncompromised party plays both roles.
+- `confirm.pv`: confirmation code and verdicts (8.5, 8.6). Verdicts are
+  authentic; a holder of a copied token gets its key stored only if the
+  users do not compare codes (up to the 10^-6 code collision ProVerif
+  cannot see).
+- `records.pv`: stream keys, close records and datagrams. A record is
+  accepted only for the stream, direction, channel and type its sender
+  sealed it for; truncation never reads as a clean close.
+- `relayauth.pv`: relay authentication (section 5). Injective agreement
+  with the key holder on role, ID and challenge; the proof is not bound
+  to the relay (RC1, a known finding).
+Not modelled: counters and replay windows (TLA+'s), a static key leaked
+with the pairing secrets intact, both parties compromised at once,
+token expiry, and composition of the models with each other.
 
 TLA+ covers lifecycle only, with no attacker: honest-run invariants of
 the pairing flow (`PairingCeremony.tla`), the session transport and path

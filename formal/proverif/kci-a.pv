@@ -1,0 +1,99 @@
+(* Copyright 2026 Marcelo Cantos
+   SPDX-License-Identifier: Apache-2.0
+
+   Pigeon v2 session (reconnect) handshake when A is compromised before
+   any run, docs/protocol-v2.md sections 6, 7, 10 and 18.
+   Run: proverif -lib pigeon-v2.pvl kci-a.pv
+
+   session.pv checks the runs with every long-term secret intact until
+   phase 1. Here A is compromised before any run: its static private
+   key and every pairing secret it shares with B are the attacker's from
+   the start. B's key stays secret until phase
+   1, when it leaks too. A leak in the middle of a run gives the attacker
+   less than the same leak before it, so "before any run" covers
+   "during"; phase 1 covers "after". kci-b.pv is the mirror image.
+
+   B plays both roles: it responds to A, and it also initiates to A
+   over a second pairing and to devices the attacker controls. (B's
+   sessions as responder to attacker devices are left out: with them
+   ProVerif does not finish. session.pv has them, without compromise.) So a lemma about B fails if B's run in one role
+   can be turned against its run in the other. A's processes other than
+   the A-initiator runs the lemmas name are left out: with skA and every
+   pairing secret of A's in hand, the attacker can run them itself.
+
+   Since A's pairing secrets are all leaked here, "A's static key alone
+   is not enough to pose as A" is not shown; neither is "the pairing
+   secret alone": the ps-only case is weaker than both kci-a.pv and
+   kci-b.pv, and the static-key-only case is not modelled.
+
+   Not here: a party in a session with itself. Pairing cannot produce a
+   record whose peer key is the party's own, since the two keys come
+   from two devices. *)
+
+
+(* ---- Lemmas ---------------------------------------------------------- *)
+
+(* KA1: no key-compromise impersonation of B to A. With A's static key
+   leaked, and even with the pairing secret too, when A completes a
+   session with B, B ran the matching responder run: message 1's es
+   needs skB or A's ephemeral. *)
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @KA1 *)
+  event(InitDone(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2))
+  ==> event(RespSent(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)).
+
+(* KA3: A's transport master keys for a session with B stay secret with
+   skA and the pairing secret leaked (KA3a, KA3b), and stay secret when
+   skB leaks afterwards too (KA3c, KA3d: forward secrecy for an already
+   compromised A). *)
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @KA3a *)
+  event(InitDone(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)) && attacker(k1) phase 0.
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @KA3b *)
+  event(InitDone(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)) && attacker(k2) phase 0.
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @KA3c *)
+  event(InitDone(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)) && attacker(k1) phase 1.
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @KA3d *)
+  event(InitDone(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)) && attacker(k2) phase 1.
+
+(* KA4: the route of a session A opens to B stays secret with skA and
+   the pairing secret leaked. With session.pv's C1 (skB leaked after the
+   run reveals the route) this pins section 18's route concession to
+   skB: nothing of A's reveals the route. *)
+query psk: key, r: bitstring;    (* @KA4 *)
+  event(InitStart(session, psk, exp(g, skA), exp(g, skB), r)) && attacker(r) phase 0.
+
+(* KAC1, expected FALSE: section 18's endpoint compromise. With skA and
+   the pairing secret leaked, the attacker poses as A to B. (The mirror
+   query, posing as B with skB, is not in kci-b.pv: ProVerif does not
+   finish rebuilding its trace.) *)
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @KAC1 *)
+  event(RespAccept(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2))
+  ==> event(InitDone(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)).
+
+(* KAS1, expected FALSE (reachable): A completes a session with B. *)
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @KAS1 *)
+  event(InitDone(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)).
+
+(* ---- Processes ------------------------------------------------------- *)
+
+process
+  out(c, exp(g, skA));
+  out(c, exp(g, skB));
+  out(c, skA);
+  (
+    (* A initiates to B. *)
+    (! new ps: key;
+       out(c, ps);
+       ((! InitSession(skA, exp(g, skB), ps)) | (! RespSession(skB, exp(g, skA), ps))))
+    (* B initiates to A; A's side is the attacker's. *)
+  | (! new ps: key;
+       out(c, ps);
+       ! InitSession(skB, exp(g, skA), ps))
+    (* B paired, as initiator, with devices the attacker controls. *)
+  | (! in(c, x: privkey);
+       new ps[]: key;
+       out(c, ps);
+       ! InitSession(skB, exp(g, x), ps))
+    (* Phase 1: B's key leaks too. *)
+  | (phase 1;
+       out(c, skB))
+  )
