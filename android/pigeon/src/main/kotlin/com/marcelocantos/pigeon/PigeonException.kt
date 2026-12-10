@@ -11,7 +11,6 @@ package com.marcelocantos.pigeon
 class PigeonException(message: String, val code: Int) : RuntimeException(message) {
     companion object {
         const val ERR = -1
-        const val WRONG_CHANNEL = -2
         /** The peer closed its direction with a verified close record. */
         const val EOF = -3
         /** The stream ended without a close record. */

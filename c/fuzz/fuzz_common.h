@@ -397,7 +397,6 @@ static inline void fuzz_drive_session(pigeon_session *s, uint8_t knobs)
             for (int k = 0; k < FT_MAX_DATAGRAMS + 1; k++) {
                 pigeon_datagram_part part;
                 int n = pigeon_datagram_recv(&dg, buf, cap, &part);
-                FUZZ_ASSERT(n != PIGEON_ERR_WRONG_CHANNEL); // never returned any more
                 if (n < 0 && n != PIGEON_ERR_TOO_LARGE) break;
                 if (n >= 0) {
                     FUZZ_ASSERT((size_t)n <= cap);

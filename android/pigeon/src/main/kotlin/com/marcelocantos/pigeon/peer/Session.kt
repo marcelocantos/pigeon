@@ -265,9 +265,9 @@ class Datagram internal constructor(
     fun sendBlocking(payload: ByteArray) = ref.use { PigeonNative.datagramSend(handle, payload) }
 
     /**
-     * Receive the next datagram part on this channel. Throws
-     * [PigeonException] with [PigeonException.WRONG_CHANNEL] if the next
-     * valid datagram belongs to another declared channel (it is consumed).
+     * Receive the next datagram part on this channel. A valid datagram of
+     * another declared channel is held for that channel's receive, not
+     * consumed.
      */
     suspend fun recv(): ByteArray = withIO { recvBlocking() }
 

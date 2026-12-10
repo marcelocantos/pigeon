@@ -480,17 +480,16 @@ public final class PigeonDatagram: @unchecked Sendable {
     }
 
     /// Receive the next part on this named channel as soon as its QUIC
-    /// datagram arrives (no library reassembly). If the next inbound
-    /// datagram is for a different channel, returns nil so the caller
-    /// can re-dispatch (`pigeon_datagram_recv` returns -2 for wrong channel).
+    /// datagram arrives (no library reassembly). A datagram of a different
+    /// channel is held by the core for that channel's receive, so this
+    /// never returns nil: the optional is kept for source compatibility.
     public func recv() async throws -> Part? {
-        enum Outcome { case ok(Part), notForMe, fail(Int32) }
+        enum Outcome { case ok(Part), fail(Int32) }
         let outcome: Outcome = await worker.run {
             let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: Int(PIGEON_MAX_MSG))
             defer { buf.deallocate() }
             var part = pigeon_datagram_part()
             let n = pigeon_datagram_recv(self.ptr, buf, Int(PIGEON_MAX_MSG), &part)
-            if n == PIGEON_ERR_WRONG_CHANNEL { return .notForMe }
             if n < 0 { return .fail(n) }
             return .ok(Part(
                 msgID: part.msg_id,
@@ -500,7 +499,6 @@ public final class PigeonDatagram: @unchecked Sendable {
         }
         switch outcome {
         case .ok(let p): return p
-        case .notForMe: return nil
         case .fail(let rc): throw PigeonSessionError.datagramRecv(rc)
         }
     }

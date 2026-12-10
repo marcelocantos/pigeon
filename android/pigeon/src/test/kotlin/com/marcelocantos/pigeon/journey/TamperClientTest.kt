@@ -166,7 +166,6 @@ class TamperClientTest {
                             val b = dg[ch]!!.recv()
                             if (!quiet) lg.add("DGRECV", ch, String(b, Charsets.UTF_8))
                         } catch (e: PigeonException) {
-                            if (e.code == PigeonException.WRONG_CHANNEL) continue
                             break
                         } catch (e: Throwable) {
                             break

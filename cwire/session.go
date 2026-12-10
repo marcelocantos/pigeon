@@ -51,9 +51,6 @@ var (
 	// ErrSessionLost: the primary stream ended without the peer's close
 	// record (docs/protocol-v2.md section 13).
 	ErrSessionLost = errors.New("pigeon: session lost (ended without a close record)")
-	// ErrWrongChannel: Datagram.Recv read a datagram of another declared
-	// channel (it is consumed).
-	ErrWrongChannel = errors.New("pigeon: datagram for another channel")
 )
 
 // recordError maps a pigeon_* status code to a Go error. op names the
@@ -79,8 +76,6 @@ func recordError(op string, rv C.int) error {
 		base = ErrStreamName
 	case C.PIGEON_ERR_TOO_LARGE:
 		base = ErrTooLarge
-	case C.PIGEON_ERR_WRONG_CHANNEL:
-		base = ErrWrongChannel
 	case C.PIGEON_ERR_SESSION_LOST:
 		base = ErrSessionLost
 	default:
@@ -743,9 +738,8 @@ func (s *Session) Datagram(name string) (*Datagram, error) {
 // Send transmits a payload on this channel.
 func (d *Datagram) Send(payload []byte) error { return d.session.SendDatagram(d.name, payload) }
 
-// Recv reads the next datagram part on this channel; ErrWrongChannel if
-// the next valid datagram belongs to another declared channel (it is
-// consumed).
+// Recv reads the next datagram part on this channel. A valid datagram of
+// another declared channel is held for that channel's Recv, not consumed.
 func (d *Datagram) Recv() ([]byte, error) {
 	s := d.session
 	if !s.enter() {
