@@ -118,6 +118,10 @@ struct pigeon_session {
     pigeon_record_window  dg_window;
     pigeon_dg_part       *dg_queue_head;
     pigeon_dg_part       *dg_queue_tail;
+    // One reader at a time is inside the transport's datagram read
+    // (dg_reading); the others wait on dg_cv, under dg_recv_mu.
+    bool                  dg_reading;
+    pthread_cond_t        dg_cv;
     atomic_uint_fast64_t  dg_dropped;
 
     // An adopted listen transport (pigeon_listener_accept): closed and
