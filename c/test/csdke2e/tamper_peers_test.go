@@ -1,7 +1,7 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build csdke2e
+//go:build csdke2e && pigeon_tamper
 
 package csdke2e
 

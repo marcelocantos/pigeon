@@ -490,8 +490,20 @@ TAMPER_TIMEOUT ?= 20m
 tamper: build-vendor-deps amalgamate
 	$(MAKE) --no-print-directory tamper-only
 
+# The process clients (TypeScript on node, Swift, Kotlin on the JVM) are
+# built here; one that cannot be run on this machine is named and skipped
+# by the test, never dropped silently. The tag pigeon_tamper keeps the
+# harness out of the plain csdke2e run of make bullseye.
+TAMPER_BUILD = .build/tamper
 tamper-only: build-vendor-deps
-	go test -tags csdke2e -count=1 -timeout=$(TAMPER_TIMEOUT) -parallel 8 -run 'TestTamper' ./c/test/csdke2e/
+	@mkdir -p $(TAMPER_BUILD)
+	@test -d web/node_modules || (cd web && npm ci)
+	go build -o $(TAMPER_BUILD)/pigeon-web-fixture ./cmd/pigeon-web-fixture
+	@if [ "$$(uname)" = Darwin ]; then swift build --product tamper-client-swift; fi
+	TAMPER_WEB_FIXTURE=$(CURDIR)/$(TAMPER_BUILD)/pigeon-web-fixture \
+	TAMPER_SWIFT_CLIENT="$$(if [ "$$(uname)" = Darwin ]; then echo "$$(swift build --show-bin-path)/tamper-client-swift"; fi)" \
+	TAMPER_JDK="$(JDK21)" \
+	go test -tags csdke2e,pigeon_tamper -count=1 -timeout=$(TAMPER_TIMEOUT) -parallel 8 -run 'TestTamper' ./c/test/csdke2e/
 
 tamper-mutations: build-vendor-deps amalgamate
 	go run ./c/test/csdke2e/mutate
