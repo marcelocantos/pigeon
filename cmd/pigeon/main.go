@@ -305,6 +305,8 @@ func main() {
 	// Start the raw QUIC server sharing the same hub.
 	qAddr := ":" + listenQUICPort
 	qsrv := pigeon.NewQUICServer(qAddr, tlsConfig, auth, srv.Hub())
+	tunnelSources := &pigeon.TunnelSources{}
+	qsrv.Tunnel = tunnelSources
 	installTestSeams(srv) // a no-op in every build but the tamper relay (seams_tamper.go)
 
 	// When using certmagic, start a TCP/TLS listener on the same port
@@ -404,7 +406,7 @@ func main() {
 		}
 		slog.Info("tcp tunnel listening", "addr", tln.Addr().String(), "quic", quicTarget.String())
 		// Each bridge joins two connections; handshaking ones come on top.
-		go serveDatagramTunnel(tln, quicTarget, 2*(*maxBridges)+*maxHandshaking, *maxPerSource)
+		go serveDatagramTunnel(tln, quicTarget, tunnelSources, 2*(*maxBridges)+*maxHandshaking, *maxPerSource)
 	}
 
 	// Start raw QUIC server in background.
