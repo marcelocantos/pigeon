@@ -62,7 +62,41 @@ under `examples/`, and test fixtures and harnesses (`cmd/pigeon-journey`,
   authentic datagrams move the replay window. Abstractions (symbolic
   AEAD, one direction, small bounds) are listed at the top of the model.
 - The C core is fuzzed under AddressSanitizer and UndefinedBehaviorSanitizer
-  (`make fuzz`, and in CI).
+  with libFuzzer (`make fuzz`; harnesses in `c/fuzz/`, listed in
+  `c/fuzz/harnesses.txt`):
+  - `scripts/check-fuzz-surface.py` derives every C entry point that
+    parses or acts on bytes from a peer or the relay (decoders, record
+    opens, handshake reads, the relay greeting readers, the LAN offer
+    parser, the ngtcp2 callbacks, the TLS trust inputs) from the source and
+    fails when one has no harness; the exceptions, each with a reason, are
+    in `c/fuzz/surface-exclusions.txt`. The parsers inside the vendored
+    ngtcp2 and OpenSSL are not fuzzed here, and neither is the Apple
+    Security.framework trust evaluation.
+  - Most harnesses run with a fuzzing-only identity cipher so that they
+    get past authentication. `c/fuzz/fuzz_stateful.c` does not: it builds
+    two sessions with the real handshake and ciphers and puts the fuzzer
+    between them (drop, duplicate, reorder, truncate, flip, splice), and
+    asserts what each side delivers against `docs/protocol-v2.md`
+    sections 11 and 12.
+  - Pull-request CI replays the checked-in corpus (`c/fuzz/corpus`, seeds
+    plus inputs a deep run grew, and any reproducer). `fuzz-deep.yml`, a
+    nightly workflow, fuzzes each harness for 30 minutes with a corpus
+    kept between runs and uploads a reproducer on a crash.
+  - `scripts/fuzz-coverage.py` measures line and branch coverage of
+    `c/src` per file under that corpus, for the shipped cipher and the
+    fuzzing one, and ratchets it in both directions
+    (`c/fuzz/coverage-baseline.txt`). It runs in `make bullseye` on the
+    maintainer's machine; the baseline is tied to a toolchain and host.
+- `scripts/check-secrets.py` fails on a variable-time comparison in the C
+  sources, on a struct holding key material that its free or close path
+  does not wipe, and on a local key buffer that some exit path does not
+  wipe.
+- `scripts/check-hardening.py` inspects the built relay binaries, the
+  core's object code, `libpigeon.a` and the Android `.so` files for stack
+  protection, fortified libc calls, full RELRO, PIE and a non-executable
+  stack where the platform has them (musl has no fortified calls, Mach-O
+  no RELRO). The `hardening` job in `ci.yml` and `make check-hardening`
+  run it; its own tests build files with each flag removed.
 - `make journey` runs every SDK against a Go backend through the relay
   binary, and checks that a replayed session and a one-byte handshake
   tamper at the relay position are rejected. Every client in it verifies
