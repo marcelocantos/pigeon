@@ -274,6 +274,7 @@ test-c-pairing: $(SODIUM_SENTINEL)
 #   make fuzz                          every harness, 60 s each
 #   make fuzz FUZZ_TIME=600 FUZZ_JOBS=4
 #   make fuzz FUZZ_HARNESSES="record wire"
+#   make fuzz FUZZ_REPLAY=1            replay the checked-in corpus once
 #   make fuzz-seeds                    regenerate c/fuzz/corpus
 #
 # Apple clang ships no libFuzzer runtime, so macOS uses Homebrew LLVM's
@@ -286,10 +287,16 @@ endif
 FUZZ_TIME ?= 60
 FUZZ_JOBS ?= 1
 FUZZ_HARNESSES ?=
+# 🎯T97.5: FUZZ_REPLAY=1 runs each harness once over c/fuzz/corpus (the
+# pull-request check); FUZZ_MINIMISE=1 shrinks the grown corpus after a
+# clean run; FUZZ_CORPUS names the working corpus root (see scripts/fuzz.sh).
+FUZZ_REPLAY ?= 0
+FUZZ_MINIMISE ?= 0
 
 .PHONY: fuzz fuzz-seeds
 fuzz: amalgamate build-vendor-deps
 	FUZZ_CC="$(FUZZ_CC)" FUZZ_TIME=$(FUZZ_TIME) FUZZ_JOBS=$(FUZZ_JOBS) \
+		FUZZ_REPLAY=$(FUZZ_REPLAY) FUZZ_MINIMISE=$(FUZZ_MINIMISE) \
 		bash scripts/fuzz.sh $(FUZZ_HARNESSES)
 
 FUZZ_SEED_BIN = c/fuzz/work/bin/gen_seeds

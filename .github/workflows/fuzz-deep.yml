@@ -1,0 +1,132 @@
+name: fuzz-deep
+
+# 🎯T97.5: the deep fuzzing run. Every libFuzzer harness in c/fuzz/ runs
+# for at least 30 minutes under ASan + UBSan, one job per harness, from a
+# corpus that survives between runs: each run restores the previous
+# minimised corpus from the Actions cache, fuzzes, merges it down to the
+# smallest set with the same coverage (FUZZ_MINIMISE) and saves that.
+# A finding fails the job and uploads its reproducer (and the log) as an
+# artifact; the corpus is saved either way, so a crash does not lose the
+# inputs found before it.
+#
+# Pull requests do not run this: ci.yml's fuzz job replays the committed
+# corpus (c/fuzz/corpus) in seconds. To keep a find, commit the
+# reproducer under c/fuzz/corpus/<harness>/ as a regression input.
+#
+# Written, not run, by the agent that added it: the schedule and the
+# cache can only be proved on GitHub. The same scripts run locally:
+#   make fuzz FUZZ_TIME=1800 FUZZ_MINIMISE=1
+
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Minutes to fuzz each harness (at least 30 for a deep run)
+        default: "30"
+        required: false
+
+# The token only reads. The corpus cache and the artifact upload use the
+# runner's own service credentials, not this token.
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-deep
+  cancel-in-progress: false
+
+jobs:
+  harnesses:
+    runs-on: ubuntu-24.04
+    outputs:
+      names: ${{ steps.list.outputs.names }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      # One source of truth: the harness list lives in scripts/fuzz.sh.
+      - id: list
+        run: echo "names=$(bash scripts/fuzz.sh --list | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    needs: harnesses
+    runs-on: ubuntu-24.04
+    # 30 minutes of fuzzing, the vendored build when the cache is cold,
+    # the corpus merge and the uploads.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        harness: ${{ fromJSON(needs.harnesses.outputs.names) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - name: Install clang 18 with libFuzzer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 libclang-rt-18-dev
+          clang-18 --version
+      - name: Resolve vendor pinned SHAs
+        id: vendor-shas
+        run: |
+          {
+            echo "libsodium=$(git ls-tree HEAD c/vendor/github.com/jedisct1/libsodium | awk '{print $3}')"
+            echo "openssl=$(git ls-tree HEAD c/vendor/github.com/quictls/openssl | awk '{print $3}')"
+            echo "ngtcp2=$(git ls-tree HEAD c/vendor/github.com/ngtcp2/ngtcp2 | awk '{print $3}')"
+          } >> "$GITHUB_OUTPUT"
+      - name: Cache vendored C deps
+        id: cache-vendor
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: c/vendor/build
+          key: vendor-${{ runner.os }}-sodium-${{ steps.vendor-shas.outputs.libsodium }}-ossl-${{ steps.vendor-shas.outputs.openssl }}-ngtcp2-${{ steps.vendor-shas.outputs.ngtcp2 }}-${{ hashFiles('c/vendor/build.sh') }}
+      - name: Init vendored submodules
+        if: steps.cache-vendor.outputs.cache-hit != 'true'
+        run: |
+          git submodule update --init --depth 1 c/vendor/github.com/jedisct1/libsodium
+          git submodule update --init --depth 1 c/vendor/github.com/quictls/openssl
+          git submodule update --init --depth 1 c/vendor/github.com/ngtcp2/ngtcp2
+      - name: Build vendored C deps
+        if: steps.cache-vendor.outputs.cache-hit != 'true'
+        run: |
+          bash c/vendor/build.sh libsodium
+          bash c/vendor/build.sh openssl
+          bash c/vendor/build.sh ngtcp2
+      # The previous run's minimised corpus. restore-keys takes the newest
+      # entry for this harness; the save below writes a new key per run.
+      - name: Restore the minimised corpus
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/fuzz-corpus/${{ matrix.harness }}
+          key: fuzz-corpus-${{ matrix.harness }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.harness }}-
+      - name: Amalgamate
+        run: make amalgamate
+      - name: Fuzz ${{ matrix.harness }} (ASan + UBSan), then minimise the corpus
+        env:
+          MINUTES: ${{ github.event.inputs.minutes || '30' }}
+        run: |
+          FUZZ_CC=clang-18 \
+          FUZZ_TIME=$(( MINUTES * 60 )) \
+          FUZZ_MINIMISE=1 \
+          FUZZ_CORPUS="$RUNNER_TEMP/fuzz-corpus" \
+            bash scripts/fuzz.sh "${{ matrix.harness }}"
+      - name: Save the minimised corpus
+        if: always()
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/fuzz-corpus/${{ matrix.harness }}
+          key: fuzz-corpus-${{ matrix.harness }}-${{ github.run_id }}
+      # A crash fails the step above; its reproducer is what makes the
+      # failure actionable.
+      - name: Upload the reproducer
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-reproducer-${{ matrix.harness }}
+          path: |
+            c/fuzz/work/artifacts/${{ matrix.harness }}
+            c/fuzz/work/${{ matrix.harness }}.log
+          if-no-files-found: warn
