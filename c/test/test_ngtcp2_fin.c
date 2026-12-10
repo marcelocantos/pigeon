@@ -181,6 +181,45 @@ static void check_primary(void)
     seam_free(t);
 }
 
+// A frame that arrived before the connection ended is still read (the
+// peer's close record, section 13, is the last thing it sends before it
+// closes the connection); the read after it fails, and so does a read of
+// a frame the end cut short. A local close still fails every read.
+static void check_buffered_frame_survives_connection_end(void)
+{
+    pigeon_ngtcp2_transport *t = seam_new();
+    t->stream_id = 0;
+    bind_primary(t);
+    pigeon_stream_handle *h = pigeon_ngtcp2_transport_primary_handle(t);
+    deliver(t, 0, k_frame, sizeof(k_frame), false);
+    (void)set_broken(t, "the peer closed the connection");
+    uint8_t buf[8];
+    size_t n = 0;
+    CHECK(transport_recv_on_stream(t, h, buf, sizeof(buf), &n) == 0 && n == 3 &&
+          memcmp(buf, "yes", 3) == 0);
+    CHECK(transport_recv_on_stream(t, h, buf, sizeof(buf), &n) == -1);
+    seam_free(t);
+
+    // Half a frame, then the end: a failure, not a wait and not a frame.
+    t = seam_new();
+    t->stream_id = 0;
+    bind_primary(t);
+    h = pigeon_ngtcp2_transport_primary_handle(t);
+    deliver(t, 0, k_frame, sizeof(k_frame) - 1, false);
+    (void)set_broken(t, "the peer closed the connection");
+    CHECK(transport_recv_on_stream(t, h, buf, sizeof(buf), &n) == -1);
+    seam_free(t);
+
+    // A peer-opened stream keeps its buffered frame the same way.
+    t = seam_new();
+    pigeon_stream_handle *ph = peer_stream(t, 1);
+    deliver(t, 1, k_frame, sizeof(k_frame), false);
+    (void)set_broken(t, "the peer closed the connection");
+    CHECK(transport_recv_on_stream(t, ph, buf, sizeof(buf), &n) == 0 && n == 3);
+    CHECK(transport_recv_on_stream(t, ph, buf, sizeof(buf), &n) == -1);
+    seam_free(t);
+}
+
 // A FROM_FIRST_BYTE deadline starts with the first byte received, and a
 // read past the deadline reports a timeout (the frame is not consumed).
 static void check_deadline(void)
@@ -364,6 +403,7 @@ int main(void)
     check_window();
     check_slots();
     check_primary();
+    check_buffered_frame_survives_connection_end();
     check_deadline();
     check_datagrams();
     check_oversized_frame();

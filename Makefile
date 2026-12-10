@@ -416,6 +416,20 @@ ifeq ($(shell uname -s),Darwin)
   NGTCP2_LDFLAGS += -framework Security -framework CoreFoundation
 endif
 
+# 🎯T73.12: the transport's receive path, slot lifetime, deadlines and
+# datagram queue through its test seam (no network), under ASan + UBSan.
+# No prerequisites, so make bullseye runs it beside its other checks
+# (which must not rebuild dist/ under each other); it needs the vendored
+# ngtcp2 built.
+.PHONY: test-c-ngtcp2-seam
+test-c-ngtcp2-seam:
+	clang -O1 -g -fno-omit-frame-pointer \
+		-fsanitize=address,undefined -fno-sanitize=function -fno-sanitize-recover=all \
+		$(NGTCP2_CFLAGS) $(SODIUM_CFLAGS) -DPIGEON_CRYPTO_LIBSODIUM \
+		c/test/test_ngtcp2_fin.c dist/pigeon.c \
+		$(NGTCP2_LDFLAGS) $(SODIUM_LDFLAGS) -o c/test/test_ngtcp2_fin
+	ASAN_OPTIONS=detect_leaks=$(NOISE_ASAN_LEAKS):abort_on_error=1 ./c/test/test_ngtcp2_fin
+
 test-c-ngtcp2: build-vendor-deps amalgamate
 	clang $(NGTCP2_CFLAGS) $(SODIUM_CFLAGS) \
 		c/src/ngtcp2_transport.c \
@@ -425,15 +439,7 @@ test-c-ngtcp2: build-vendor-deps amalgamate
 		$(NGTCP2_LDFLAGS) $(SODIUM_LDFLAGS) \
 		-o c/test/test_ngtcp2
 	./c/test/test_ngtcp2
-	@# 🎯T73.12: the receive path, slot lifetime, deadline and datagram
-	@# queue through the transport's test seam (no network), under
-	@# ASan + UBSan.
-	clang -O1 -g -fno-omit-frame-pointer \
-		-fsanitize=address,undefined -fno-sanitize=function -fno-sanitize-recover=all \
-		$(NGTCP2_CFLAGS) $(SODIUM_CFLAGS) -DPIGEON_CRYPTO_LIBSODIUM \
-		c/test/test_ngtcp2_fin.c dist/pigeon.c \
-		$(NGTCP2_LDFLAGS) $(SODIUM_LDFLAGS) -o c/test/test_ngtcp2_fin
-	ASAN_OPTIONS=detect_leaks=$(NOISE_ASAN_LEAKS):abort_on_error=1 ./c/test/test_ngtcp2_fin
+	$(MAKE) --no-print-directory test-c-ngtcp2-seam
 	@# 🎯T32.4: cgo-driven live round-trips through the C SDK
 	@# (pigeon_register / pigeon_connect / pigeon_listener_accept)
 	@# against an in-process Go relay (pigeon.NewQUICServer). Build
@@ -640,7 +646,7 @@ bullseye: bullseye-prereq
 	 ( cd web && npm test > $(BULLSEYE_OUT)/web.log 2>&1 \
 	   && echo ok > $(BULLSEYE_OUT)/web.status \
 	   || echo fail > $(BULLSEYE_OUT)/web.status ) & \
-	 ( $(MAKE) test-c-only > $(BULLSEYE_OUT)/test-c.log 2>&1 \
+	 ( { $(MAKE) test-c-only && $(MAKE) test-c-ngtcp2-seam; } > $(BULLSEYE_OUT)/test-c.log 2>&1 \
 	   && echo ok > $(BULLSEYE_OUT)/test-c.status \
 	   || echo fail > $(BULLSEYE_OUT)/test-c.status ) & \
 	 ( bash scripts/ci-run-tlc.sh > $(BULLSEYE_OUT)/tlc.log 2>&1 \

@@ -861,13 +861,19 @@ static int slot_read_n(pigeon_ngtcp2_transport *t, pigeon_ngtcp2_stream_slot *s,
     size_t total = 0;
     int rv = 0;
     while (total < want) {
-        if (t->closed || t->broken || s->closing || s->peer_reset) { rv = -1; break; }
+        if (t->closed || s->closing || s->peer_reset) { rv = -1; break; }
         size_t n = ring_pop(&s->recv_buf, buf + total, want - total);
         if (n > 0) {
             credit(t, s->stream_id, n);
             total += n;
             continue;
         }
+        // The connection's end fails the read only once the buffer is
+        // empty. Bytes the peer sent before it closed the connection are
+        // still delivered: its close record is the last thing it sends
+        // (section 13), and dropping it here turned a clean close into a
+        // lost session whenever the CONNECTION_CLOSE was processed first.
+        if (t->broken) { rv = -1; break; }
         // Never wait for more once the read half ended. A FIN before any
         // byte of the read is a clean end of stream; one inside it is a
         // truncated length prefix or payload.

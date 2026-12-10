@@ -133,7 +133,7 @@ class LocalRelay {
             .appendingPathComponent("pigeon-e2e-relay-\(getpid()).pem").path
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: relayBin)
-        proc.arguments = ["--udp-host", "127.0.0.1", "--quic-port", String(port), "--cert-out", certFile]
+        proc.arguments = ["--udp-host", "127.0.0.1", "--port", "0", "--quic-port", String(port), "--cert-out", certFile]
         proc.standardOutput = FileHandle.nullDevice
         let pipe = Pipe()
         proc.standardError = pipe
