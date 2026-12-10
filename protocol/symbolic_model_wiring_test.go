@@ -47,7 +47,7 @@ func TestProVerifModelsRunInBullseyeAndCI(t *testing.T) {
 	}
 	makefile := string(mk)
 	for _, needle := range []string{
-		"bash scripts/formal-proverif.sh > /tmp/bullseye/proverif.log",
+		"bash scripts/formal-proverif.sh > $(BULLSEYE_OUT)/proverif.log",
 		"test-c tlc proverif interop",
 	} {
 		if !strings.Contains(makefile, needle) {

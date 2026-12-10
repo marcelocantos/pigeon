@@ -31,7 +31,7 @@ func TestT60_6MakefileBullseyeRunsPathSwitchTLC(t *testing.T) {
 	}
 	// The bullseye tlc step runs scripts/ci-run-tlc.sh, which checks each
 	// model and its mutant (🎯T72.7).
-	if s := string(b); !strings.Contains(s, "bash scripts/ci-run-tlc.sh > /tmp/bullseye/tlc.log") {
+	if s := string(b); !strings.Contains(s, "bash scripts/ci-run-tlc.sh > $(BULLSEYE_OUT)/tlc.log") {
 		t.Fatal("Makefile bullseye tlc step does not run scripts/ci-run-tlc.sh")
 	}
 	script, err := os.ReadFile(filepath.Join(root, "scripts", "ci-run-tlc.sh"))

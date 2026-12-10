@@ -603,72 +603,75 @@ check-hardening:
 formal-proverif:
 	bash scripts/formal-proverif.sh
 
+# 🎯T98: every step's log and status go under this checkout, so gates in
+# separate checkouts can run at once. Absolute, because steps change directory.
+BULLSEYE_OUT ?= $(CURDIR)/.build/bullseye
 bullseye: bullseye-prereq
-	@rm -rf /tmp/bullseye && mkdir -p /tmp/bullseye
+	@mkdir -p $(BULLSEYE_OUT) && rm -f $(BULLSEYE_OUT)/*.status $(BULLSEYE_OUT)/*.log
 	@# Tracked files only: a worktree with the vendored submodules checked
 	@# out recursively holds third-party Go (OpenSSL's pyca-cryptography).
 	@( out=$$(git ls-files -z '*.go' | xargs -0 gofmt -l); \
-	   if test -z "$$out"; then echo ok > /tmp/bullseye/gofmt.status; \
-	   else { echo "$$out" > /tmp/bullseye/gofmt.log; echo fail > /tmp/bullseye/gofmt.status; }; fi ) & \
-	 ( go vet ./... > /tmp/bullseye/govet.log 2>&1 \
-	   && echo ok > /tmp/bullseye/govet.status \
-	   || echo fail > /tmp/bullseye/govet.status ) & \
-	 ( go build ./... > /tmp/bullseye/gobuild.log 2>&1 \
-	   && echo ok > /tmp/bullseye/gobuild.status \
-	   || echo fail > /tmp/bullseye/gobuild.status ) & \
-	 ( go test -count=1 -short -timeout=300s ./... > /tmp/bullseye/gotest.log 2>&1 \
-	   && echo ok > /tmp/bullseye/gotest.status \
-	   || echo fail > /tmp/bullseye/gotest.status ) & \
-	 ( swift test > /tmp/bullseye/swift-test.log 2>&1 \
-	   && echo ok > /tmp/bullseye/swift-test.status \
-	   || echo fail > /tmp/bullseye/swift-test.status ) & \
+	   if test -z "$$out"; then echo ok > $(BULLSEYE_OUT)/gofmt.status; \
+	   else { echo "$$out" > $(BULLSEYE_OUT)/gofmt.log; echo fail > $(BULLSEYE_OUT)/gofmt.status; }; fi ) & \
+	 ( go vet ./... > $(BULLSEYE_OUT)/govet.log 2>&1 \
+	   && echo ok > $(BULLSEYE_OUT)/govet.status \
+	   || echo fail > $(BULLSEYE_OUT)/govet.status ) & \
+	 ( go build ./... > $(BULLSEYE_OUT)/gobuild.log 2>&1 \
+	   && echo ok > $(BULLSEYE_OUT)/gobuild.status \
+	   || echo fail > $(BULLSEYE_OUT)/gobuild.status ) & \
+	 ( go test -count=1 -short -timeout=300s ./... > $(BULLSEYE_OUT)/gotest.log 2>&1 \
+	   && echo ok > $(BULLSEYE_OUT)/gotest.status \
+	   || echo fail > $(BULLSEYE_OUT)/gotest.status ) & \
+	 ( swift test > $(BULLSEYE_OUT)/swift-test.log 2>&1 \
+	   && echo ok > $(BULLSEYE_OUT)/swift-test.status \
+	   || echo fail > $(BULLSEYE_OUT)/swift-test.status ) & \
 	 ( JAVA_HOME=$(JDK21) android/gradlew -p $(CURDIR)/android :pigeon:test \
-	     --no-daemon --console=plain > /tmp/bullseye/kotlin.log 2>&1 \
-	   && echo ok > /tmp/bullseye/kotlin.status \
-	   || echo fail > /tmp/bullseye/kotlin.status ) & \
-	 ( cd web && npm test > /tmp/bullseye/web.log 2>&1 \
-	   && echo ok > /tmp/bullseye/web.status \
-	   || echo fail > /tmp/bullseye/web.status ) & \
-	 ( $(MAKE) test-c-only > /tmp/bullseye/test-c.log 2>&1 \
-	   && echo ok > /tmp/bullseye/test-c.status \
-	   || echo fail > /tmp/bullseye/test-c.status ) & \
-	 ( bash scripts/ci-run-tlc.sh > /tmp/bullseye/tlc.log 2>&1 \
-	   && echo ok > /tmp/bullseye/tlc.status \
-	   || echo fail > /tmp/bullseye/tlc.status ) & \
-	 ( bash scripts/formal-proverif.sh > /tmp/bullseye/proverif.log 2>&1 \
-	   && echo ok > /tmp/bullseye/proverif.status \
-	   || echo fail > /tmp/bullseye/proverif.status ) & \
-	 ( $(MAKE) -s c-security > /tmp/bullseye/c-security.log 2>&1 \
-	   && echo ok > /tmp/bullseye/c-security.status \
-	   || echo fail > /tmp/bullseye/c-security.status ) & \
+	     --no-daemon --console=plain > $(BULLSEYE_OUT)/kotlin.log 2>&1 \
+	   && echo ok > $(BULLSEYE_OUT)/kotlin.status \
+	   || echo fail > $(BULLSEYE_OUT)/kotlin.status ) & \
+	 ( cd web && npm test > $(BULLSEYE_OUT)/web.log 2>&1 \
+	   && echo ok > $(BULLSEYE_OUT)/web.status \
+	   || echo fail > $(BULLSEYE_OUT)/web.status ) & \
+	 ( $(MAKE) test-c-only > $(BULLSEYE_OUT)/test-c.log 2>&1 \
+	   && echo ok > $(BULLSEYE_OUT)/test-c.status \
+	   || echo fail > $(BULLSEYE_OUT)/test-c.status ) & \
+	 ( bash scripts/ci-run-tlc.sh > $(BULLSEYE_OUT)/tlc.log 2>&1 \
+	   && echo ok > $(BULLSEYE_OUT)/tlc.status \
+	   || echo fail > $(BULLSEYE_OUT)/tlc.status ) & \
+	 ( bash scripts/formal-proverif.sh > $(BULLSEYE_OUT)/proverif.log 2>&1 \
+	   && echo ok > $(BULLSEYE_OUT)/proverif.status \
+	   || echo fail > $(BULLSEYE_OUT)/proverif.status ) & \
+	 ( $(MAKE) -s c-security > $(BULLSEYE_OUT)/c-security.log 2>&1 \
+	   && echo ok > $(BULLSEYE_OUT)/c-security.status \
+	   || echo fail > $(BULLSEYE_OUT)/c-security.status ) & \
 	 ( if [ -f "$(VENDOR_SENTINEL)" ]; then \
 	     { go test -tags csdke2e -count=1 -timeout=180s ./c/test/csdke2e/ \
-	       && CGO_CFLAGS="$(CSDKE2E_OPENSSL_CGO_CFLAGS)" go test -tags csdke2e -count=1 -timeout=120s -run TestCVerify ./c/test/csdke2e/; } > /tmp/bullseye/interop.log 2>&1 \
-	       && echo ok > /tmp/bullseye/interop.status \
-	       || echo fail > /tmp/bullseye/interop.status; \
+	       && CGO_CFLAGS="$(CSDKE2E_OPENSSL_CGO_CFLAGS)" go test -tags csdke2e -count=1 -timeout=120s -run TestCVerify ./c/test/csdke2e/; } > $(BULLSEYE_OUT)/interop.log 2>&1 \
+	       && echo ok > $(BULLSEYE_OUT)/interop.status \
+	       || echo fail > $(BULLSEYE_OUT)/interop.status; \
 	   else \
-	     echo "skipped: vendored ngtcp2/OpenSSL not built (run 'make build-vendor-deps' to enable)" > /tmp/bullseye/interop.log; \
-	     echo ok-skipped > /tmp/bullseye/interop.status; \
+	     echo "skipped: vendored ngtcp2/OpenSSL not built (run 'make build-vendor-deps' to enable)" > $(BULLSEYE_OUT)/interop.log; \
+	     echo ok-skipped > $(BULLSEYE_OUT)/interop.status; \
 	   fi ) & \
 	 wait
 	@# 🎯T73.13: the journey runs after the fan-out, alone: it drives
 	@# gradle and SwiftPM on this tree too, and has no skip path.
-	@( $(MAKE) --no-print-directory journey-only > /tmp/bullseye/journey.log 2>&1 \
-	   && echo ok > /tmp/bullseye/journey.status \
-	   || echo fail > /tmp/bullseye/journey.status )
+	@( $(MAKE) --no-print-directory journey-only > $(BULLSEYE_OUT)/journey.log 2>&1 \
+	   && echo ok > $(BULLSEYE_OUT)/journey.status \
+	   || echo fail > $(BULLSEYE_OUT)/journey.status )
 	@# 🎯T97.4: the tamper harness, alone: it runs its own relay and
 	@# C and Go peers on loopback, so it starts after the fan-out.
-	@( $(MAKE) --no-print-directory tamper-only > /tmp/bullseye/tamper.log 2>&1 \
-	   && echo ok > /tmp/bullseye/tamper.status \
-	   || echo fail > /tmp/bullseye/tamper.status )
+	@( $(MAKE) --no-print-directory tamper-only > $(BULLSEYE_OUT)/tamper.log 2>&1 \
+	   && echo ok > $(BULLSEYE_OUT)/tamper.status \
+	   || echo fail > $(BULLSEYE_OUT)/tamper.status )
 	@fail=0; \
 	 for step in gofmt govet gobuild gotest swift-test kotlin web c-security test-c tlc proverif interop journey tamper; do \
-	   status=$$(cat /tmp/bullseye/$$step.status 2>/dev/null); \
+	   status=$$(cat $(BULLSEYE_OUT)/$$step.status 2>/dev/null); \
 	   case "$$status" in \
 	     ok)         printf "✓ %s\n" "$$step" ;; \
 	     ok-skipped) printf "○ %s (skipped)\n" "$$step" ;; \
 	     *)          printf "✗ %s\n" "$$step"; \
-	                 tail -30 /tmp/bullseye/$$step.log 2>/dev/null | sed 's/^/    /'; \
+	                 tail -30 $(BULLSEYE_OUT)/$$step.log 2>/dev/null | sed 's/^/    /'; \
 	                 fail=1 ;; \
 	   esac; \
 	 done; \

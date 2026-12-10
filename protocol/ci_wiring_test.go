@@ -315,7 +315,7 @@ func TestBullseyeRunsTheJourney(t *testing.T) {
 	}
 	makefile := string(b)
 	bullseye := makeTarget(t, makefile, "bullseye")
-	if !strings.Contains(bullseye, "journey-only > /tmp/bullseye/journey.log") {
+	if !strings.Contains(bullseye, "journey-only > $(BULLSEYE_OUT)/journey.log") {
 		t.Fatal("bullseye does not run journey-only into its journey step")
 	}
 	var steps string
@@ -327,7 +327,7 @@ func TestBullseyeRunsTheJourney(t *testing.T) {
 	if !slicesContains(strings.Fields(steps), "journey") {
 		t.Fatalf("bullseye's summary does not check the journey step (steps: %q)", steps)
 	}
-	start := strings.Index(bullseye, "journey-only > /tmp/bullseye/journey.log")
+	start := strings.Index(bullseye, "journey-only > $(BULLSEYE_OUT)/journey.log")
 	end := strings.Index(bullseye[start:], "journey.status )")
 	if end < 0 || strings.Contains(bullseye[start:start+end], "skipped") {
 		t.Fatal("bullseye's journey step has a skip path")
