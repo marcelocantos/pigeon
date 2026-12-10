@@ -363,8 +363,15 @@ func bridge(inst *instance, client, backend relaySession, firstMessage time.Dura
 			}
 			dstStream, err := to.OpenStream()
 			if err != nil {
-				_ = srcStream.Close()
-				return
+				// The other side has no stream allowance left (it has
+				// not finished the streams it holds), or it has gone.
+				// Refuse this one stream and keep forwarding: a later
+				// one succeeds once the allowance returns.
+				resetPair(srcStream)
+				if to.Context().Err() != nil {
+					return
+				}
+				continue
 			}
 			if !tracker.add(srcStream, dstStream) {
 				return

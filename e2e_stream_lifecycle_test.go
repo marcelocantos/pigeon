@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"testing"
 	"time"
 
@@ -461,5 +462,216 @@ func TestE2EWebTransportStreamResetAbortsPeerRecv(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("peer Recv did not return after Reset")
+	}
+}
+
+// A session opens far more streams over its life than a QUIC peer may
+// have open at once (quic-go's default is 100 incoming streams). Each
+// stream both sides have read to its end must give its place back on
+// every hop: client to relay, relay to backend, and the bridge between
+// them. webtransport-go v0.14 made the application release that place
+// explicitly, so a hop that never does stalls the session at its
+// hundredth stream.
+func TestE2EManySequentialStreams(t *testing.T) {
+	// Well past one hop's default allowance of concurrent streams.
+	const rounds = 250
+
+	for _, carrier := range []struct {
+		name         string
+		webTransport bool
+	}{{"quic", false}, {"webtransport", true}} {
+		t.Run(carrier.name, func(t *testing.T) {
+			t.Parallel()
+			backend, client, ctx, _ := pairedSessionCarrier(t, nil, carrier.webTransport)
+
+			errCh := make(chan error, 1)
+			go func() {
+				for i := 0; i < rounds; i++ {
+					st, err := backend.AcceptStream(ctx, "rpc")
+					if err != nil {
+						errCh <- fmt.Errorf("backend accept %d: %w", i, err)
+						return
+					}
+					req, err := st.Recv(ctx)
+					if err != nil {
+						errCh <- fmt.Errorf("backend recv %d: %w", i, err)
+						return
+					}
+					if err := st.Send(req); err != nil {
+						errCh <- fmt.Errorf("backend send %d: %w", i, err)
+						return
+					}
+					if err := st.Close(); err != nil {
+						errCh <- fmt.Errorf("backend close %d: %w", i, err)
+						return
+					}
+					if _, err := st.Recv(ctx); !errors.Is(err, io.EOF) {
+						errCh <- fmt.Errorf("backend stream %d ended with %v, want EOF", i, err)
+						return
+					}
+				}
+				errCh <- nil
+			}()
+
+			for i := 0; i < rounds; i++ {
+				st, err := client.OpenStream(ctx, "rpc")
+				if err != nil {
+					t.Fatalf("open stream %d: %v", i, err)
+				}
+				want := fmt.Sprintf("ping %d", i)
+				if err := st.Send([]byte(want)); err != nil {
+					t.Fatalf("send %d: %v", i, err)
+				}
+				if err := st.CloseWrite(); err != nil {
+					t.Fatalf("close write %d: %v", i, err)
+				}
+				got, err := st.Recv(ctx)
+				if err != nil {
+					t.Fatalf("stream %d: recv: %v", i, err)
+				}
+				if string(got) != want {
+					t.Fatalf("stream %d: got %q, want %q", i, got, want)
+				}
+				if _, err := st.Recv(ctx); !errors.Is(err, io.EOF) {
+					t.Fatalf("stream %d ended with %v, want EOF", i, err)
+				}
+			}
+			if err := <-errCh; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// When one side has used up the other's allowance of open streams (here
+// a backend that leaves every stream unread), the relay refuses the
+// streams it cannot forward and keeps forwarding. Once the allowance
+// returns, new streams work again on the same session.
+func TestE2EBridgeForwardsAgainAfterStreamExhaustion(t *testing.T) {
+	// More than any hop's allowance; the test fails if nothing is refused.
+	const maxStreams = 400
+
+	for _, carrier := range []struct {
+		name         string
+		webTransport bool
+	}{{"quic", false}, {"webtransport", true}} {
+		t.Run(carrier.name, func(t *testing.T) {
+			t.Parallel()
+			backend, client, ctx, _ := pairedSessionCarrier(t, nil, carrier.webTransport)
+
+			// The backend answers each stream and holds it without
+			// reading its end, until told to read them all to the end.
+			drain := make(chan struct{})
+			backendErr := make(chan error, 1)
+			go func() {
+				var held []*pigeon.Stream
+				accepted := make(chan *pigeon.Stream)
+				go func() {
+					for {
+						st, err := backend.AcceptStream(ctx, "rpc")
+						if err != nil {
+							return
+						}
+						select {
+						case accepted <- st:
+						case <-ctx.Done():
+							return
+						}
+					}
+				}()
+				serve := func(st *pigeon.Stream) error {
+					req, err := st.Recv(ctx)
+					if err != nil {
+						return fmt.Errorf("backend recv: %w", err)
+					}
+					if err := st.Send(req); err != nil {
+						return fmt.Errorf("backend send: %w", err)
+					}
+					return st.Close()
+				}
+				draining := false
+				for {
+					select {
+					case st := <-accepted:
+						if err := serve(st); err != nil {
+							backendErr <- err
+							return
+						}
+						if draining {
+							_, _ = st.Recv(ctx)
+						} else {
+							held = append(held, st)
+						}
+					case <-drain:
+						drain = nil
+						draining = true
+						for _, st := range held {
+							_, _ = st.Recv(ctx)
+						}
+						held = nil
+					case <-ctx.Done():
+						return
+					}
+				}
+			}()
+
+			rpc := func(i int) error {
+				st, err := client.OpenStream(ctx, "rpc")
+				if err != nil {
+					return fmt.Errorf("open: %w", err)
+				}
+				want := fmt.Sprintf("ping %d", i)
+				if err := st.Send([]byte(want)); err != nil {
+					return fmt.Errorf("send: %w", err)
+				}
+				if err := st.CloseWrite(); err != nil {
+					return fmt.Errorf("close write: %w", err)
+				}
+				rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				defer cancel()
+				got, err := st.Recv(rctx)
+				if err != nil {
+					_ = st.Reset()
+					return fmt.Errorf("recv: %w", err)
+				}
+				if string(got) != want {
+					return fmt.Errorf("got %q, want %q", got, want)
+				}
+				_, _ = st.Recv(ctx)
+				return nil
+			}
+
+			refused := -1
+			for i := 0; i < maxStreams; i++ {
+				if err := rpc(i); err != nil {
+					t.Logf("stream %d refused: %v", i, err)
+					refused = i
+					break
+				}
+			}
+			if refused < 0 {
+				t.Fatalf("%d streams left unread and none was refused; the test no longer reaches exhaustion", maxStreams)
+			}
+
+			close(drain)
+			// The allowance comes back a few round trips after the
+			// backend reads its streams to the end.
+			deadline := time.Now().Add(15 * time.Second)
+			for i := maxStreams; ; i++ {
+				err := rpc(i)
+				if err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("no stream got through after the backend drained: %v", err)
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			select {
+			case err := <-backendErr:
+				t.Fatal(err)
+			default:
+			}
+		})
 	}
 }
