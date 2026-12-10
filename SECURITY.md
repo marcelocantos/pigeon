@@ -42,7 +42,7 @@ endpoint, host-side attacks, and application-level authorisation. A
 report that one of these is worse than section 18 describes is in scope.
 
 Also out of scope: the deprecated, unencrypted Swift `PigeonConn` relay
-pipe (it is documented as carrying no application data), example code
+pipe (backend side only; it is documented as carrying no application data), example code
 under `examples/`, and test fixtures and harnesses (`cmd/pigeon-journey`,
 `cmd/pigeon-web-fixture`, `cmd/pigeon-android-fixture`, `faultproxy/`).
 

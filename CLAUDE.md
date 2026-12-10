@@ -193,7 +193,9 @@ fails); one model alone: `cd formal && ./tlc PairingCeremony`, or
 
 SPM targets **`PigeonCore`** (pure Swift, no cryptography: opaque
 pairing record and artifact types, credential stores, generated machines
-and wire helpers, and the deprecated unencrypted `PigeonConn` relay pipe)
+and wire helpers, and the deprecated unencrypted `PigeonConn` relay pipe, backend
+side only: `register` and `listen`, since `connect` can no longer produce a
+message 1)
 and **`Pigeon`** (full stack: PigeonCore + CPigeon + ngtcp2: identities,
 `PigeonPairing` / `PigeonPairingResponder`, `PigeonSession` /
 `PigeonListener`; every handshake and record runs in the C core). Pigeon

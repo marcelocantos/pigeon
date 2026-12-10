@@ -1059,7 +1059,8 @@ v1 Swift type below "Removed" is gone, not deprecated.
   code that touches keys: value types that carry OPAQUE bytes the C core
   produced (`PairingRecord`, `PairingArtifact`, `StoredIdentity`), the
   credential stores, the generated machines and wire helpers, and the
-  legacy `PigeonConn` relay pipe, which is not end-to-end encrypted.
+  legacy `PigeonConn` relay pipe (backend side only: `register` and
+  `listen`), which is not end-to-end encrypted.
 * `Pigeon` (CPigeon + ngtcp2; re-exports `PigeonCore`) holds everything
   that touches keys: `PigeonIdentity`, pairing tokens and ceremonies,
   sessions, listeners and transports.
@@ -1131,14 +1132,16 @@ public final class FileCredentialStore: CredentialStore {
 
 // Deprecated, NOT end-to-end encrypted: relay greeting + raw framed bytes.
 // 🎯T73.7 removed connect(artifact:), the session-salt handshake and the
-// listen key proof rather than keep a second Swift crypto stack.
+// listen key proof rather than keep a second Swift crypto stack; 🎯T97.16
+// removed connect(host:port:instanceID:quicOptions:), which cannot produce
+// the handshake message 1 that connect admission needs. Only the backend
+// side (register, listen) remains.
 @available(*, deprecated)
 public final class PigeonConn: @unchecked Sendable {
     public let instanceID: String
     public let listenCapability: Data?
     public static func register(host:port:token:quicOptions:) async throws -> PigeonConn
     public static func listen(host:port:instanceID:token:listenCapability:quicOptions:) async throws -> PigeonConn
-    public static func connect(host:port:instanceID:quicOptions:) async throws -> PigeonConn
     public func send(_ data: Data) async throws
     public func recv() async throws -> Data
     public func sendDatagram(_ data: Data) async throws
@@ -1662,7 +1665,7 @@ func (*Proxy) Close() error
 - **Swift and Kotlin v2 surfaces**: both run the C core over the ngtcp2
   transport (🎯T73.7, 🎯T73.8) and pass `make journey`; the APIs are new and
   have no production consumer yet. The deprecated, unencrypted Swift
-  `PigeonConn` relay pipe remains and should be removed before 1.0.
+  `PigeonConn` relay pipe (its `register` and `listen`; `connect` is gone, 🎯T97.16) remains and should be removed before 1.0.
 - **TypeScript/web package**: Module layout and npm publication still being shaped.
   The v2 SDK (WASM core, 🎯T73.9) has no browser end-to-end test yet: the
   Playwright suite exercises the relay only, and SDK interop runs in node over

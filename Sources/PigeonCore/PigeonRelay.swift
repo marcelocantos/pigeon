@@ -43,7 +43,7 @@ private let listenCapabilitySize = 32
 
 /// Connection to a pigeon relay over raw QUIC (ALPN "pigeon").
 ///
-/// Use the static `register` and `connect` methods to establish a connection.
+/// Use the static `register` and `listen` methods to establish a connection.
 /// Messages are exchanged via length-prefixed framing on a bidirectional QUIC
 /// stream. Datagrams use the QUIC connection's unreliable datagram channel.
 ///
@@ -58,21 +58,20 @@ private let listenCapabilitySize = 32
 /// crypto stack; a v2 session needs the C core, which runs over
 /// `Ngtcp2Transport` (`PigeonSession.connect` / `PigeonListener`).
 /// Application data must not travel on a `PigeonConn`.
+///
+/// There is no `connect`: since connect admission (🎯T97.7,
+/// docs/protocol-v2.md section 5.5) the relay bridges a client only once
+/// the backend admits a handshake message 1 carrying the relay's
+/// challenge, which only the C core can produce, so this pipe could no
+/// longer reach a backend (🎯T97.16).
 @available(*, deprecated, message: "Not end-to-end encrypted. Use PigeonSession.connect / PigeonListener (Pigeon target), which run the protocol v2 handshake in the C core.")
 public final class PigeonConn: @unchecked Sendable {
-    /// The relay-assigned instance ID (set after register, or the target ID for connect).
+    /// The relay-assigned instance ID (set after register, or the instance a listen parks on).
     public let instanceID: String
 
     /// For a `register` (relay-assigned ID): the capability that `listen`
     /// on `instanceID` must present (🎯T73.10). nil otherwise.
     public let listenCapability: Data?
-
-    /// For a `connect`: the relay's 32-byte admission challenge R
-    /// (docs/protocol-v2.md section 5.5). The relay bridges this
-    /// connection only once the backend admits a handshake message 1
-    /// that carries R, which this unencrypted pipe cannot produce; the
-    /// first frame sent must be such a message 1. nil otherwise.
-    public let admitChallenge: Data?
 
     private let connection: NWConnection
     private let queue: DispatchQueue
@@ -82,13 +81,12 @@ public final class PigeonConn: @unchecked Sendable {
     private let datagramContinuations = DatagramChannel()
 
     private init(connection: NWConnection, queue: DispatchQueue, instanceID: String,
-                 listenCapability: Data? = nil, admitChallenge: Data? = nil) {
+                 listenCapability: Data? = nil) {
         self.connection = connection
         self.queue = queue
         self.datagramQueue = DispatchQueue(label: "com.pigeon.datagram", target: queue)
         self.instanceID = instanceID
         self.listenCapability = listenCapability
-        self.admitChallenge = admitChallenge
     }
 
     // MARK: - Public API
@@ -191,49 +189,6 @@ public final class PigeonConn: @unchecked Sendable {
         _ = try await readMessage(conn)
 
         let pigeonConn = PigeonConn(connection: conn, queue: queue, instanceID: instanceID)
-        pigeonConn.startDatagramReceiver()
-        return pigeonConn
-    }
-
-    /// Connect as a client to a specific backend instance.
-    ///
-    /// Opens a raw QUIC connection (ALPN "pigeon"), sends the connect
-    /// greeting and reads the relay's admission challenge
-    /// (`admitChallenge`). The bridge to the backend exists only once the
-    /// backend admits the first frame sent, a message 1 carrying it.
-    ///
-    /// - Parameters:
-    ///   - host: Relay server hostname or IP.
-    ///   - port: Relay server QUIC port (typically 4433).
-    ///   - instanceID: The backend's instance ID to connect to.
-    ///   - quicOptions: Optional pre-configured QUIC options.
-    public static func connect(
-        host: String, port: UInt16,
-        instanceID: String,
-        quicOptions: NWProtocolQUIC.Options? = nil
-    ) async throws -> PigeonConn {
-        // Wake the relay if it's auto-stopped (best-effort).
-        await wakeRelay(host: host, port: port)
-
-        let handshake = PigeonWire.encodeRelayGreetingConnect(instanceId: instanceID)
-
-        let (conn, queue) = try await openConnection(host: host, port: port, quicOptions: quicOptions)
-
-        // Send handshake.
-        try await writeMessage(conn, handshake)
-
-        // The relay answers with its admission challenge R
-        // (docs/protocol-v2.md section 5.5); it bridges only once the
-        // backend admits a message 1 carrying R.
-        let challenge = try await readMessage(conn)
-        guard challenge.count == 32 else {
-            conn.cancel()
-            throw PigeonRelayError.handshakeFailed(
-                "connect: admission challenge is \(challenge.count) bytes, want 32")
-        }
-
-        let pigeonConn = PigeonConn(connection: conn, queue: queue, instanceID: instanceID,
-                                    admitChallenge: challenge)
         pigeonConn.startDatagramReceiver()
         return pigeonConn
     }

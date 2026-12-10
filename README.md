@@ -155,7 +155,8 @@ The package provides two libraries (iOS 16+, macOS 13+):
 
 - **PigeonCore** — pure Swift, no cryptography: opaque pairing-record
   and artifact types, credential stores, generated machines and wire
-  helpers, and the deprecated, unencrypted `PigeonConn` relay pipe.
+  helpers, and the deprecated, unencrypted `PigeonConn` relay pipe
+  (backend side only: `register` and `listen`).
   Links on iOS without host-only vendor `.a` files.
 - **Pigeon** — full stack (`PigeonCore` + `CPigeon` + ngtcp2):
   identities, pairing (`PigeonPairing`, `PigeonPairingResponder`),
