@@ -343,6 +343,22 @@ func TestBullseyeRunsTheJourney(t *testing.T) {
 	}
 }
 
+// 🎯T99: the C transport's seam tests (c/test/test_ngtcp2_fin.c under
+// ASan and UBSan) ran in no gate for a while. They run in `make
+// bullseye`'s test-c step, and in the CI job that builds the vendored
+// ngtcp2 and OpenSSL on Linux, where the run also checks for leaks.
+func TestTransportSeamTestsRunInTheGateAndInCI(t *testing.T) {
+	findStep(t, parseCIWorkflow(t), "fuzz", "make test-c-ngtcp2-seam")
+	b, err := os.ReadFile(filepath.Join(repoRoot(t), "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bullseye := makeTarget(t, string(b), "bullseye")
+	if !strings.Contains(bullseye, "$(MAKE) test-c-ngtcp2-seam") {
+		t.Fatal("make bullseye does not run test-c-ngtcp2-seam")
+	}
+}
+
 func slicesContains(xs []string, x string) bool {
 	for _, v := range xs {
 		if v == x {

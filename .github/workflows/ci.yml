@@ -154,6 +154,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-18 libclang-rt-18-dev
+          # The Makefile's C test targets run `clang`; the image has none.
+          sudo ln -s /usr/bin/clang-18 /usr/local/bin/clang
           clang-18 --version
       - name: Resolve vendor pinned SHAs
         id: vendor-shas
@@ -196,6 +198,11 @@ jobs:
       # 🎯T97.5: no variable-time comparison and every key buffer wiped.
       - name: Secrets gate (constant-time comparisons, key material wiped)
         run: make check-secrets
+      # 🎯T99: the C transport's receive path, slot lifetime, deadlines and
+      # datagram queue through its test seam, under ASan + UBSan. On Linux
+      # the run also checks for leaks (macOS has no LeakSanitizer).
+      - name: C transport seam tests under ASan + UBSan, leaks checked
+        run: make test-c-ngtcp2-seam
       # Pull requests replay the committed corpus (seeds and every
       # regression reproducer) once per harness: seconds. The deep run,
       # 30 minutes per harness with a persisted corpus, is
