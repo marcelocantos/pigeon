@@ -192,11 +192,18 @@ static int fixture_init(fixture *f, uint64_t expiry)
     return fixture_connect(f);
 }
 
+// The relay's admission challenge (section 5.5); with no relay in these
+// tests, any 32 bytes.
+static const uint8_t k_challenge[PIGEON_ADMIT_CHALLENGE_LEN] = {
+    0x5a, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0xa5,
+};
+
 static int fixture_new_ceremonies(fixture *f)
 {
     pigeon_pairing_args ia = {
         .token = f->ini_token, .identity = &f->ini_id,
-        .transport = &f->ini_t, .primary = f->ini_primary,
+        .transport = &f->ini_t, .primary = f->ini_primary, .challenge = k_challenge,
     };
     pigeon_pairing_args ra = {
         .token = f->res_token, .identity = &f->res_id,
@@ -432,7 +439,8 @@ static void test_single_use(void)
     pigeon_stream_handle *ip2 = NULL, *rp2 = NULL;
     CHECK(it2.open_stream(it2.userdata, &ip2) == 0 && rt2.accept_stream(rt2.userdata, &rp2) == 0, "streams");
     pigeon_pairing *ini_late = NULL;
-    pigeon_pairing_args ia = {.token = f.ini_token, .identity = &f.ini_id, .transport = &it2, .primary = ip2};
+    pigeon_pairing_args ia = {.token = f.ini_token, .identity = &f.ini_id, .transport = &it2, .primary = ip2,
+                              .challenge = k_challenge};
     pigeon_pairing_args ra = {.token = f.res_token, .identity = &f.res_id, .transport = &rt2, .primary = rp2};
     CHECK(pigeon_pairing_initiator_new(&ia, &ini_late) == PIGEON_OK, "late initiator");
     CHECK(pigeon_pairing_responder_new(&ra, &late) == PIGEON_OK, "late responder");
@@ -474,7 +482,8 @@ static void test_expiry(void)
     pigeon_pairing_token *fresh = NULL;
     CHECK(fixture_init(&f, 1) == 0, "fixture (expired in 1970)");
     pigeon_pairing_args ia = {.token = f.ini_token, .identity = &f.ini_id,
-                              .transport = &f.ini_t, .primary = f.ini_primary};
+                              .transport = &f.ini_t, .primary = f.ini_primary,
+                              .challenge = k_challenge};
     pigeon_pairing_args ra = {.token = f.res_token, .identity = &f.res_id,
                               .transport = &f.res_t, .primary = f.res_primary};
     CHECK(pigeon_pairing_initiator_new(&ia, &p) == PIGEON_ERR_TOKEN_EXPIRED, "initiator refuses");
@@ -514,11 +523,11 @@ static void test_message_lengths(void)
     fixture f;
     CHECK(fixture_init(&f, now_seconds() + TEST_TOKEN_TTL_SECONDS) == 0, "fixture");
     CHECK(fixture_new_ceremonies(&f) == PIGEON_OK, "new");
-    // A session-shaped message 1 (97 bytes) on a pairing listener.
-    uint8_t m[97];
+    // A session-shaped message 1 (129 bytes) on a pairing listener.
+    uint8_t m[129];
     randombytes_buf(m, sizeof(m));
     CHECK(f.ini_lb.send_on_stream(f.ini_lb.userdata, f.ini_primary, m, sizeof(m)) == 0, "send");
-    CHECK(pigeon_pairing_read_message1(f.res) == PIGEON_ERR_HANDSHAKE, "97 bytes refused");
+    CHECK(pigeon_pairing_read_message1(f.res) == PIGEON_ERR_HANDSHAKE, "129 bytes refused");
     CHECK(pigeon_pairing_aborted(f.res), "responder aborted");
 
     CHECK(fixture_connect(&f) == 0, "reconnect");
@@ -596,12 +605,13 @@ static void test_attacker_without_responder_key(void)
     memcpy(prologue + 13, k_relay_id, sizeof(k_relay_id) - 1);
     CHECK(pigeon_noise_responder_new(&mitm, evil.private_key, prologue, sizeof(prologue)) == PIGEON_NOISE_OK,
           "attacker responder");
-    uint8_t m1[128];
+    uint8_t m1[160];
     size_t n = 0;
-    CHECK(f.res_lb.recv_on_stream(f.res_lb.userdata, f.res_primary, m1, sizeof(m1), &n) == 0 && n == 96,
+    CHECK(f.res_lb.recv_on_stream(f.res_lb.userdata, f.res_primary, m1, sizeof(m1), &n) == 0 && n == 128,
           "attacker reads message 1");
+    uint8_t p1[PIGEON_ADMIT_CHALLENGE_LEN];
     size_t plen = 0;
-    CHECK(pigeon_noise_read_message1(mitm, m1, n, NULL, 0, &plen) != PIGEON_NOISE_OK,
+    CHECK(pigeon_noise_read_message1(mitm, m1, n, p1, sizeof(p1), &plen) == PIGEON_NOISE_ERR_DECRYPT,
           "message 1 does not decrypt without the responder key");
 
     // Its best effort is a well-formed but forged message 2.
@@ -646,7 +656,8 @@ static void test_attacker_without_token(void)
     pigeon_transport evil_t = f.ini_t;
     evil_t.abort = NULL;
     pigeon_pairing_args ea = {.token = forged, .identity = &evil_id,
-                              .transport = &evil_t, .primary = f.ini_primary};
+                              .transport = &evil_t, .primary = f.ini_primary,
+                              .challenge = k_challenge};
     CHECK(pigeon_pairing_initiator_new(&ea, &evil) == PIGEON_OK, "attacker initiator");
     CHECK(pigeon_pairing_write_message1(evil) == PIGEON_OK, "message 1");
     CHECK(pigeon_pairing_read_message1(f.res) == PIGEON_OK, "responder answers (psk unused in message 1)");
@@ -690,7 +701,8 @@ static void test_static_key_callback(void)
     pigeon_noise_static_key broken = f.ini_id;
     broken.dh = zero_dh;
     pigeon_pairing_args ia = {.token = f.ini_token, .identity = &broken,
-                              .transport = &f.ini_t, .primary = f.ini_primary};
+                              .transport = &f.ini_t, .primary = f.ini_primary,
+                              .challenge = k_challenge};
     CHECK(pigeon_pairing_initiator_new(&ia, &f.ini) == PIGEON_OK, "new");
     CHECK(pigeon_pairing_write_message1(f.ini) == PIGEON_ERR_HANDSHAKE, "ss with a zero DH fails");
     PASS();
@@ -770,7 +782,8 @@ static void test_deadline_responder(void)
     p->end[0].vt.open_stream(&p->end[0], &ip);
     p->end[1].vt.accept_stream(&p->end[1], &rp);
     pigeon_pairing_args ia = {.token = f.ini_token, .identity = &f.ini_id,
-                              .transport = &p->end[0].vt, .primary = ip};
+                              .transport = &p->end[0].vt, .primary = ip,
+                              .challenge = k_challenge};
     pigeon_pairing_args ra = {.token = f.res_token, .identity = &f.res_id,
                               .transport = &p->end[1].vt, .primary = rp};
     CHECK(pigeon_pairing_initiator_new(&ia, &f.ini) == PIGEON_OK &&
@@ -800,7 +813,8 @@ static void test_deadline_initiator(void)
     pigeon_stream_handle *ip = NULL;
     p->end[0].vt.open_stream(&p->end[0], &ip);
     pigeon_pairing_args ia = {.token = f.ini_token, .identity = &f.ini_id,
-                              .transport = &p->end[0].vt, .primary = ip};
+                              .transport = &p->end[0].vt, .primary = ip,
+                              .challenge = k_challenge};
     CHECK(pigeon_pairing_initiator_new(&ia, &f.ini) == PIGEON_OK, "new");
     CHECK(pigeon_pairing_handshake(f.ini) == PIGEON_ERR_TIMEOUT, "timeout");
     CHECK(p->end[0].armed_ms == PIGEON_PAIRING_DEADLINE_MS && p->end[0].armed_flags == 0, "armed at message 1");
@@ -809,6 +823,71 @@ static void test_deadline_initiator(void)
 out:
     fixture_free(&f);
     ctl_pair_free(p);
+}
+
+// --- Connect admission (🎯T97.7, section 5.5) ---
+
+// The responder's check admits only a 128-byte message 1 that decrypts
+// under the token's prologue and key and carries this connect's R, and
+// only while the ceremony is open.
+static void test_admit_check(void)
+{
+    TEST("pairing: admission check admits only message 1 under its own R, ceremony open");
+    fixture f;
+    memset(&f, 0, sizeof(f));
+    CHECK(fixture_init(&f, now_seconds() + TEST_TOKEN_TTL_SECONDS) == 0, "fixture");
+    CHECK(fixture_new_ceremonies(&f) == PIGEON_OK, "new");
+    CHECK(pigeon_pairing_write_message1(f.ini) == PIGEON_OK, "message 1");
+    uint8_t m[256];
+    size_t n = 0;
+    CHECK(f.res_lb.recv_on_stream(f.res_lb.userdata, f.res_primary, m, sizeof(m), &n) == 0,
+          "read message 1");
+    CHECK(n == 128, "message 1 is 128 bytes");
+    pigeon_pairing_admit_args a = {.token = f.res_token, .identity = &f.res_id};
+    CHECK(pigeon_pairing_admit_check(&a, k_challenge, m, n) == PIGEON_OK, "genuine admitted");
+
+    uint8_t other[PIGEON_ADMIT_CHALLENGE_LEN];
+    memcpy(other, k_challenge, sizeof(other));
+    other[31] ^= 0x01;
+    CHECK(pigeon_pairing_admit_check(&a, other, m, n) == PIGEON_ERR_HANDSHAKE,
+          "message 1 under another R refused");
+    for (size_t i = 0; i < n; i++) {
+        m[i] ^= 0x80;
+        int rv = pigeon_pairing_admit_check(&a, k_challenge, m, n);
+        m[i] ^= 0x80;
+        CHECK(rv != PIGEON_OK, "tampered message 1 refused");
+    }
+    uint8_t g[128];
+    randombytes_buf(g, sizeof(g));
+    CHECK(pigeon_pairing_admit_check(&a, k_challenge, g, sizeof(g)) == PIGEON_ERR_HANDSHAKE,
+          "garbage refused");
+    CHECK(pigeon_pairing_admit_check(&a, k_challenge, m, 129) == PIGEON_ERR_HANDSHAKE,
+          "session-shaped length refused");
+    CHECK(pigeon_pairing_admit_check(&a, k_challenge, m, 96) == PIGEON_ERR_HANDSHAKE,
+          "v1-shaped length refused");
+    // Another responder key cannot decrypt it, and is refused anyway.
+    pigeon_pairing_admit_args wrong = {.token = f.res_token, .identity = &f.ini_id};
+    CHECK(pigeon_pairing_admit_check(&wrong, k_challenge, m, n) != PIGEON_OK, "wrong key refused");
+
+    fixture_free(&f);
+
+    // The ceremony closes once the psk is consumed.
+    CHECK(fixture_init(&f, now_seconds() + TEST_TOKEN_TTL_SECONDS) == 0, "fixture");
+    CHECK(fixture_new_ceremonies(&f) == PIGEON_OK, "new");
+    CHECK(fixture_handshake(&f) == PIGEON_OK, "handshake");
+    CHECK(pigeon_pairing_token_used(f.res_token), "psk consumed");
+    pigeon_pairing_admit_args used = {.token = f.res_token, .identity = &f.res_id};
+    CHECK(pigeon_pairing_admit_check(&used, k_challenge, g, sizeof(g)) == PIGEON_ERR_TOKEN_USED,
+          "used token refused");
+    fixture_free(&f);
+
+    CHECK(fixture_init(&f, 1) == 0, "fixture (expired in 1970)");
+    pigeon_pairing_admit_args expired = {.token = f.res_token, .identity = &f.res_id};
+    CHECK(pigeon_pairing_admit_check(&expired, k_challenge, g, sizeof(g)) == PIGEON_ERR_TOKEN_EXPIRED,
+          "expired token refused");
+    PASS();
+out:
+    fixture_free(&f);
 }
 
 int main(void)
@@ -833,6 +912,7 @@ int main(void)
     test_record_codec();
     test_deadline_responder();
     test_deadline_initiator();
+    test_admit_check();
 
     printf("\n%d/%d tests passed\n", tests_passed, tests_run);
     return tests_passed == tests_run ? 0 : 1;

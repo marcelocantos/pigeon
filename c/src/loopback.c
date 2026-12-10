@@ -345,9 +345,13 @@ int pigeon_test_session_pair(const pigeon_test_session_pair_args *args,
     pigeon_noise_static_key_from_keypair(&ini_key, &ini);
     pigeon_noise_static_key_from_keypair(&res_key, &res);
     if (it->open_stream(it->userdata, &ini_primary) != 0) goto out;
+    // No relay, so no admission challenge: supply one (section 5.5).
+    uint8_t challenge[PIGEON_ADMIT_CHALLENGE_LEN];
+    pigeon_random_bytes(challenge, sizeof(challenge));
     pigeon_session_handshake_args ia = {
         .identity = &ini_key,
         .record = &ini_rec,
+        .challenge = challenge,
         .transport = it,
         .primary = ini_primary,
         .datagrams = args->datagrams,

@@ -237,6 +237,9 @@ int pigeon_register(const pigeon_register_args *a,
     pigeon_noise_static_key_from_keypair(&key, &dctx->identity);
     pigeon_listener_args la = {
         .control = pigeon_ngtcp2_as_transport(ctrl),
+        // The relay's admit requests (section 5.5) arrive on the
+        // control's primary stream; the listener answers them.
+        .control_primary = pigeon_ngtcp2_transport_primary_handle(ctrl),
         .identity = &key,
         .dial_listen = ngtcp2_dial_listen,
         .dial_userdata = dctx,
@@ -280,8 +283,9 @@ int pigeon_register(const pigeon_register_args *a,
 // relay handle that outlives it is the primary's, which the switch maps
 // to the direct connection's control stream (the session's primary from
 // then on, as in Go's swapTransport). The relay connection stays open
-// until pigeon_connect_close: the backend writes "ok" before it swaps
-// its own carrier, then closes the relay side itself.
+// until pigeon_connect_close: the backend writes "ok" (the LAN server's
+// ack) before it swaps its own carrier, then closes the relay side
+// itself.
 
 // Library stream name of the LAN offer (section 11.5): 0x00 || "pigeon.lan".
 static const uint8_t k_lan_stream_name[] = "\0pigeon.lan";
@@ -685,6 +689,7 @@ int pigeon_connect(const pigeon_connect_args *a, pigeon_connection **out_conn)
         .identity = &key,
         .record = a->record,
         .route = a->route,
+        .challenge = pigeon_ngtcp2_transport_admit_challenge(c->transport), // section 5.5
         .transport = &c->sw,
         .primary = c->relay_primary,
         .datagrams = a->datagrams,

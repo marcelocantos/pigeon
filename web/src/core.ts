@@ -105,7 +105,7 @@ interface CoreModule {
   _pigeon_pairing_token_relay_instance_id(t: number): number;
   _pigeon_pairing_token_free(t: number): void;
 
-  _pw_pair_new(c: number, id: number, t: number, err: number): number;
+  _pw_pair_new(c: number, id: number, t: number, challenge: number, err: number): number;
   _pigeon_pairing_write_message1(p: number): number;
   _pigeon_pairing_read_message2(p: number): number;
   _pw_pair_code(p: number, out: number): number;
@@ -118,7 +118,7 @@ interface CoreModule {
   _pw_record_info(id: number, blob: number, len: number, outID: number, outURL: number): number;
 
   _pw_connect_new(c: number, id: number, rec: number, recLen: number, route: number,
-    dg: number, dgLen: number, err: number): number;
+    challenge: number, dg: number, dgLen: number, err: number): number;
   _pw_connect_write_message1(pc: number): number;
   _pw_connect_read_message2(pc: number, err: number): number;
   _pw_connect_free(pc: number): void;
@@ -153,6 +153,8 @@ const RECORD_MAX = 379;
 const INSTANCE_ID_BUF = 23;
 const RELAY_URL_BUF = 256;
 const ROLE_INITIATOR = 1;
+/** The relay's admission challenge R (docs/protocol-v2.md section 5.5). */
+export const ADMIT_CHALLENGE_LEN = 32;
 
 let modulePromise: Promise<CoreModule> | null = null;
 
@@ -450,11 +452,18 @@ export class CorePairing {
   readonly m: CoreModule;
   ptr: number;
 
-  constructor(conn: CoreConn, identity: Identity, token: CoreToken) {
+  /** challenge: the relay's admission challenge R (section 5.5), message 1's payload. */
+  constructor(conn: CoreConn, identity: Identity, token: CoreToken, challenge: Uint8Array) {
     this.m = conn.m;
-    const [p, err] = withErr(this.m, (e) => this.m._pw_pair_new(conn.ptr, identity.live(), token.ptr, e));
-    if (!p) throw new PigeonError(err, "pairing");
-    this.ptr = p;
+    if (challenge.length !== ADMIT_CHALLENGE_LEN) throw new PigeonError(Status.ERR, "admission challenge");
+    const ch = copyIn(this.m, challenge);
+    try {
+      const [p, err] = withErr(this.m, (e) => this.m._pw_pair_new(conn.ptr, identity.live(), token.ptr, ch, e));
+      if (!p) throw new PigeonError(err, "pairing");
+      this.ptr = p;
+    } finally {
+      this.m._free(ch);
+    }
   }
 
   writeMessage1(): void { check(this.m._pigeon_pairing_write_message1(this.ptr), "pairing message 1"); }
@@ -518,22 +527,26 @@ export class CoreConnect {
   readonly m: CoreModule;
   ptr: number;
 
+  /** challenge: the relay's admission challenge R (section 5.5), which message 1 carries first. */
   constructor(conn: CoreConn, identity: Identity, record: Uint8Array, route: string,
-    datagrams: Map<string, bigint>) {
+    challenge: Uint8Array, datagrams: Map<string, bigint>) {
     const m = (this.m = conn.m);
+    if (challenge.length !== ADMIT_CHALLENGE_LEN) throw new PigeonError(Status.ERR, "admission challenge");
     const dg = packDatagrams(datagrams);
-    let rec = 0, rt = 0, dgp = 0;
+    let rec = 0, rt = 0, ch = 0, dgp = 0;
     try {
       rec = copyIn(m, record);
       rt = stringIn(m, route);
+      ch = copyIn(m, challenge);
       dgp = copyIn(m, dg);
       const [p, err] = withErr(m, (e) =>
-        m._pw_connect_new(conn.ptr, identity.live(), rec, record.length, rt, dgp, dg.length, e));
+        m._pw_connect_new(conn.ptr, identity.live(), rec, record.length, rt, ch, dgp, dg.length, e));
       if (!p) throw new PigeonError(err, "session handshake");
       this.ptr = p;
     } finally {
       m._pw_wipe_free(rec, record.length);
       m._pw_wipe_free(rt, m.lengthBytesUTF8(route) + 1);
+      m._free(ch);
       m._free(dgp);
     }
   }

@@ -65,6 +65,11 @@ type transport struct {
 	// ack for a relay-assigned ID (empty requested ID); listens on that
 	// ID present it. nil otherwise. See relayauth.go.
 	listenCapability []byte
+
+	// admitChallenge is the relay's admission challenge R from a
+	// connect (admission.go), which handshake message 1 must carry. nil
+	// for other roles.
+	admitChallenge []byte
 }
 
 func (t *transport) OpenStream() (io.ReadWriteCloser, error) {
@@ -127,8 +132,9 @@ var relayQUICConfig = &quic.Config{
 }
 
 // dialRegister opens the backend's control connection. The relay holds
-// it open for the instance's lifetime as a liveness signal; no client
-// traffic flows on it. The relay assigns (or echoes) the instance ID,
+// it open for the instance's lifetime; it carries the relay's admit
+// requests and the backend's verdicts (admission.go), never client
+// traffic. The relay assigns (or echoes) the instance ID,
 // returned in transport.instanceID. Each accepted client rides its own
 // listen connection (dialListen), not this one. See docs/DESIGN.md §3 L1.
 //
@@ -216,10 +222,12 @@ func dialListen(ctx context.Context, relayURL, instanceID string, c Config, cred
 	return quicTransport(conn, stream, instanceID), nil
 }
 
-// dialInitiator connects to a registered peer through the relay. The
-// "ok" ack returns only once the relay has matched a backend listen and
-// the end-to-end bridge is live, so the caller can begin the session
-// handshake immediately afterward.
+// dialInitiator connects to a registered peer through the relay and
+// reads the relay's admission challenge (docs/protocol-v2.md section
+// 5.5), returned in transport.admitChallenge. The bridge is not live
+// yet: the caller sends handshake message 1 carrying the challenge, and
+// the relay bridges only once the backend admits it. A refused connect
+// shows as the connection closing before message 2.
 func dialInitiator(ctx context.Context, relayURL, instanceID string, c Config) (*transport, error) {
 	WakeRelay(ctx, relayURL, c)
 	if c.WebTransport {
@@ -229,15 +237,30 @@ func dialInitiator(ctx context.Context, relayURL, instanceID string, c Config) (
 	if err != nil {
 		return nil, fmt.Errorf("connect to %s: %w", instanceID, err)
 	}
+	challenge, err := connectHandshake(stream, instanceID)
+	if err != nil {
+		conn.CloseWithError(0, "connect handshake")
+		return nil, err
+	}
+	tr := quicTransport(conn, stream, instanceID)
+	tr.admitChallenge = challenge
+	return tr, nil
+}
+
+// connectHandshake writes connect:<id> and reads the relay's admission
+// challenge, which must be exactly admitChallengeLen bytes.
+func connectHandshake(stream io.ReadWriter, instanceID string) ([]byte, error) {
 	if err := writeMessage(stream, EncodeRelayGreetingConnect(instanceID)); err != nil {
-		conn.CloseWithError(0, "send handshake")
 		return nil, fmt.Errorf("connect: handshake: %w", err)
 	}
-	if _, err := readMessage(stream); err != nil {
-		conn.CloseWithError(0, "read ack")
-		return nil, fmt.Errorf("connect: read ack: %w", err)
+	challenge, err := readMessage(stream)
+	if err != nil {
+		return nil, fmt.Errorf("connect: read admission challenge: %w", err)
 	}
-	return quicTransport(conn, stream, instanceID), nil
+	if len(challenge) != admitChallengeLen {
+		return nil, fmt.Errorf("connect: admission challenge is %d bytes, want %d", len(challenge), admitChallengeLen)
+	}
+	return challenge, nil
 }
 
 // dialRelayQUIC dials the relay over raw QUIC and opens the primary
@@ -304,15 +327,14 @@ func dialInitiatorWebTransport(ctx context.Context, relayURL, instanceID string,
 	if err != nil {
 		return nil, fmt.Errorf("connect to %s: %w", instanceID, err)
 	}
-	if err := writeMessage(stream, EncodeRelayGreetingConnect(instanceID)); err != nil {
-		session.CloseWithError(0, "send handshake")
-		return nil, fmt.Errorf("connect: handshake: %w", err)
+	challenge, err := connectHandshake(stream, instanceID)
+	if err != nil {
+		session.CloseWithError(0, "connect handshake")
+		return nil, err
 	}
-	if _, err := readMessage(stream); err != nil {
-		session.CloseWithError(0, "read ack")
-		return nil, fmt.Errorf("connect: read ack: %w", err)
-	}
-	return wtTransport(session, stream, instanceID), nil
+	tr := wtTransport(session, stream, instanceID)
+	tr.admitChallenge = challenge
+	return tr, nil
 }
 
 // dialAddrEarly is the WebTransport dialer's QUIC dial: the 0-RTT dial

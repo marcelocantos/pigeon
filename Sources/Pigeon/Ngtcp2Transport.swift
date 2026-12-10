@@ -11,8 +11,10 @@
 //
 //   * .connect(peerInstanceID:) — client-side: opens a QUIC connection
 //     to the relay and asks it to bridge to a registered backend by ID.
-//     The relay returns an "ok" ack once it has matched a backend
-//     listen; this transport's primary then carries the session.
+//     The relay answers with an admission challenge (`admitChallenge`,
+//     docs/protocol-v2.md section 5.5) that handshake message 1 must
+//     carry; it bridges this transport's primary to a backend listen
+//     only once the backend admits that message 1.
 //   * .register(selfInstanceID:) — backend control connection: runs the
 //     `register` handshake; the relay assigns/echoes the instance ID
 //     and holds the connection open for the instance's lifetime.
@@ -23,7 +25,7 @@
 //
 // Greetings are emitted by the C layer (pigeon_ngtcp2_transport_init →
 // PIGEON_ROLE_{CONNECT,REGISTER,LISTEN}), which speaks the remote-Listen
-// wire and consumes the relay's connect "ok" ack.
+// wire and reads the relay's connect admission challenge.
 //
 // Lifetime: Ngtcp2Transport is a reference type (class). The underlying
 // C struct lives on the heap (allocated in this Swift object) so its
@@ -114,6 +116,11 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
     /// capability that `.listen` on `instanceID` must present
     /// (🎯T73.10). nil otherwise.
     public let listenCapability: Data?
+
+    /// For `.connect`: the relay's admission challenge R
+    /// (docs/protocol-v2.md section 5.5), which the session or pairing
+    /// handshake's message 1 carries. nil for other roles.
+    public let admitChallenge: Data?
 
     /// Create the transport and run the QUIC handshake plus the
     /// pigeon role handshake. Blocks the calling thread for up to
@@ -279,6 +286,9 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
         self.instanceID = idC.map { String(cString: $0) } ?? ""
         self.listenCapability = pigeon_ngtcp2_transport_listen_capability(tPtr).map {
             Data(bytes: $0, count: Int(PIGEON_LISTEN_CAPABILITY_LEN))
+        }
+        self.admitChallenge = pigeon_ngtcp2_transport_admit_challenge(tPtr).map {
+            Data(bytes: $0, count: Int(PIGEON_ADMIT_CHALLENGE_LEN))
         }
     }
 

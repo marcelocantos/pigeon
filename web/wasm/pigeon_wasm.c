@@ -484,9 +484,12 @@ PW_EXPORT int pw_token_expired(const pigeon_pairing_token *t, double now_seconds
 
 // --- Pairing ceremony, initiator (section 8) ------------------------------
 
-PW_EXPORT pigeon_pairing *pw_pair_new(pw_conn *c, pw_identity *id, pigeon_pairing_token *t, int *err)
+// challenge is the relay's admission challenge (PIGEON_ADMIT_CHALLENGE_LEN
+// bytes, docs/protocol-v2.md section 5.5), message 1's payload.
+PW_EXPORT pigeon_pairing *pw_pair_new(pw_conn *c, pw_identity *id, pigeon_pairing_token *t,
+                                      const uint8_t *challenge, int *err)
 {
-    if (!c || !id || !t) {
+    if (!c || !id || !t || !challenge) {
         if (err) *err = PIGEON_ERR;
         return NULL;
     }
@@ -495,6 +498,7 @@ PW_EXPORT pigeon_pairing *pw_pair_new(pw_conn *c, pw_identity *id, pigeon_pairin
         .identity = &id->static_key,
         .transport = &c->vt,
         .primary = conn_primary(c),
+        .challenge = challenge,
     };
     pigeon_pairing *p = NULL;
     int rv = pigeon_pairing_initiator_new(&args, &p);
@@ -573,9 +577,11 @@ static int parse_datagram_defs(const uint8_t *in, size_t len, pigeon_dgchannel_d
     return PIGEON_OK;
 }
 
+// challenge is the relay's admission challenge (PIGEON_ADMIT_CHALLENGE_LEN
+// bytes, docs/protocol-v2.md section 5.5), which message 1 carries first.
 PW_EXPORT pw_connect *pw_connect_new(pw_conn *c, pw_identity *id,
                                      const uint8_t *record, size_t record_len,
-                                     const char *route,
+                                     const char *route, const uint8_t *challenge,
                                      const uint8_t *dg_defs, size_t dg_defs_len,
                                      int *err)
 {
@@ -598,6 +604,7 @@ PW_EXPORT pw_connect *pw_connect_new(pw_conn *c, pw_identity *id,
         .identity = &id->static_key,
         .record = &r,
         .route = route,
+        .challenge = challenge,
         .transport = &c->vt,
         .primary = conn_primary(c),
         .datagrams = def_count ? defs : NULL,

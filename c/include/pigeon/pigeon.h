@@ -481,4 +481,49 @@ int pigeon_datagram_recv(pigeon_datagram *d,
 // See pigeon/connect.h: the v2 "session" handshake (docs/protocol-v2.md
 // section 10) that builds a pigeon_session from a stored pairing record.
 
+// --- Connect admission (🎯T97.7, docs/protocol-v2.md section 5.5) ---
+//
+// The relay answers connect:<id> with a fresh challenge R
+// (PIGEON_ADMIT_CHALLENGE_LEN bytes) instead of "ok". The initiator puts
+// R as the first bytes of handshake message 1's encrypted payload and
+// sends message 1. Before the relay matches a parked listen it asks the
+// backend, on the register control stream, whether to admit it:
+//
+//   relay   -> backend: LE64(seq) || R || message 1      (admit request)
+//   backend -> relay:   LE64(seq) || verdict             (verdict, 9 bytes)
+//
+// verdict is PIGEON_ADMIT_ACCEPT or PIGEON_ADMIT_REJECT. The backend's
+// check is stateless: message 1 decrypts under its static key, its
+// payload starts with R, and the initiator's static key has a
+// responder-role pairing record (session) or the ceremony is open
+// (pairing). pigeon_session_admit_check (connect.h) and
+// pigeon_pairing_admit_check (pairing.h) are those checks.
+
+#define PIGEON_ADMIT_CHALLENGE_LEN 32
+#define PIGEON_ADMIT_SEQ_LEN       8
+#define PIGEON_ADMIT_VERDICT_LEN   (PIGEON_ADMIT_SEQ_LEN + 1)
+#define PIGEON_ADMIT_ACCEPT        0x01
+#define PIGEON_ADMIT_REJECT        0x00
+// The largest message 1 (session, 128-byte route): 96 + 32 + 1 + 128.
+#define PIGEON_ADMIT_MESSAGE1_MAX  257
+#define PIGEON_ADMIT_REQUEST_MAX \
+    (PIGEON_ADMIT_SEQ_LEN + PIGEON_ADMIT_CHALLENGE_LEN + PIGEON_ADMIT_MESSAGE1_MAX)
+
+// A backend's admission check: PIGEON_OK admits the connect, anything
+// else refuses it. It must not keep state and must be safe to call from
+// the thread serving the control stream while other threads accept.
+typedef int (*pigeon_admit_fn)(void *userdata,
+                               const uint8_t challenge[PIGEON_ADMIT_CHALLENGE_LEN],
+                               const uint8_t *message1, size_t message1_len);
+
+// Serves admit requests on the register control stream until it ends:
+// reads each request, runs check, and writes the verdict. A request too
+// short to hold a sequence number is ignored; one that holds a sequence
+// number but no well-formed R and message 1 is refused. Returns
+// PIGEON_OK when the stream ended cleanly, PIGEON_ERR when the transport
+// failed or was closed (which is how a caller stops it).
+int pigeon_admission_serve(const pigeon_transport *transport,
+                           pigeon_stream_handle *control,
+                           pigeon_admit_fn check, void *userdata);
+
 #endif // PIGEON_H

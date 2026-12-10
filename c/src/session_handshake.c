@@ -19,15 +19,19 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Message 1's payload is RL || route (section 6.7); message 2's is empty.
+// Message 1's payload is R || RL || route (section 6.7), R being the
+// relay's admission challenge (section 5.5); message 2's is empty.
+#define SESSION_CHALLENGE_LEN    PIGEON_ADMIT_CHALLENGE_LEN
 #define SESSION_ROUTE_LEN_LEN    1
-#define SESSION_MESSAGE1_MIN_LEN (PIGEON_NOISE_MESSAGE1_OVERHEAD + SESSION_ROUTE_LEN_LEN)
-#define SESSION_MESSAGE1_MAX_LEN (SESSION_MESSAGE1_MIN_LEN + PIGEON_SESSION_ROUTE_MAX)
+#define SESSION_PAYLOAD1_MIN     (SESSION_CHALLENGE_LEN + SESSION_ROUTE_LEN_LEN)
+#define SESSION_PAYLOAD1_MAX     (SESSION_PAYLOAD1_MIN + PIGEON_SESSION_ROUTE_MAX)
+#define SESSION_MESSAGE1_MIN_LEN (PIGEON_NOISE_MESSAGE1_OVERHEAD + SESSION_PAYLOAD1_MIN)
+#define SESSION_MESSAGE1_MAX_LEN (PIGEON_NOISE_MESSAGE1_OVERHEAD + SESSION_PAYLOAD1_MAX)
 #define SESSION_MESSAGE2_LEN     PIGEON_NOISE_MESSAGE2_OVERHEAD
-#define SESSION_PAYLOAD1_MAX     (SESSION_ROUTE_LEN_LEN + PIGEON_SESSION_ROUTE_MAX)
 
-_Static_assert(SESSION_MESSAGE1_MIN_LEN == 97, "session message 1 is at least 97 bytes");
-_Static_assert(SESSION_MESSAGE1_MAX_LEN == 225, "session message 1 is at most 225 bytes");
+_Static_assert(SESSION_MESSAGE1_MIN_LEN == 129, "session message 1 is at least 129 bytes");
+_Static_assert(SESSION_MESSAGE1_MAX_LEN == 257, "session message 1 is at most 257 bytes");
+_Static_assert(SESSION_MESSAGE1_MAX_LEN == PIGEON_ADMIT_MESSAGE1_MAX, "one message 1 limit");
 _Static_assert(SESSION_MESSAGE2_LEN == 48, "session message 2 is 48 bytes");
 _Static_assert(PIGEON_SESSION_ROUTE_MAX == PIGEON_RECORD_ROUTE_MAX, "one route limit");
 
@@ -61,6 +65,7 @@ struct pigeon_session_handshake {
 
     uint8_t                 local_static[PIGEON_NOISE_KEY_LEN];
     uint8_t                 psk[PIGEON_NOISE_PSK_LEN]; // initiator: from the record
+    uint8_t                 challenge[SESSION_CHALLENGE_LEN]; // initiator: the relay's R
     char                    route[PIGEON_SESSION_ROUTE_MAX + 1];
     size_t                  route_len;
 
@@ -88,6 +93,7 @@ static int hs_end(pigeon_session_handshake *hs, int rv)
     pigeon_noise_result_free(hs->result);
     hs->result = NULL;
     sodium_memzero(hs->psk, sizeof(hs->psk));
+    sodium_memzero(hs->challenge, sizeof(hs->challenge));
     return rv;
 }
 
@@ -154,7 +160,7 @@ int pigeon_session_handshake_initiator_new(const pigeon_session_handshake_args *
 {
     if (!out) return PIGEON_ERR;
     *out = NULL;
-    if (!common_args_valid(a) || !a->record) return PIGEON_ERR;
+    if (!common_args_valid(a) || !a->record || !a->challenge) return PIGEON_ERR;
     const pigeon_pairing_record *rec = a->record;
     if (rec->role != PIGEON_PAIRING_ROLE_INITIATOR) return PIGEON_ERR;
     if (sodium_memcmp(rec->local_static_public, a->identity->public_key, PIGEON_NOISE_KEY_LEN) != 0) {
@@ -175,6 +181,7 @@ int pigeon_session_handshake_initiator_new(const pigeon_session_handshake_args *
     pigeon_session_handshake *hs = NULL;
     if (hs_alloc(a, true, &hs) != PIGEON_OK) return PIGEON_ERR;
     memcpy(hs->psk, rec->pairing_secret, PIGEON_NOISE_PSK_LEN);
+    memcpy(hs->challenge, a->challenge, SESSION_CHALLENGE_LEN);
     memcpy(hs->route, route, route_len);
     hs->route[route_len] = '\0';
     hs->route_len = route_len;
@@ -242,10 +249,12 @@ int pigeon_session_handshake_write_message1(pigeon_session_handshake *hs)
     if (!hs) return PIGEON_ERR;
     if (hs->state != HS_INITIATOR_START) return PIGEON_ERR_STATE;
 
+    // R || RL || route (sections 5.5 and 6.7).
     uint8_t payload[SESSION_PAYLOAD1_MAX];
-    payload[0] = (uint8_t)hs->route_len;
-    memcpy(payload + SESSION_ROUTE_LEN_LEN, hs->route, hs->route_len);
-    size_t payload_len = SESSION_ROUTE_LEN_LEN + hs->route_len;
+    memcpy(payload, hs->challenge, SESSION_CHALLENGE_LEN);
+    payload[SESSION_CHALLENGE_LEN] = (uint8_t)hs->route_len;
+    memcpy(payload + SESSION_PAYLOAD1_MIN, hs->route, hs->route_len);
+    size_t payload_len = SESSION_PAYLOAD1_MIN + hs->route_len;
 
     uint8_t msg[SESSION_MESSAGE1_MAX_LEN];
     size_t n = 0;
@@ -254,7 +263,7 @@ int pigeon_session_handshake_write_message1(pigeon_session_handshake *hs)
     if (nrv != PIGEON_NOISE_OK || n != PIGEON_NOISE_MESSAGE1_OVERHEAD + payload_len) {
         return hs_fail(hs, PIGEON_ERR_HANDSHAKE);
     }
-    // The initiator's deadline runs from the relay's "ok", which the
+    // The initiator's deadline runs from the relay's challenge, which the
     // caller read just before this (section 14).
     hs_deadline(hs, PIGEON_SESSION_DEADLINE_MS, 0);
     if (hs_send(hs, msg, n) != PIGEON_OK) return hs_fail(hs, PIGEON_ERR);
@@ -264,13 +273,27 @@ int pigeon_session_handshake_write_message1(pigeon_session_handshake *hs)
 
 // Checks the record the lookup returned against the initiator's
 // authenticated key and this side's identity (section 10, step 3).
-static bool lookup_record_matches(const pigeon_session_handshake *hs,
+static bool lookup_record_matches(const uint8_t local_static[PIGEON_NOISE_KEY_LEN],
                                   const pigeon_pairing_record *rec,
                                   const uint8_t rs[PIGEON_NOISE_KEY_LEN])
 {
     return rec->role == PIGEON_PAIRING_ROLE_RESPONDER &&
            sodium_memcmp(rec->peer_static_public, rs, PIGEON_NOISE_KEY_LEN) == 0 &&
-           sodium_memcmp(rec->local_static_public, hs->local_static, PIGEON_NOISE_KEY_LEN) == 0;
+           sodium_memcmp(rec->local_static_public, local_static, PIGEON_NOISE_KEY_LEN) == 0;
+}
+
+// Parses payload1 = R || RL || route: the exact length, a valid route.
+// Writes the route's offset and length.
+static bool payload1_parse(const uint8_t *payload, size_t payload_len,
+                           size_t *route_off, size_t *route_len)
+{
+    if (payload_len < SESSION_PAYLOAD1_MIN) return false;
+    size_t rl = payload[SESSION_CHALLENGE_LEN];
+    if (payload_len != SESSION_PAYLOAD1_MIN + rl) return false;
+    if (!route_valid((const char *)payload + SESSION_PAYLOAD1_MIN, rl)) return false;
+    *route_off = SESSION_PAYLOAD1_MIN;
+    *route_len = rl;
+    return true;
 }
 
 int pigeon_session_handshake_read_message1(pigeon_session_handshake *hs)
@@ -299,15 +322,16 @@ int pigeon_session_handshake_read_message1(pigeon_session_handshake *hs)
         sodium_memzero(payload, sizeof(payload));
         return hs_fail(hs, PIGEON_ERR_HANDSHAKE);
     }
-    // RL || route, with nothing after it.
-    size_t route_len = payload_len >= SESSION_ROUTE_LEN_LEN ? payload[0] : 0;
-    if (payload_len < SESSION_ROUTE_LEN_LEN ||
-        payload_len != SESSION_ROUTE_LEN_LEN + route_len ||
-        !route_valid((const char *)payload + SESSION_ROUTE_LEN_LEN, route_len)) {
+    // R || RL || route, with nothing after it. R is the relay's admission
+    // challenge: the backend checked it before the relay matched this
+    // listen (section 5.5), and the responder cannot know it, so it is
+    // skipped here.
+    size_t route_off = 0, route_len = 0;
+    if (!payload1_parse(payload, payload_len, &route_off, &route_len)) {
         sodium_memzero(payload, sizeof(payload));
         return hs_fail(hs, PIGEON_ERR_HANDSHAKE);
     }
-    memcpy(hs->route, payload + SESSION_ROUTE_LEN_LEN, route_len);
+    memcpy(hs->route, payload + route_off, route_len);
     hs->route[route_len] = '\0';
     hs->route_len = route_len;
     sodium_memzero(payload, sizeof(payload));
@@ -318,7 +342,7 @@ int pigeon_session_handshake_read_message1(pigeon_session_handshake *hs)
     pigeon_pairing_record rec;
     memset(&rec, 0, sizeof(rec));
     bool found = hs->lookup(hs->lookup_userdata, rs, &rec) == 0 &&
-                 lookup_record_matches(hs, &rec, rs);
+                 lookup_record_matches(hs->local_static, &rec, rs);
     if (found) memcpy(hs->psk, rec.pairing_secret, PIGEON_NOISE_PSK_LEN);
     pigeon_pairing_record_wipe(&rec);
     if (!found) return hs_fail(hs, PIGEON_ERR_UNKNOWN_PEER);
@@ -425,4 +449,86 @@ int pigeon_session_accept(const pigeon_session_handshake_args *args, pigeon_sess
     if (rv == PIGEON_OK) rv = pigeon_session_handshake_read_confirm(hs, out);
     pigeon_session_handshake_free(hs);
     return rv;
+}
+
+// --- Connect admission (🎯T97.7, section 5.5) ---
+
+int pigeon_session_admit_check(void *userdata,
+                               const uint8_t challenge[PIGEON_ADMIT_CHALLENGE_LEN],
+                               const uint8_t *message1, size_t message1_len)
+{
+    const pigeon_session_admit_args *a = (const pigeon_session_admit_args *)userdata;
+    if (!a || !a->identity || !a->identity->dh || !a->lookup || !challenge || !message1) {
+        return PIGEON_ERR;
+    }
+    // The exact length is checked before any DH (section 6.7).
+    if (message1_len < SESSION_MESSAGE1_MIN_LEN || message1_len > SESSION_MESSAGE1_MAX_LEN) {
+        return PIGEON_ERR_HANDSHAKE;
+    }
+    if (sodium_init() < 0) return PIGEON_ERR;
+    char own_id[PIGEON_INSTANCE_ID_LEN + 1];
+    if (pigeon_instance_id_from_public_key(a->identity->public_key, own_id, sizeof(own_id)) != 0) {
+        return PIGEON_ERR;
+    }
+    uint8_t prologue[SESSION_PROLOGUE_LEN];
+    size_t prologue_len = session_prologue(own_id, prologue);
+    pigeon_noise_handshake *noise = NULL;
+    if (pigeon_noise_responder_new_with_static(&noise, a->identity, prologue, prologue_len) !=
+        PIGEON_NOISE_OK) {
+        return PIGEON_ERR;
+    }
+    // The responder's message 1 processing, as a pure check: the
+    // handshake is thrown away and nothing is written.
+    uint8_t payload[SESSION_PAYLOAD1_MAX];
+    size_t payload_len = 0;
+    uint8_t rs[PIGEON_NOISE_KEY_LEN];
+    int nrv = pigeon_noise_read_message1(noise, message1, message1_len, payload, sizeof(payload),
+                                         &payload_len);
+    if (nrv == PIGEON_NOISE_OK) nrv = pigeon_noise_remote_static(noise, rs);
+    pigeon_noise_handshake_free(noise);
+    size_t route_off = 0, route_len = 0;
+    bool ok = nrv == PIGEON_NOISE_OK &&
+              payload1_parse(payload, payload_len, &route_off, &route_len) &&
+              sodium_memcmp(payload, challenge, SESSION_CHALLENGE_LEN) == 0;
+    sodium_memzero(payload, sizeof(payload));
+    if (!ok) return PIGEON_ERR_HANDSHAKE;
+
+    pigeon_pairing_record rec;
+    memset(&rec, 0, sizeof(rec));
+    bool found = a->lookup(a->lookup_userdata, rs, &rec) == 0 &&
+                 lookup_record_matches(a->identity->public_key, &rec, rs);
+    pigeon_pairing_record_wipe(&rec);
+    return found ? PIGEON_OK : PIGEON_ERR_UNKNOWN_PEER;
+}
+
+// The relay's admit requests are at most PIGEON_ADMIT_REQUEST_MAX bytes;
+// a little slack lets an oversized one be read and refused rather than
+// fail the control stream.
+#define ADMIT_FRAME_CAP (PIGEON_ADMIT_REQUEST_MAX + 64)
+
+int pigeon_admission_serve(const pigeon_transport *t, pigeon_stream_handle *control,
+                           pigeon_admit_fn check, void *userdata)
+{
+    if (!t || !control || !check || !t->send_on_stream || !t->recv_on_stream) return PIGEON_ERR;
+    uint8_t frame[ADMIT_FRAME_CAP];
+    for (;;) {
+        size_t n = 0;
+        int rv = t->recv_on_stream(t->userdata, control, frame, sizeof(frame), &n);
+        if (rv == PIGEON_TRANSPORT_STREAM_END) return PIGEON_OK;
+        if (rv != 0) return PIGEON_ERR;
+        // Without a sequence number there is nothing to answer.
+        if (n < PIGEON_ADMIT_SEQ_LEN) continue;
+        uint8_t verdict[PIGEON_ADMIT_VERDICT_LEN];
+        memcpy(verdict, frame, PIGEON_ADMIT_SEQ_LEN);
+        bool accept = false;
+        size_t fixed = PIGEON_ADMIT_SEQ_LEN + PIGEON_ADMIT_CHALLENGE_LEN;
+        if (n > fixed && n - fixed <= PIGEON_ADMIT_MESSAGE1_MAX) {
+            accept = check(userdata, frame + PIGEON_ADMIT_SEQ_LEN, frame + fixed, n - fixed) ==
+                     PIGEON_OK;
+        }
+        verdict[PIGEON_ADMIT_SEQ_LEN] = accept ? PIGEON_ADMIT_ACCEPT : PIGEON_ADMIT_REJECT;
+        if (t->send_on_stream(t->userdata, control, verdict, sizeof(verdict)) != 0) {
+            return PIGEON_ERR;
+        }
+    }
 }

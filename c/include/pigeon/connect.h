@@ -6,13 +6,15 @@
 // listener / connect conveniences built on it.
 //
 // The initiator (the client) holds a pigeon_pairing_record with local
-// role initiator. It dials connect:<peer instance ID> and runs
+// role initiator. It dials connect:<peer instance ID>, reads the relay's
+// admission challenge R (pigeon.h, "Connect admission") and runs
 //
 //   initiator                                responder
 //   ---------                                ---------
 //   pigeon_session_handshake_initiator_new   pigeon_session_handshake_responder_new
 //   pigeon_session_handshake_write_message1 ->  pigeon_session_handshake_read_message1
-//      (route inside the encrypted payload)     (looks the record up by the
+//      (R and the route inside the              (looks the record up by the
+//       encrypted payload)
 //                                                initiator's authenticated
 //                                                static key; writes message 2)
 //   pigeon_session_handshake_read_message2 <-
@@ -28,8 +30,8 @@
 // blocking transport; the step calls exist so a single-threaded caller
 // (tests on the in-memory loopback) can interleave both sides.
 //
-// Nothing about the peer travels in cleartext: message 1 carries the
-// route only inside its encrypted payload, and the responder computes the
+// Nothing about the peer travels in cleartext: message 1 carries R and
+// the route only inside its encrypted payload, and the responder computes the
 // initiator's instance ID from the authenticated static key. Any failure
 // ends the handshake with no session, wipes its keys and aborts the
 // connection (application error 0x1, section 14).
@@ -37,7 +39,7 @@
 // Deadline: the core has no clock. On a transport with set_read_deadline
 // it arms PIGEON_SESSION_DEADLINE_MS, from the next byte received
 // (responder: the first byte of message 1) or from message 1 being sent
-// (initiator: just after the relay's "ok"), and clears it once the
+// (initiator: just after the relay's challenge), and clears it once the
 // session exists; a read past it fails the handshake with
 // PIGEON_ERR_TIMEOUT. A transport without the hook must enforce the
 // deadline itself (the Go SDK sets QUIC stream deadlines).
@@ -87,6 +89,11 @@ typedef struct {
     const pigeon_pairing_record   *record;
     // Initiator only: the route (NULL or "" = the default service).
     const char                    *route;
+    // Initiator only: the relay's admission challenge R
+    // (PIGEON_ADMIT_CHALLENGE_LEN bytes, copied), which message 1's
+    // payload carries first. A transport with no relay (in-memory tests)
+    // supplies its own.
+    const uint8_t                 *challenge;
 
     // Responder only: the record lookup.
     pigeon_pairing_lookup_fn       lookup;
@@ -104,8 +111,9 @@ typedef struct {
 
 typedef struct pigeon_session_handshake pigeon_session_handshake; // opaque
 
-// Initiator. Fails with PIGEON_ERR for a missing argument, a record that
-// is not an initiator record for this identity, or an invalid route.
+// Initiator. Fails with PIGEON_ERR for a missing argument (the challenge
+// included), a record that is not an initiator record for this identity,
+// or an invalid route.
 int pigeon_session_handshake_initiator_new(const pigeon_session_handshake_args *args,
                                            pigeon_session_handshake **out);
 
@@ -113,12 +121,15 @@ int pigeon_session_handshake_initiator_new(const pigeon_session_handshake_args *
 int pigeon_session_handshake_responder_new(const pigeon_session_handshake_args *args,
                                            pigeon_session_handshake **out);
 
-// Initiator: write message 1 (97..225 bytes).
+// Initiator: write message 1 (129..257 bytes): payload R || RL || route.
 int pigeon_session_handshake_write_message1(pigeon_session_handshake *hs);
 
 // Responder: read message 1 (its length checked before any DH), find
 // the record for the initiator's static key, and write message 2 (48
-// bytes). PIGEON_ERR_UNKNOWN_PEER when no record matches,
+// bytes). The payload's leading R is the relay's admission challenge,
+// which the backend checked before the relay matched this listen
+// (pigeon_session_admit_check); here it is skipped.
+// PIGEON_ERR_UNKNOWN_PEER when no record matches,
 // PIGEON_ERR_HANDSHAKE for a bad message, or a transport error.
 int pigeon_session_handshake_read_message1(pigeon_session_handshake *hs);
 
@@ -141,6 +152,28 @@ void pigeon_session_handshake_free(pigeon_session_handshake *hs);
 // instance ID and route are set (pigeon_session_peer_* / _route).
 int pigeon_session_connect(const pigeon_session_handshake_args *args, pigeon_session **out);
 int pigeon_session_accept(const pigeon_session_handshake_args *args, pigeon_session **out);
+
+// --- Connect admission (🎯T97.7, docs/protocol-v2.md section 5.5) ---
+
+typedef struct {
+    const pigeon_noise_static_key *identity; // the backend's static key
+    pigeon_pairing_lookup_fn       lookup;   // as in the handshake
+    void                          *lookup_userdata;
+} pigeon_session_admit_args;
+
+// The backend's admission check for a session instance, with the
+// pigeon_admit_fn signature (userdata is a pigeon_session_admit_args *).
+// Stateless: it runs the responder's message 1 processing (its length
+// checked first, then two DH operations), requires the payload to start
+// with challenge and to hold a valid route, and requires a
+// responder-role record for the initiator's static key. Returns
+// PIGEON_OK to admit, PIGEON_ERR_HANDSHAKE for a message that fails,
+// PIGEON_ERR_UNKNOWN_PEER when there is no record, PIGEON_ERR for a
+// missing argument. Nothing is sent; the listener's handshake later
+// processes the same message 1 again in full.
+int pigeon_session_admit_check(void *userdata,
+                               const uint8_t challenge[PIGEON_ADMIT_CHALLENGE_LEN],
+                               const uint8_t *message1, size_t message1_len);
 
 // --- Multi-client listener ---
 //
@@ -172,8 +205,14 @@ typedef int (*pigeon_listen_dialer)(void *userdata,
 
 typedef struct {
     // The register control transport, kept open for the instance's
-    // lifetime (no traffic flows on it). Copied.
+    // lifetime. Copied.
     const pigeon_transport        *control;
+    // Its primary stream, on which the relay sends admit requests. When
+    // set, pigeon_listener_init starts a thread that answers them with
+    // pigeon_session_admit_check (so lookup must be safe to call from it
+    // while accept runs), and pigeon_listener_close stops and joins it.
+    // NULL = no admission (a transport with no relay).
+    pigeon_stream_handle          *control_primary;
     // This backend's static key (copied); its userdata must outlive the
     // listener. The instance ID the listener serves is derived from it.
     const pigeon_noise_static_key *identity;
@@ -206,8 +245,10 @@ const char *pigeon_listener_instance_id(const pigeon_listener *l);
 // or a closed listener).
 int pigeon_listener_accept(pigeon_listener *l, pigeon_session **out_session);
 
-// Close the register control transport and free the listener. Sessions
-// it returned are unaffected. NULL is ignored.
+// Close the register control transport (an owned one is closed, a
+// borrowed one aborted, to stop the admission thread), join the
+// admission thread and free the listener. Sessions it returned are
+// unaffected. NULL is ignored.
 void pigeon_listener_close(pigeon_listener *l);
 
 // --- pigeon_register / pigeon_connect (ngtcp2) ---
@@ -275,8 +316,9 @@ typedef struct {
     int                          lan_timeout_ms;
 } pigeon_connect_args;
 
-// Dial connect:<record's peer instance ID> over ngtcp2 and run the
-// session handshake as the initiator. Returns 0 and a connection whose
+// Dial connect:<record's peer instance ID> over ngtcp2, read the relay's
+// admission challenge, and run the session handshake as the initiator.
+// Returns 0 and a connection whose
 // session (pigeon_connect_session) has sent its confirm record.
 //
 // After a LAN upgrade the backend closes the relay connection; the

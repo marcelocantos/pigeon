@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -16,7 +18,9 @@ import (
 // RelayLimits bounds what peers can hold on a relay. A peer that has not
 // yet sent its greeting is unauthenticated, so the greeting phase has a
 // deadline, a size cap and a ceiling on how many connections may be in it
-// at once. After the greeting, instances, parked listens, waiting connects
+// at once, overall and per source. A connect stays unauthenticated until
+// the backend admits its message 1 (docs/protocol-v2.md section 5.5).
+// After that, instances, parked listens, admit requests, waiting connects
 // and bridges each have a ceiling; a request beyond one is refused rather
 // than queued.
 //
@@ -25,17 +29,24 @@ type RelayLimits struct {
 	// GreetingTimeout bounds the time from accepting a connection to
 	// reading its complete greeting.
 	GreetingTimeout time.Duration
-	// FirstMessageTimeout bounds the time from matching a client to a
-	// listen to the client's first primary-stream message (handshake
-	// message 1). The backend's handshake deadline starts at that first
-	// byte, so without this a client that connects and stays silent
-	// would hold the backend's listen indefinitely.
+	// FirstMessageTimeout bounds the time from the relay's admission
+	// challenge to the client's handshake message 1 (docs/protocol-v2.md
+	// section 5.5). No listen is touched while the relay waits.
 	FirstMessageTimeout time.Duration
+	// AdmitTimeout bounds the time from sending an admit request to the
+	// backend to reading its verdict; on expiry the connect is refused.
+	AdmitTimeout time.Duration
 	// MaxGreetingSize caps the greeting frame in bytes.
 	MaxGreetingSize int
-	// MaxHandshaking caps connections that are still in the greeting or
-	// in the relay's key-proof challenge.
+	// MaxHandshaking caps connections that are still in the greeting,
+	// the relay's key-proof challenge or waiting for message 1 after the
+	// admission challenge.
 	MaxHandshaking int
+	// MaxPerSource caps the connections from one source (an IPv4
+	// address, or an IPv6 /64) that are not yet authenticated: in the
+	// greeting, the key proof, or a connect's admission (from the
+	// challenge to the backend's verdict).
+	MaxPerSource int
 	// MaxInstances caps registered instances.
 	MaxInstances int
 	// MaxListens caps parked listens across all instances, and
@@ -45,11 +56,13 @@ type RelayLimits struct {
 	MaxListensPerInstance int
 	// MaxWaiters caps connects waiting for a parked listen across all
 	// instances, and MaxWaitersPerInstance caps them for one instance.
+	// The same two ceilings bound admit requests waiting for a backend's
+	// verdict, counted separately.
 	MaxWaiters            int
 	MaxWaitersPerInstance int
-	// MaxBridges caps admitted connects: a connect holds a slot from
-	// passing its instance-ID and admission checks, through any wait for
-	// a listen, to the end of its bridge.
+	// MaxBridges caps admitted connects: a connect holds a slot from the
+	// backend's accept verdict, through any wait for a listen, to the
+	// end of its bridge.
 	MaxBridges int
 }
 
@@ -59,8 +72,10 @@ func DefaultRelayLimits() RelayLimits {
 	return RelayLimits{
 		GreetingTimeout:       10 * time.Second,
 		FirstMessageTimeout:   10 * time.Second,
+		AdmitTimeout:          5 * time.Second,
 		MaxGreetingSize:       4096,
 		MaxHandshaking:        256,
+		MaxPerSource:          16,
 		MaxInstances:          1024,
 		MaxListens:            4096,
 		MaxListensPerInstance: 4 * listenPoolSize,
@@ -78,6 +93,12 @@ func (l RelayLimits) withDefaults() RelayLimits {
 	}
 	if l.FirstMessageTimeout <= 0 {
 		l.FirstMessageTimeout = d.FirstMessageTimeout
+	}
+	if l.AdmitTimeout <= 0 {
+		l.AdmitTimeout = d.AdmitTimeout
+	}
+	if l.MaxPerSource <= 0 {
+		l.MaxPerSource = d.MaxPerSource
 	}
 	if l.MaxGreetingSize <= 0 {
 		l.MaxGreetingSize = d.MaxGreetingSize
@@ -149,6 +170,71 @@ func validInstanceID(id string) bool {
 type deadlineReader interface {
 	io.Reader
 	SetReadDeadline(time.Time) error
+}
+
+// sourceKey names the source a per-source limit counts: the IPv4
+// address, or the /64 of an IPv6 address. "" for an address it cannot
+// parse, which then shares one slot pool.
+func sourceKey(addr net.Addr) string {
+	switch a := addr.(type) {
+	case *net.UDPAddr:
+		return sourceKeyIP(a.IP)
+	case *net.TCPAddr:
+		return sourceKeyIP(a.IP)
+	case nil:
+		return ""
+	}
+	return sourceKeyHostPort(addr.String())
+}
+
+// sourceKeyHostPort is sourceKey for a "host:port" string (an HTTP
+// request's RemoteAddr).
+func sourceKeyHostPort(hostPort string) string {
+	host, _, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		return ""
+	}
+	return sourceKeyIP(net.ParseIP(host))
+}
+
+func sourceKeyIP(ip net.IP) string {
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4.String()
+	}
+	if ip16 := ip.To16(); ip16 != nil {
+		return ip16.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	}
+	return ""
+}
+
+// sourceGauges counts unauthenticated connections per source.
+type sourceGauges struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+// take claims one slot for key if fewer than max are held, and returns
+// its release (idempotent), or nil when the source is at its ceiling.
+func (g *sourceGauges) take(key string, max int) func() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.n == nil {
+		g.n = make(map[string]int)
+	}
+	if g.n[key] >= max {
+		return nil
+	}
+	g.n[key]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			if g.n[key]--; g.n[key] <= 0 {
+				delete(g.n, key)
+			}
+		})
+	}
 }
 
 // readGreeting reads the length-prefixed greeting from the primary stream

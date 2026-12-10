@@ -116,7 +116,7 @@ final class RelayE2ETests: XCTestCase {
         let (control, id) = try await register()
         defer { control.cancel() }
         let backend = try await listen(id)
-        let client = try await connect(id)
+        let client = try await connect(id, control: control, backend: backend)
 
         try await writeMsg(client, Data("hello from swift".utf8))
         let msg = try await readMsg(backend)
@@ -133,7 +133,7 @@ final class RelayE2ETests: XCTestCase {
         let (control, id) = try await register()
         defer { control.cancel() }
         let backend = try await listen(id)
-        let client = try await connect(id)
+        let client = try await connect(id, control: control, backend: backend)
 
         for i in 0..<10 {
             try await writeMsg(client, Data("msg-\(i)".utf8))
@@ -408,17 +408,30 @@ final class RelayE2ETests: XCTestCase {
         return c
     }
 
-    /// Connect a client to `id` (T45 `connect`). The relay writes an "ok"
-    /// ack once it has matched a parked backend `listen` and the bridge is
-    /// live; after that the connection is a clean end-to-end pipe.
-    private func connect(_ id: String) async throws -> NWConnection {
+    /// Connect a client to `id` (T45 `connect`) through admission
+    /// (docs/protocol-v2.md section 5.5): the relay answers with a
+    /// 32-byte challenge R; the client sends a message 1 (here a
+    /// pairing-length stand-in, since the instance is relay-assigned);
+    /// the relay asks the backend on its control connection with
+    /// seq || R || message 1; this test backend accepts; and the relay
+    /// hands message 1 to the parked listen as its first frame. After
+    /// that the connection is a clean end-to-end pipe.
+    private func connect(_ id: String, control: NWConnection, backend: NWConnection) async throws -> NWConnection {
         let c = try await quicConnect()
         try await writeMsg(c, PigeonWire.encodeRelayGreetingConnect(instanceId: id))
-        let ack = try await readMsg(c)
-        guard String(decoding: ack, as: UTF8.self) == "ok" else {
+        let challenge = try await readMsg(c)
+        guard challenge.count == 32 else {
             throw NSError(domain: "Connect", code: 0,
-                          userInfo: [NSLocalizedDescriptionKey: "expected ok ack, got \(ack.count) bytes"])
+                          userInfo: [NSLocalizedDescriptionKey: "expected a 32-byte challenge, got \(challenge.count) bytes"])
         }
+        let message1 = Data(repeating: 0x5a, count: 128)
+        try await writeMsg(c, message1)
+        let request = try await readMsg(control)
+        XCTAssertEqual(request.count, 8 + 32 + message1.count, "admit request is seq || R || message 1")
+        XCTAssertEqual(request.subdata(in: 8..<40), challenge, "admit request carries the client's R")
+        try await writeMsg(control, request.prefix(8) + Data([0x01]))
+        let first = try await readMsg(backend)
+        XCTAssertEqual(first, message1, "the listen's first frame is the admitted message 1")
         return c
     }
 

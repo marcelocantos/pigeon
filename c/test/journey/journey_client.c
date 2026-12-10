@@ -164,6 +164,7 @@ static int pair_and_store(char code[PIGEON_PAIRING_CODE_LEN + 1])
         .token = token, .identity = &key,
         .transport = pigeon_ngtcp2_as_transport(conn),
         .primary = pigeon_ngtcp2_transport_primary_handle(conn),
+        .challenge = pigeon_ngtcp2_transport_admit_challenge(conn), // section 5.5
     };
     pigeon_pairing *p = NULL;
     pigeon_pairing_record rec;

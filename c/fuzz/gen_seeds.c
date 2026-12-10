@@ -162,9 +162,10 @@ static void session_seeds(void)
 {
     uint8_t m[512], f[64];
     seed s = {0};
-    // Responder: message 1 (route ""), confirm record, then traffic.
+    // Responder: message 1 (R, route ""), confirm record, then traffic.
+    // Payload 1 is R || RL || route (sections 5.5 and 6.7).
     put_u8(&s, 0x04);
-    const uint8_t route_empty[1] = {0};
+    const uint8_t route_empty[33] = {[0] = 0x52, [32] = 0};
     ev(&s, EV_PRIMARY, m, message1(m, route_empty, sizeof(route_empty)));
     ev(&s, EV_PRIMARY, f, rec(f, PIGEON_RECORD_TYPE_DATA, NULL, 0));
     session_traffic(&s);
@@ -173,7 +174,7 @@ static void session_seeds(void)
     // Responder with a route.
     s.n = 0;
     put_u8(&s, 0x00);
-    const uint8_t route[4] = {3, 'a', 'p', 'i'};
+    const uint8_t route[36] = {[0] = 0x52, [32] = 3, 'a', 'p', 'i'};
     ev(&s, EV_PRIMARY, m, message1(m, route, sizeof(route)));
     ev(&s, EV_PRIMARY, f, rec(f, PIGEON_RECORD_TYPE_DATA, NULL, 0));
     ev(&s, EV_FIN(0), NULL, 0);
@@ -196,7 +197,8 @@ static void pairing_seeds(void)
     seed s = {0};
     // Responder, accepting, via pigeon_pairing_finish.
     put_u8(&s, 0x02);
-    ev(&s, EV_PRIMARY, m, message1(m, NULL, 0));
+    const uint8_t challenge[32] = {0x52}; // payload 1 is R (section 5.5)
+    ev(&s, EV_PRIMARY, m, message1(m, challenge, sizeof(challenge)));
     ev(&s, EV_PRIMARY, f, rec(f, PIGEON_RECORD_TYPE_DATA, NULL, 0)); // confirm
     pigeon_record_cipher c = {.counter = 0};
     size_t n = 0;

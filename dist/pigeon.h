@@ -614,6 +614,51 @@ int pigeon_datagram_recv(pigeon_datagram *d,
 // See pigeon/connect.h: the v2 "session" handshake (docs/protocol-v2.md
 // section 10) that builds a pigeon_session from a stored pairing record.
 
+// --- Connect admission (🎯T97.7, docs/protocol-v2.md section 5.5) ---
+//
+// The relay answers connect:<id> with a fresh challenge R
+// (PIGEON_ADMIT_CHALLENGE_LEN bytes) instead of "ok". The initiator puts
+// R as the first bytes of handshake message 1's encrypted payload and
+// sends message 1. Before the relay matches a parked listen it asks the
+// backend, on the register control stream, whether to admit it:
+//
+//   relay   -> backend: LE64(seq) || R || message 1      (admit request)
+//   backend -> relay:   LE64(seq) || verdict             (verdict, 9 bytes)
+//
+// verdict is PIGEON_ADMIT_ACCEPT or PIGEON_ADMIT_REJECT. The backend's
+// check is stateless: message 1 decrypts under its static key, its
+// payload starts with R, and the initiator's static key has a
+// responder-role pairing record (session) or the ceremony is open
+// (pairing). pigeon_session_admit_check (connect.h) and
+// pigeon_pairing_admit_check (pairing.h) are those checks.
+
+#define PIGEON_ADMIT_CHALLENGE_LEN 32
+#define PIGEON_ADMIT_SEQ_LEN       8
+#define PIGEON_ADMIT_VERDICT_LEN   (PIGEON_ADMIT_SEQ_LEN + 1)
+#define PIGEON_ADMIT_ACCEPT        0x01
+#define PIGEON_ADMIT_REJECT        0x00
+// The largest message 1 (session, 128-byte route): 96 + 32 + 1 + 128.
+#define PIGEON_ADMIT_MESSAGE1_MAX  257
+#define PIGEON_ADMIT_REQUEST_MAX \
+    (PIGEON_ADMIT_SEQ_LEN + PIGEON_ADMIT_CHALLENGE_LEN + PIGEON_ADMIT_MESSAGE1_MAX)
+
+// A backend's admission check: PIGEON_OK admits the connect, anything
+// else refuses it. It must not keep state and must be safe to call from
+// the thread serving the control stream while other threads accept.
+typedef int (*pigeon_admit_fn)(void *userdata,
+                               const uint8_t challenge[PIGEON_ADMIT_CHALLENGE_LEN],
+                               const uint8_t *message1, size_t message1_len);
+
+// Serves admit requests on the register control stream until it ends:
+// reads each request, runs check, and writes the verdict. A request too
+// short to hold a sequence number is ignored; one that holds a sequence
+// number but no well-formed R and message 1 is refused. Returns
+// PIGEON_OK when the stream ended cleanly, PIGEON_ERR when the transport
+// failed or was closed (which is how a caller stops it).
+int pigeon_admission_serve(const pigeon_transport *transport,
+                           pigeon_stream_handle *control,
+                           pigeon_admit_fn check, void *userdata);
+
 #endif // PIGEON_H
 
 #ifndef PIGEON_H_AMALGAMATED_EXTRAS
@@ -1028,9 +1073,10 @@ void pigeon_noise_result_free(pigeon_noise_result *r);
 // The responder (the device that shows the QR code) mints a token: its
 // static public key, a one-time 32-byte psk, an expiry, the relay-
 // assigned instance ID P it parks listens on, and the relay URL. The
-// initiator (the device that scans it) dials connect:P and both run
-// Noise_IKpsk2 with prologue "pigeon/v2" || "pair" || P on the bridged
-// primary stream:
+// initiator (the device that scans it) dials connect:P, reads the
+// relay's admission challenge R (pigeon.h, "Connect admission"), and
+// both run Noise_IKpsk2 with prologue "pigeon/v2" || "pair" || P on the
+// bridged primary stream; message 1's payload is R:
 //
 //   initiator                                responder
 //   ---------                                ---------
@@ -1097,7 +1143,7 @@ extern "C" {
 #define PIGEON_PAIRING_CODE_LEN 6
 
 // The handshake deadline (section 14): on the responder from the first
-// byte of message 1, on the initiator from the relay's "ok".
+// byte of message 1, on the initiator from the relay's challenge.
 #define PIGEON_PAIRING_DEADLINE_MS 10000
 
 // Stored pairing record (section 9).
@@ -1206,6 +1252,10 @@ typedef struct {
     // vtable is copied.
     const pigeon_transport        *transport;
     pigeon_stream_handle          *primary;
+    // Initiator only (required): the relay's admission challenge R
+    // (PIGEON_ADMIT_CHALLENGE_LEN bytes, copied), message 1's payload.
+    // A transport with no relay (in-memory tests) supplies its own.
+    const uint8_t                 *challenge;
 } pigeon_pairing_args;
 
 // Initiator: fails with PIGEON_ERR_TOKEN_EXPIRED for an expired token
@@ -1216,11 +1266,13 @@ int pigeon_pairing_initiator_new(const pigeon_pairing_args *args, pigeon_pairing
 // PIGEON_ERR_TOKEN_EXPIRED or PIGEON_ERR_TOKEN_USED before any I/O.
 int pigeon_pairing_responder_new(const pigeon_pairing_args *args, pigeon_pairing **out);
 
-// Initiator: write message 1 (96 bytes).
+// Initiator: write message 1 (128 bytes; the payload is R).
 int pigeon_pairing_write_message1(pigeon_pairing *p);
 
-// Responder: read message 1 (exactly 96 bytes, checked before any DH),
-// then write message 2 with a fresh pairing secret. Re-checks the
+// Responder: read message 1 (exactly 128 bytes, checked before any DH),
+// then write message 2 with a fresh pairing secret. The payload, R, was
+// checked by pigeon_pairing_admit_check before the relay matched this
+// listen; here only its length is. Re-checks the
 // token's expiry and use after the read. Returns PIGEON_ERR_HANDSHAKE
 // for a bad message, PIGEON_ERR_TOKEN_EXPIRED / _USED, or a transport
 // error.
@@ -1282,6 +1334,25 @@ int pigeon_pairing_get_record(const pigeon_pairing *p, pigeon_pairing_record *ou
 
 bool pigeon_pairing_aborted(const pigeon_pairing *p);
 
+// --- Connect admission (🎯T97.7, docs/protocol-v2.md section 5.5) ---
+
+typedef struct {
+    pigeon_pairing_token          *token;    // the ceremony's token (responder)
+    const pigeon_noise_static_key *identity; // the responder's static key
+} pigeon_pairing_admit_args;
+
+// The responder's admission check for a pairing instance, with the
+// pigeon_admit_fn signature (userdata is a pigeon_pairing_admit_args *).
+// Stateless: the ceremony must be open (PIGEON_ERR_TOKEN_EXPIRED,
+// PIGEON_ERR_TOKEN_USED otherwise), message 1 must be 128 bytes
+// (checked before any DH), decrypt under the token's prologue and
+// static key, and carry exactly challenge as its payload
+// (PIGEON_ERR_HANDSHAKE otherwise). The psk is not used. Returns
+// PIGEON_OK to admit.
+int pigeon_pairing_admit_check(void *userdata,
+                               const uint8_t challenge[PIGEON_ADMIT_CHALLENGE_LEN],
+                               const uint8_t *message1, size_t message1_len);
+
 // Wipe every key and free. Does not close the transport. NULL is ignored.
 void pigeon_pairing_free(pigeon_pairing *p);
 
@@ -1299,13 +1370,15 @@ void pigeon_pairing_free(pigeon_pairing *p);
 // listener / connect conveniences built on it.
 //
 // The initiator (the client) holds a pigeon_pairing_record with local
-// role initiator. It dials connect:<peer instance ID> and runs
+// role initiator. It dials connect:<peer instance ID>, reads the relay's
+// admission challenge R (pigeon.h, "Connect admission") and runs
 //
 //   initiator                                responder
 //   ---------                                ---------
 //   pigeon_session_handshake_initiator_new   pigeon_session_handshake_responder_new
 //   pigeon_session_handshake_write_message1 ->  pigeon_session_handshake_read_message1
-//      (route inside the encrypted payload)     (looks the record up by the
+//      (R and the route inside the              (looks the record up by the
+//       encrypted payload)
 //                                                initiator's authenticated
 //                                                static key; writes message 2)
 //   pigeon_session_handshake_read_message2 <-
@@ -1321,8 +1394,8 @@ void pigeon_pairing_free(pigeon_pairing *p);
 // blocking transport; the step calls exist so a single-threaded caller
 // (tests on the in-memory loopback) can interleave both sides.
 //
-// Nothing about the peer travels in cleartext: message 1 carries the
-// route only inside its encrypted payload, and the responder computes the
+// Nothing about the peer travels in cleartext: message 1 carries R and
+// the route only inside its encrypted payload, and the responder computes the
 // initiator's instance ID from the authenticated static key. Any failure
 // ends the handshake with no session, wipes its keys and aborts the
 // connection (application error 0x1, section 14).
@@ -1330,7 +1403,7 @@ void pigeon_pairing_free(pigeon_pairing *p);
 // Deadline: the core has no clock. On a transport with set_read_deadline
 // it arms PIGEON_SESSION_DEADLINE_MS, from the next byte received
 // (responder: the first byte of message 1) or from message 1 being sent
-// (initiator: just after the relay's "ok"), and clears it once the
+// (initiator: just after the relay's challenge), and clears it once the
 // session exists; a read past it fails the handshake with
 // PIGEON_ERR_TIMEOUT. A transport without the hook must enforce the
 // deadline itself (the Go SDK sets QUIC stream deadlines).
@@ -1377,6 +1450,11 @@ typedef struct {
     const pigeon_pairing_record   *record;
     // Initiator only: the route (NULL or "" = the default service).
     const char                    *route;
+    // Initiator only: the relay's admission challenge R
+    // (PIGEON_ADMIT_CHALLENGE_LEN bytes, copied), which message 1's
+    // payload carries first. A transport with no relay (in-memory tests)
+    // supplies its own.
+    const uint8_t                 *challenge;
 
     // Responder only: the record lookup.
     pigeon_pairing_lookup_fn       lookup;
@@ -1394,8 +1472,9 @@ typedef struct {
 
 typedef struct pigeon_session_handshake pigeon_session_handshake; // opaque
 
-// Initiator. Fails with PIGEON_ERR for a missing argument, a record that
-// is not an initiator record for this identity, or an invalid route.
+// Initiator. Fails with PIGEON_ERR for a missing argument (the challenge
+// included), a record that is not an initiator record for this identity,
+// or an invalid route.
 int pigeon_session_handshake_initiator_new(const pigeon_session_handshake_args *args,
                                            pigeon_session_handshake **out);
 
@@ -1403,12 +1482,15 @@ int pigeon_session_handshake_initiator_new(const pigeon_session_handshake_args *
 int pigeon_session_handshake_responder_new(const pigeon_session_handshake_args *args,
                                            pigeon_session_handshake **out);
 
-// Initiator: write message 1 (97..225 bytes).
+// Initiator: write message 1 (129..257 bytes): payload R || RL || route.
 int pigeon_session_handshake_write_message1(pigeon_session_handshake *hs);
 
 // Responder: read message 1 (its length checked before any DH), find
 // the record for the initiator's static key, and write message 2 (48
-// bytes). PIGEON_ERR_UNKNOWN_PEER when no record matches,
+// bytes). The payload's leading R is the relay's admission challenge,
+// which the backend checked before the relay matched this listen
+// (pigeon_session_admit_check); here it is skipped.
+// PIGEON_ERR_UNKNOWN_PEER when no record matches,
 // PIGEON_ERR_HANDSHAKE for a bad message, or a transport error.
 int pigeon_session_handshake_read_message1(pigeon_session_handshake *hs);
 
@@ -1431,6 +1513,28 @@ void pigeon_session_handshake_free(pigeon_session_handshake *hs);
 // instance ID and route are set (pigeon_session_peer_* / _route).
 int pigeon_session_connect(const pigeon_session_handshake_args *args, pigeon_session **out);
 int pigeon_session_accept(const pigeon_session_handshake_args *args, pigeon_session **out);
+
+// --- Connect admission (🎯T97.7, docs/protocol-v2.md section 5.5) ---
+
+typedef struct {
+    const pigeon_noise_static_key *identity; // the backend's static key
+    pigeon_pairing_lookup_fn       lookup;   // as in the handshake
+    void                          *lookup_userdata;
+} pigeon_session_admit_args;
+
+// The backend's admission check for a session instance, with the
+// pigeon_admit_fn signature (userdata is a pigeon_session_admit_args *).
+// Stateless: it runs the responder's message 1 processing (its length
+// checked first, then two DH operations), requires the payload to start
+// with challenge and to hold a valid route, and requires a
+// responder-role record for the initiator's static key. Returns
+// PIGEON_OK to admit, PIGEON_ERR_HANDSHAKE for a message that fails,
+// PIGEON_ERR_UNKNOWN_PEER when there is no record, PIGEON_ERR for a
+// missing argument. Nothing is sent; the listener's handshake later
+// processes the same message 1 again in full.
+int pigeon_session_admit_check(void *userdata,
+                               const uint8_t challenge[PIGEON_ADMIT_CHALLENGE_LEN],
+                               const uint8_t *message1, size_t message1_len);
 
 // --- Multi-client listener ---
 //
@@ -1462,8 +1566,14 @@ typedef int (*pigeon_listen_dialer)(void *userdata,
 
 typedef struct {
     // The register control transport, kept open for the instance's
-    // lifetime (no traffic flows on it). Copied.
+    // lifetime. Copied.
     const pigeon_transport        *control;
+    // Its primary stream, on which the relay sends admit requests. When
+    // set, pigeon_listener_init starts a thread that answers them with
+    // pigeon_session_admit_check (so lookup must be safe to call from it
+    // while accept runs), and pigeon_listener_close stops and joins it.
+    // NULL = no admission (a transport with no relay).
+    pigeon_stream_handle          *control_primary;
     // This backend's static key (copied); its userdata must outlive the
     // listener. The instance ID the listener serves is derived from it.
     const pigeon_noise_static_key *identity;
@@ -1496,8 +1606,10 @@ const char *pigeon_listener_instance_id(const pigeon_listener *l);
 // or a closed listener).
 int pigeon_listener_accept(pigeon_listener *l, pigeon_session **out_session);
 
-// Close the register control transport and free the listener. Sessions
-// it returned are unaffected. NULL is ignored.
+// Close the register control transport (an owned one is closed, a
+// borrowed one aborted, to stop the admission thread), join the
+// admission thread and free the listener. Sessions it returned are
+// unaffected. NULL is ignored.
 void pigeon_listener_close(pigeon_listener *l);
 
 // --- pigeon_register / pigeon_connect (ngtcp2) ---
@@ -1565,8 +1677,9 @@ typedef struct {
     int                          lan_timeout_ms;
 } pigeon_connect_args;
 
-// Dial connect:<record's peer instance ID> over ngtcp2 and run the
-// session handshake as the initiator. Returns 0 and a connection whose
+// Dial connect:<record's peer instance ID> over ngtcp2, read the relay's
+// admission challenge, and run the session handshake as the initiator.
+// Returns 0 and a connection whose
 // session (pigeon_connect_session) has sent its confirm record.
 //
 // After a LAN upgrade the backend closes the relay connection; the

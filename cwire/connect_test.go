@@ -181,6 +181,7 @@ func runHandshake(t *testing.T, client, backend crypto.Identity, crec *crypto.Pa
 		primary, _ := ta.OpenStream()
 		r.client, r.clientErr = cwire.Connect(&cwire.ConnectArgs{
 			Ref: refA, Primary: primary, Identity: client, Record: crec, Route: route, Datagrams: dgs,
+			Challenge: testChallenge,
 		})
 		if r.clientErr != nil {
 			_ = ta.CloseStream(primary) // releases a backend waiting for the confirm
@@ -309,6 +310,10 @@ func TestWrongPairingSecretFails(t *testing.T) {
 	}
 }
 
+// testChallenge stands in for the relay's admission challenge
+// (docs/protocol-v2.md section 5.5): these tests have no relay.
+var testChallenge = []byte("pigeon-test-admission-challenge!")
+
 func TestConnectRejectsBadArguments(t *testing.T) {
 	client, _, crec, brec := pairedIdentities(t)
 	ta, _ := newBpipeTransportPair()
@@ -316,10 +321,12 @@ func TestConnectRejectsBadArguments(t *testing.T) {
 	defer ref.Close()
 	primary, _ := ta.OpenStream()
 	for name, args := range map[string]*cwire.ConnectArgs{
-		"responder record": {Ref: ref, Primary: primary, Identity: client, Record: brec},
-		"long route":       {Ref: ref, Primary: primary, Identity: client, Record: crec, Route: strings.Repeat("r", cwire.MaxRoute+1)},
-		"NUL in route":     {Ref: ref, Primary: primary, Identity: client, Record: crec, Route: "a\x00b"},
-		"no identity":      {Ref: ref, Primary: primary, Record: crec},
+		"responder record": {Ref: ref, Primary: primary, Identity: client, Record: brec, Challenge: testChallenge},
+		"long route":       {Ref: ref, Primary: primary, Identity: client, Record: crec, Route: strings.Repeat("r", cwire.MaxRoute+1), Challenge: testChallenge},
+		"NUL in route":     {Ref: ref, Primary: primary, Identity: client, Record: crec, Route: "a\x00b", Challenge: testChallenge},
+		"no identity":      {Ref: ref, Primary: primary, Record: crec, Challenge: testChallenge},
+		"no challenge":     {Ref: ref, Primary: primary, Identity: client, Record: crec},
+		"short challenge":  {Ref: ref, Primary: primary, Identity: client, Record: crec, Challenge: testChallenge[:31]},
 	} {
 		if s, err := cwire.Connect(args); err == nil {
 			s.Close()
