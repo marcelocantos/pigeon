@@ -624,6 +624,13 @@ static void ngtcp2_seeds(void)
         uint8_t d[16] = {9};
         ng_data(&s, NG_DGRAM_IN, 0, d, sizeof(d));
         ng_data(&s, NG_DGRAM_IN, 1, d, sizeof(d));
+        // A frame arrives and is read (the confirm record), then two more
+        // datagrams: the discard keeps those and drops the first two.
+        ng_data(&s, NG_DATA, NG_PRIMARY_ARG, frame, sizeof(frame));
+        ng_op(&s, NG_READ, NG_PRIMARY_ARG);
+        put_u16(&s, 8);
+        ng_data(&s, NG_DGRAM_IN, 2, d, sizeof(d));
+        ng_data(&s, NG_DGRAM_IN, 3, d, sizeof(d));
         ng_op(&s, NG_DISCARD, 0);
         ng_op(&s, NG_DGRAM_READ, 0);
         put_u16(&s, 64);

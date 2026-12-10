@@ -221,6 +221,7 @@ typedef struct {
     pigeon_ngtcp2_chunk  *send_head;    // unacknowledged chunks, by offset
     pigeon_ngtcp2_chunk  *send_tail;
     uint64_t              send_next;    // stream offset of the next byte to queue
+    uint64_t              data_mark;    // dgram_arrivals when its latest bytes arrived
 } pigeon_ngtcp2_stream_slot;
 
 // All transport state.  Zero-initialize before calling pigeon_ngtcp2_transport_init.
@@ -263,6 +264,13 @@ typedef struct pigeon_ngtcp2_transport {
     size_t    dgram_len[PIGEON_NGTCP2_DGRAM_QUEUE];
     int       dgram_head;
     int       dgram_count;
+    // Arrival numbers (section 7): each queued datagram's, and the count so
+    // far. discard_datagrams drops those that arrived before the last
+    // stream frame the core read (read_mark), the confirm record on a
+    // responder, and keeps ones that arrived after it in the same batch.
+    uint64_t  dgram_seq[PIGEON_NGTCP2_DGRAM_QUEUE];
+    uint64_t  dgram_arrivals;
+    uint64_t  read_mark;
 
     // ---- read deadline (set_read_deadline, 🎯T73.12) ----
     uint64_t  read_deadline_ns;   // CLOCK_MONOTONIC; 0 = none
