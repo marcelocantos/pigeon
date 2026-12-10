@@ -15,6 +15,7 @@ import (
 
 // ENT-006 / 🎯T60.6: PathSwitch TLC is in bullseye; checked cfg invariants are
 // non-tautological; negative oracle fixtures exist. Go executor dispatch remains out of scope.
+// 🎯T97.1: the cfg checks every property the YAML declares.
 
 var pathSwitchCfgSemanticInvariants = []string{
 	"BackoffBounded",
@@ -37,7 +38,7 @@ func TestT60_6MakefileBullseyeRunsPathSwitchTLC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, needle := range []string{"for mod in PairingCeremony SessionMachine PathSwitch", "check_mutant PathSwitch "} {
+	for _, needle := range []string{"models=(PairingCeremony SessionMachine PathSwitch", "check_mutant PathSwitch "} {
 		if !strings.Contains(string(script), needle) {
 			t.Fatalf("scripts/ci-run-tlc.sh missing %q", needle)
 		}
@@ -59,6 +60,45 @@ func TestT60_6PathSwitchCfgListsSemanticInvariants(t *testing.T) {
 }
 
 var pathSwitchTautologyOnly = regexp.MustCompile(`^[a-z_]+ \\in \{`)
+
+// 🎯T97.1: PathSwitch.cfg checks exactly the properties pathswitch.yaml
+// declares, so a property cannot sit in the YAML looking checked.
+func TestPathSwitchCfgChecksEveryYAMLProperty(t *testing.T) {
+	root := repoRoot(t)
+	p, err := protocol.LoadYAML(filepath.Join(root, "protocol", "pathswitch.yaml"))
+	if err != nil {
+		t.Fatalf("LoadYAML pathswitch.yaml: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(root, "formal", "PathSwitch.cfg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// INVARIANTS is the cfg's last section: every name after it, outside
+	// comments, is a checked invariant.
+	_, after, ok := strings.Cut(string(b), "\nINVARIANTS")
+	if !ok {
+		t.Fatal("formal/PathSwitch.cfg has no INVARIANTS section")
+	}
+	listed := map[string]bool{}
+	for _, line := range strings.Split(after, "\n") {
+		line, _, _ = strings.Cut(line, `\*`)
+		for _, name := range strings.Fields(line) {
+			listed[name] = true
+		}
+	}
+	for _, prop := range p.Properties {
+		if prop.Kind != protocol.Invariant {
+			t.Fatalf("%s is a %v property; PathSwitch.cfg checks invariants only", prop.Name, prop.Kind)
+		}
+		if !listed[prop.Name] {
+			t.Errorf("pathswitch.yaml declares %s but formal/PathSwitch.cfg does not check it", prop.Name)
+		}
+		delete(listed, prop.Name)
+	}
+	for name := range listed {
+		t.Errorf("formal/PathSwitch.cfg checks %s, which pathswitch.yaml does not declare", name)
+	}
+}
 
 func TestT60_6PathSwitchCfgInvariantsNonTautological(t *testing.T) {
 	root := repoRoot(t)

@@ -5,8 +5,6 @@
 EXTENDS Integers, Sequences, FiniteSets, TLC
 
 \* States for backend
-backend_Paired == "backend_Paired"
-backend_SessionActive == "backend_SessionActive"
 backend_RelayConnected == "backend_RelayConnected"
 backend_CandidatesAdvertised == "backend_CandidatesAdvertised"
 backend_AltActive == "backend_AltActive"
@@ -14,8 +12,6 @@ backend_RelayBackoff == "backend_RelayBackoff"
 backend_AltDegraded == "backend_AltDegraded"
 
 \* States for client
-client_Paired == "client_Paired"
-client_SessionActive == "client_SessionActive"
 client_RelayConnected == "client_RelayConnected"
 client_PairDialing == "client_PairDialing"
 client_PairChecking == "client_PairChecking"

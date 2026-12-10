@@ -191,7 +191,11 @@ func (p *Protocol) ExportTLAPhase(w io.Writer, phaseName string) error {
 			states := collectStates(a)
 			var emitted bool
 			for _, s := range states {
-				if len(phaseStates) > 0 && !phaseStates[s] && !isNeighbour(a, s, phaseStates) {
+				// A phase spec declares only the phase's own states: no
+				// transition of the phase reaches a state outside it, and
+				// the vacuity gate (cmd/tlcgate) requires every declared
+				// state to be reachable (🎯T97.1).
+				if len(phaseStates) > 0 && !phaseStates[s] {
 					continue
 				}
 				if !emitted {
@@ -1024,18 +1028,6 @@ func acceptingState(a Actor, machineName string, event EventID) State {
 		}
 	}
 	return ""
-}
-
-func isNeighbour(a Actor, s State, phaseStates map[State]bool) bool {
-	for _, t := range a.FlattenedTransitions() {
-		if t.From == s && phaseStates[t.To] {
-			return true
-		}
-		if t.To == s && phaseStates[t.From] {
-			return true
-		}
-	}
-	return false
 }
 
 func initialForPhase(a Actor, phase *Phase) State {

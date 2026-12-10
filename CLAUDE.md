@@ -127,9 +127,18 @@ confirm record; the confirmation code and verdicts are not modelled).
 TLA+ covers lifecycle only, with no attacker: honest-run invariants of
 the pairing flow (`PairingCeremony.tla`), the session transport and path
 lifecycle (`SessionMachine.tla`) and path switching (`PathSwitch.tla`).
-`bash scripts/ci-run-tlc.sh` runs all three and, for each, a mutant made
-from the generated spec that must violate a named invariant (so a run
-that cannot go red fails); one model alone: `cd formal && ./tlc PairingCeremony`.
+`bash scripts/ci-run-tlc.sh` runs every model through the vacuity gate
+(`cmd/tlcgate`, 🎯T97.1): TLC must pass the model, and a second run must
+reach every state of every honest actor (each `X_state` variable's
+`X_S == "..."` constants), the premise of every checked `A => B` or
+`A ~> B`, and every `Reach_*` / `Premise_*` the model declares. A
+witness may be left unreached only by a `\* tlcgate: out-of-scope
+<witness> <reason>` line in the cfg. The gate must reject the March 2026
+pairing model (`formal/testdata/march2026`), which TLC passes although
+its server never leaves Idle. Each model also has a mutant made from the
+spec that must violate a named invariant (so a run that cannot go red
+fails); one model alone: `cd formal && ./tlc PairingCeremony`, or
+`GOWORK=off go run ./cmd/tlcgate formal/PathSwitch.tla` with the gate.
 
 ### Swift Package (`Package.swift`, `Sources/PigeonCore/`, `Sources/Pigeon/`)
 

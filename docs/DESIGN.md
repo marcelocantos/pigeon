@@ -324,8 +324,9 @@ Why, in order of importance:
    TLC against properties expressed in the same source. Today TLC checks
    lifecycle invariants only, with no attacker (path consistency,
    backoff bounded and reset, honest pairing codes agree; see
-   `docs/session-protocol.md` for the list), and each run is paired with
-   a mutant that must fail (`scripts/ci-run-tlc.sh`). Security against an
+   `docs/session-protocol.md` for the list), each run is paired with
+   a mutant that must fail, and each must reach every actor state and
+   every checked premise (`scripts/ci-run-tlc.sh`, `cmd/tlcgate`). Security against an
    active attacker is ProVerif's (`formal/proverif`), not TLC's.
    Checking catches whole classes of bugs that testing cannot reach,
    such as race conditions and orderings no test produces. This is the

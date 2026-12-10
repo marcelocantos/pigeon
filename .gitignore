@@ -30,12 +30,12 @@ c/vendor/build-android/
 c/vendor/github.com/jedisct1/libsodium/build-android-*/
 c/vendor/github.com/jedisct1/libsodium/libsodium-android-*/
 
-# TLC model checker artifacts
+# TLC model checker artifacts. TLC 2.19 writes *_TTrace_* files only with
+# -generateSpecTE, which nothing here passes; older runs left them behind.
 formal/states/
-formal/*_TTrace_*
+formal/**/*_TTrace_*
 formal/tla2tools.jar
 states/
-formal/*_TTrace_*.tla
 .sawmill/
 c/test/test_pigeon
 c/test/test_ngtcp2

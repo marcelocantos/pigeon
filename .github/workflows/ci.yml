@@ -208,9 +208,12 @@ jobs:
         with:
           distribution: temurin
           java-version: "21.0.13"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
       - name: Fetch pinned tla2tools.jar
         run: bash scripts/formal-fetch-tla2tools.sh
-      - name: TLC model checking (PairingCeremony, SessionMachine, PathSwitch)
+      - name: TLC model checking through the vacuity gate, with mutants
         run: bash scripts/ci-run-tlc.sh
       - name: Install OCaml (builds the pinned ProVerif)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ocaml-nox

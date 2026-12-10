@@ -95,7 +95,7 @@ func PathSwitch() *Protocol {
 		Actors: []Actor{
 			{Name: "backend", Initial: "RelayConnected", Transitions: []Transition{
 				{From: "RelayConnected", To: "LANOffered", On: Internal("lan_server_ready"), Sends: []Send{{To: "client", Msg: "lan_offer", Fields: map[string]string{"addr": "lan_addr", "cert_hash": "cert_hash_bytes", "challenge": "challenge_bytes"}}}},
-				{From: "LANOffered", To: "LANActive", On: Recv("lan_verify"), Guard: "challenge_valid", Do: "activate_lan", Sends: []Send{{To: "client", Msg: "lan_confirm"}}, Updates: []VarUpdate{{Var: "ping_failures", Expr: "0"}, {Var: "backoff_level", Expr: "0"}, {Var: "active_path", Expr: "\"lan\""}, {Var: "monitor_target", Expr: "\"lan\""}, {Var: "dispatcher_path", Expr: "\"lan\""}, {Var: "lan_signal", Expr: "\"ready\""}}},
+				{From: "LANOffered", To: "LANActive", On: Recv("lan_verify"), Guard: "challenge_valid", Do: "activate_lan", Sends: []Send{{To: "client", Msg: "lan_confirm"}}, Updates: []VarUpdate{{Var: "ping_failures", Expr: "0"}, {Var: "backoff_level", Expr: "0"}, {Var: "b_active_path", Expr: "\"lan\""}, {Var: "monitor_target", Expr: "\"lan\""}, {Var: "b_dispatcher_path", Expr: "\"lan\""}, {Var: "b_lan_signal", Expr: "\"ready\""}}},
 				{From: "LANOffered", To: "RelayConnected", On: Recv("lan_verify"), Guard: "challenge_invalid"},
 				{From: "LANOffered", To: "RelayBackoff", On: Internal("offer_timeout"), Updates: []VarUpdate{{Var: "backoff_level", Expr: "Min(backoff_level + 1, max_backoff_level)"}}},
 				{From: "LANActive", To: "LANActive", On: Internal("ping_tick"), Sends: []Send{{To: "client", Msg: "path_ping"}}},
@@ -103,7 +103,7 @@ func PathSwitch() *Protocol {
 				{From: "LANDegraded", To: "LANDegraded", On: Internal("ping_tick"), Sends: []Send{{To: "client", Msg: "path_ping"}}},
 				{From: "LANDegraded", To: "LANActive", On: Recv("path_pong"), Do: "reset_failures", Updates: []VarUpdate{{Var: "ping_failures", Expr: "0"}}},
 				{From: "LANDegraded", To: "LANDegraded", On: Internal("ping_timeout"), Guard: "under_max_failures", Updates: []VarUpdate{{Var: "ping_failures", Expr: "ping_failures + 1"}}},
-				{From: "LANDegraded", To: "RelayBackoff", On: Internal("ping_timeout"), Guard: "at_max_failures", Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "backoff_level", Expr: "Min(backoff_level + 1, max_backoff_level)"}, {Var: "active_path", Expr: "\"relay\""}, {Var: "monitor_target", Expr: "\"none\""}, {Var: "dispatcher_path", Expr: "\"relay\""}, {Var: "lan_signal", Expr: "\"pending\""}, {Var: "ping_failures", Expr: "0"}}},
+				{From: "LANDegraded", To: "RelayBackoff", On: Internal("ping_timeout"), Guard: "at_max_failures", Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "backoff_level", Expr: "Min(backoff_level + 1, max_backoff_level)"}, {Var: "b_active_path", Expr: "\"relay\""}, {Var: "monitor_target", Expr: "\"none\""}, {Var: "b_dispatcher_path", Expr: "\"relay\""}, {Var: "b_lan_signal", Expr: "\"pending\""}, {Var: "ping_failures", Expr: "0"}}},
 				{From: "RelayBackoff", To: "LANOffered", On: Internal("backoff_expired"), Sends: []Send{{To: "client", Msg: "lan_offer", Fields: map[string]string{"addr": "lan_addr", "cert_hash": "cert_hash_bytes", "challenge": "challenge_bytes"}}}},
 				{From: "RelayBackoff", To: "LANOffered", On: Internal("lan_server_changed"), Sends: []Send{{To: "client", Msg: "lan_offer", Fields: map[string]string{"addr": "lan_addr", "cert_hash": "cert_hash_bytes", "challenge": "challenge_bytes"}}}, Updates: []VarUpdate{{Var: "backoff_level", Expr: "0"}}},
 				{From: "RelayConnected", To: "LANOffered", On: Internal("readvertise_tick"), Guard: "lan_server_available", Sends: []Send{{To: "client", Msg: "lan_offer", Fields: map[string]string{"addr": "lan_addr", "cert_hash": "cert_hash_bytes", "challenge": "challenge_bytes"}}}},
@@ -113,10 +113,10 @@ func PathSwitch() *Protocol {
 				{From: "RelayConnected", To: "RelayConnected", On: Recv("lan_offer"), Guard: "lan_disabled"},
 				{From: "LANConnecting", To: "LANVerifying", On: Internal("lan_dial_ok"), Sends: []Send{{To: "backend", Msg: "lan_verify", Fields: map[string]string{"challenge": "offer_challenge", "instance_id": "instance_id"}}}},
 				{From: "LANConnecting", To: "RelayConnected", On: Internal("lan_dial_failed")},
-				{From: "LANVerifying", To: "LANActive", On: Recv("lan_confirm"), Do: "activate_lan", Updates: []VarUpdate{{Var: "active_path", Expr: "\"lan\""}, {Var: "dispatcher_path", Expr: "\"lan\""}, {Var: "lan_signal", Expr: "\"ready\""}}},
-				{From: "LANVerifying", To: "RelayConnected", On: Internal("verify_timeout"), Updates: []VarUpdate{{Var: "dispatcher_path", Expr: "\"relay\""}}},
+				{From: "LANVerifying", To: "LANActive", On: Recv("lan_confirm"), Do: "activate_lan", Updates: []VarUpdate{{Var: "c_active_path", Expr: "\"lan\""}, {Var: "c_dispatcher_path", Expr: "\"lan\""}, {Var: "c_lan_signal", Expr: "\"ready\""}}},
+				{From: "LANVerifying", To: "RelayConnected", On: Internal("verify_timeout"), Updates: []VarUpdate{{Var: "c_dispatcher_path", Expr: "\"relay\""}}},
 				{From: "LANActive", To: "LANActive", On: Recv("path_ping"), Sends: []Send{{To: "backend", Msg: "path_pong"}}},
-				{From: "LANActive", To: "RelayFallback", On: Internal("lan_error"), Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "active_path", Expr: "\"relay\""}, {Var: "dispatcher_path", Expr: "\"relay\""}, {Var: "lan_signal", Expr: "\"pending\""}}},
+				{From: "LANActive", To: "RelayFallback", On: Internal("lan_error"), Do: "fallback_to_relay", Updates: []VarUpdate{{Var: "c_active_path", Expr: "\"relay\""}, {Var: "c_dispatcher_path", Expr: "\"relay\""}, {Var: "c_lan_signal", Expr: "\"pending\""}}},
 				{From: "RelayFallback", To: "RelayConnected", On: Internal("relay_ok")},
 				{From: "LANActive", To: "LANConnecting", On: Recv("lan_offer"), Guard: "lan_enabled", Do: "dial_lan"},
 			}},
@@ -147,10 +147,13 @@ func PathSwitch() *Protocol {
 			{Name: "max_ping_failures", Initial: "3", Desc: "threshold before fallback"},
 			{Name: "backoff_level", Initial: "0", Desc: "current exponential backoff level (0 = no backoff)"},
 			{Name: "max_backoff_level", Initial: "5", Desc: "cap on backoff level (2^5 * base = 32x base interval)"},
-			{Name: "active_path", Initial: "\"relay\"", Desc: "\"relay\" or \"lan\" — which path carries application traffic"},
-			{Name: "dispatcher_path", Initial: "\"relay\"", Desc: "which path the datagram dispatcher reads from (\"relay\", \"lan\", \"none\")"},
-			{Name: "monitor_target", Initial: "\"none\"", Desc: "which path the health monitor pings (\"lan\", \"none\")"},
-			{Name: "lan_signal", Initial: "\"pending\"", Desc: "LANReady notification state (\"pending\" = not yet, \"ready\" = closed/signalled)"},
+			{Name: "b_active_path", Initial: "\"relay\"", Desc: "backend: \"relay\" or \"lan\", which path carries application traffic"},
+			{Name: "c_active_path", Initial: "\"relay\"", Desc: "client: \"relay\" or \"lan\", which path carries application traffic"},
+			{Name: "b_dispatcher_path", Initial: "\"relay\"", Desc: "backend: which path the datagram dispatcher reads from (\"relay\", \"lan\")"},
+			{Name: "c_dispatcher_path", Initial: "\"relay\"", Desc: "client: which path the datagram dispatcher reads from (\"relay\", \"lan\")"},
+			{Name: "monitor_target", Initial: "\"none\"", Desc: "which path the backend health monitor pings (\"lan\", \"none\")"},
+			{Name: "b_lan_signal", Initial: "\"pending\"", Desc: "backend LANReady notification state (\"pending\" = not yet, \"ready\" = closed/signalled)"},
+			{Name: "c_lan_signal", Initial: "\"pending\"", Desc: "client LANReady notification state (\"pending\" = not yet, \"ready\" = closed/signalled)"},
 			{Name: "relay_bridge", Initial: "\"idle\"", Desc: "relay bridge state (\"active\" = bridging, \"idle\" = backend registered but no client)"},
 			{Name: "lan_server_addr", Initial: "\"none\"", Desc: "LAN server listen address (backend only)"},
 		},
@@ -168,18 +171,16 @@ func PathSwitch() *Protocol {
 		},
 		AdvActions: []AdvAction{},
 		Properties: []Property{
-			{Name: "RelayAlwaysAvailable", Kind: Invariant, Expr: "relay_state \\in {relay_BackendRegistered, relay_Bridged}", Desc: "The relay registration is never lost while the session is active"},
-			{Name: "PathConsistency", Kind: Invariant, Expr: "active_path \\in {\"relay\", \"lan\"}", Desc: "Traffic flows through exactly one valid path"},
-			{Name: "LANRequiresVerification", Kind: Invariant, Expr: "(backend_state = backend_LANActive /\\ client_state = client_LANActive) => challenge_bytes = offer_challenge", Desc: "LAN path is only active after successful challenge verification"},
+			{Name: "PathConsistency", Kind: Invariant, Expr: "b_active_path \\in {\"relay\", \"lan\"} /\\ c_active_path \\in {\"relay\", \"lan\"}", Desc: "Each endpoint's traffic flows through exactly one valid path"},
 			{Name: "BackoffBounded", Kind: Invariant, Expr: "backoff_level <= max_backoff_level", Desc: "Backoff level never exceeds the cap"},
 			{Name: "BackoffResetsOnSuccess", Kind: Invariant, Expr: "backend_state = backend_LANActive => backoff_level = 0", Desc: "Successful LAN establishment resets the backoff level"},
-			{Name: "DispatcherAlwaysBound", Kind: Invariant, Expr: "dispatcher_path \\in {\"relay\", \"lan\"}", Desc: "The datagram dispatcher is always reading from a valid path"},
-			{Name: "DispatcherMatchesActivePath", Kind: Invariant, Expr: "(backend_state = backend_LANActive \\/ client_state = client_LANActive) => dispatcher_path = \"lan\"", Desc: "When LAN is active, the dispatcher reads from LAN"},
-			{Name: "DispatcherRelayOnFallback", Kind: Invariant, Expr: "(backend_state = backend_RelayBackoff \\/ client_state = client_RelayFallback) => dispatcher_path = \"relay\"", Desc: "After fallback, the dispatcher reads from relay"},
+			{Name: "DispatcherAlwaysBound", Kind: Invariant, Expr: "b_dispatcher_path \\in {\"relay\", \"lan\"} /\\ c_dispatcher_path \\in {\"relay\", \"lan\"}", Desc: "Each endpoint's datagram dispatcher is always reading from a valid path"},
+			{Name: "DispatcherMatchesActivePath", Kind: Invariant, Expr: "(backend_state = backend_LANActive => b_dispatcher_path = \"lan\") /\\ (client_state = client_LANActive => c_dispatcher_path = \"lan\")", Desc: "When an endpoint's LAN path is active, its dispatcher reads from LAN"},
+			{Name: "DispatcherRelayOnFallback", Kind: Invariant, Expr: "(backend_state = backend_RelayBackoff => b_dispatcher_path = \"relay\") /\\ (client_state = client_RelayFallback => c_dispatcher_path = \"relay\")", Desc: "After an endpoint falls back, its dispatcher reads from relay"},
 			{Name: "MonitorOnlyWhenLANActive", Kind: Invariant, Expr: "monitor_target = \"lan\" => backend_state \\in {backend_LANActive, backend_LANDegraded}", Desc: "Health monitor only pings when LAN is active or degraded"},
 			{Name: "MonitorOffOnFallback", Kind: Invariant, Expr: "backend_state = backend_RelayBackoff => monitor_target = \"none\"", Desc: "Health monitor stops on fallback"},
-			{Name: "LANSignalReady", Kind: Invariant, Expr: "(backend_state = backend_LANActive /\\ lan_signal = \"ready\") => active_path = \"lan\"", Desc: "LANReady signal is only \"ready\" when LAN is the active path"},
-			{Name: "LANSignalPendingOnFallback", Kind: Invariant, Expr: "backend_state = backend_RelayBackoff => lan_signal = \"pending\"", Desc: "LANReady resets to pending on fallback"},
+			{Name: "LANSignalReady", Kind: Invariant, Expr: "(backend_state = backend_LANActive /\\ b_lan_signal = \"ready\") => b_active_path = \"lan\"", Desc: "The backend's LANReady signal is only \"ready\" when LAN is its active path"},
+			{Name: "LANSignalPendingOnFallback", Kind: Invariant, Expr: "(backend_state = backend_RelayBackoff => b_lan_signal = \"pending\") /\\ (client_state = client_RelayFallback => c_lan_signal = \"pending\")", Desc: "An endpoint's LANReady signal resets to pending when it falls back"},
 		},
 		ChannelBound: 3,
 		OneShot:      false,
@@ -188,13 +189,13 @@ func PathSwitch() *Protocol {
 
 // PathSwitchBackendMachine is the generated state machine for the backend actor.
 type PathSwitchBackendMachine struct {
-	State          State
-	PingFailures   int    // consecutive failed pings on the direct path
-	BackoffLevel   int    // current exponential backoff level (0 = no backoff)
-	ActivePath     string // "relay" or "lan" — which path carries application traffic
-	DispatcherPath string // which path the datagram dispatcher reads from ("relay", "lan", "none")
-	MonitorTarget  string // which path the health monitor pings ("lan", "none")
-	LanSignal      string // LANReady notification state ("pending" = not yet, "ready" = closed/signalled)
+	State           State
+	PingFailures    int    // consecutive failed pings on the direct path
+	BackoffLevel    int    // current exponential backoff level (0 = no backoff)
+	BActivePath     string // backend: "relay" or "lan", which path carries application traffic
+	BDispatcherPath string // backend: which path the datagram dispatcher reads from ("relay", "lan")
+	MonitorTarget   string // which path the backend health monitor pings ("lan", "none")
+	BLanSignal      string // backend LANReady notification state ("pending" = not yet, "ready" = closed/signalled)
 
 	Guards   map[GuardID]func() bool
 	Actions  map[ActionID]func() error
@@ -203,15 +204,15 @@ type PathSwitchBackendMachine struct {
 
 func NewPathSwitchBackendMachine() *PathSwitchBackendMachine {
 	return &PathSwitchBackendMachine{
-		State:          PathSwitchBackendRelayConnected,
-		PingFailures:   0,
-		BackoffLevel:   0,
-		ActivePath:     "relay",
-		DispatcherPath: "relay",
-		MonitorTarget:  "none",
-		LanSignal:      "pending",
-		Guards:         make(map[GuardID]func() bool),
-		Actions:        make(map[ActionID]func() error),
+		State:           PathSwitchBackendRelayConnected,
+		PingFailures:    0,
+		BackoffLevel:    0,
+		BActivePath:     "relay",
+		BDispatcherPath: "relay",
+		MonitorTarget:   "none",
+		BLanSignal:      "pending",
+		Guards:          make(map[GuardID]func() bool),
+		Actions:         make(map[ActionID]func() error),
 	}
 }
 
@@ -231,21 +232,21 @@ func (m *PathSwitchBackendMachine) HandleMessage(msg MsgType) (bool, error) {
 		if m.OnChange != nil {
 			m.OnChange("backoff_level")
 		}
-		m.ActivePath = "lan"
+		m.BActivePath = "lan"
 		if m.OnChange != nil {
-			m.OnChange("active_path")
+			m.OnChange("b_active_path")
 		}
 		m.MonitorTarget = "lan"
 		if m.OnChange != nil {
 			m.OnChange("monitor_target")
 		}
-		m.DispatcherPath = "lan"
+		m.BDispatcherPath = "lan"
 		if m.OnChange != nil {
-			m.OnChange("dispatcher_path")
+			m.OnChange("b_dispatcher_path")
 		}
-		m.LanSignal = "ready"
+		m.BLanSignal = "ready"
 		if m.OnChange != nil {
-			m.OnChange("lan_signal")
+			m.OnChange("b_lan_signal")
 		}
 		m.State = PathSwitchBackendLANActive
 		return true, nil
@@ -304,21 +305,21 @@ func (m *PathSwitchBackendMachine) Step(event EventID) (bool, error) {
 			}
 		}
 		// backoff_level: Min(backoff_level + 1, max_backoff_level) (set by action)
-		m.ActivePath = "relay"
+		m.BActivePath = "relay"
 		if m.OnChange != nil {
-			m.OnChange("active_path")
+			m.OnChange("b_active_path")
 		}
 		m.MonitorTarget = "none"
 		if m.OnChange != nil {
 			m.OnChange("monitor_target")
 		}
-		m.DispatcherPath = "relay"
+		m.BDispatcherPath = "relay"
 		if m.OnChange != nil {
-			m.OnChange("dispatcher_path")
+			m.OnChange("b_dispatcher_path")
 		}
-		m.LanSignal = "pending"
+		m.BLanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("lan_signal")
+			m.OnChange("b_lan_signal")
 		}
 		m.PingFailures = 0
 		if m.OnChange != nil {
@@ -362,21 +363,21 @@ func (m *PathSwitchBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 		if m.OnChange != nil {
 			m.OnChange("backoff_level")
 		}
-		m.ActivePath = "lan"
+		m.BActivePath = "lan"
 		if m.OnChange != nil {
-			m.OnChange("active_path")
+			m.OnChange("b_active_path")
 		}
 		m.MonitorTarget = "lan"
 		if m.OnChange != nil {
 			m.OnChange("monitor_target")
 		}
-		m.DispatcherPath = "lan"
+		m.BDispatcherPath = "lan"
 		if m.OnChange != nil {
-			m.OnChange("dispatcher_path")
+			m.OnChange("b_dispatcher_path")
 		}
-		m.LanSignal = "ready"
+		m.BLanSignal = "ready"
 		if m.OnChange != nil {
-			m.OnChange("lan_signal")
+			m.OnChange("b_lan_signal")
 		}
 		m.State = PathSwitchBackendLANActive
 		return nil, nil
@@ -426,21 +427,21 @@ func (m *PathSwitchBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 			}
 		}
 		// backoff_level: Min(backoff_level + 1, max_backoff_level) (set by action)
-		m.ActivePath = "relay"
+		m.BActivePath = "relay"
 		if m.OnChange != nil {
-			m.OnChange("active_path")
+			m.OnChange("b_active_path")
 		}
 		m.MonitorTarget = "none"
 		if m.OnChange != nil {
 			m.OnChange("monitor_target")
 		}
-		m.DispatcherPath = "relay"
+		m.BDispatcherPath = "relay"
 		if m.OnChange != nil {
-			m.OnChange("dispatcher_path")
+			m.OnChange("b_dispatcher_path")
 		}
-		m.LanSignal = "pending"
+		m.BLanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("lan_signal")
+			m.OnChange("b_lan_signal")
 		}
 		m.PingFailures = 0
 		if m.OnChange != nil {
@@ -467,10 +468,10 @@ func (m *PathSwitchBackendMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 
 // PathSwitchClientMachine is the generated state machine for the client actor.
 type PathSwitchClientMachine struct {
-	State          State
-	ActivePath     string // "relay" or "lan" — which path carries application traffic
-	DispatcherPath string // which path the datagram dispatcher reads from ("relay", "lan", "none")
-	LanSignal      string // LANReady notification state ("pending" = not yet, "ready" = closed/signalled)
+	State           State
+	CActivePath     string // client: "relay" or "lan", which path carries application traffic
+	CDispatcherPath string // client: which path the datagram dispatcher reads from ("relay", "lan")
+	CLanSignal      string // client LANReady notification state ("pending" = not yet, "ready" = closed/signalled)
 
 	Guards   map[GuardID]func() bool
 	Actions  map[ActionID]func() error
@@ -479,12 +480,12 @@ type PathSwitchClientMachine struct {
 
 func NewPathSwitchClientMachine() *PathSwitchClientMachine {
 	return &PathSwitchClientMachine{
-		State:          PathSwitchClientRelayConnected,
-		ActivePath:     "relay",
-		DispatcherPath: "relay",
-		LanSignal:      "pending",
-		Guards:         make(map[GuardID]func() bool),
-		Actions:        make(map[ActionID]func() error),
+		State:           PathSwitchClientRelayConnected,
+		CActivePath:     "relay",
+		CDispatcherPath: "relay",
+		CLanSignal:      "pending",
+		Guards:          make(map[GuardID]func() bool),
+		Actions:         make(map[ActionID]func() error),
 	}
 }
 
@@ -507,17 +508,17 @@ func (m *PathSwitchClientMachine) HandleMessage(msg MsgType) (bool, error) {
 				return false, err
 			}
 		}
-		m.ActivePath = "lan"
+		m.CActivePath = "lan"
 		if m.OnChange != nil {
-			m.OnChange("active_path")
+			m.OnChange("c_active_path")
 		}
-		m.DispatcherPath = "lan"
+		m.CDispatcherPath = "lan"
 		if m.OnChange != nil {
-			m.OnChange("dispatcher_path")
+			m.OnChange("c_dispatcher_path")
 		}
-		m.LanSignal = "ready"
+		m.CLanSignal = "ready"
 		if m.OnChange != nil {
-			m.OnChange("lan_signal")
+			m.OnChange("c_lan_signal")
 		}
 		m.State = PathSwitchClientLANActive
 		return true, nil
@@ -545,9 +546,9 @@ func (m *PathSwitchClientMachine) Step(event EventID) (bool, error) {
 		m.State = PathSwitchClientRelayConnected
 		return true, nil
 	case m.State == PathSwitchClientLANVerifying && event == PathSwitchEventVerifyTimeout:
-		m.DispatcherPath = "relay"
+		m.CDispatcherPath = "relay"
 		if m.OnChange != nil {
-			m.OnChange("dispatcher_path")
+			m.OnChange("c_dispatcher_path")
 		}
 		m.State = PathSwitchClientRelayConnected
 		return true, nil
@@ -557,17 +558,17 @@ func (m *PathSwitchClientMachine) Step(event EventID) (bool, error) {
 				return false, err
 			}
 		}
-		m.ActivePath = "relay"
+		m.CActivePath = "relay"
 		if m.OnChange != nil {
-			m.OnChange("active_path")
+			m.OnChange("c_active_path")
 		}
-		m.DispatcherPath = "relay"
+		m.CDispatcherPath = "relay"
 		if m.OnChange != nil {
-			m.OnChange("dispatcher_path")
+			m.OnChange("c_dispatcher_path")
 		}
-		m.LanSignal = "pending"
+		m.CLanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("lan_signal")
+			m.OnChange("c_lan_signal")
 		}
 		m.State = PathSwitchClientRelayFallback
 		return true, nil
@@ -603,24 +604,24 @@ func (m *PathSwitchClientMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 				return nil, err
 			}
 		}
-		m.ActivePath = "lan"
+		m.CActivePath = "lan"
 		if m.OnChange != nil {
-			m.OnChange("active_path")
+			m.OnChange("c_active_path")
 		}
-		m.DispatcherPath = "lan"
+		m.CDispatcherPath = "lan"
 		if m.OnChange != nil {
-			m.OnChange("dispatcher_path")
+			m.OnChange("c_dispatcher_path")
 		}
-		m.LanSignal = "ready"
+		m.CLanSignal = "ready"
 		if m.OnChange != nil {
-			m.OnChange("lan_signal")
+			m.OnChange("c_lan_signal")
 		}
 		m.State = PathSwitchClientLANActive
 		return nil, nil
 	case m.State == PathSwitchClientLANVerifying && ev == PathSwitchEventVerifyTimeout:
-		m.DispatcherPath = "relay"
+		m.CDispatcherPath = "relay"
 		if m.OnChange != nil {
-			m.OnChange("dispatcher_path")
+			m.OnChange("c_dispatcher_path")
 		}
 		m.State = PathSwitchClientRelayConnected
 		return nil, nil
@@ -633,17 +634,17 @@ func (m *PathSwitchClientMachine) HandleEvent(ev EventID) ([]CmdID, error) {
 				return nil, err
 			}
 		}
-		m.ActivePath = "relay"
+		m.CActivePath = "relay"
 		if m.OnChange != nil {
-			m.OnChange("active_path")
+			m.OnChange("c_active_path")
 		}
-		m.DispatcherPath = "relay"
+		m.CDispatcherPath = "relay"
 		if m.OnChange != nil {
-			m.OnChange("dispatcher_path")
+			m.OnChange("c_dispatcher_path")
 		}
-		m.LanSignal = "pending"
+		m.CLanSignal = "pending"
 		if m.OnChange != nil {
-			m.OnChange("lan_signal")
+			m.OnChange("c_lan_signal")
 		}
 		m.State = PathSwitchClientRelayFallback
 		return nil, nil

@@ -34,6 +34,7 @@ func repoRoot(t *testing.T) string {
 
 type workflowStep struct {
 	Name             string `yaml:"name"`
+	Uses             string `yaml:"uses"`
 	Run              string `yaml:"run"`
 	If               string `yaml:"if"`
 	ContinueOnError  any    `yaml:"continue-on-error"`
@@ -61,6 +62,45 @@ func parseCIWorkflow(t *testing.T) workflowFile {
 		t.Fatalf("ci.yml: %v", err)
 	}
 	return wf
+}
+
+// 🎯T97.1: every TLC model runs through the vacuity gate, the gate is
+// shown red on the March 2026 model, and the CI tlc job can build it.
+func TestTLCRunsThroughTheVacuityGate(t *testing.T) {
+	root := repoRoot(t)
+	b, err := os.ReadFile(filepath.Join(root, "scripts", "ci-run-tlc.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(b)
+	for _, needle := range []string{
+		"go build -o \"$gate/tlcgate\" ./cmd/tlcgate",
+		"\"$gate/tlcgate\" -jar formal/tla2tools.jar \"${model_files[@]}\"",
+		"-expect-vacuous formal/testdata/march2026/PairingCeremony.tla",
+	} {
+		if !strings.Contains(script, needle) {
+			t.Fatalf("scripts/ci-run-tlc.sh missing %q", needle)
+		}
+	}
+	if strings.Contains(script, "./tlc \"$mod\"") {
+		t.Fatal("scripts/ci-run-tlc.sh runs a model outside the vacuity gate")
+	}
+	wf := parseCIWorkflow(t)
+	findStep(t, wf, "tlc", "bash scripts/ci-run-tlc.sh")
+	hasGo := false
+	for _, st := range wf.Jobs["tlc"].Steps {
+		if strings.HasPrefix(st.Uses, "actions/setup-go@") {
+			hasGo = true
+		}
+	}
+	if !hasGo {
+		t.Fatal("ci.yml tlc job does not set up Go, which scripts/ci-run-tlc.sh needs to build cmd/tlcgate")
+	}
+	for _, f := range []string{"formal/CutoverProtocol.tla", "formal/CutoverProtocol.cfg"} {
+		if _, err := os.Stat(filepath.Join(root, f)); err == nil {
+			t.Fatalf("%s is back; it modelled a v1 cutover design and nothing ran it", f)
+		}
+	}
 }
 
 func TestCIWorkflowHasTLCAndKotlinJobs(t *testing.T) {

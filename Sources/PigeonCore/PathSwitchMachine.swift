@@ -144,10 +144,10 @@ public final class PathSwitchBackendMachine: @unchecked Sendable {
     public private(set) var state: PathSwitchBackendState
     public var pingFailures: Int // consecutive failed pings on the direct path
     public var backoffLevel: Int // current exponential backoff level (0 = no backoff)
-    public var activePath: String // "relay" or "lan" — which path carries application traffic
-    public var dispatcherPath: String // which path the datagram dispatcher reads from ("relay", "lan", "none")
-    public var monitorTarget: String // which path the health monitor pings ("lan", "none")
-    public var lanSignal: String // LANReady notification state ("pending" = not yet, "ready" = closed/signalled)
+    public var bActivePath: String // backend: "relay" or "lan", which path carries application traffic
+    public var bDispatcherPath: String // backend: which path the datagram dispatcher reads from ("relay", "lan")
+    public var monitorTarget: String // which path the backend health monitor pings ("lan", "none")
+    public var bLanSignal: String // backend LANReady notification state ("pending" = not yet, "ready" = closed/signalled)
 
     public var guards: [GuardID: () -> Bool] = [:]
     public var actions: [ActionID: () throws -> Void] = [:]
@@ -156,10 +156,10 @@ public final class PathSwitchBackendMachine: @unchecked Sendable {
         self.state = .relayConnected
         self.pingFailures = 0
         self.backoffLevel = 0
-        self.activePath = "relay"
-        self.dispatcherPath = "relay"
+        self.bActivePath = "relay"
+        self.bDispatcherPath = "relay"
         self.monitorTarget = "none"
-        self.lanSignal = "pending"
+        self.bLanSignal = "pending"
     }
 
     /// Handle any event (message receipt or internal). Returns emitted commands.
@@ -173,10 +173,10 @@ public final class PathSwitchBackendMachine: @unchecked Sendable {
             try actions[.activateLan]?()
             pingFailures = 0
             backoffLevel = 0
-            activePath = "lan"
+            bActivePath = "lan"
             monitorTarget = "lan"
-            dispatcherPath = "lan"
-            lanSignal = "ready"
+            bDispatcherPath = "lan"
+            bLanSignal = "ready"
             state = .lANActive
             return []
         case (.lANOffered, .recvLanVerify) where guards[.challengeInvalid]?() == true:
@@ -208,10 +208,10 @@ public final class PathSwitchBackendMachine: @unchecked Sendable {
         case (.lANDegraded, .pingTimeout) where guards[.atMaxFailures]?() == true:
             try actions[.fallbackToRelay]?()
             // backoff_level: Min(backoff_level + 1, max_backoff_level) (set by action)
-            activePath = "relay"
+            bActivePath = "relay"
             monitorTarget = "none"
-            dispatcherPath = "relay"
-            lanSignal = "pending"
+            bDispatcherPath = "relay"
+            bLanSignal = "pending"
             pingFailures = 0
             state = .relayBackoff
             return []
@@ -238,10 +238,10 @@ public final class PathSwitchBackendMachine: @unchecked Sendable {
             try actions[.activateLan]?()
             pingFailures = 0
             backoffLevel = 0
-            activePath = "lan"
+            bActivePath = "lan"
             monitorTarget = "lan"
-            dispatcherPath = "lan"
-            lanSignal = "ready"
+            bDispatcherPath = "lan"
+            bLanSignal = "ready"
             state = .lANActive
             return state
         case (.lANOffered, .lanVerify) where guards[.challengeInvalid]?() == true:
@@ -279,18 +279,18 @@ public final class PathSwitchClientMachine: @unchecked Sendable {
     public typealias EventID = PathSwitchProtocol.EventID
 
     public private(set) var state: PathSwitchClientState
-    public var activePath: String // "relay" or "lan" — which path carries application traffic
-    public var dispatcherPath: String // which path the datagram dispatcher reads from ("relay", "lan", "none")
-    public var lanSignal: String // LANReady notification state ("pending" = not yet, "ready" = closed/signalled)
+    public var cActivePath: String // client: "relay" or "lan", which path carries application traffic
+    public var cDispatcherPath: String // client: which path the datagram dispatcher reads from ("relay", "lan")
+    public var cLanSignal: String // client LANReady notification state ("pending" = not yet, "ready" = closed/signalled)
 
     public var guards: [GuardID: () -> Bool] = [:]
     public var actions: [ActionID: () throws -> Void] = [:]
 
     public init() {
         self.state = .relayConnected
-        self.activePath = "relay"
-        self.dispatcherPath = "relay"
-        self.lanSignal = "pending"
+        self.cActivePath = "relay"
+        self.cDispatcherPath = "relay"
+        self.cLanSignal = "pending"
     }
 
     /// Handle any event (message receipt or internal). Returns emitted commands.
@@ -312,13 +312,13 @@ public final class PathSwitchClientMachine: @unchecked Sendable {
             return []
         case (.lANVerifying, .recvLanConfirm):
             try actions[.activateLan]?()
-            activePath = "lan"
-            dispatcherPath = "lan"
-            lanSignal = "ready"
+            cActivePath = "lan"
+            cDispatcherPath = "lan"
+            cLanSignal = "ready"
             state = .lANActive
             return []
         case (.lANVerifying, .verifyTimeout):
-            dispatcherPath = "relay"
+            cDispatcherPath = "relay"
             state = .relayConnected
             return []
         case (.lANActive, .recvPathPing):
@@ -326,9 +326,9 @@ public final class PathSwitchClientMachine: @unchecked Sendable {
             return []
         case (.lANActive, .lanError):
             try actions[.fallbackToRelay]?()
-            activePath = "relay"
-            dispatcherPath = "relay"
-            lanSignal = "pending"
+            cActivePath = "relay"
+            cDispatcherPath = "relay"
+            cLanSignal = "pending"
             state = .relayFallback
             return []
         case (.relayFallback, .relayOk):
@@ -356,9 +356,9 @@ public final class PathSwitchClientMachine: @unchecked Sendable {
             return state
         case (.lANVerifying, .lanConfirm):
             try actions[.activateLan]?()
-            activePath = "lan"
-            dispatcherPath = "lan"
-            lanSignal = "ready"
+            cActivePath = "lan"
+            cDispatcherPath = "lan"
+            cLanSignal = "ready"
             state = .lANActive
             return state
         case (.lANActive, .pathPing):
@@ -378,14 +378,14 @@ public final class PathSwitchClientMachine: @unchecked Sendable {
     public func step() throws -> PathSwitchClientState? {
         switch state {
         case .lANVerifying:
-            dispatcherPath = "relay"
+            cDispatcherPath = "relay"
             state = .relayConnected
             return state
         case .lANActive:
             try actions[.fallbackToRelay]?()
-            activePath = "relay"
-            dispatcherPath = "relay"
-            lanSignal = "pending"
+            cActivePath = "relay"
+            cDispatcherPath = "relay"
+            cLanSignal = "pending"
             state = .relayFallback
             return state
         case .relayFallback:

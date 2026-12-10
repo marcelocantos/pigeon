@@ -109,8 +109,9 @@ off until renamed to `SessionEnrollment.tla` in 🎯T55.2.
 
 ### 2.4 `formal/PathSwitch.tla`
 
-- **Source:** Hand-maintained reference model (legacy LAN path-switch slice),
-  **not** generated from `session.yaml`.
+- **Source:** Generated from `protocol/pathswitch.yaml` (the legacy LAN
+  path-switch slice), **not** from `session.yaml`; its cfg checks every
+  property that YAML declares (🎯T97.1).
 - **Role:** Standing TLC step in `make bullseye` alongside the two session-related
   specs today; guards against unbounded rot in path-switch semantics that
   `SessionMachine` alone does not pin to `api.go` (entropy audit ENT-006; 🎯T55
