@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/marcelocantos/pigeon/cwire"
@@ -40,8 +41,24 @@ type sessionTransport struct {
 	handles map[unsafe.Pointer]io.ReadWriteCloser
 
 	accepted  chan io.ReadWriteCloser
-	datagrams chan []byte
+	datagrams chan stampedDatagram
 	pumps     sync.WaitGroup
+
+	// arrivals counts datagrams the pumps have received; each queued
+	// datagram carries its number. readMark is arrivals as of the last
+	// stream frame the core read: before key confirmation that frame is
+	// the confirm record, so DiscardDatagrams drops exactly the datagrams
+	// that arrived before it (docs/protocol-v2.md section 7) and keeps the
+	// ones the initiator sent after it, which may arrive while the core is
+	// still verifying.
+	arrivals atomic.Uint64
+	readMark atomic.Uint64
+}
+
+// stampedDatagram is a received datagram and its arrival number.
+type stampedDatagram struct {
+	data []byte
+	seq  uint64
 }
 
 // sessionDatagramQueue bounds datagrams received but not yet read by the
@@ -54,7 +71,7 @@ func newSessionTransport(ctx context.Context, carrier *transport) *sessionTransp
 		carrier:   carrier,
 		handles:   make(map[unsafe.Pointer]io.ReadWriteCloser),
 		accepted:  make(chan io.ReadWriteCloser),
-		datagrams: make(chan []byte, sessionDatagramQueue),
+		datagrams: make(chan stampedDatagram, sessionDatagramQueue),
 	}
 	t.startPumps(carrier)
 	return t
@@ -65,16 +82,29 @@ var _ cwire.StreamReleaser = (*sessionTransport)(nil)
 var _ cwire.Aborter = (*sessionTransport)(nil)
 var _ cwire.DatagramDiscarder = (*sessionTransport)(nil)
 
-// DiscardDatagrams drops every datagram the pumps queued so far. The C
-// core calls it once on the responder when the confirm record verifies:
+// DiscardDatagrams drops the datagrams that arrived before the stream
+// frame the core read last. The C core calls it once on the responder when
+// the confirm record verifies, and that frame is the confirm record:
 // datagrams received before key confirmation are dropped, not delivered
-// afterwards (docs/protocol-v2.md section 7).
+// afterwards (docs/protocol-v2.md section 7). Ones that arrived after the
+// confirm record was read stay queued, in order.
 func (t *sessionTransport) DiscardDatagrams() {
-	for {
+	mark := t.readMark.Load()
+	var keep []stampedDatagram
+	for drained := false; !drained; {
 		select {
-		case <-t.datagrams:
+		case d := <-t.datagrams:
+			if d.seq > mark {
+				keep = append(keep, d)
+			}
 		default:
-			return
+			drained = true
+		}
+	}
+	for _, d := range keep {
+		select {
+		case t.datagrams <- d:
+		default: // queue full again: drop (datagram semantics)
 		}
 	}
 }
@@ -119,7 +149,7 @@ func (t *sessionTransport) startPumps(c *transport) {
 				return
 			}
 			select {
-			case t.datagrams <- data:
+			case t.datagrams <- stampedDatagram{data: data, seq: t.arrivals.Add(1)}:
 			default: // queue full: drop
 			}
 		}
@@ -206,6 +236,7 @@ func (t *sessionTransport) RecvOnStream(handle unsafe.Pointer) ([]byte, error) {
 		return nil, io.ErrClosedPipe
 	}
 	msg, err := readMessage(rwc)
+	t.readMark.Store(t.arrivals.Load())
 	// A LAN upgrade moves the primary stream's handle to the new
 	// carrier's control stream and then closes the old carrier, which
 	// ends a read blocked on it (the session's close watcher). The
@@ -253,7 +284,7 @@ func (t *sessionTransport) SendDatagram(payload []byte) error {
 func (t *sessionTransport) RecvDatagram() ([]byte, error) {
 	select {
 	case d := <-t.datagrams:
-		return d, nil
+		return d.data, nil
 	case <-t.ctx.Done():
 		return nil, t.ctx.Err()
 	}
