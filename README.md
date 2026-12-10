@@ -468,6 +468,55 @@ throttling, blackhole periods, sequence-aware drop (`DropAfter`,
 `DropWindowStart`/`DropWindowEnd`), and programmable per-packet hooks
 (`PacketHook`). A nil profile is passthrough.
 
+## Verifying a release
+
+Every GitHub release after v0.36.0 carries
+`SHA256SUMS` over its relay tarballs, and each tarball and `SHA256SUMS`
+has a GitHub build provenance attestation (Sigstore-signed, recorded with
+this repository). Earlier releases have neither.
+
+```bash
+VERSION=X.Y.Z   # the release you are installing
+gh release download "v$VERSION" -R marcelocantos/pigeon \
+  -p "pigeon-$VERSION-linux-amd64.tar.gz" -p SHA256SUMS
+
+# 1. The tarball is the one the release lists.
+sha256sum -c --ignore-missing SHA256SUMS        # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
+
+# 2. It was built by this repository's release workflow on a
+#    GitHub-hosted runner.
+gh attestation verify "pigeon-$VERSION-linux-amd64.tar.gz" -R marcelocantos/pigeon \
+  --signer-workflow marcelocantos/pigeon/.github/workflows/release.yml \
+  --deny-self-hosted-runners
+```
+
+Add `--source-ref "refs/tags/v$VERSION"` to step 2 to require that the
+build ran for that tag. That holds for a release's own run; a release
+rebuilt by hand (`workflow_dispatch`) checks out the tag but runs from
+`master`, so its attestation names `master` as the source ref.
+
+What each route lets you check:
+
+- **Relay tarballs** (above): content and provenance, both.
+- **Homebrew** (`marcelocantos/tap/pigeon`): the formula installs the
+  same release tarball and Homebrew checks its sha256 on download, so
+  the binary is verifiable as above (`gh attestation verify "$(brew
+  --cache pigeon)" ...`) and the formula's sha256 lines can be compared
+  with `SHA256SUMS`. The formula itself is written by `tapper` from the
+  maintainer's machine; no attestation covers the formula's content.
+- **Android AAR** (JitPack): JitPack builds it from the commit you name,
+  on its own infrastructure. No checksum or attestation from this
+  repository covers the AAR, and nothing proves JitPack's build matches
+  the source. Name a full commit SHA (as above) and lock the artifact's
+  hash with Gradle dependency verification
+  (`gradle/verification-metadata.xml`), which detects a change after
+  your first fetch but cannot vouch for that first fetch; or build the
+  AAR from source (`android/gradlew -p android :pigeon:assembleRelease`).
+- **Go module**: `go` checks every module against the public checksum
+  database (sum.golang.org); `go mod verify` re-checks your cache.
+- **Swift package / C amalgamation**: source at a git revision; SwiftPM
+  records the revision in `Package.resolved`.
+
 ## Running the Relay Server
 
 ```bash
