@@ -51,8 +51,10 @@ struct LoopbackPairing {
             relayURL: relayURL, expiry: Date().addingTimeInterval(60))
         let scanned = try PigeonPairingToken(text: try minted.text())
         let lp = try LoopbackPrimary()
+        // No relay: any admission challenge (docs/protocol-v2.md section 5.5).
         let ini = try PigeonPairing(isInitiator: true, token: scanned, identity: initiatorID,
-                                    transport: lp.initiator, primary: lp.initiatorPrimary)
+                                    transport: lp.initiator, primary: lp.initiatorPrimary,
+                                    challenge: Data(repeating: 0x52, count: 32))
         let res = try PigeonPairing(isInitiator: false, token: minted, identity: responderID,
                                     transport: lp.responder, primary: lp.responderPrimary)
 
