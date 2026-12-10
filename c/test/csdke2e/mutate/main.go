@@ -125,10 +125,10 @@ var mutants = []mutant{
 		edits: [][2]string{
 			{"noise_nonnull(ad, ad_len), ad_len, nonce, cs->k) != 0) {", "noise_nonnull(ad, ad_len), ad_len, nonce, cs->k) != 0 && 0) {"},
 		}},
-	{name: "pairing-confirm-unchecked", class: "pairing confirm record forged",
-		file: "c/src/pairing.c", only: "pair-confirm-flip/go-go,pair-confirm-flip/c-c",
+	{name: "pairing-verdict-unchecked", class: "pairing verdict record forged",
+		file: "c/src/pairing.c", only: "pair-responder-verdict-flip/go-go,pair-responder-verdict-flip/c-c",
 		edits: [][2]string{
-			{"            PIGEON_RECORD_OK ||\n        type != PIGEON_RECORD_TYPE_DATA || plain_len != 0) {", "            PIGEON_RECORD_OK && 0) {"},
+			{"if (orv == PIGEON_RECORD_ERR_AUTH) return pairing_abort(p, PIGEON_ERR_AUTH);", "if (orv == PIGEON_RECORD_ERR_AUTH) { /* mutant: a forged verdict is believed: accept */\n        orv = PIGEON_RECORD_OK; type = PIGEON_RECORD_TYPE_DATA; verdict = PAIR_VERDICT_ACCEPT; plain_len = PAIR_VERDICT_LEN;\n    }"},
 		}},
 }
 
