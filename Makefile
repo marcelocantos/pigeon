@@ -478,6 +478,30 @@ journey-only: build-vendor-deps
 		-swift-client "$$(swift build --show-bin-path)/journey-client-swift" \
 		-web-fixture $(JOURNEY_BUILD)/pigeon-web-fixture -jdk "$(JDK21)"
 
+# --- The misbehaving relay (🎯T97.4) ---
+#
+# A tag-gated build of the relay (cmd/pigeon -tags pigeon_tamper) sits
+# between every pair of Go and C peers and drops, duplicates, reorders,
+# delays, truncates, flips, injects, splices, replays and resets what it
+# bridges, on streams and datagrams, in pairing, the handshake and data,
+# and runs seeded datagram loss, duplication and reordering. The oracle
+# compares what each side sent with what its SDK delivered, per stream
+# and per datagram channel, and checks how each end ended against
+# docs/protocol-v2.md section 14. c/test/csdke2e/tamper_*_test.go.
+#
+# tamper-mutations plants one defect per tamper class in the C core and
+# requires the harness to go red (c/test/csdke2e/mutate).
+TAMPER_TIMEOUT ?= 20m
+.PHONY: tamper tamper-only tamper-mutations
+tamper: build-vendor-deps amalgamate
+	$(MAKE) --no-print-directory tamper-only
+
+tamper-only: build-vendor-deps
+	go test -tags csdke2e -count=1 -timeout=$(TAMPER_TIMEOUT) -parallel 8 -run 'TestTamper' ./c/test/csdke2e/
+
+tamper-mutations: build-vendor-deps amalgamate
+	go run ./c/test/csdke2e/mutate
+
 # --- Standing invariants (for bullseye_convergence) ---
 
 # Bullseye runs the SDK suites, TLC and ProVerif concurrently. Each step writes
@@ -560,8 +584,13 @@ bullseye: bullseye-prereq
 	@( $(MAKE) --no-print-directory journey-only > /tmp/bullseye/journey.log 2>&1 \
 	   && echo ok > /tmp/bullseye/journey.status \
 	   || echo fail > /tmp/bullseye/journey.status )
+	@# 🎯T97.4: the tamper harness, alone: it runs its own relay and
+	@# C and Go peers on loopback, so it starts after the fan-out.
+	@( $(MAKE) --no-print-directory tamper-only > /tmp/bullseye/tamper.log 2>&1 \
+	   && echo ok > /tmp/bullseye/tamper.status \
+	   || echo fail > /tmp/bullseye/tamper.status )
 	@fail=0; \
-	 for step in gofmt govet gobuild gotest swift-test kotlin web test-c tlc proverif interop journey; do \
+	 for step in gofmt govet gobuild gotest swift-test kotlin web test-c tlc proverif interop journey tamper; do \
 	   status=$$(cat /tmp/bullseye/$$step.status 2>/dev/null); \
 	   case "$$status" in \
 	     ok)         printf "✓ %s\n" "$$step" ;; \

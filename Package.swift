@@ -141,5 +141,11 @@ let package = Package(
             dependencies: ["Pigeon"],
             path: "e2e/journey-swift"
         ),
+        // 🎯T97.4: the Swift SDK in the tamper harness (c/test/csdke2e).
+        .executableTarget(
+            name: "tamper-client-swift",
+            dependencies: ["Pigeon", "CPigeon"],
+            path: "e2e/tamper-swift"
+        ),
     ] + iosVendorTargets
 )

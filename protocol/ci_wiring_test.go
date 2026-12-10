@@ -161,7 +161,7 @@ func TestCIDeployNeedsCorrectnessJobs(t *testing.T) {
 	if !ok {
 		t.Fatal("ci.yml missing deploy job")
 	}
-	want := []string{"test", "web-e2e", "amalgamate", "swift-test", "fuzz", "tlc", "kotlin", "journey", "sdlc", "image-scan"}
+	want := []string{"test", "web-e2e", "amalgamate", "swift-test", "fuzz", "tlc", "kotlin", "journey", "tamper", "sdlc", "image-scan"}
 	if len(deploy.Needs) != len(want) {
 		t.Fatalf("deploy.needs = %v, want %v", deploy.Needs, want)
 	}
