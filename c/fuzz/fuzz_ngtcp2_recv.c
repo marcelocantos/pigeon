@@ -203,11 +203,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             // The cap (🎯T97.11 L4) is independent of the deadline.
             FUZZ_ASSERT(transport_set_read_cap(t, (op & 0x80) ? 0 : arg) == 0);
             break;
-        case 18:
-            // Datagrams that arrived before key confirmation (section 7).
+        case 18: {
+            // Datagrams that arrived before key confirmation (section 7):
+            // some may go, none may appear.
+            int before = t->dgram_count;
             transport_discard_datagrams(t);
-            FUZZ_ASSERT(t->dgram_count == 0);
+            FUZZ_ASSERT(t->dgram_count >= 0 && t->dgram_count <= before);
             break;
+        }
         default:
             // MAX_STREAMS from the peer. With no connection the callback
             // must not run (it opens a stream through ngtcp2), so only the

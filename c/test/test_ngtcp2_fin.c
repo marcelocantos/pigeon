@@ -261,22 +261,43 @@ static void check_oversized_frame(void)
     seam_free(t);
 }
 
-// 🎯T97.11 L3, section 7: discard_datagrams drops what was queued before
-// key confirmation, and only that.
+// 🎯T97.11 L3, section 7: discard_datagrams drops the datagrams that
+// arrived before the last frame the core read (the confirm record on a
+// responder) and keeps the ones that arrived after it, even when both were
+// processed in one batch before the core read the frame.
 static void check_discard_datagrams(void)
 {
     pigeon_ngtcp2_transport *t = seam_new();
+    pigeon_stream_handle *h = peer_stream(t, 1);
     uint8_t d[32];
     memset(d, 0x11, sizeof(d));
     for (int i = 0; i < 5; i++) CHECK(recv_datagram_cb(NULL, 0, d, sizeof(d), t) == 0);
-    CHECK(t->dgram_count == 5);
+    deliver(t, 1, k_frame, sizeof(k_frame), false); // the confirm record arrives
+    for (uint8_t i = 0; i < 2; i++) {               // then datagrams sent after it
+        d[0] = (uint8_t)(0x30 + i);
+        CHECK(recv_datagram_cb(NULL, 0, d, sizeof(d), t) == 0);
+    }
+    CHECK(t->dgram_count == 7);
+    uint8_t buf[8];
+    size_t n = 0;
+    CHECK(transport_recv_on_stream(t, h, buf, sizeof(buf), &n) == 0 && n == 3); // the core reads it
+    transport_discard_datagrams(t);
+    CHECK(t->dgram_count == 2); // only the ones that arrived after it
+    uint8_t out[32];
+    CHECK(transport_recv_datagram(t, out, sizeof(out), &n) == 0 && out[0] == 0x30);
+    CHECK(transport_recv_datagram(t, out, sizeof(out), &n) == 0 && out[0] == 0x31);
+    CHECK(t->dgram_count == 0);
+
+    // With nothing read since the datagrams arrived, they all go; and after
+    // a discard the queue still works.
+    for (int i = 0; i < 3; i++) CHECK(recv_datagram_cb(NULL, 0, d, sizeof(d), t) == 0);
+    deliver(t, 1, k_frame, sizeof(k_frame), false);
+    CHECK(transport_recv_on_stream(t, h, buf, sizeof(buf), &n) == 0);
     transport_discard_datagrams(t);
     CHECK(t->dgram_count == 0);
-    d[0] = 0x22; // one that arrives after the discard is delivered
+    d[0] = 0x22;
     CHECK(recv_datagram_cb(NULL, 0, d, sizeof(d), t) == 0);
-    uint8_t out[32];
-    size_t n = 0;
-    CHECK(transport_recv_datagram(t, out, sizeof(out), &n) == 0 && n == sizeof(d) && out[0] == 0x22);
+    CHECK(transport_recv_datagram(t, out, sizeof(out), &n) == 0 && out[0] == 0x22);
     seam_free(t);
 }
 

@@ -257,6 +257,7 @@ static void dgram_enqueue(pigeon_ngtcp2_transport *t, const uint8_t *data, size_
     int tail = (t->dgram_head + t->dgram_count) % PIGEON_NGTCP2_DGRAM_QUEUE;
     t->dgram_data[tail] = copy;
     t->dgram_len[tail] = len;
+    t->dgram_seq[tail] = ++t->dgram_arrivals;
     t->dgram_count++;
 }
 
@@ -457,6 +458,7 @@ static int recv_stream_data_cb(ngtcp2_conn *conn, uint32_t flags,
         return NGTCP2_ERR_CALLBACK_FAILURE;
     }
     if (fin) s->fin_received = true;
+    s->data_mark = t->dgram_arrivals;
     // A FROM_FIRST_BYTE deadline starts with the first byte that arrives.
     if (datalen > 0 && t->deadline_pending_ns != 0) {
         t->read_deadline_ns = now_ns() + t->deadline_pending_ns;
@@ -909,6 +911,8 @@ static int read_frame_on(pigeon_ngtcp2_transport *t, pigeon_ngtcp2_stream_slot *
         s->peer_reset = true;
         drop_received(t, s);
     }
+    // The datagrams that arrived before this frame's bytes did (section 7).
+    if (rv == 0) t->read_mark = s->data_mark;
     return rv;
 }
 
@@ -1770,7 +1774,25 @@ static void transport_discard_datagrams(void *userdata)
 {
     pigeon_ngtcp2_transport *t = userdata;
     if (io_enter(t) != 0) return;
-    dgram_clear(t);
+    // Drop what arrived before the last frame read (the confirm record):
+    // the rest, which the initiator sent after it, is delivered.
+    int kept = 0;
+    for (int i = 0; i < t->dgram_count; i++) {
+        int from = (t->dgram_head + i) % PIGEON_NGTCP2_DGRAM_QUEUE;
+        if (t->dgram_seq[from] > t->read_mark) {
+            int to = (t->dgram_head + kept) % PIGEON_NGTCP2_DGRAM_QUEUE;
+            t->dgram_data[to] = t->dgram_data[from];
+            t->dgram_len[to] = t->dgram_len[from];
+            t->dgram_seq[to] = t->dgram_seq[from];
+            kept++;
+        } else {
+            free(t->dgram_data[from]);
+        }
+    }
+    for (int i = kept; i < t->dgram_count; i++) {
+        t->dgram_data[(t->dgram_head + i) % PIGEON_NGTCP2_DGRAM_QUEUE] = NULL;
+    }
+    t->dgram_count = kept;
     io_leave(t);
 }
 
