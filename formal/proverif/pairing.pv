@@ -11,9 +11,15 @@
    Message 2 carries a fresh pairing secret; that secret is the psk of
    every later session (session.pv).
 
-   Not modelled: the confirmation code and the verdict records (8.5, 8.6);
-   expiry (8.3). Single use (8.4) is over-approximated: B accepts any
-   number of handshakes per psk, which only gives the attacker more.
+   A token B shows to A may also be copied in transit (QRLeaked): the
+   attacker then holds the same token A scanned, before A uses it
+   (section 18, "the token in transit").
+
+   The confirmation code and the verdicts (8.5, 8.6) are in confirm.pv.
+
+   Not modelled: expiry (8.3). Single use (8.4) is over-approximated: B
+   accepts any number of handshakes per psk, which only gives the
+   attacker more.
 
    Phase 1 is total compromise of the long-term state that outlives a
    ceremony: skA, skB and every QR psk go to the attacker. *)
@@ -55,70 +61,31 @@ query q: key, p2: bitstring, k1: key, k2: key;    (* @S3 *)
   event(RespAccept(pair, q, exp(g, skA), exp(g, skB), empty, p2, k1, k2)).
 
 (* ---- Processes ------------------------------------------------------- *)
-(* "new x[...]" sets what a name is indexed by in ProVerif's abstraction.
-   By default a name is indexed by every message received before it, and
-   because those messages contain other names, saturation diverges. Each
-   name here is indexed by its replication indices plus the listed
-   values: enough to tell runs with different peers apart, which the
-   proofs need. *)
-
-(* Initiator: pair using the token (rs, qr_psk, pid). *)
-let InitPair(si: privkey, rs: G, qr_psk: key, pid: bitstring) =
-  new ei[]: privkey;
-  event InitStart(pair, qr_psk, exp(g, si), rs, empty);
-  let e_i = exp(g, ei) in
-  let (ck3: key, k3: key, h2: bitstring) = msg1_es(pair, pid, rs, e_i, exp(rs, ei)) in
-  let c_s = aead(k3, n0, h2, G2b(exp(g, si))) in
-  let (ck4: key, k4: key, h3: bitstring) = msg1_ss(ck3, h2, c_s, exp(rs, si)) in
-  let c_p1 = aead(k4, n0, h3, empty) in
-  out(c, (e_i, c_s, c_p1));
-  in(c, (e_r: G, c_p2: bitstring));
-  let (k8: key, h6: bitstring, k1: key, k2: key) =
-    msg2_keys(ck4, mix_hash(h3, c_p1), e_r, exp(e_r, ei), exp(e_r, si), qr_psk) in
-  let k2b(ps) = adec(k8, n0, h6, c_p2) in                     (* the pairing secret *)
-  event InitDone(pair, qr_psk, exp(g, si), rs, empty, k2b(ps), k1, k2);
-  out(c, aead(stream_key(k1), n0, rec_data, empty)).          (* confirm record, section 7 *)
-
-(* Responder: handshakes for one ceremony's psk. The caller replicates it
-   (see the header on single use). *)
-let RespPair(sr: privkey, pid: bitstring, qr_psk: key) =
-  in(c, (e_i: G, c_s: bitstring, c_p1: bitstring));
-  let (ck3: key, k3: key, h2: bitstring) = msg1_es(pair, pid, exp(g, sr), e_i, exp(e_i, sr)) in
-  let G2b(rs) = adec(k3, n0, h2, c_s) in
-  let (ck4: key, k4: key, h3: bitstring) = msg1_ss(ck3, h2, c_s, exp(rs, sr)) in
-  let (=empty) = adec(k4, n0, h3, c_p1) in
-  new ps[rs]: key;                                            (* the pairing secret *)
-  new er[]: privkey;
-  let e_r = exp(g, er) in
-  let (k8: key, h6: bitstring, k1: key, k2: key) =
-    msg2_keys(ck4, mix_hash(h3, c_p1), e_r, exp(e_i, er), exp(rs, er), qr_psk) in
-  event RespSent(pair, qr_psk, rs, exp(g, sr), empty, k2b(ps), k1, k2);
-  (*only:M2 event RespAccept(pair, qr_psk, rs, exp(g, sr), empty, k2b(ps), k1, k2); *)
-  out(c, (e_r, aead(k8, n0, h6, k2b(ps))));
-  in(c, confirm: bitstring);
-  let (=empty) = adec(stream_key(k1), n0, rec_data, confirm) in   (* section 7 *)
-  event RespAccept(pair, qr_psk, rs, exp(g, sr), empty, k2b(ps), k1, k2);   (* not:M2 *)
-  0.
+(* InitPair and RespPair are in pigeon-v2.pvl, shared with confirm.pv.
+   Here they stop after the confirm record (ver_off). *)
 
 process
   out(c, exp(g, skA));
   out(c, exp(g, skB));
   (
-    (* B shows a token; A scans it. *)
+    (* B shows a token; A scans it. The token may also be copied in
+       transit, before A uses it. *)
     (! new qr_psk: key;
        new pid: bitstring;
        insert qrSecrets(qr_psk);
        out(c, pid);
-       (InitPair(skA, exp(g, skB), qr_psk, pid) | (! RespPair(skB, pid, qr_psk))))
+       (InitPair(skA, exp(g, skB), qr_psk, pid, ver_off)
+        | (! RespPair(skB, pid, qr_psk, ver_off))
+        | (event QRLeaked(qr_psk); out(c, qr_psk))))
     (* B shows a token to a device the attacker controls. *)
   | (! new qr_psk: key;
        new pid: bitstring;
        event QRLeaked(qr_psk);
        out(c, (pid, qr_psk));
-       ! RespPair(skB, pid, qr_psk))
+       ! RespPair(skB, pid, qr_psk, ver_off))
     (* A scans a token the attacker made. *)
   | (! in(c, (rs: G, pid: bitstring, qr_psk: key));
-       InitPair(skA, rs, qr_psk, pid))
+       InitPair(skA, rs, qr_psk, pid, ver_off))
     (* Phase 1: everything long-term leaks. *)
   | (phase 1;
        out(c, (skA, skB));

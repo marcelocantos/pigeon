@@ -596,7 +596,7 @@ check-fuzz-coverage:
 check-hardening:
 	bash scripts/check-hardening-build.sh
 
-# Symbolic models of the v2 handshake (formal/proverif/): every lemma
+# Symbolic models of protocol v2 (formal/proverif/): every lemma
 # proved on the base models and falsified on its mutant. Needs OCaml to
 # build the pinned ProVerif on first use.
 .PHONY: formal-proverif

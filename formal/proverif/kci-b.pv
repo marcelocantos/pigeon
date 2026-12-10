@@ -1,0 +1,88 @@
+(* Copyright 2026 Marcelo Cantos
+   SPDX-License-Identifier: Apache-2.0
+
+   Pigeon v2 session (reconnect) handshake when B is compromised before
+   any run, docs/protocol-v2.md sections 6, 7, 10 and 18.
+   Run: proverif -lib pigeon-v2.pvl kci-b.pv
+
+   session.pv checks the runs with every long-term secret intact until
+   phase 1. Here B is compromised before any run: its static private
+   key and every pairing secret it shares with A are the attacker's from
+   the start. A's key stays secret until phase
+   1, when it leaks too. A leak in the middle of a run gives the attacker
+   less than the same leak before it, so "before any run" covers
+   "during"; phase 1 covers "after". kci-a.pv is the mirror image.
+
+   A plays both roles: it initiates to B, and it also responds to B over
+   a second pairing and holds records, in both roles, for devices the
+   attacker controls. So a lemma about A fails if A's run in one role
+   can be turned against its run in the other. B's processes other than
+   the B-responder runs the lemmas name are left out: with skB and every
+   pairing secret of B's in hand, the attacker can run them itself.
+
+   Not here: a party in a session with itself. Pairing cannot produce a
+   record whose peer key is the party's own, since the two keys come
+   from two devices. *)
+
+
+(* ---- Lemmas ---------------------------------------------------------- *)
+
+(* KB1: no key-compromise impersonation of A to B. With B's static key
+   and the pairing secret leaked, every session B hands to its
+   application as A's matches a run of A with the same pairing secret,
+   static keys and transport master keys: an attacker with skB can build
+   message 1 as A (ss is computable from skB) but not the confirm
+   record, which needs se. Not claimed here: agreement on the route, and
+   injectivity. With skB the attacker can re-encrypt message 1's payload,
+   and ProVerif's naming of B's ephemeral (by message 1's ephemeral and
+   static key, which keeps the model finite) merges B's runs on the
+   original and the altered message 1 into one, so it cannot see that A
+   rejects message 2 of the altered run (its hash covers the payload).
+   session.pv's L2 states both without compromise. *)
+query psk: key, r: bitstring, r2: bitstring, p2: bitstring, k1: key, k2: key;    (* @KB1 *)
+  event(RespAccept(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2))
+  ==> event(InitDone(session, psk, exp(g, skA), exp(g, skB), r2, p2, k1, k2)).
+
+(* KB3: B's transport master keys for a session it accepted from A stay
+   secret with skB and the pairing secret leaked (KB3a, KB3b), and stay
+   secret when skA leaks afterwards too (KB3c, KB3d: forward secrecy for
+   an already compromised B). *)
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @KB3a *)
+  event(RespAccept(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)) && attacker(k1) phase 0.
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @KB3b *)
+  event(RespAccept(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)) && attacker(k2) phase 0.
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @KB3c *)
+  event(RespAccept(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)) && attacker(k1) phase 1.
+query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @KB3d *)
+  event(RespAccept(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)) && attacker(k2) phase 1.
+
+(* No reachability query: ProVerif finds B's acceptance of A's session
+   but cannot rebuild the trace (with skB the attacker can read the
+   route, and the route's name merges runs). The A-B runs here are
+   session.pv's, where S2 shows the acceptance is reachable, with more
+   attacker knowledge, which only adds traces. *)
+
+(* ---- Processes ------------------------------------------------------- *)
+
+process
+  out(c, exp(g, skA));
+  out(c, exp(g, skB));
+  out(c, skB);
+  (
+    (* A initiates to B. *)
+    (! new ps: key;
+       out(c, ps);
+       ((! InitSession(skA, exp(g, skB), ps)) | (! RespSession(skB, exp(g, skA), ps))))
+    (* B initiates to A; B's side is the attacker's. *)
+  | (! new ps: key;
+       out(c, ps);
+       ! RespSession(skA, exp(g, skB), ps))
+    (* A paired with devices the attacker controls, in both roles. *)
+  | (! in(c, x: privkey);
+       new ps[]: key;
+       out(c, ps);
+       ((! InitSession(skA, exp(g, x), ps)) | (! RespSession(skA, exp(g, x), ps))))
+    (* Phase 1: A's key leaks too. *)
+  | (phase 1;
+       out(c, skA))
+  )

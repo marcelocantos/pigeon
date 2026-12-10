@@ -1,8 +1,15 @@
 (* Copyright 2026 Marcelo Cantos
    SPDX-License-Identifier: Apache-2.0
 
-   Shared declarations for the pigeon protocol v2 symbolic models
-   (pairing.pv, session.pv). Load with: proverif -lib pigeon-v2.pvl X.pv
+   Shared declarations and processes for the pigeon protocol v2 symbolic
+   models. Load with: proverif -lib pigeon-v2.pvl X.pv, for X one of
+     session.pv    reconnect handshake, honest runs, compromise after them
+     kci-a.pv      reconnect with A compromised before any run
+     kci-b.pv      reconnect with B compromised before any run
+     pairing.pv    pairing handshake, including a token copied in transit
+     confirm.pv    pairing confirmation code and verdicts (8.5, 8.6)
+     records.pv    record layer: streams, close records, datagrams (11-13)
+     relayauth.pv  relay authentication of register and listen (5)
 
    Noise_IKpsk2_25519_ChaChaPoly_SHA256 as pigeon uses it
    (docs/protocol-v2.md sections 6-10), against a Dolev-Yao network
@@ -11,16 +18,42 @@
    follows Noise revision 34 section 5 token by token.
 
    ABSTRACTIONS. What a proof here does not cover:
-   - Perfect cryptography: X25519, SHA-256, HKDF and ChaCha20-Poly1305 are
-     ideal symbolic functions. DH has no identity or small-subgroup
-     points, so the spec's all-zero DH checks are not exercised.
-   - A and B each play one role (A initiates, B responds). Reflection or
-     role confusion with one static key in both roles is not explored.
-   - Compromise is all at once, in phase 1, after every honest run. No
-     session runs next to a compromised party, so key-compromise
-     impersonation and post-compromise security are not claimed.
-   - The record layer is only the confirm record. Stream numbers, close
-     records, datagrams and the relay-auth proof (section 5) are absent.
+   - Perfect cryptography: X25519, SHA-256, HKDF, HMAC and
+     ChaCha20-Poly1305 are ideal symbolic functions. DH has no identity
+     or small-subgroup points, so the spec's all-zero DH checks are not
+     exercised. Each KDF info label is its own function symbol, which is
+     what domain separation by label buys.
+   - The confirmation code is a free function of the handshake hash.
+     Two codes are equal only if the hashes are; a real 6-digit code
+     collides with probability 10^-6 per ceremony (confirm.pv).
+   - Roles. In session.pv and pairing.pv A only initiates and B only
+     responds. kci-a.pv and kci-b.pv let the uncompromised party play
+     both roles, against the compromised one (and, in kci-b.pv, against
+     attacker devices too; in kci-a.pv B's sessions with attacker
+     devices are left out, because with them ProVerif does not finish).
+     The honest-runs lemmas of session.pv are not re-checked with both
+     roles. No party runs a session with itself.
+   - Compromise. session.pv and pairing.pv: everything leaks in phase 1,
+     after every honest run. kci-a.pv, kci-b.pv: one party's static key
+     and all of its pairing secrets leak before any run (which covers a
+     leak during a run), and the other party's key in phase 1. Not
+     modelled: a static key leaked with the pairing secrets intact (or
+     the reverse), both parties compromised at once, or compromise of the
+     ephemeral keys; post-compromise security is not claimed.
+   - Records (records.pv) start from master keys session.pv shows to be
+     secret and agreed; the composition is argued, not checked. Record
+     counters, the seen-stream-number rule and the datagram replay
+     window are absent (TLA+ covers order and replay), so the record
+     lemmas are non-injective. The pairing confirm and verdict records
+     are modelled inside the handshake models.
+   - Relay authentication (relayauth.pv) is a model of its own: it is
+     not composed with the handshakes that use the same static keys.
+     Bearer tokens, deadlines and the relay-assigned listen capability
+     (a bearer secret whose protection is TLS's) are absent.
+   - Names. A fresh value is named by its replication indices plus the
+     values listed in "new x[...]", to keep saturation finite. Where that
+     merges runs the real protocol keeps apart, a lemma can fail to be
+     proved although it holds; kci-b.pv's KB1 says which one.
 
    MUTANTS. A line ending in "(* not:Mn *)" is deleted in mutant Mn. A
    line written "(*only:Mn ... *)" is uncommented in mutant Mn. The files
@@ -60,10 +93,6 @@ fun adec(key, nonce, bitstring, bitstring): bitstring
   reduc forall k: key, n: nonce, ad: bitstring, p: bitstring;
     adec(k, n, ad, aead(k, n, ad, p)) = p.
 
-(* Record layer (section 11): the primary stream's key from a directional
-   master key. *)
-fun stream_key(key): key.
-
 fun prologue(bitstring, bitstring): bitstring [data].   (* "pigeon/v2" || purpose || relay instance ID *)
 fun instid(G): bitstring.                                (* InstanceID(S), section 3 *)
 
@@ -74,7 +103,53 @@ const n0: nonce.
 const rec_data: bitstring.       (* record type "data", in the record AAD *)
 const pair: bitstring.           (* prologue purposes, section 6.3 *)
 const session: bitstring.
-const zero_psk: key.             (* used only by mutant M6 *)
+const zero_psk: key.             (* used only by mutants M6 and M17 *)
+
+(* Record layer (sections 11.1, 12.1). kdf_stream(master, O, N) is
+   KDF(master, "pigeon/v2/stream" || O || LE64(N)) and kdf_dgram(master)
+   is KDF(master, "pigeon/v2/datagram"): distinct info labels, so
+   distinct function symbols. The primary stream is O = initiator,
+   N = 0 (section 11.4). *)
+const role_init: bitstring.      (* opener role bytes 0x01, 0x02 *)
+const role_resp: bitstring.
+const num0: bitstring.           (* stream number 0 *)
+const rec_close: bitstring.      (* record type "close" *)
+fun kdf_stream(key, bitstring, bitstring): key.
+fun kdf_dgram(key): key.
+letfun skey(m: key, o: bitstring, n: bitstring) = kdf_stream(m, o, n).     (* not:M11 not:M12 not:M17 *)
+(*only:M17 letfun skey(m: key, o: bitstring, n: bitstring) = kdf_stream(zero_psk, o, n). *)
+(*only:M11 letfun skey(m: key, o: bitstring, n: bitstring) = kdf_stream(m, o, num0). *)
+(*only:M12 letfun skey(m: key, o: bitstring, n: bitstring) = kdf_stream(m, role_init, n). *)
+letfun dkey(m: key) = kdf_dgram(m).                                         (* not:M13 *)
+(*only:M13 letfun dkey(m: key) = kdf_stream(m, role_init, num0). *)
+letfun stream_key(m: key) = skey(m, role_init, num0).
+(* The record AAD is the type byte (section 11.3). *)
+letfun rec_ad(t: bitstring) = t.                                            (* not:M15 *)
+(*only:M15 letfun rec_ad(t: bitstring) = empty. *)
+(* Datagram plaintext: channel ID, then the rest (section 12.3); the
+   nonce is the sequence number, which is also the AAD (12.2). *)
+fun dg_plain(bitstring, bitstring): bitstring [data].
+fun dg_nonce(bitstring): nonce.
+
+(* Relay authentication (section 5.3). ra_kdf is
+   KDF(ikm = DH, info = "pigeon/v2/relay-auth"): a function symbol of its
+   own, which is what the info label buys (section 5.4, last paragraph).
+   ra_msg is role || u8(len(id)) || id || R || S. *)
+fun ra_kdf(G): key.
+fun hmac(key, bitstring): bitstring.
+fun ra_msg(bitstring, bitstring, G, G): bitstring [data].
+const role_register: bitstring.
+const role_listen: bitstring.
+letfun ra_role(role: bitstring) = role.                              (* not:M8 *)
+(*only:M8 letfun ra_role(role: bitstring) = empty. *)
+(* The tag key on each side: the endpoint's DH(s, R), the relay's
+   DH(r, S). *)
+letfun ra_key_endpoint(R: G, s: privkey) = ra_kdf(exp(R, s)).        (* not:M9 *)
+letfun ra_key_relay(S: G, r: privkey) = ra_kdf(exp(S, r)).           (* not:M9 *)
+(*only:M9 letfun ra_key_endpoint(R: G, s: privkey) = ra_kdf(R). *)
+(*only:M9 letfun ra_key_relay(S: G, r: privkey) = ra_kdf(exp(g, r)). *)
+letfun ra_tag(s: privkey, role: bitstring, R: G) =
+  hmac(ra_key_endpoint(R, s), ra_msg(ra_role(role), instid(exp(g, s)), R, exp(g, s))).
 
 free skA: privkey [private].     (* A: the honest initiator device *)
 free skB: privkey [private].     (* B: the honest responder *)
@@ -103,7 +178,8 @@ letfun psk_ikm(psk: key) = k2b(psk).                                 (* not:M1 n
 letfun msg1_es(purpose: bitstring, rid: bitstring, rs: G, e_i: G, dh_es: G) =
   let h = mix_hash(mix_hash(mix_hash(h_init, prologue(purpose, rid)), G2b(rs)), G2b(e_i)) in
   let ck = mixkey_ck(ck_init, G2b(e_i)) in
-  (mixkey_ck(ck, G2b(dh_es)), mixkey_k(ck, G2b(dh_es)), h).
+  (mixkey_ck(ck, G2b(dh_es)), mixkey_k(ck, G2b(dh_es)), h).           (* not:M20 *)
+  (*only:M20 (mixkey_ck(ck, empty), mixkey_k(ck, empty), h). *)
 
 (* Message 1 after s: MixHash(c_s), ss. Returns (ck, k, h) for payload1. *)
 letfun msg1_ss(ck: key, h: bitstring, c_s: bitstring, dh_ss: G) =
@@ -117,7 +193,8 @@ letfun msg2_keys(ck: key, h: bitstring, e_r: G, dh_ee: G, dh_se: G, psk: key) =
   let ck5 = mixkey_ck(ck, G2b(e_r)) in
   let ck6 = mixkey_ck(ck5, G2b(dh_ee)) in                     (* ee *)  (* not:M5 *)
   (*only:M5 let ck6 = ck5 in *)
-  let ck7 = mixkey_ck(ck6, G2b(dh_se)) in                     (* se *)
+  let ck7 = mixkey_ck(ck6, G2b(dh_se)) in                     (* se *)  (* not:M21 *)
+  (*only:M21 let ck7 = ck6 in *)
   let ck8 = hkdf1(ck7, psk_ikm(psk)) in                       (* psk *)
   let h6 = mix_hash(h5, k2b(hkdf2(ck7, psk_ikm(psk)))) in
   (hkdf3(ck7, psk_ikm(psk)), h6, hkdf1(ck8, empty), hkdf2(ck8, empty)).
@@ -132,3 +209,162 @@ event InitDone(bitstring, key, G, G, bitstring, bitstring, key, key).    (* mess
 event RespSent(bitstring, key, G, G, bitstring, bitstring, key, key).    (* message 2 sent *)
 event RespAccept(bitstring, key, G, G, bitstring, bitstring, key, key).  (* confirm record verified *)
 event QRLeaked(key).
+
+(* ---- Session processes (session.pv, compromise.pv) -------------------- *)
+(* "new x[...]" sets what a name is indexed by in ProVerif's abstraction.
+   By default a name is indexed by every message received before it, and
+   because those messages contain other names, saturation diverges. Each
+   name here is indexed by its replication indices plus the listed
+   values: enough to tell runs with different peers apart, which the
+   proofs need. *)
+
+(* Initiator: one session over the record (rs, ps). *)
+let InitSession(si: privkey, rs: G, ps: key) =
+  new route[]: bitstring;
+  new ei[]: privkey;
+  event InitStart(session, ps, exp(g, si), rs, route);
+  let e_i = exp(g, ei) in
+  let (ck3: key, k3: key, h2: bitstring) = msg1_es(session, instid(rs), rs, e_i, exp(rs, ei)) in
+  let c_s = aead(k3, n0, h2, G2b(exp(g, si))) in
+  let (ck4: key, k4: key, h3: bitstring) = msg1_ss(ck3, h2, c_s, exp(rs, si)) in
+  let c_p1 = aead(k4, n0, h3, route) in
+  out(c, (e_i, c_s, c_p1));
+  (*only:M4 out(c, route); *)
+  in(c, (e_r: G, c_p2: bitstring));
+  let (k8: key, h6: bitstring, k1: key, k2: key) =
+    msg2_keys(ck4, mix_hash(h3, c_p1), e_r, exp(e_r, ei), exp(e_r, si), ps) in
+  let (=empty) = adec(k8, n0, h6, c_p2) in                    (* not:M3 *)
+  event InitDone(session, ps, exp(g, si), rs, route, empty, k1, k2);
+  out(c, aead(stream_key(k1), n0, rec_data, empty)).          (* confirm record, section 7 *)
+
+(* Responder: sessions over its record (rs_rec, ps). The attacker may
+   deliver any message 1 to any record's process; only one whose
+   authenticated rs is rs_rec goes on (section 10 step 3). *)
+let RespSession(sr: privkey, rs_rec: G, ps: key) =
+  in(c, (e_i: G, c_s: bitstring, c_p1: bitstring));
+  let (ck3: key, k3: key, h2: bitstring) =
+    msg1_es(session, instid(exp(g, sr)), exp(g, sr), e_i, exp(e_i, sr)) in
+  let G2b(rs) = adec(k3, n0, h2, c_s) in
+  if rs = rs_rec then
+  let (ck4: key, k4: key, h3: bitstring) = msg1_ss(ck3, h2, c_s, exp(rs, sr)) in
+  let route = adec(k4, n0, h3, c_p1) in
+  new er[e_i, rs]: privkey;
+  let e_r = exp(g, er) in
+  let (k8: key, h6: bitstring, k1: key, k2: key) =
+    msg2_keys(ck4, mix_hash(h3, c_p1), e_r, exp(e_i, er), exp(rs, er), ps) in
+  event RespSent(session, ps, rs, exp(g, sr), route, empty, k1, k2);
+  (*only:M2 event RespAccept(session, ps, rs, exp(g, sr), route, empty, k1, k2); *)
+  out(c, (e_r, aead(k8, n0, h6, empty)));
+  in(c, confirm: bitstring);
+  let (=empty) = adec(stream_key(k1), n0, rec_data, confirm) in   (* section 7 *)
+  event RespAccept(session, ps, rs, exp(g, sr), route, empty, k1, k2);   (* not:M2 *)
+  0.
+
+(* ---- Pairing processes (pairing.pv, confirm.pv) ----------------------- *)
+
+(* The confirmation code: KDF(h, "pigeon/v2/pair-code") reduced to 6
+   digits (section 8.5), from the final handshake hash h. A free
+   function: two codes are equal only if the hashes are. *)
+fun pcode(bitstring): bitstring.
+letfun pair_code(h: bitstring) = pcode(h).
+
+const ver_on: bitstring.         (* run the code and verdicts after the handshake *)
+const ver_off: bitstring.
+const n1: nonce.                 (* record counter 1 *)
+const v_accept: bitstring.       (* verdict plaintexts 0x01, 0x00 *)
+const v_reject: bitstring.
+const cmp_yes: bitstring.        (* B's user compared the codes, or not *)
+const cmp_no: bitstring.
+
+(* screen(ceremony psk, code): a code A's screen shows. *)
+table screen(key, bitstring).
+
+(* Verdicts and stores. Arguments: the verdict (or, for RespStore,
+   whether B's user compared codes), the psk, initiator static,
+   responder static, pairing secret, master keys. *)
+event InitVerdict(bitstring, key, G, G, bitstring, key, key).
+event RespVerdict(bitstring, key, G, G, bitstring, key, key).
+event InitStore(key, G, G, bitstring, key, key).
+event RespStore(bitstring, key, G, G, bitstring, key, key).
+
+(* After the code: send this side's verdict v on the primary stream,
+   read the peer's, and store the pairing only if both accept (sections
+   8.1 step 8, 8.6, 11.4). The initiator's verdict is its record 1 (its
+   record 0 is the confirm record); the responder's is its record 0. *)
+let InitFinish(v: bitstring, q: key, si: G, rs: G, p2: bitstring, k1: key, k2: key) =
+  event InitVerdict(v, q, si, rs, p2, k1, k2);
+  out(c, aead(stream_key(k1), n1, rec_data, v));
+  in(c, x: bitstring);
+  let vp = adec(stream_key(k2), n0, rec_data, x) in
+  if v = v_accept && vp = v_accept then                       (* not:M19 *)
+  (*only:M19 if v = v_accept then *)
+  event InitStore(q, si, rs, p2, k1, k2).
+
+let RespFinish(cmp: bitstring, v: bitstring, q: key, ri: G, sr: G, p2: bitstring, k1: key, k2: key) =
+  event RespVerdict(v, q, ri, sr, p2, k1, k2);
+  out(c, aead(stream_key(k2), n0, rec_data, v));
+  in(c, x: bitstring);
+  let vp = adec(stream_key(k1), n1, rec_data, x) in
+  if v = v_accept && vp = v_accept then                       (* not:M19 *)
+  (*only:M19 if v = v_accept then *)
+  event RespStore(cmp, q, ri, sr, p2, k1, k2).
+
+(* "new x[...]": see the note above InitSession. *)
+
+(* Initiator: pair using the token (rs, qr_psk, pid). With ver_on it
+   then shows the code on its screen and sends a verdict the attacker
+   chooses: that covers every behaviour of A's user, comparing or not. *)
+let InitPair(si: privkey, rs: G, qr_psk: key, pid: bitstring, ver: bitstring) =
+  new ei[]: privkey;
+  event InitStart(pair, qr_psk, exp(g, si), rs, empty);
+  let e_i = exp(g, ei) in
+  let (ck3: key, k3: key, h2: bitstring) = msg1_es(pair, pid, rs, e_i, exp(rs, ei)) in
+  let c_s = aead(k3, n0, h2, G2b(exp(g, si))) in
+  let (ck4: key, k4: key, h3: bitstring) = msg1_ss(ck3, h2, c_s, exp(rs, si)) in
+  let c_p1 = aead(k4, n0, h3, empty) in
+  out(c, (e_i, c_s, c_p1));
+  in(c, (e_r: G, c_p2: bitstring));
+  let (k8: key, h6: bitstring, k1: key, k2: key) =
+    msg2_keys(ck4, mix_hash(h3, c_p1), e_r, exp(e_r, ei), exp(e_r, si), qr_psk) in
+  let k2b(ps) = adec(k8, n0, h6, c_p2) in                     (* the pairing secret *)
+  event InitDone(pair, qr_psk, exp(g, si), rs, empty, k2b(ps), k1, k2);
+  out(c, aead(stream_key(k1), n0, rec_data, empty));          (* confirm record, section 7 *)
+  if ver = ver_on then
+  insert screen(qr_psk, pair_code(mix_hash(h6, c_p2)));
+  in(c, v: bitstring);
+  if v = v_accept || v = v_reject then
+  InitFinish(v, qr_psk, exp(g, si), rs, k2b(ps), k1, k2).
+
+(* Responder: handshakes for one ceremony's psk. The caller replicates it
+   (pairing.pv's header explains single use). With ver_on its user then
+   either compares the code with A's screen, accepting only if A shows
+   the same code for this ceremony, or does not compare, and then the
+   attacker chooses the verdict. *)
+let RespPair(sr: privkey, pid: bitstring, qr_psk: key, ver: bitstring) =
+  in(c, (e_i: G, c_s: bitstring, c_p1: bitstring));
+  let (ck3: key, k3: key, h2: bitstring) = msg1_es(pair, pid, exp(g, sr), e_i, exp(e_i, sr)) in
+  let G2b(rs) = adec(k3, n0, h2, c_s) in
+  let (ck4: key, k4: key, h3: bitstring) = msg1_ss(ck3, h2, c_s, exp(rs, sr)) in
+  let (=empty) = adec(k4, n0, h3, c_p1) in
+  new ps[rs]: key;                                            (* the pairing secret *)
+  new er[]: privkey;
+  let e_r = exp(g, er) in
+  let (k8: key, h6: bitstring, k1: key, k2: key) =
+    msg2_keys(ck4, mix_hash(h3, c_p1), e_r, exp(e_i, er), exp(rs, er), qr_psk) in
+  event RespSent(pair, qr_psk, rs, exp(g, sr), empty, k2b(ps), k1, k2);
+  (*only:M2 event RespAccept(pair, qr_psk, rs, exp(g, sr), empty, k2b(ps), k1, k2); *)
+  let c_p2 = aead(k8, n0, h6, k2b(ps)) in
+  out(c, (e_r, c_p2));
+  in(c, confirm: bitstring);
+  let (=empty) = adec(stream_key(k1), n0, rec_data, confirm) in   (* section 7 *)
+  event RespAccept(pair, qr_psk, rs, exp(g, sr), empty, k2b(ps), k1, k2);   (* not:M2 *)
+  if ver = ver_on then
+  in(c, cmp: bitstring);
+  if cmp = cmp_yes then
+    (get screen(=qr_psk, =pair_code(mix_hash(h6, c_p2))) in      (* not:M18 *)
+     (*only:M18 ( *)
+     RespFinish(cmp_yes, v_accept, qr_psk, rs, exp(g, sr), k2b(ps), k1, k2))
+  else
+    (in(c, v: bitstring);
+     if v = v_accept || v = v_reject then
+     RespFinish(cmp_no, v, qr_psk, rs, exp(g, sr), k2b(ps), k1, k2)).

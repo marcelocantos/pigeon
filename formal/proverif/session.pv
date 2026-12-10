@@ -72,54 +72,8 @@ query psk: key, r: bitstring, p2: bitstring, k1: key, k2: key;    (* @S2 *)
   event(RespAccept(session, psk, exp(g, skA), exp(g, skB), r, p2, k1, k2)).
 
 (* ---- Processes ------------------------------------------------------- *)
-(* "new x[...]" sets what a name is indexed by in ProVerif's abstraction.
-   By default a name is indexed by every message received before it, and
-   because those messages contain other names, saturation diverges. Each
-   name here is indexed by its replication indices plus the listed
-   values: enough to tell runs with different peers apart, which the
-   proofs need. *)
-
-(* Initiator: one session over the record (rs, ps). *)
-let InitSession(si: privkey, rs: G, ps: key) =
-  new route[]: bitstring;
-  new ei[]: privkey;
-  event InitStart(session, ps, exp(g, si), rs, route);
-  let e_i = exp(g, ei) in
-  let (ck3: key, k3: key, h2: bitstring) = msg1_es(session, instid(rs), rs, e_i, exp(rs, ei)) in
-  let c_s = aead(k3, n0, h2, G2b(exp(g, si))) in
-  let (ck4: key, k4: key, h3: bitstring) = msg1_ss(ck3, h2, c_s, exp(rs, si)) in
-  let c_p1 = aead(k4, n0, h3, route) in
-  out(c, (e_i, c_s, c_p1));
-  (*only:M4 out(c, route); *)
-  in(c, (e_r: G, c_p2: bitstring));
-  let (k8: key, h6: bitstring, k1: key, k2: key) =
-    msg2_keys(ck4, mix_hash(h3, c_p1), e_r, exp(e_r, ei), exp(e_r, si), ps) in
-  let (=empty) = adec(k8, n0, h6, c_p2) in                    (* not:M3 *)
-  event InitDone(session, ps, exp(g, si), rs, route, empty, k1, k2);
-  out(c, aead(stream_key(k1), n0, rec_data, empty)).          (* confirm record, section 7 *)
-
-(* Responder: sessions over its record (rs_rec, ps). The attacker may
-   deliver any message 1 to any record's process; only one whose
-   authenticated rs is rs_rec goes on (section 10 step 3). *)
-let RespSession(sr: privkey, rs_rec: G, ps: key) =
-  in(c, (e_i: G, c_s: bitstring, c_p1: bitstring));
-  let (ck3: key, k3: key, h2: bitstring) =
-    msg1_es(session, instid(exp(g, sr)), exp(g, sr), e_i, exp(e_i, sr)) in
-  let G2b(rs) = adec(k3, n0, h2, c_s) in
-  if rs = rs_rec then
-  let (ck4: key, k4: key, h3: bitstring) = msg1_ss(ck3, h2, c_s, exp(rs, sr)) in
-  let route = adec(k4, n0, h3, c_p1) in
-  new er[e_i, rs]: privkey;
-  let e_r = exp(g, er) in
-  let (k8: key, h6: bitstring, k1: key, k2: key) =
-    msg2_keys(ck4, mix_hash(h3, c_p1), e_r, exp(e_i, er), exp(rs, er), ps) in
-  event RespSent(session, ps, rs, exp(g, sr), route, empty, k1, k2);
-  (*only:M2 event RespAccept(session, ps, rs, exp(g, sr), route, empty, k1, k2); *)
-  out(c, (e_r, aead(k8, n0, h6, empty)));
-  in(c, confirm: bitstring);
-  let (=empty) = adec(stream_key(k1), n0, rec_data, confirm) in   (* section 7 *)
-  event RespAccept(session, ps, rs, exp(g, sr), route, empty, k1, k2);   (* not:M2 *)
-  0.
+(* InitSession and RespSession are in pigeon-v2.pvl, shared with
+   compromise.pv. *)
 
 process
   out(c, exp(g, skA));

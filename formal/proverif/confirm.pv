@@ -1,0 +1,92 @@
+(* Copyright 2026 Marcelo Cantos
+   SPDX-License-Identifier: Apache-2.0
+
+   Pigeon v2 pairing confirmation code and verdicts, docs/protocol-v2.md
+   sections 8.1, 8.5, 8.6, and section 18's "token in transit".
+   Run: proverif -lib pigeon-v2.pvl confirm.pv
+
+   The pairing handshake of pairing.pv, followed by the code and the
+   verdicts (InitPair and RespPair with ver_on, in pigeon-v2.pvl).
+
+   B shows QR tokens to A's user. Any token may also be copied in
+   transit (QRLeaked): the attacker then holds the same token A scanned,
+   before A uses it. A also scans tokens the attacker makes.
+
+   After the confirm record, A shows the code (8.5) on its screen. B's
+   user either compares B's code with A's screen, and accepts only if A
+   shows the same code for this ceremony, or does not compare, and then
+   the attacker chooses B's verdict. A's verdict is always the
+   attacker's choice, which covers every behaviour of A's user. Each
+   side sends its verdict record on the primary stream and stores the
+   pairing only if its own verdict and the peer's, read and verified,
+   are both accept (8.1 step 8, 8.6).
+
+   The code is a free function of the final handshake hash, so two codes
+   are equal only if the hashes are. A real code is 6 digits. An
+   attacker whose handshake differs from A's still shows B's user A's
+   code with probability 10^-6 per ceremony: it cannot see A's code
+   (the hash depends on DH secrets), and it cannot retry within a
+   ceremony to improve its odds, because B's user compares only the code
+   of the run B completes. ProVerif sees none of this: PV3 holds here up
+   to that 10^-6.
+
+   Left out, relative to pairing.pv: tokens B shows only to attacker
+   devices (a copied token gives the attacker the same, and there B's
+   user has no honest screen to compare with), phase-1 compromise, and
+   expiry. Single use is over-approximated as in pairing.pv. *)
+
+(* ---- Lemmas ---------------------------------------------------------- *)
+
+(* PV1: A stores a pairing with B only if B sent accept in this very
+   pairing (same psk, keys and pairing secret): no verdict is forged,
+   moved between ceremonies or flipped. *)
+query q: key, p2: bitstring, k1: key, k2: key;    (* @PV1 *)
+  event(InitStore(q, exp(g, skA), exp(g, skB), p2, k1, k2))
+  ==> event(RespVerdict(v_accept, q, exp(g, skA), exp(g, skB), p2, k1, k2)).
+
+(* PV2: B stores a pairing with A only if A sent accept in this very
+   pairing. *)
+query cm: bitstring, q: key, p2: bitstring, k1: key, k2: key;    (* @PV2 *)
+  event(RespStore(cm, q, exp(g, skA), exp(g, skB), p2, k1, k2))
+  ==> event(InitVerdict(v_accept, q, exp(g, skA), exp(g, skB), p2, k1, k2)).
+
+(* PV3: the token in transit, when B's user compares codes. If B's user
+   compared the code with A's screen and B stores a pairing, then A ran
+   this very handshake with B: the initiator key B stores is the one A
+   pairs with (A's), and the keys and pairing secret agree. Whoever
+   copied the token cannot get its own key stored by B. *)
+query ri: G, q: key, p2: bitstring, k1: key, k2: key;    (* @PV3 *)
+  event(RespStore(cmp_yes, q, ri, exp(g, skB), p2, k1, k2))
+  ==> event(InitDone(pair, q, ri, exp(g, skB), empty, p2, k1, k2)).
+
+(* PC2, expected FALSE: section 18's concession. When B's user does not
+   compare, whoever copied the token pairs with B as itself, and B
+   stores its key. *)
+query ri: G, q: key, p2: bitstring, k1: key, k2: key;    (* @PC2 *)
+  event(RespStore(cmp_no, q, ri, exp(g, skB), p2, k1, k2))
+  ==> event(InitDone(pair, q, ri, exp(g, skB), empty, p2, k1, k2)).
+
+(* S4, S5, expected FALSE (reachable): A stores an A-B pairing, and B
+   stores one after its user compared the codes. *)
+query q: key, p2: bitstring, k1: key, k2: key;    (* @S4 *)
+  event(InitStore(q, exp(g, skA), exp(g, skB), p2, k1, k2)).
+query q: key, p2: bitstring, k1: key, k2: key;    (* @S5 *)
+  event(RespStore(cmp_yes, q, exp(g, skA), exp(g, skB), p2, k1, k2)).
+
+(* ---- Processes ------------------------------------------------------- *)
+
+process
+  out(c, exp(g, skA));
+  out(c, exp(g, skB));
+  (
+    (* B shows a token; A scans it; it may also be copied in transit. *)
+    (! new qr_psk: key;
+       new pid: bitstring;
+       out(c, pid);
+       (InitPair(skA, exp(g, skB), qr_psk, pid, ver_on)
+        | (! RespPair(skB, pid, qr_psk, ver_on))
+        | (event QRLeaked(qr_psk); out(c, qr_psk))))
+    (* A scans a token the attacker made. *)
+  | (! in(c, (rs: G, pid: bitstring, qr_psk: key));
+       InitPair(skA, rs, qr_psk, pid, ver_on))
+  )

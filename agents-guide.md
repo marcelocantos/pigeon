@@ -328,7 +328,7 @@ go test ./...                             # all Go tests (relay, cwire, pairing,
 swift test                                # Swift tests
 go build -o pigeon ./cmd/pigeon               # build relay binary
 make generate && make amalgamate          # regenerate state machine code, then dist/
-bash scripts/formal-proverif.sh           # ProVerif: v2 handshake security lemmas and mutants
+bash scripts/formal-proverif.sh           # ProVerif: protocol v2 security lemmas and mutants
 cd formal && ./tlc PairingCeremony        # TLA+ lifecycle model (no attacker)
 PORT=443 ./pigeon                           # run relay server (self-signed cert)
 ./pigeon --cert cert.pem --key key.pem      # run with real TLS certificate
