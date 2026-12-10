@@ -174,6 +174,7 @@ func TestDatagramBeforeConfirmIsNotDelivered(t *testing.T) {
 	}()
 	ccore, err := cwire.Connect(&cwire.ConnectArgs{
 		Ref: cref, Primary: cph, Identity: cid, Record: crec, Datagrams: datagramList(dgs),
+		Challenge: testChallenge(t), // no relay: any R (section 5.5)
 	})
 	if err != nil {
 		t.Fatal(err)
