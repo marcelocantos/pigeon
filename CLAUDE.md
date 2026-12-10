@@ -25,9 +25,15 @@ go test ./...                     # all Go tests (relay, crypto, protocol, E2E)
 go test -run TestE2E              # E2E integration test only
 swift test                        # Swift: C core via CPigeon, relay E2E
 JAVA_HOME=<jdk21> android/gradlew -p android test  # Kotlin tests
-make generate && make amalgamate  # regenerate from YAML specs, then dist/
+make generate && make amalgamate  # regenerate from YAML specs, then dist/ and the cgo stamps
 make demo                         # in-process relay + N clients + web UI
 ```
+
+After any change under `c/src` or `c/include`, run `make amalgamate` before
+`go test`: it rebuilds `dist/` and rewrites `pigeon_cgo_stamp.h` in `cwire/`
+and `c/test/csdke2e/` (`internal/cgostamp`). Go's build cache keys a cgo
+package by its own directory, so without the new stamp it runs the old C
+core; `go test ./internal/cgostamp` fails on a stale stamp.
 
 `make bullseye` is the durable green signal: gofmt, go vet, go build, go test
 (all packages), swift test, kotlin :pigeon:test, web (npm test), the C

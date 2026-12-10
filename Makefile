@@ -171,8 +171,13 @@ SODIUM_SENTINEL = $(VENDOR_BUILD)/lib/libsodium.a
 SODIUM_CFLAGS = -I$(VENDOR_BUILD)/include
 SODIUM_LDFLAGS = $(SODIUM_SENTINEL)
 
+# The stamp (internal/cgostamp) is a header in each cgo package that
+# compiles the core from dist/, c/src or c/include: Go's build cache hashes
+# a package's own directory only, and without the stamp it serves the old
+# core after a C change.
 amalgamate: generate
 	./c/amalgamate.sh dist
+	go run ./cmd/cgostamp
 
 test-c: amalgamate test-c-only
 
