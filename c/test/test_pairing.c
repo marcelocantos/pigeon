@@ -882,7 +882,8 @@ static void test_cap_does_not_relabel_timeouts(void)
     p->end[0].vt.open_stream(&p->end[0], &ip);
     p->end[1].vt.accept_stream(&p->end[1], &rp);
     pigeon_pairing_args ia = {.token = f.ini_token, .identity = &f.ini_id,
-                              .transport = &p->end[0].vt, .primary = ip};
+                              .transport = &p->end[0].vt, .primary = ip,
+                              .challenge = k_challenge};
     pigeon_pairing_args ra = {.token = f.res_token, .identity = &f.res_id,
                               .transport = &p->end[1].vt, .primary = rp};
     CHECK(pigeon_pairing_initiator_new(&ia, &f.ini) == PIGEON_OK &&
