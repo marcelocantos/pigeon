@@ -394,6 +394,12 @@ static void wire_seeds(void)
     const uint8_t varint[] = {0, 32, 0xac, 0x02};
     put(&s, varint, sizeof(varint));
     write_seed("wire", "uvarint", &s);
+    s.n = 0;
+    const uint8_t cut[] = {0, 32, 0xac}; // a continuation byte, then the input ends
+    put(&s, cut, sizeof(cut));
+    write_seed("wire", "uvarint-truncated", &s);
+    s.n = 0;
+    put(&s, varint, sizeof(varint));
     const char *greetings[] = {"connect:AbCd", "register:tok:id", "listen::id", "register"};
     for (size_t i = 0; i < 4; i++) {
         s.n = 0;

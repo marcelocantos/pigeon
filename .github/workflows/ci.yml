@@ -189,7 +189,14 @@ jobs:
       # has a harness or a reasoned exclusion (c/fuzz/surface-exclusions.txt).
       - name: Every attack-surface entry point has a fuzz harness
         run: make check-fuzz-surface
+      # Pull requests replay the committed corpus (seeds and every
+      # regression reproducer) once per harness: seconds. The deep run,
+      # 30 minutes per harness with a persisted corpus, is
+      # .github/workflows/fuzz-deep.yml.
+      - name: Replay the committed fuzz corpus under ASan + UBSan
+        run: make fuzz FUZZ_CC=clang-18 FUZZ_REPLAY=1
       - name: Fuzz every harness for 60 s
+        if: github.event_name != 'pull_request'
         run: make fuzz FUZZ_CC=clang-18 FUZZ_TIME=60 FUZZ_JOBS=2
       - name: Upload fuzz findings
         if: failure()

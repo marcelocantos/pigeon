@@ -6,6 +6,7 @@
 # each for a fixed budget (🎯T73.12). `make fuzz` calls this.
 #
 #   scripts/fuzz.sh [harness ...]       default: every harness
+#   scripts/fuzz.sh --list              the harness names, one per line
 #
 # Environment:
 #   FUZZ_CC     clang with libFuzzer (Apple clang has none; the Makefile
@@ -14,10 +15,22 @@
 #   FUZZ_JOBS   harnesses run concurrently (default 1)
 #   FUZZ_WORK   scratch directory for generated inputs, logs and crash
 #               artifacts (default c/fuzz/work, git-ignored)
+#   FUZZ_CORPUS directory whose <harness> subdirectories hold the working
+#               corpus the run grows (default $FUZZ_WORK/corpus). The
+#               scheduled workflow restores it from a cache.
+#   FUZZ_REPLAY 1 = do not fuzz: run each harness once over the checked-in
+#               corpus (and nothing else), under the same sanitizers.
+#               Seconds, not minutes: the pull-request check.
+#   FUZZ_MINIMISE 1 = after a clean run, merge the working corpus and the
+#               checked-in one into the smallest set with the same
+#               coverage and make that the working corpus.
+#   FUZZ_BUILD_ONLY 1 = build the harnesses into $FUZZ_WORK/bin and stop
+#               (scripts/fuzz-coverage.sh uses the same flags elsewhere).
 #
 # The checked-in seeds (c/fuzz/corpus/<harness>) are read, never written:
 # libFuzzer adds new inputs to the first corpus directory, the work one.
-# Exits non-zero if any harness fails to build or reports a finding.
+# Exits non-zero if any harness fails to build or reports a finding; a
+# finding leaves its reproducer in $FUZZ_WORK/artifacts/<harness>.
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -27,9 +40,17 @@ FUZZ_CC="${FUZZ_CC:-clang}"
 FUZZ_TIME="${FUZZ_TIME:-60}"
 FUZZ_JOBS="${FUZZ_JOBS:-1}"
 FUZZ_WORK="${FUZZ_WORK:-$repo/c/fuzz/work}"
+FUZZ_CORPUS="${FUZZ_CORPUS:-$FUZZ_WORK/corpus}"
+FUZZ_REPLAY="${FUZZ_REPLAY:-0}"
+FUZZ_MINIMISE="${FUZZ_MINIMISE:-0}"
+FUZZ_BUILD_ONLY="${FUZZ_BUILD_ONLY:-0}"
 vendor="$repo/c/vendor/build"
 
 all_harnesses=(noise pairing_codec session_handshake pairing_ceremony record wire ngtcp2_recv trust lan_offer)
+if [[ "${1:-}" == --list ]]; then
+    printf '%s\n' "${all_harnesses[@]}"
+    exit 0
+fi
 if [[ $# -gt 0 ]]; then
     harnesses=("$@")
 else
@@ -41,7 +62,11 @@ if ! "$FUZZ_CC" --version >/dev/null 2>&1; then
     exit 1
 fi
 echo "fuzz: compiler: $("$FUZZ_CC" --version | head -n 1)"
-echo "fuzz: budget ${FUZZ_TIME}s per harness"
+if [[ "$FUZZ_REPLAY" == 1 ]]; then
+    echo "fuzz: replaying the checked-in corpus once per harness"
+else
+    echo "fuzz: budget ${FUZZ_TIME}s per harness"
+fi
 
 common_flags=(
     -g -O1 -fno-omit-frame-pointer
@@ -95,14 +120,37 @@ if [[ "$(uname -s)" == Darwin ]]; then leaks=0; fi
 
 run() {
     local h="$1"
-    local work="$FUZZ_WORK/corpus/$h"
+    local work="$FUZZ_CORPUS/$h"
     local artifacts="$FUZZ_WORK/artifacts/$h"
     mkdir -p "$work" "$artifacts"
+    local rc=0
+    if [[ "$FUZZ_REPLAY" == 1 ]]; then
+        ASAN_OPTIONS="detect_leaks=$leaks:abort_on_error=1:halt_on_error=1" \
+        UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+            "$bin/fuzz_$h" -runs=0 -print_final_stats=1 \
+                -artifact_prefix="$artifacts/" -timeout=10 -rss_limit_mb=4096 \
+                "c/fuzz/corpus/$h" > "$FUZZ_WORK/$h.log" 2>&1 || rc=$?
+        return "$rc"
+    fi
     ASAN_OPTIONS="detect_leaks=$leaks:abort_on_error=1:halt_on_error=1" \
     UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
         "$bin/fuzz_$h" -max_total_time="$FUZZ_TIME" -print_final_stats=1 \
             -artifact_prefix="$artifacts/" -timeout=10 -rss_limit_mb=4096 \
-            "$work" "c/fuzz/corpus/$h" > "$FUZZ_WORK/$h.log" 2>&1
+            "$work" "c/fuzz/corpus/$h" > "$FUZZ_WORK/$h.log" 2>&1 || rc=$?
+    if [[ "$rc" == 0 && "$FUZZ_MINIMISE" == 1 ]]; then
+        local min="$FUZZ_WORK/min/$h"
+        rm -rf "$min"
+        mkdir -p "$min"
+        ASAN_OPTIONS="detect_leaks=$leaks:abort_on_error=1:halt_on_error=1" \
+        UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+            "$bin/fuzz_$h" -merge=1 -timeout=10 -rss_limit_mb=4096 \
+                "$min" "$work" "c/fuzz/corpus/$h" >> "$FUZZ_WORK/$h.log" 2>&1 || rc=$?
+        if [[ "$rc" == 0 ]]; then
+            rm -rf "$work"
+            mv "$min" "$work"
+        fi
+    fi
+    return "$rc"
 }
 
 failed=()
@@ -119,6 +167,11 @@ done
 if [[ ${#failed[@]} -gt 0 ]]; then
     echo "fuzz: build failures: ${failed[*]}" >&2
     exit 1
+fi
+
+if [[ "$FUZZ_BUILD_ONLY" == 1 ]]; then
+    echo "fuzz: built ${harnesses[*]} in $bin"
+    exit 0
 fi
 
 # Run the harnesses in batches of FUZZ_JOBS (bash 3.2 has no `wait -n`);
@@ -163,4 +216,8 @@ if [[ ${#failed[@]} -gt 0 ]]; then
     echo "fuzz: findings in: ${failed[*]}" >&2
     exit 1
 fi
-echo "fuzz: every harness ran its budget with no finding"
+if [[ "$FUZZ_REPLAY" == 1 ]]; then
+    echo "fuzz: the checked-in corpus replays clean on every harness"
+else
+    echo "fuzz: every harness ran its budget with no finding"
+fi
