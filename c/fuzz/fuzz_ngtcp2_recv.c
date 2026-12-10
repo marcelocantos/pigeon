@@ -95,7 +95,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         uint8_t arg = fc_u8(&c);
         int64_t id = stream_id_of(arg);
         pigeon_stream_handle **slot_h = &handles[(arg >> 5) % FUZZ_HANDLES];
-        switch (op % 14) {
+        // Bits 6 and 7 of op are flags (FIN, app error, deadline mode).
+        switch ((op & 0x3f) % 17) {
         case 0:
             (void)stream_open_cb(NULL, id, t);
             break;
@@ -168,9 +169,42 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         case 12:
             (void)acked_stream_data_offset_cb(NULL, id, (uint64_t)arg * 37, fc_u16(&c), t, NULL);
             break;
-        default:
+        case 13:
             (void)transport_set_read_deadline(t, (op & 0x80) ? 0 : arg,
                                               (op & 0x40) ? PIGEON_TRANSPORT_DEADLINE_FROM_FIRST_BYTE : 0);
+            break;
+        case 14: {
+            // The relay's greeting ack (a frame the relay controls), read
+            // as each role would. It may adopt an instance ID and a listen
+            // capability from the bytes.
+            t->role = (pigeon_role)(arg % 4);
+            if (arg & 0x10) strcpy(t->instance_id, "preset");
+            else t->instance_id[0] = '\0';
+            int rv = read_greeting_ack(t);
+            FUZZ_ASSERT(rv == 0 || rv == -1);
+            FUZZ_ASSERT(memchr(t->instance_id, '\0', sizeof(t->instance_id)) != NULL);
+            break;
+        }
+        case 15: {
+            // The relay's ownership challenge: a frame of exactly 32 bytes
+            // is answered (the write then fails: no connection).
+            uint8_t cap[PIGEON_LISTEN_CAPABILITY_LEN] = {0};
+            pigeon_keypair kp;
+            memset(&kp, 0x11, sizeof(kp));
+            pigeon_ngtcp2_config cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            t->role = (arg & 1) ? PIGEON_ROLE_REGISTER : PIGEON_ROLE_LISTEN;
+            cfg.listen_capability = (arg & 2) ? cap : NULL;
+            cfg.identity = (arg & 4) ? &kp : NULL;
+            FUZZ_ASSERT(answer_relay_challenge(t, &cfg) == -1);
+            break;
+        }
+        default:
+            // MAX_STREAMS from the peer. With no connection the callback
+            // must not run (it opens a stream through ngtcp2), so only the
+            // already-bound case is exercised.
+            t->stream_id = 0;
+            FUZZ_ASSERT(extend_max_local_streams_bidi_cb(NULL, (uint64_t)arg << 8, t) == 0);
             break;
         }
         check_invariants(t);

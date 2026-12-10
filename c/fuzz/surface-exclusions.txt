@@ -1,0 +1,76 @@
+# Entry points of the C core that no fuzz harness names directly, and why.
+# Read by scripts/check-fuzz-surface.py, which derives the entry points
+# from the source and fails on any that is neither named by a harness
+# (c/fuzz/fuzz_*.c, fuzz_common.h) nor listed here, and on any entry here
+# that is stale (no longer an entry point, or now named by a harness).
+#
+# Format:   symbol-or-glob: reason (at least 20 characters)
+#           symbol: via other_symbol[, other_symbol] | reason
+# A "via" entry says the code is reached through those symbols; each must
+# be named by a harness, and scripts/fuzz-coverage.sh proves by
+# measurement that every entry point, listed here or not, executes under
+# the corpus replay. Continuation lines are indented.
+
+# --- Reached through a fuzzed caller ---
+
+pigeon_noise_cs_decrypt: via pigeon_noise_read_message1, pigeon_noise_read_message2 |
+    the handshake's own AEAD helper; it opens message payloads only
+    inside the two read_message functions.
+pigeon_session_handshake_read_message1: via pigeon_session_accept |
+    the responder's read of message 1; pigeon_session_accept calls it.
+pigeon_session_handshake_read_confirm: via pigeon_session_accept |
+    the responder's read of the confirm record, called by session_accept.
+pigeon_session_handshake_read_message2: via pigeon_session_connect |
+    the initiator's read of message 2, called by pigeon_session_connect.
+pigeon_pairing_read_message1: via pigeon_pairing_finish |
+    the responder's read of message 1, run by the pairing driver.
+pigeon_pairing_read_message2: via pigeon_pairing_finish |
+    the initiator's read of message 2, run by the pairing driver.
+pigeon_pairing_read_confirm: via pigeon_pairing_finish |
+    the responder's read of the confirm record, run by the pairing driver.
+pigeon_listener_accept: via pigeon_session_accept |
+    dials a listen connection through a callback and then calls
+    pigeon_session_accept; the dial is the ngtcp2 transport's.
+b64_decode: via parse_lan_offer |
+    one line over libsodium's base64 decoder, called only by the LAN
+    offer parser.
+read_frame: via read_greeting_ack, answer_relay_challenge |
+    the primary-stream wrapper over read_frame_on, called by the two
+    relay greeting readers, which the ngtcp2_recv harness drives.
+read_frame_on: via transport_recv_on_stream |
+    the length-prefixed frame reader behind every transport read.
+
+# --- Local input only: nothing a peer chooses ---
+
+get_new_connection_id_cb: ngtcp2 asks for a fresh local connection ID; it
+    fills the buffer from the CSPRNG and reads nothing from the peer.
+rand_cb: ngtcp2's randomness hook; it writes random bytes and reads
+    nothing from the peer.
+pigeon_loopback_read_deadline: the in-process loopback transport used by
+    tests; both ends live in the caller's process and are not a peer.
+
+# --- Needs a real socket or platform service ---
+
+read_quic: recvfrom on the UDP socket and one call into ngtcp2_conn_read_pkt;
+    the packet parser is ngtcp2's own (vendored, upstream-fuzzed), and
+    this function adds no parsing. Its callbacks into this code are the
+    ones the ngtcp2_recv harness drives.
+
+# --- The platform trust code ---
+#
+# These run on the relay's certificate chain or on local trust stores.
+# OpenSSL parses the chain (d2i) before any of this code sees it, and the
+# verdict comes from Security.framework, the OpenSSL verifier or the
+# Android trust manager, none of which this repository owns. The
+# byte-and-string inputs this code does own are fuzzed (fuzz_trust.c:
+# CA PEM in memory and as a file, host names). Chain verification is
+# exercised live: c/test/csdke2e/tls_verify_test.go (default-config client
+# refuses a self-signed relay and a wrong host) and the tls-live CI job.
+apple_*: Security.framework evaluation of a chain OpenSSL already parsed;
+    fuzzing it would fuzz Apple's SecTrust, and it needs the host's
+    keychain state.
+android_*: JNI into the Android trust manager; runs only on a device.
+openssl_store_build: builds the system CA store from files and
+    environment variables named by the local machine, not by a peer.
+platform_*: attaches the platform verifier to an SSL_CTX; local
+    configuration, no peer bytes.

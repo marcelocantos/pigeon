@@ -336,6 +336,58 @@ static void record_seeds(void)
     write_seed("record", "datagrams", &s);
 }
 
+// fuzz_record mode 3: chunks of candidate stream names.
+static void name_seeds(void)
+{
+    seed s = {0};
+    put_u8(&s, 3);
+    const char *names[] = {"chat", "caf\xc3\xa9", "a\xed\xa0\x80z", "\xf4\x90\x80\x80", "x"};
+    for (size_t i = 0; i < 5; i++) chunk(&s, (const uint8_t *)names[i], strlen(names[i]));
+    chunk(&s, (const uint8_t *)"\0pigeon.lan", 11);
+    write_seed("record", "names", &s);
+}
+
+// fuzz_lan_offer: the offer Go's encoding/json writes, and variants.
+static void lan_offer_seeds(void)
+{
+    seed s = {0};
+    const char *good = "{\"addr\":\"192.168.1.20:4433\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODw==\","
+                       "\"cert_hash\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"}";
+    put(&s, good, strlen(good));
+    write_seed("lan_offer", "with-hash", &s);
+    s.n = 0;
+    const char *v6 = "{ \"addr\" : \"[fe80::1]:4433\" , \"challenge\" : \"AAEC\" }";
+    put(&s, v6, strlen(v6));
+    write_seed("lan_offer", "ipv6", &s);
+    s.n = 0;
+    const char *esc = "{\"addr\":\"h\\u0061.lan:9\",\"challenge\":\"AA==\",\"x\":\"\\/\"}";
+    put(&s, esc, strlen(esc));
+    write_seed("lan_offer", "escapes", &s);
+}
+
+// fuzz_trust: [mode][bytes].
+static void trust_seeds(void)
+{
+    seed s = {0};
+    put_u8(&s, 0);
+    const char *pem = "-----BEGIN CERTIFICATE-----\nMIIBkTCB+wIJAKHBfpegPjMCMA0GCSqGSIb3DQEBCwUAMA0xCzAJBgNVBAYTAkFV\n"
+                      "-----END CERTIFICATE-----\n";
+    put(&s, pem, strlen(pem));
+    write_seed("trust", "pem-truncated", &s);
+    s.n = 0;
+    put_u8(&s, 1);
+    put(&s, pem, strlen(pem));
+    write_seed("trust", "pem-file", &s);
+    s.n = 0;
+    put_u8(&s, 2);
+    put(&s, "2001:db8::1", 11);
+    write_seed("trust", "host-v6", &s);
+    s.n = 0;
+    put_u8(&s, 2);
+    put(&s, "relay.example", 13);
+    write_seed("trust", "host-dns", &s);
+}
+
 static void wire_seeds(void)
 {
     seed s = {0};
@@ -360,6 +412,13 @@ static void wire_seeds(void)
         put_u8(&s, (uint8_t)(k / 2));
     }
     write_seed("wire", "machines", &s);
+
+    s.n = 0;
+    put_u8(&s, 3);
+    put_u8(&s, 0);
+    const uint8_t frame[] = {0, 0, 0, 5, 'h', 'e', 'l', 'l', 'o'};
+    put(&s, frame, sizeof(frame));
+    write_seed("wire", "frame-header", &s);
 }
 
 // fuzz_ngtcp2_recv operations: [op][arg] (+ [len u16][bytes]). arg
@@ -376,6 +435,8 @@ static void wire_seeds(void)
 #define NG_DGRAM_IN 10
 #define NG_DGRAM_READ 11
 #define NG_DEADLINE 13
+#define NG_GREETING_ACK 14
+#define NG_CHALLENGE 15
 #define NG_PEER_ARG 0x21
 #define NG_PRIMARY_ARG 0
 
@@ -433,6 +494,20 @@ static void ngtcp2_seeds(void)
     ng_op(&s, NG_RESET, NG_PEER_ARG);
     ng_op(&s, NG_CLOSE | 0x80, NG_PEER_ARG);
     write_seed("ngtcp2_recv", "datagrams-reset", &s);
+
+    // The relay's greeting ack (a REGISTER ack: instance ID, then a
+    // 32-byte listen capability) and its 32-byte ownership challenge.
+    s.n = 0;
+    {
+        uint8_t ack[4 + 3 + PIGEON_LISTEN_CAPABILITY_LEN] = {0, 0, 0, 3 + PIGEON_LISTEN_CAPABILITY_LEN};
+        memcpy(ack + 4, "abc", 3);
+        ng_data(&s, NG_DATA, NG_PRIMARY_ARG, ack, sizeof(ack));
+        ng_op(&s, NG_GREETING_ACK, 1); // REGISTER, no preset ID
+        uint8_t chal[4 + PIGEON_RELAY_AUTH_CHALLENGE_LEN] = {0, 0, 0, PIGEON_RELAY_AUTH_CHALLENGE_LEN};
+        ng_data(&s, NG_DATA, NG_PRIMARY_ARG, chal, sizeof(chal));
+        ng_op(&s, NG_CHALLENGE, 5);
+    }
+    write_seed("ngtcp2_recv", "relay-frames", &s);
 }
 
 int main(int argc, char **argv)
@@ -453,6 +528,9 @@ int main(int argc, char **argv)
     codec_seeds();
     record_seeds();
     wire_seeds();
+    name_seeds();
+    lan_offer_seeds();
+    trust_seeds();
     ngtcp2_seeds();
     return 0;
 }

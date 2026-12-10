@@ -16,6 +16,7 @@
 
 #include "pigeon.h"
 #include "record_internal.h"
+#include "session_internal.h"
 
 #include <sodium.h>
 #include <stdbool.h>
@@ -293,6 +294,9 @@ static inline void fuzz_drive_session(pigeon_session *s, uint8_t knobs)
     size_t cap = (knobs & 1) ? 8 : FT_FRAME_MAX;
     uint8_t *buf = (uint8_t *)malloc(FT_FRAME_MAX);
     if (!buf) return;
+    // Library streams (reserved 0x00 names, section 11.5): a binding that
+    // opts in sees them from accept_next_stream and accept_library_stream.
+    if (knobs & 8) pigeon_session_set_deliver_library_streams(s, true);
     for (int i = 0; i < FT_PEER_STREAMS + 1; i++) {
         pigeon_stream *st = NULL;
         int rv = (knobs & 2) && i == 0 ? pigeon_session_accept_incoming_stream(s, "chat", &st)
@@ -308,6 +312,26 @@ static inline void fuzz_drive_session(pigeon_session *s, uint8_t knobs)
         else (void)pigeon_stream_reset(st);
         pigeon_stream_free(st);
     }
+    if (knobs & 8) {
+        static const uint8_t k_lan[] = "\0pigeon.lan";
+        pigeon_stream *lib = NULL;
+        if (pigeon_session_accept_library_stream(s, k_lan, sizeof(k_lan) - 1, &lib) == PIGEON_OK && lib) {
+            size_t nl = 0;
+            const uint8_t *nb = pigeon_stream_name_bytes(lib, &nl);
+            FUZZ_ASSERT(nb != NULL && nl == sizeof(k_lan) - 1 && memcmp(nb, k_lan, nl) == 0);
+            for (int k = 0; k < FT_MAX_FRAMES + 1; k++) {
+                int n = pigeon_stream_recv(lib, buf, cap);
+                if (n < 0) break;
+            }
+            pigeon_stream_free(lib);
+        }
+        static const uint8_t k_goaway[] = "\0pigeon.goaway";
+        if (pigeon_session_open_library_stream(s, k_goaway, sizeof(k_goaway) - 1, &lib) == PIGEON_OK && lib) {
+            pigeon_stream_free(lib);
+        }
+        FUZZ_ASSERT(pigeon_session_open_library_stream(s, (const uint8_t *)"chat", 4, &lib) ==
+                    PIGEON_ERR_NAME);
+    }
     pigeon_stream *mine = NULL;
     if (pigeon_session_open_stream(s, "mine", &mine) == PIGEON_OK) {
         (void)pigeon_stream_send(mine, (const uint8_t *)"hello", 5);
@@ -315,7 +339,20 @@ static inline void fuzz_drive_session(pigeon_session *s, uint8_t knobs)
         pigeon_stream_free(mine);
     }
     pigeon_datagram dg;
-    if (pigeon_session_get_datagram(s, "a", &dg) == PIGEON_OK) {
+    if (knobs & 16) {
+        // Any declared channel (the bindings' receive path).
+        for (int k = 0; k < FT_MAX_DATAGRAMS + 1; k++) {
+            uint64_t channel = 0;
+            pigeon_datagram_part part;
+            int n = pigeon_session_datagram_recv_any(s, buf, cap, &channel, &part);
+            if (n < 0 && n != PIGEON_ERR_TOO_LARGE) break;
+            if (n >= 0) {
+                FUZZ_ASSERT((size_t)n <= cap);
+                FUZZ_ASSERT(channel == FUZZ_DG_CHANNEL_A || channel == FUZZ_DG_CHANNEL_B);
+                FUZZ_ASSERT(part.total >= 1 && part.index < part.total);
+            }
+        }
+    } else if (pigeon_session_get_datagram(s, "a", &dg) == PIGEON_OK) {
         (void)pigeon_datagram_send(&dg, (const uint8_t *)"x", 1);
         for (int k = 0; k < FT_MAX_DATAGRAMS + 1; k++) {
             pigeon_datagram_part part;

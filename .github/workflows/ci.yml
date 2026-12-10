@@ -189,6 +189,10 @@ jobs:
             dist/pigeon.c c/test/test_record.c c/vendor/build/lib/libsodium.a -lpthread \
             -o "$RUNNER_TEMP/test_record"
           "$RUNNER_TEMP/test_record"
+      # 🎯T97.5: every attack-surface entry point derived from the source
+      # has a harness or a reasoned exclusion (c/fuzz/surface-exclusions.txt).
+      - name: Every attack-surface entry point has a fuzz harness
+        run: make check-fuzz-surface
       - name: Fuzz every harness for 60 s
         run: make fuzz FUZZ_CC=clang-18 FUZZ_TIME=60 FUZZ_JOBS=2
       - name: Upload fuzz findings
