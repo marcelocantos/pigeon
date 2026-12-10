@@ -64,3 +64,6 @@ c/fuzz/work/
 e2e/ios-device-oracle/PigeonDeviceOracle.xcodeproj/
 e2e/ios-device-oracle/Sources/Info.plist
 e2e/ios-device-oracle/build/
+
+# Kotlin daemon crash logs
+android/.kotlin/
