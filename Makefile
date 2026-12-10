@@ -603,7 +603,7 @@ bullseye: bullseye-prereq
 	   && echo ok > /tmp/bullseye/journey.status \
 	   || echo fail > /tmp/bullseye/journey.status )
 	@fail=0; \
-	 for step in gofmt govet gobuild gotest swift-test kotlin web test-c tlc proverif c-security interop journey; do \
+	 for step in gofmt govet gobuild gotest swift-test kotlin web c-security test-c tlc proverif interop journey; do \
 	   status=$$(cat /tmp/bullseye/$$step.status 2>/dev/null); \
 	   case "$$status" in \
 	     ok)         printf "✓ %s\n" "$$step" ;; \
