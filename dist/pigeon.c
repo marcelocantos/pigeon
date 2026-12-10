@@ -6157,7 +6157,11 @@ int pigeon_admission_serve(const pigeon_transport *t, pigeon_stream_handle *cont
 // Admission (section 5.5): the relay sends admit requests on the
 // register control stream; a thread started by pigeon_listener_init
 // answers them with pigeon_session_admit_check before the relay matches
-// any listen, and pigeon_listener_close joins it.
+// any listen, and pigeon_listener_close joins it. When that thread ends
+// on its own (the control stream ended or failed), the relay can admit
+// no more connects for the instance: a blocked pigeon_listener_accept
+// is woken (the listen transport is aborted) and it and every later
+// accept fail with PIGEON_ERR_ADMISSION_ENDED (🎯T97.16).
 //
 // Memory: each accepted session owns its listen transport; the caller
 // owns the session. The register control transport is owned by the
@@ -6175,6 +6179,14 @@ struct pigeon_listener {
     pigeon_session_admit_args admit;
     pthread_t                 admit_thread;
     bool                      admit_running;
+
+    // Guards admission_ended and inflight. The admission thread sets the
+    // first when it ends and aborts the listen transport an accept is
+    // blocked on (inflight, which that accept clears under the lock
+    // before it lets the transport go).
+    pthread_mutex_t           mu;
+    bool                      admission_ended;
+    pigeon_transport         *inflight;
     char                      instance_id[PIGEON_INSTANCE_ID_LEN + 1];
     pigeon_noise_static_key   identity;
 
@@ -6207,6 +6219,14 @@ static void *admission_main(void *arg)
     pigeon_listener *l = (pigeon_listener *)arg;
     (void)pigeon_admission_serve(&l->control, l->control_primary, pigeon_session_admit_check,
                                  &l->admit);
+    // The thread ends because the control stream did, or the listener is
+    // being closed. Either way no accept can succeed from here on.
+    pthread_mutex_lock(&l->mu);
+    l->admission_ended = true;
+    if (l->inflight != NULL && l->inflight->abort != NULL) {
+        l->inflight->abort(l->inflight->userdata, PIGEON_ABORT_ERROR_CODE);
+    }
+    pthread_mutex_unlock(&l->mu);
     return NULL;
 }
 
@@ -6239,6 +6259,10 @@ int pigeon_listener_init(const pigeon_listener_args *a, pigeon_listener **out)
         free(l);
         return -1;
     }
+    if (pthread_mutex_init(&l->mu, NULL) != 0) {
+        free(l);
+        return -1;
+    }
     l->control          = *a->control;
     l->identity         = *a->identity;
     l->dial_listen      = a->dial_listen;
@@ -6257,6 +6281,7 @@ int pigeon_listener_init(const pigeon_listener_args *a, pigeon_listener **out)
     };
     if (l->control_primary != NULL) {
         if (pthread_create(&l->admit_thread, NULL, admission_main, l) != 0) {
+            pthread_mutex_destroy(&l->mu);
             free(l);
             return -1;
         }
@@ -6271,18 +6296,43 @@ const char *pigeon_listener_instance_id(const pigeon_listener *l)
     return l ? l->instance_id : NULL;
 }
 
+static bool listener_admission_ended(pigeon_listener *l)
+{
+    pthread_mutex_lock(&l->mu);
+    bool ended = l->admission_ended;
+    pthread_mutex_unlock(&l->mu);
+    return ended;
+}
+
 int pigeon_listener_accept(pigeon_listener *l, pigeon_session **out_session)
 {
     if (!out_session) return -1;
     *out_session = NULL;
     if (!l || l->closed) return -1;
+    if (listener_admission_ended(l)) return PIGEON_ERR_ADMISSION_ENDED;
 
     // 1. Dial a fresh listen connection. The relay bridges a client onto
     //    it; message 1 is the first frame on the primary stream.
     pigeon_transport      tr;
     pigeon_stream_handle *primary = NULL;
     void                 *owner   = NULL;
-    if (l->dial_listen(l->dial_userdata, &tr, &primary, &owner) != 0) return -1;
+    if (l->dial_listen(l->dial_userdata, &tr, &primary, &owner) != 0) {
+        return listener_admission_ended(l) ? PIGEON_ERR_ADMISSION_ENDED : -1;
+    }
+
+    // Publish the listen transport so the admission thread can abort a
+    // handshake blocked on it. If admission ended while the dial ran,
+    // the abort already missed this transport: end it here.
+    pthread_mutex_lock(&l->mu);
+    bool ended = l->admission_ended;
+    if (!ended) l->inflight = &tr;
+    pthread_mutex_unlock(&l->mu);
+    if (ended) {
+        if (tr.abort) tr.abort(tr.userdata, PIGEON_ABORT_ERROR_CODE);
+        if (l->owner_close && owner) l->owner_close(owner);
+        if (l->owner_free  && owner) l->owner_free(owner);
+        return PIGEON_ERR_ADMISSION_ENDED;
+    }
 
     // 2. The session handshake, which returns a session only once the
     //    client's confirm record verified. A failed handshake tears the
@@ -6298,10 +6348,16 @@ int pigeon_listener_accept(pigeon_listener *l, pigeon_session **out_session)
     };
     pigeon_session *sess = NULL;
     int rv = pigeon_session_accept(&ha, &sess);
+    pthread_mutex_lock(&l->mu);
+    l->inflight = NULL;
+    ended = l->admission_ended;
+    pthread_mutex_unlock(&l->mu);
     if (rv != PIGEON_OK) {
         if (l->owner_close && owner) l->owner_close(owner);
         if (l->owner_free  && owner) l->owner_free(owner);
-        return rv;
+        // A handshake the admission thread cut short failed because of
+        // that, not because of the client.
+        return ended ? PIGEON_ERR_ADMISSION_ENDED : rv;
     }
     sess->owner       = owner;
     sess->owner_close = l->owner_close;
@@ -6334,6 +6390,7 @@ void pigeon_listener_close(pigeon_listener *l)
         l->dial_userdata_free(l->dial_userdata);
         l->dial_userdata = NULL;
     }
+    pthread_mutex_destroy(&l->mu);
     free(l);
 }
 

@@ -2,8 +2,8 @@
   "emscripten": "7.0.1",
   "libsodium": "77e1ce5d6dee871c49ef211222ba18ef0c486bda",
   "inputs": {
-    "dist/pigeon.c": "127a39c405a4d014b39cc10154317741d3fbd6793ad2f41bec5623403d1f088b",
-    "dist/pigeon.h": "c0c3a24e661d7e625d4d81366f25e4f7d701e9e3ddb658e1ab431db2b0bca457",
+    "dist/pigeon.c": "4ccf1fae30b56976122f4b2fd043fec0c9d028f8a3b56094ead9e86b14f50b77",
+    "dist/pigeon.h": "631c21f95818054620da42cf25a878266d982baee4f78b964bd5eff303b70808",
     "dist/loopback.h": "f654f42362cb5ad06d8b155a4537c7001a6a17f8d7efb340288ded4c0af7e26b",
     "dist/pairing_driver_fsm.h": "2cc02423f0213550cbeebb2420c91baa55b903ea22f0c0fbf8fb7a7e98b89eb7",
     "web/wasm/pigeon_wasm.c": "2944b775a87039d93d6bde77ccdbff6b505f91f981548761f53fdcead721fcb0",

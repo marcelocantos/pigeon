@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -601,4 +602,106 @@ func TestListenersValidateSourceAddresses(t *testing.T) {
 	if !sendsRetry(t, lan.listener.Addr().String()) {
 		t.Error("LAN listener: no Retry for an unvalidated source")
 	}
+}
+
+// TestListenerAdmissionEnded (🎯T97.16): when the register control stream
+// ends under a live Listener, the relay can no longer admit connects for
+// it, so a parked listen would never be matched. Accept, blocked or
+// next, fails with ErrAdmissionEnded and the listener stops re-parking
+// listens; it does not wait for ever. The ListenPairing listener behaves
+// the same.
+//
+// The relay drops the instance's parked listens with its control
+// stream, and a blocked Accept can report that first (a failed listen,
+// returned at once); the call after it then reports ErrAdmissionEnded.
+// So an Accept loop must reach ErrAdmissionEnded in a few calls, none of
+// which waits.
+func TestListenerAdmissionEnded(t *testing.T) {
+	relays := startLimitedTestRelays(t, Auth{}, RelayLimits{})
+	r := relays[0]
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	endControl := func(id string) {
+		t.Helper()
+		r.hub.mu.RLock()
+		inst := r.hub.instances[id]
+		r.hub.mu.RUnlock()
+		if inst == nil {
+			t.Fatalf("instance %s is not registered", id)
+		}
+		_ = inst.control.Close()
+	}
+	// reachesEnded runs accept until it reports ErrAdmissionEnded, at
+	// most listenPoolSize+2 times (one failed listen each), each within the wait window.
+	reachesEnded := func(what string, accept func(context.Context) error) error {
+		var last error
+		for range listenPoolSize + 2 {
+			actx, acancel := context.WithTimeout(ctx, 5*time.Second)
+			last = accept(actx)
+			timedOut := actx.Err() != nil
+			acancel()
+			if errors.Is(last, ErrAdmissionEnded) {
+				return nil
+			}
+			if timedOut {
+				return fmt.Errorf("%s: Accept stayed parked after admission ended (last: %v)", what, last)
+			}
+		}
+		return fmt.Errorf("%s: Accept never reported ErrAdmissionEnded (last: %v)", what, last)
+	}
+	run := func(endAfter func(), blocked func(context.Context) error, next func(context.Context) error) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() { done <- reachesEnded("blocked", blocked) }()
+		time.Sleep(150 * time.Millisecond) // let it block in Accept
+		endAfter()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("the blocked Accept never returned")
+		}
+		actx, acancel := context.WithTimeout(ctx, 5*time.Second)
+		defer acancel()
+		if err := next(actx); !errors.Is(err, ErrAdmissionEnded) {
+			t.Fatalf("next Accept: %v, want ErrAdmissionEnded", err)
+		}
+	}
+
+	t.Run("listener", func(t *testing.T) {
+		bid := testIdentity(t, "backend")
+		l, id, err := Register(ctx, &RegisterArgs{
+			Identity: bid,
+			Pairing:  func(string) (*crypto.PairingRecord, error) { return nil, errors.New("none") },
+			Relay:    r.url,
+			TLS:      authTestClientTLS(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		deadline := time.Now().Add(5 * time.Second)
+		for l.ParkedListenCount() < listenPoolSize && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		acc := func(c context.Context) error { _, err := l.Accept(c); return err }
+		run(func() { endControl(id) }, acc, acc)
+	})
+
+	t.Run("pairing listener", func(t *testing.T) {
+		pl, err := ListenPairing(ctx, &PairingListenArgs{
+			Relay: r.url,
+			TLS:   authTestClientTLS(),
+			Admit: func(_, _ []byte) bool { return true },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pl.Close()
+		acc := func(c context.Context) error { _, err := pl.Accept(c); return err }
+		run(func() { endControl(pl.InstanceID()) }, acc, acc)
+	})
 }

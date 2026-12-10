@@ -96,6 +96,12 @@ var (
 	ErrSessionLost = cwire.ErrSessionLost
 	// ErrSessionClosed: this side called Session.Close first.
 	ErrSessionClosed = errors.New("pigeon: session closed locally")
+
+	// ErrAdmissionEnded (Listener.Accept, PairingListener.Accept): the
+	// register control stream ended, so the relay can no longer ask this
+	// backend to admit a connect and nothing would ever be matched to a
+	// parked listen. The Listener is closed; register again.
+	ErrAdmissionEnded = errors.New("pigeon: admission ended: the relay can no longer admit connects for this instance")
 )
 
 // RegisterArgs configures a backend's listener.
@@ -238,6 +244,11 @@ type Listener struct {
 
 	accepted chan acceptResult
 
+	// admissionEnded is closed when serveBackendAdmission returned while
+	// the Listener was open, with admissionErr set first.
+	admissionEnded chan struct{}
+	admissionErr   error
+
 	closeOnce sync.Once
 }
 
@@ -294,13 +305,21 @@ func Register(ctx context.Context, args *RegisterArgs) (*Listener, string, error
 		cancel:     cancel,
 		parked:     make(map[*transport]struct{}),
 		accepted:   make(chan acceptResult, 8),
+
+		admissionEnded: make(chan struct{}),
 	}
 	// The relay asks before it matches a client to a parked listen
 	// (docs/protocol-v2.md section 5.5): answer on the control stream.
 	go func() {
 		err := serveBackendAdmission(control.primary, l.admit)
 		if l.ctx.Err() == nil {
-			slog.Debug("listener: admission ended", "err", err)
+			// Not our own Close: the relay can admit nothing more, so a
+			// parked listen would wait for ever. Say so on Accept and stop
+			// re-parking listens (🎯T97.16).
+			slog.Warn("listener: admission ended; closing", "err", err)
+			l.admissionErr = err
+			close(l.admissionEnded)
+			_ = l.Close()
 		}
 	}()
 	for range listenPoolSize {
@@ -332,6 +351,9 @@ func (l *Listener) ID() string { return l.instanceID }
 // handshake. A client whose handshake failed is reported as an error
 // (wrapping ErrHandshake or ErrUnknownPeer); keep calling Accept.
 func (l *Listener) Accept(ctx context.Context) (*Session, error) {
+	if err := l.admissionEndedErr(); err != nil {
+		return nil, err
+	}
 	select {
 	case r, ok := <-l.accepted:
 		if !ok {
@@ -341,7 +363,20 @@ func (l *Listener) Accept(ctx context.Context) (*Session, error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-l.ctx.Done():
+		if err := l.admissionEndedErr(); err != nil {
+			return nil, err
+		}
 		return nil, io.ErrClosedPipe
+	}
+}
+
+// admissionEndedErr is ErrAdmissionEnded once admission has ended, else nil.
+func (l *Listener) admissionEndedErr() error {
+	select {
+	case <-l.admissionEnded:
+		return fmt.Errorf("%w (%v)", ErrAdmissionEnded, l.admissionErr)
+	default:
+		return nil
 	}
 }
 

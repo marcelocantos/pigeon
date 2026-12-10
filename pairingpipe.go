@@ -79,6 +79,11 @@ type PairingListener struct {
 	mu     sync.Mutex
 	parked *transport // the listen currently waiting for message 1
 	closed bool
+
+	// admissionEnded is closed when the admission answerer returned while
+	// the listener was open, with admissionErr set first (🎯T97.16).
+	admissionEnded chan struct{}
+	admissionErr   error
 }
 
 // ListenPairing registers with the relay with an empty requested
@@ -107,16 +112,37 @@ func ListenPairing(ctx context.Context, args *PairingListenArgs) (*PairingListen
 	lctx, cancel := context.WithCancel(context.Background())
 	// The relay's admit requests arrive on the control stream (section
 	// 5.5); answering them ends when the control connection does.
-	go func() { _ = serveBackendAdmission(control.primary, args.Admit) }()
-	return &PairingListener{
-		relay:      args.Relay,
-		cfg:        cfg,
-		cred:       relayCredential{listenCapability: control.listenCapability},
-		control:    control,
-		instanceID: control.instanceID,
-		ctx:        lctx,
-		cancel:     cancel,
-	}, nil
+	l := &PairingListener{
+		relay:          args.Relay,
+		cfg:            cfg,
+		cred:           relayCredential{listenCapability: control.listenCapability},
+		control:        control,
+		instanceID:     control.instanceID,
+		ctx:            lctx,
+		cancel:         cancel,
+		admissionEnded: make(chan struct{}),
+	}
+	go func() {
+		err := serveBackendAdmission(control.primary, args.Admit)
+		if lctx.Err() == nil {
+			// Not our own Close: the relay can admit nothing more, so Accept
+			// reports it instead of parking for ever.
+			l.admissionErr = err
+			close(l.admissionEnded)
+			_ = l.Close()
+		}
+	}()
+	return l, nil
+}
+
+// admissionEndedErr is ErrAdmissionEnded once admission has ended, else nil.
+func (l *PairingListener) admissionEndedErr() error {
+	select {
+	case <-l.admissionEnded:
+		return fmt.Errorf("%w (%v)", ErrAdmissionEnded, l.admissionErr)
+	default:
+		return nil
+	}
 }
 
 // InstanceID returns the relay-assigned instance ID P.
@@ -128,6 +154,9 @@ func (l *PairingListener) InstanceID() string { return l.instanceID }
 // until a client connects, so Accept can block indefinitely; cancel ctx
 // or Close the listener to stop it.
 func (l *PairingListener) Accept(ctx context.Context) (*PairingPipe, error) {
+	if err := l.admissionEndedErr(); err != nil {
+		return nil, err
+	}
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
@@ -166,6 +195,9 @@ func (l *PairingListener) Accept(ctx context.Context) (*PairingPipe, error) {
 		_ = tr.Close()
 		<-readDone
 		err = ErrPairingPipeClosed
+		if ended := l.admissionEndedErr(); ended != nil {
+			err = ended
+		}
 	}
 	l.mu.Lock()
 	l.parked = nil

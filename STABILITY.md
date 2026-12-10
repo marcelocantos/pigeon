@@ -754,6 +754,7 @@ typedef struct {
 #define PIGEON_ERR_STATE (-18)          // call out of order
 #define PIGEON_ERR_UNKNOWN_PEER (-19)   // session handshake: no record for the initiator's key
 #define PIGEON_ERR_TIMEOUT (-20)        // handshake deadline passed (🎯T73.12)
+#define PIGEON_ERR_ADMISSION_ENDED (-21) // listener: the register control stream ended; no more connects can be admitted (🎯T97.16)
 
 // v2 session types (🎯T73.3)
 #define PIGEON_MAX_DATAGRAM_CHANNELS 16
