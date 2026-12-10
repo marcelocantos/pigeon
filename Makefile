@@ -492,16 +492,28 @@ journey-only: build-vendor-deps
 # tamper-mutations plants one defect per tamper class in the C core and
 # requires the harness to go red (c/test/csdke2e/mutate).
 TAMPER_TIMEOUT ?= 20m
-.PHONY: tamper tamper-only tamper-mutations
-tamper: build-vendor-deps amalgamate
-	$(MAKE) --no-print-directory tamper-only
-
-# The process clients (TypeScript on node, Swift, Kotlin on the JVM) are
-# built here; one that cannot be run on this machine is named and skipped
-# by the test, never dropped silently. The tag pigeon_tamper keeps the
-# harness out of the plain csdke2e run of make bullseye.
+.PHONY: tamper tamper-only tamper-clients tamper-mutations
+# tamper-only: every tamper class between the Go and C clients and the Go
+# and C responders (pairing, handshake, data, datagrams, a replayed
+# session, a lossy LAN path); the part make bullseye runs.
+#
+# tamper-clients: the same session classes against the SDKs that run as
+# their own process (TypeScript on node, Swift, Kotlin on the JVM). They
+# are built here; one that cannot be run on this machine is named and
+# skipped by the test, never dropped silently. They run apart from the
+# rest and two at a time: a process client's waits are real time, and a
+# machine with no CPU to spare turns them into timeouts.
+#
+# The tag pigeon_tamper keeps the harness out of the plain csdke2e run of
+# make bullseye.
 TAMPER_BUILD = .build/tamper
+tamper: amalgamate
+	$(MAKE) --no-print-directory tamper-only tamper-clients
+
 tamper-only: build-vendor-deps
+	TAMPER_CLIENTS=none go test -tags csdke2e,pigeon_tamper -count=1 -timeout=$(TAMPER_TIMEOUT) -parallel 8 -run 'TestTamper' ./c/test/csdke2e/
+
+tamper-clients: build-vendor-deps
 	@mkdir -p $(TAMPER_BUILD)
 	@test -d web/node_modules || (cd web && npm ci)
 	go build -o $(TAMPER_BUILD)/pigeon-web-fixture ./cmd/pigeon-web-fixture
@@ -509,7 +521,7 @@ tamper-only: build-vendor-deps
 	TAMPER_WEB_FIXTURE=$(CURDIR)/$(TAMPER_BUILD)/pigeon-web-fixture \
 	TAMPER_SWIFT_CLIENT="$$(if [ "$$(uname)" = Darwin ]; then echo "$$(swift build --show-bin-path)/tamper-client-swift"; fi)" \
 	TAMPER_JDK="$(JDK21)" \
-	go test -tags csdke2e,pigeon_tamper -count=1 -timeout=$(TAMPER_TIMEOUT) -parallel 8 -run 'TestTamper' ./c/test/csdke2e/
+	go test -tags csdke2e,pigeon_tamper -count=1 -timeout=$(TAMPER_TIMEOUT) -parallel 2 -run 'TestTamperProcessClients' ./c/test/csdke2e/
 
 tamper-mutations: build-vendor-deps amalgamate
 	go run ./c/test/csdke2e/mutate
