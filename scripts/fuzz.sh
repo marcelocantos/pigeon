@@ -46,7 +46,21 @@ FUZZ_MINIMISE="${FUZZ_MINIMISE:-0}"
 FUZZ_BUILD_ONLY="${FUZZ_BUILD_ONLY:-0}"
 vendor="$repo/c/vendor/build"
 
-all_harnesses=(noise pairing_codec session_handshake pairing_ceremony record wire ngtcp2_recv trust lan_offer)
+# The harness table: "name kind" lines in c/fuzz/harnesses.txt.
+all_harnesses=()
+harness_kinds=()
+while read -r name kind _; do
+    case "$name" in ''|'#'*) continue ;; esac
+    all_harnesses+=("$name")
+    harness_kinds+=("$kind")
+done < c/fuzz/harnesses.txt
+kind_of() {
+    local i
+    for i in "${!all_harnesses[@]}"; do
+        if [[ "${all_harnesses[$i]}" == "$1" ]]; then echo "${harness_kinds[$i]}"; return; fi
+    done
+    echo unknown
+}
 if [[ "${1:-}" == --list ]]; then
     printf '%s\n' "${all_harnesses[@]}"
     exit 0
@@ -82,6 +96,16 @@ common_flags=(
 if [[ "$(uname -s)" == Darwin ]]; then
     common_flags+=(-fno-sanitize=function)
 fi
+# The stateful harness runs the cipher that ships: the same flags without
+# the identity cipher and the fuzzing build mode.
+real_flags=()
+for f in "${common_flags[@]}"; do
+    case "$f" in
+    -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION|-DPIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG) ;;
+    *) real_flags+=("$f") ;;
+    esac
+done
+real_flags+=(-DPIGEON_FUZZ_REAL_CIPHER)
 sodium_lib=("$vendor/lib/libsodium.a")
 ngtcp2_libs=(
     "$vendor/lib/libngtcp2_crypto_quictls.a" "$vendor/lib/libngtcp2.a"
@@ -98,20 +122,33 @@ mkdir -p "$bin"
 build() {
     local h="$1"
     local src="c/fuzz/fuzz_$h.c"
-    if [[ "$h" == ngtcp2_recv || "$h" == trust ]]; then
+    case "$(kind_of "$h")" in
+    core)
+        "$FUZZ_CC" "${common_flags[@]}" "$src" dist/pigeon.c \
+            "${sodium_lib[@]}" -lpthread -o "$bin/fuzz_$h"
+        ;;
+    transport)
         # The harness #includes c/src/ngtcp2_transport.c (its test seam);
         # the core comes from the amalgamation.
         "$FUZZ_CC" "${common_flags[@]}" "$src" dist/pigeon.c \
             "${ngtcp2_libs[@]}" "${sodium_lib[@]}" -lpthread -ldl -o "$bin/fuzz_$h"
-    elif [[ "$h" == lan_offer ]]; then
+        ;;
+    lan)
         # #includes c/src/listener_ngtcp2.c for its static parsers; the
         # transport it calls is linked as its own unit.
         "$FUZZ_CC" "${common_flags[@]}" "$src" c/src/ngtcp2_transport.c dist/pigeon.c \
             "${ngtcp2_libs[@]}" "${sodium_lib[@]}" -lpthread -ldl -o "$bin/fuzz_$h"
-    else
-        "$FUZZ_CC" "${common_flags[@]}" "$src" dist/pigeon.c \
+        ;;
+    real)
+        # The cipher that ships: no identity cipher, no fuzzing build mode.
+        "$FUZZ_CC" "${real_flags[@]}" "$src" dist/pigeon.c \
             "${sodium_lib[@]}" -lpthread -o "$bin/fuzz_$h"
-    fi
+        ;;
+    *)
+        echo "fuzz: c/fuzz/harnesses.txt: no kind for $h" >&2
+        return 1
+        ;;
+    esac
 }
 
 # Leak checks need LeakSanitizer, which macOS does not support.
