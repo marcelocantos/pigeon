@@ -21,9 +21,11 @@
 
 #include <pthread.h>
 #include <sodium.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 // The fuzzing-only identity cipher (record.c) must never reach a build
 // that these tests, or any SDK, compile.
@@ -51,6 +53,83 @@ static const char *current_test = "";
 // thread-safe) and every byte sent is appended to a capture log, which
 // the tests search for plaintext.
 
+// A blocking datagram inbox for the two-thread test: recv blocks until a
+// datagram arrives or the connection aborts, and blocked readers are served
+// in the order they started waiting (so which reader a datagram reaches is
+// not left to the scheduler).
+#define BD_MAX 64
+#define BD_CAP 1400
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    uint8_t         q[BD_MAX][BD_CAP];
+    size_t          lens[BD_MAX];
+    size_t          head, count;
+    unsigned        next_ticket, serving;
+    bool            aborted;
+} bd_inbox;
+
+static void bd_init(bd_inbox *b)
+{
+    memset(b, 0, sizeof(*b));
+    pthread_mutex_init(&b->mu, NULL);
+    pthread_cond_init(&b->cv, NULL);
+}
+
+static void bd_destroy(bd_inbox *b)
+{
+    pthread_mutex_destroy(&b->mu);
+    pthread_cond_destroy(&b->cv);
+}
+
+static void bd_abort(bd_inbox *b)
+{
+    pthread_mutex_lock(&b->mu);
+    b->aborted = true;
+    pthread_cond_broadcast(&b->cv);
+    pthread_mutex_unlock(&b->mu);
+}
+
+static int bd_push(bd_inbox *b, const uint8_t *d, size_t n)
+{
+    int rv = -1;
+    pthread_mutex_lock(&b->mu);
+    if (!b->aborted && b->count < BD_MAX && n <= BD_CAP) {
+        size_t slot = (b->head + b->count) % BD_MAX;
+        memcpy(b->q[slot], d, n);
+        b->lens[slot] = n;
+        b->count++;
+        rv = 0;
+        pthread_cond_broadcast(&b->cv);
+    }
+    pthread_mutex_unlock(&b->mu);
+    return rv;
+}
+
+static int bd_pop(bd_inbox *b, uint8_t *out, size_t cap, size_t *got)
+{
+    int rv = -1;
+    pthread_mutex_lock(&b->mu);
+    unsigned ticket = b->next_ticket++;
+    while (!b->aborted && (b->count == 0 || ticket != b->serving)) {
+        pthread_cond_wait(&b->cv, &b->mu);
+    }
+    if (!b->aborted) {
+        size_t n = b->lens[b->head];
+        if (n <= cap) {
+            memcpy(out, b->q[b->head], n);
+            *got = n;
+            rv = 0;
+        }
+        b->head = (b->head + 1) % BD_MAX;
+        b->count--;
+        b->serving++;
+        pthread_cond_broadcast(&b->cv);
+    }
+    pthread_mutex_unlock(&b->mu);
+    return rv;
+}
+
 #define CAPTURE_MAX_FRAMES 512
 
 typedef enum { CAP_STREAM, CAP_DATAGRAM } capture_kind;
@@ -76,6 +155,12 @@ typedef struct {
     // The abort hook: how many times the core called it, and with what.
     int aborts;
     uint64_t abort_code;
+    // When set, datagrams go through blocking inboxes instead of the
+    // loopback's: this side reads bd_in and writes bd_out.
+    bd_inbox *bd_in, *bd_out;
+    // The abort hook leaves a reader blocked in bd_in alone (a transport
+    // whose abort does not interrupt a blocked read).
+    bool bd_survive_abort;
 } wrap;
 
 static void capture(wrap *w, capture_kind kind, pigeon_stream_handle *h,
@@ -154,6 +239,7 @@ static int w_reset(void *ud, pigeon_stream_handle *h)
 static int w_send_dg(void *ud, const uint8_t *d, size_t n)
 {
     wrap *w = ud;
+    if (w->bd_out) return bd_push(w->bd_out, d, n);
     pthread_mutex_lock(w->mu);
     int rv = w->inner.send_datagram(w->inner.userdata, d, n);
     if (rv == 0) capture(w, CAP_DATAGRAM, NULL, d, n);
@@ -164,6 +250,7 @@ static int w_send_dg(void *ud, const uint8_t *d, size_t n)
 static int w_recv_dg(void *ud, uint8_t *b, size_t cap, size_t *got)
 {
     wrap *w = ud;
+    if (w->bd_in) return bd_pop(w->bd_in, b, cap, got);
     pthread_mutex_lock(w->mu);
     int rv = w->inner.recv_datagram(w->inner.userdata, b, cap, got);
     pthread_mutex_unlock(w->mu);
@@ -178,6 +265,9 @@ static void w_abort(void *ud, uint64_t code)
     w->abort_code = code;
     w->inner.abort(w->inner.userdata, code);
     pthread_mutex_unlock(w->mu);
+    if (w->bd_survive_abort) return;
+    if (w->bd_in) bd_abort(w->bd_in); // a reader blocked in the transport fails
+    if (w->bd_out) bd_abort(w->bd_out);
 }
 
 static void w_discard(void *ud)
@@ -1337,6 +1427,164 @@ static void test_datagram_held_too_large(void)
     PASS();
 }
 
+// 🎯T97.14: two receivers of different channels, no read deadline. Receiver
+// A (ping) is inside the transport, receiver B (metric) is behind it. A
+// metric datagram arrives: A draws it, holds it and goes on waiting for a
+// ping. B must be handed its part then, not left blocked until some other
+// datagram arrives (the held queue was checked once, before the transport).
+typedef struct {
+    pigeon_datagram d;
+    uint8_t         buf[64];
+    int             rv;
+    atomic_int      done;
+} two_reader;
+
+static void *two_reader_main(void *arg)
+{
+    two_reader *r = arg;
+    pigeon_datagram_part part;
+    r->rv = pigeon_datagram_recv(&r->d, r->buf, sizeof(r->buf), &part);
+    atomic_store(&r->done, 1);
+    return NULL;
+}
+
+static bool wait_flag(atomic_int *f, int ms)
+{
+    for (int i = 0; i < ms; i++) {
+        if (atomic_load(f)) return true;
+        struct timespec ts = {0, 1000000};
+        nanosleep(&ts, NULL);
+    }
+    return atomic_load(f) != 0;
+}
+
+static void test_datagram_two_receivers_no_lost_wakeup(void)
+{
+    TEST("datagrams: a receiver behind another is handed its held part (no read deadline)");
+    fixture f;
+    fixture_transports(&f);
+    bd_inbox ia, ib;
+    bd_init(&ia);
+    bd_init(&ib);
+    f.wa.bd_in = &ia; f.wa.bd_out = &ib;
+    f.wb.bd_in = &ib; f.wb.bd_out = &ia;
+    pigeon_test_session_pair_args args = {
+        .initiator = &f.ta, .responder = &f.tb, .datagrams = k_dgs, .datagram_count = K_DG_COUNT,
+    };
+    CHECK(pigeon_test_session_pair(&args, &f.sa, &f.sb) == 0, "handshake");
+    pigeon_datagram metric_tx, ping_tx;
+    CHECK(pigeon_session_get_datagram(f.sa, "metric", &metric_tx) == 0, "metric tx");
+    CHECK(pigeon_session_get_datagram(f.sa, "ping", &ping_tx) == 0, "ping tx");
+
+    two_reader a, b;
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    CHECK(pigeon_session_get_datagram(f.sb, "ping", &a.d) == 0, "ping rx");
+    CHECK(pigeon_session_get_datagram(f.sb, "metric", &b.d) == 0, "metric rx");
+    pthread_t ta, tb;
+    CHECK(pthread_create(&ta, NULL, two_reader_main, &a) == 0, "thread a");
+    // Wait until A is inside the transport.
+    for (int i = 0; i < 2000; i++) {
+        pthread_mutex_lock(&ib.mu);
+        unsigned n = ib.next_ticket;
+        pthread_mutex_unlock(&ib.mu);
+        if (n >= 1) break;
+        struct timespec ts = {0, 1000000};
+        nanosleep(&ts, NULL);
+    }
+    CHECK(pthread_create(&tb, NULL, two_reader_main, &b) == 0, "thread b");
+    // Give B time to pass the held-queue check; in a core that then enters
+    // the transport it takes a second ticket (with the fix it waits for A
+    // instead and never does, so this just times out).
+    for (int i = 0; i < 400; i++) {
+        pthread_mutex_lock(&ib.mu);
+        unsigned n = ib.next_ticket;
+        pthread_mutex_unlock(&ib.mu);
+        if (n >= 2) break;
+        struct timespec ts = {0, 1000000};
+        nanosleep(&ts, NULL);
+    }
+
+    CHECK(pigeon_datagram_send(&metric_tx, (const uint8_t *)"m1", 2) == 0, "send metric");
+    bool b_done = wait_flag(&b.done, 3000);
+    // Unblock whatever is left, then join: a failure must not hang the run.
+    if (!b_done) bd_abort(&ib);
+    else CHECK(pigeon_datagram_send(&ping_tx, (const uint8_t *)"p1", 2) == 0, "send ping");
+    bool a_done = b_done ? wait_flag(&a.done, 3000) : true;
+    if (!a_done) bd_abort(&ib);
+    pthread_join(ta, NULL);
+    pthread_join(tb, NULL);
+    CHECK(b_done, "B's metric part was held by A and B was left blocked");
+    CHECK(b.rv == 2 && memcmp(b.buf, "m1", 2) == 0, "B got its datagram");
+    CHECK(a_done && a.rv == 2 && memcmp(a.buf, "p1", 2) == 0, "A still gets its own");
+    fixture_free(&f);
+    bd_destroy(&ia);
+    bd_destroy(&ib);
+    PASS();
+}
+
+// An abort wakes a receiver waiting behind the reader even when the
+// transport's abort does not interrupt the reader's blocked read (the
+// reader is then released by the connection closing, here by hand), and
+// neither deadlocks.
+static void test_datagram_abort_wakes_receivers(void)
+{
+    TEST("datagrams: an abort wakes a receiver waiting behind the reader");
+    fixture f;
+    fixture_transports(&f);
+    f.wb.bd_survive_abort = true;
+    bd_inbox ia, ib;
+    bd_init(&ia);
+    bd_init(&ib);
+    f.wa.bd_in = &ia; f.wa.bd_out = &ib;
+    f.wb.bd_in = &ib; f.wb.bd_out = &ia;
+    pigeon_test_session_pair_args args = {
+        .initiator = &f.ta, .responder = &f.tb, .datagrams = k_dgs, .datagram_count = K_DG_COUNT,
+    };
+    CHECK(pigeon_test_session_pair(&args, &f.sa, &f.sb) == 0, "handshake");
+    two_reader a, b;
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    CHECK(pigeon_session_get_datagram(f.sb, "ping", &a.d) == 0, "ping rx");
+    CHECK(pigeon_session_get_datagram(f.sb, "metric", &b.d) == 0, "metric rx");
+    pigeon_stream *sa_st, *sb_st;
+    CHECK(open_pair(&f, "chat", &sa_st, &sb_st) == 0, "a stream to abort on");
+    pthread_t ta, tb;
+    CHECK(pthread_create(&ta, NULL, two_reader_main, &a) == 0, "thread a");
+    for (int i = 0; i < 2000; i++) {
+        pthread_mutex_lock(&ib.mu);
+        unsigned n = ib.next_ticket;
+        pthread_mutex_unlock(&ib.mu);
+        if (n >= 1) break;
+        struct timespec ts = {0, 1000000};
+        nanosleep(&ts, NULL);
+    }
+    CHECK(pthread_create(&tb, NULL, two_reader_main, &b) == 0, "thread b");
+    struct timespec settle = {0, 100000000};
+    nanosleep(&settle, NULL);
+    // Abort the session: the core's abort hook closes the connection, which
+    // fails the reader's transport read; the waiter sees the abort.
+    f.wb.recv_override = PIGEON_TRANSPORT_FRAME_TOO_LARGE;
+    f.wb.override_handle = sb_st->handle;
+    uint8_t one[8];
+    CHECK(pigeon_stream_recv(sb_st, one, sizeof(one)) == PIGEON_ERR_PROTOCOL, "the abort");
+    bool b_done = wait_flag(&b.done, 3000); // the waiter, woken by the abort alone
+    bd_abort(&ib);                          // the connection closing: releases the reader
+    bool a_done = wait_flag(&a.done, 3000);
+    if (!a_done) bd_abort(&ia);
+    pthread_join(ta, NULL);
+    pthread_join(tb, NULL);
+    CHECK(b_done, "the waiting receiver stayed blocked after the abort");
+    CHECK(b.rv == PIGEON_ERR_ABORTED, "and reports the abort");
+    CHECK(a_done && a.rv < 0, "the reader fails once its transport does");
+    pigeon_stream_free(sa_st);
+    pigeon_stream_free(sb_st);
+    fixture_free(&f);
+    bd_destroy(&ia);
+    bd_destroy(&ib);
+    PASS();
+}
+
 // 🎯T97.11 L3, section 7: datagrams that arrive before the confirm record
 // verifies are dropped, not delivered once the session exists. Built from
 // masters so the test can send a datagram between the initiator's confirm
@@ -1774,6 +2022,8 @@ int main(int argc, char **argv)
         test_datagram_channels_interleaved();
         test_datagram_held_queue_bound();
         test_datagram_held_too_large();
+        test_datagram_two_receivers_no_lost_wakeup();
+        test_datagram_abort_wakes_receivers();
         test_early_datagrams_dropped();
         test_oversized_frame_aborts_session();
         test_empty_open_body();
@@ -1783,6 +2033,10 @@ int main(int argc, char **argv)
         test_session_close();
     }
     for (int i = 0; i < (only_concurrency ? 20 : 1); i++) test_concurrent_senders();
+    if (only_concurrency) { // the two-thread datagram receivers, under ThreadSanitizer
+        test_datagram_two_receivers_no_lost_wakeup();
+        test_datagram_abort_wakes_receivers();
+    }
     printf("\n%d/%d tests passed\n", tests_passed, tests_run);
     return tests_passed == tests_run ? 0 : 1;
 }

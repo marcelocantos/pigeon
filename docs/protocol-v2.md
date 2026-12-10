@@ -1139,9 +1139,12 @@ channel (`PIGEON_SESSION_DATAGRAM_QUEUE`); when a channel's queue is full
 it drops that channel's oldest part and counts it with the other drops,
 as a full transport queue does. A receive of any channel returns the held
 parts first, in arrival order. A datagram of an undeclared channel is
-dropped, not held. The datagram receive side accepts one caller at a
-time, so a receiver blocked on one channel is not woken by a datagram
-that arrives for another.
+dropped, not held. Receivers of different channels may run on different
+threads. One of them at a time reads the transport; the others wait
+behind it and are woken when it holds a part, when it finishes and on an
+abort, and each re-checks the held parts every time it is woken. A
+receiver therefore never blocks in the transport while its own channel's
+part is already held, and an abort ends every waiting receiver.
 
 ### 12.6 Sizes
 
