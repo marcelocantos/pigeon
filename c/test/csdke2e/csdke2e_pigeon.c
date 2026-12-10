@@ -87,13 +87,31 @@ int csdke2e_dial(const char *host, const char *port, int role, const char *insta
 
 #include <time.h>
 
+#include <pthread.h>
+
 typedef struct {
     pigeon_ngtcp2_transport ctrl; // register control: holds the relay-assigned P
     bool                    ctrl_up;
     pigeon_keypair          id;
     pigeon_pairing_token   *token;
     char                    token_text[PIGEON_PAIRING_TOKEN_TEXT_CAP];
+
+    // Answers the relay's admit requests on ctrl (docs/protocol-v2.md
+    // section 5.5) with pigeon_pairing_admit_check.
+    pigeon_noise_static_key   admit_key;
+    pigeon_pairing_admit_args admit;
+    pthread_t                 admit_thread;
+    bool                      admit_running;
 } csdke2e_pair_responder;
+
+static void *pair_admission_main(void *arg)
+{
+    csdke2e_pair_responder *r = arg;
+    (void)pigeon_admission_serve(pigeon_ngtcp2_as_transport(&r->ctrl),
+                                 pigeon_ngtcp2_transport_primary_handle(&r->ctrl),
+                                 pigeon_pairing_admit_check, &r->admit);
+    return NULL;
+}
 
 // Registers a relay-assigned instance and mints the token.
 int csdke2e_pair_responder_new(const char *host, const char *port, const char *relay_url,
@@ -128,6 +146,15 @@ int csdke2e_pair_responder_new(const char *host, const char *port, const char *r
         free(r);
         return rv;
     }
+    pigeon_noise_static_key_from_keypair(&r->admit_key, &r->id);
+    r->admit = (pigeon_pairing_admit_args){.token = r->token, .identity = &r->admit_key};
+    if (pthread_create(&r->admit_thread, NULL, pair_admission_main, r) != 0) {
+        pigeon_pairing_token_free(r->token);
+        pigeon_ngtcp2_transport_close(&r->ctrl);
+        free(r);
+        return PIGEON_ERR;
+    }
+    r->admit_running = true;
     *out = r;
     return PIGEON_OK;
 }
@@ -182,8 +209,10 @@ int csdke2e_pair_responder_run(csdke2e_pair_responder *r, int accept,
 void csdke2e_pair_responder_free(csdke2e_pair_responder *r)
 {
     if (!r) return;
-    pigeon_pairing_token_free(r->token);
+    // Closing the control connection ends the admission thread's read.
     if (r->ctrl_up) pigeon_ngtcp2_transport_close(&r->ctrl);
+    if (r->admit_running) pthread_join(r->admit_thread, NULL);
+    pigeon_pairing_token_free(r->token);
     pigeon_secure_zero(r, sizeof(*r));
     free(r);
 }
@@ -221,6 +250,7 @@ int csdke2e_pair_initiate(const char *host, const char *port, const char *token_
     pigeon_pairing_args a = {
         .token = token, .identity = &key,
         .transport = pigeon_ngtcp2_as_transport(conn), .primary = primary,
+        .challenge = pigeon_ngtcp2_transport_admit_challenge(conn), // section 5.5
     };
     pigeon_pairing *p = NULL;
     rv = primary ? pigeon_pairing_initiator_new(&a, &p) : PIGEON_ERR;
@@ -259,6 +289,7 @@ pigeon_ngtcp2_transport *csdke2e_connect_silent(const char *host, const char *po
     pigeon_session_handshake_args a = {
         .identity = &key,
         .record = rec,
+        .challenge = pigeon_ngtcp2_transport_admit_challenge(t), // section 5.5
         .transport = pigeon_ngtcp2_as_transport(t),
         .primary = pigeon_ngtcp2_transport_primary_handle(t),
     };

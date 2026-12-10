@@ -14,16 +14,20 @@
 //
 // Wire, briefly:
 //   1. `${relayURL}/pigeon`, primary stream, frame "connect:<id>",
-//      frame "ok": the relay has bridged this connection to the peer.
+//      then the relay's admission challenge R (32 bytes, section 5.5).
 //   2. The Noise_IKpsk2 handshake on the primary stream (pairing:
 //      purpose "pair", psk from the token; session: purpose "session",
-//      psk from the stored record), then the confirm record.
+//      psk from the stored record), then the confirm record. Message 1's
+//      payload starts with R; the relay bridges this connection to a
+//      backend listen only once the backend has admitted message 1, so
+//      a refused connect ends before message 2.
 //   3. Each stream: a number the opener allocates, a sealed open record
 //      carrying the name, data records and an authenticated close.
 //   4. Datagrams: an explicit sequence checked by a 64-entry replay
 //      window, with the channel ID and fragment header inside.
 
 import {
+  ADMIT_CHALLENGE_LEN,
   CoreConn,
   CoreConnect,
   CorePairing,
@@ -52,7 +56,7 @@ import { encodeRelayGreetingConnect } from "./wireGen.js";
 
 // --- Limits ----------------------------------------------------------
 
-/** The handshake deadline, from the relay's "ok" (section 14). */
+/** The handshake deadline, from the relay's admission challenge (section 14). */
 export const HANDSHAKE_DEADLINE_MS = 10_000;
 /** How long a rejecting side lingers so the peer can read the reject. */
 const REJECT_LINGER_MS = 10_000;
@@ -103,13 +107,17 @@ export class Carrier {
   private dgChain: Promise<void> = Promise.resolve();
   closed = false;
 
-  private constructor(wt: PigeonTransport, conn: CoreConn, primary: StreamIO) {
+  /** The relay's admission challenge R (section 5.5), which message 1 carries. */
+  readonly challenge: Uint8Array;
+
+  private constructor(wt: PigeonTransport, conn: CoreConn, primary: StreamIO, challenge: Uint8Array) {
     this.wt = wt;
     this.conn = conn;
+    this.challenge = challenge;
     this.ios.set(conn.primaryID, primary);
   }
 
-  /** Dials the relay and runs its greeting (section 4, step 1). */
+  /** Dials the relay, runs its greeting and reads its admission challenge (sections 4 and 5.5). */
   static async dial(dialer: Dialer, relayURL: string, instanceID: string): Promise<Carrier> {
     if (!relayURL) throw new Error("pigeon: no relay URL");
     const m = await loadCore();
@@ -120,12 +128,12 @@ export class Carrier {
       const writer = primary.writable.getWriter();
       const reader = new FrameReader(primary.readable);
       await writer.write(frame(encodeRelayGreetingConnect(instanceID)));
-      const ack = await withDeadline(reader.read(), HANDSHAKE_DEADLINE_MS, "relay connect");
-      if (ack.kind !== "frame" || new TextDecoder().decode(ack.data) !== "ok") {
-        throw new Error("pigeon: relay did not bridge the connection");
+      const challenge = await withDeadline(reader.read(), HANDSHAKE_DEADLINE_MS, "relay connect");
+      if (challenge.kind !== "frame" || challenge.data.length !== ADMIT_CHALLENGE_LEN) {
+        throw new Error("pigeon: relay sent no admission challenge");
       }
       const io: StreamIO = { ready: Promise.resolve(), chain: Promise.resolve(), writer, reader, writeError: null };
-      return new Carrier(wt, new CoreConn(m), io);
+      return new Carrier(wt, new CoreConn(m), io, challenge.data);
     } catch (e) {
       try { wt.close({ closeCode: CLOSE_CODE, reason: "" }); } catch { /* ignore */ }
       throw e;
@@ -282,7 +290,7 @@ export async function pair(args: PairArgs): Promise<PairingCeremony> {
     if (token.expired(Date.now() / 1000)) throw new PigeonError(Status.TOKEN_EXPIRED, "pairing token");
     const dial = args.dial ?? webTransportDialer({ serverCertificateHashes: args.serverCertificateHashes });
     carrier = await Carrier.dial(dial, token.relayURL, token.relayInstanceID);
-    p = new CorePairing(carrier.conn, args.identity, token);
+    p = new CorePairing(carrier.conn, args.identity, token, carrier.challenge);
     p.writeMessage1();
     carrier.flush();
     await carrier.pull(carrier.conn.primaryID, HANDSHAKE_DEADLINE_MS);
@@ -428,7 +436,7 @@ export async function connect(args: ConnectArgs): Promise<Session> {
   const carrier = await Carrier.dial(dial, args.relayURL ?? info.relayURL, info.peerInstanceID);
   let hs: CoreConnect | null = null;
   try {
-    hs = new CoreConnect(carrier.conn, args.identity, args.record, args.route ?? "", datagrams);
+    hs = new CoreConnect(carrier.conn, args.identity, args.record, args.route ?? "", carrier.challenge, datagrams);
     hs.writeMessage1();
     carrier.flush();
     await carrier.pull(carrier.conn.primaryID, HANDSHAKE_DEADLINE_MS);

@@ -1670,7 +1670,10 @@ static int answer_relay_challenge(pigeon_ngtcp2_transport *t,
 //              followed by the listen capability when the relay
 //              assigned the ID (stored into t->listen_capability),
 //   LISTEN   → the instance-ID ack (consumed),
-//   CONNECT  → an "ok" ack confirming the end-to-end bridge (consumed).
+//   CONNECT  → the relay's admission challenge R (stored into
+//              t->admit_challenge; docs/protocol-v2.md section 5.5).
+//              The bridge is not live yet: the relay matches a listen
+//              only once the backend has admitted message 1.
 // Returns 0 on success, -1 on overflow / transport error.
 static int read_greeting_ack(pigeon_ngtcp2_transport *t)
 {
@@ -1707,8 +1710,22 @@ static int read_greeting_ack(pigeon_ngtcp2_transport *t)
         set_error(t, "LAN server refused the challenge");
         return -1;
     }
-    // LISTEN / CONNECT acks are consumed for their gating effect only.
+    if (t->role == PIGEON_ROLE_CONNECT) {
+        if (plen != PIGEON_ADMIT_CHALLENGE_LEN) {
+            set_error(t, "relay admission challenge has the wrong length");
+            return -1;
+        }
+        memcpy(t->admit_challenge, payload, PIGEON_ADMIT_CHALLENGE_LEN);
+        t->has_admit_challenge = true;
+    }
+    // LISTEN acks are consumed for their gating effect only.
     return 0;
+}
+
+const uint8_t *
+pigeon_ngtcp2_transport_admit_challenge(const pigeon_ngtcp2_transport *t)
+{
+    return (t && t->has_admit_challenge) ? t->admit_challenge : NULL;
 }
 
 // ---- Vtable entry points ----
@@ -1979,7 +1996,7 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
         (t->role == PIGEON_ROLE_REGISTER && t->instance_id[0] != '\0');
     if (ok && needs_proof) ok = answer_relay_challenge(t, cfg) == 0;
     // 7. The relay's framed ack: REGISTER → assigned instance ID,
-    //    LISTEN / CONNECT → ack.
+    //    LISTEN → ack, CONNECT → the admission challenge.
     if (ok) ok = read_greeting_ack(t) == 0;
     t->read_deadline_ns = 0;
     pthread_mutex_unlock(&t->io_mu);

@@ -62,7 +62,12 @@ type hub struct {
 	handshaking gauge
 	listens     gauge
 	waiters     gauge
+	admitting   gauge
 	bridges     gauge
+
+	// sources counts unauthenticated connections per source
+	// (RelayLimits.MaxPerSource).
+	sources sourceGauges
 }
 
 // setLimits installs l, with zero fields taking their defaults.
@@ -86,8 +91,9 @@ func (h *hub) tapped(client, backend relaySession) (relaySession, relaySession) 
 }
 
 // instance is a registered backend under T45's remote-Listen L1 model.
-// The control connection (from `register:<id>`) is kept open purely for
-// lifetime tracking; no traffic flows on it. Each `listen:<id>` from
+// The control connection (from `register:<id>`) is kept open for the
+// instance's lifetime and carries the relay's admit requests and the
+// backend's verdicts (admission.go). Each `listen:<id>` from
 // the backend parks a fresh QUIC connection on `listens`, where the
 // next arriving client pairs with it.
 type instance struct {
@@ -104,11 +110,19 @@ type instance struct {
 	cancel  context.CancelFunc
 	listens chan relaySession
 
-	// parked and waiting count this instance's share of the hub's
-	// listens and waiters gauges.
-	parked  gauge
-	waiting gauge
+	// parked, waiting and admitting count this instance's share of the
+	// hub's listens, waiters and admitting gauges.
+	parked    gauge
+	waiting   gauge
+	admitting gauge
+
+	// admit holds the admit requests waiting for the backend's verdict.
+	admit admitter
 }
+
+// admitQueueCap bounds the admit requests queued for one backend's
+// control stream; the per-instance admit ceiling normally binds first.
+const admitQueueCap = 256
 
 func newHub() *hub {
 	h := &hub{instances: make(map[string]*instance)}
@@ -182,6 +196,10 @@ func newInstance(id string, control relaySession) *instance {
 		// Capacity matches listenPoolSize so every pool worker can
 		// complete parkListen without blocking on an unmatched client.
 		listens: make(chan relaySession, listenPoolSize),
+		admit: admitter{
+			pending: make(map[uint64]chan byte),
+			out:     make(chan []byte, admitQueueCap),
+		},
 	}
 }
 
@@ -295,10 +313,10 @@ const bridgeDrainTimeout = 2 * time.Second
 // read what it waited for; the remaining peer is waiting for the relay
 // to close it); or bridgeDrainTimeout after the first end.
 //
-// The client must send its first primary-stream message within
-// firstMessage, or the relay closes it and the bridge ends (see
-// RelayLimits.FirstMessageTimeout).
-func bridge(inst *instance, client, backend relaySession, firstMessage time.Duration) {
+// client is an admitted connect (admission.go): its first primary-stream
+// frame is message 1, which the relay already holds, so the backend's
+// listen reads it at once.
+func bridge(inst *instance, client, backend relaySession) {
 	ctx, cancel := context.WithCancel(client.Context())
 	defer cancel()
 
@@ -312,11 +330,11 @@ func bridge(inst *instance, client, backend relaySession, firstMessage time.Dura
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		toClient <- pumpPrimary(backend, client, 0)
+		toClient <- pumpPrimary(backend, client)
 	}()
 	go func() {
 		defer wg.Done()
-		toBackend <- pumpPrimary(client, backend, firstMessage)
+		toBackend <- pumpPrimary(client, backend)
 	}()
 
 	// backend datagrams → client datagrams
@@ -448,20 +466,10 @@ func bridge(inst *instance, client, backend relaySession, firstMessage time.Dura
 // pumpPrimary forwards primary-stream frames from src to dst. When src
 // ends, cleanly or because its connection went away, it ends dst's
 // primary stream with a FIN after the last forwarded frame, so the peer
-// reads everything src sent and then the end. A non-zero firstWithin
-// closes src unless its first message arrives within that time. It
-// returns why it stopped.
-func pumpPrimary(src, dst relaySession, firstWithin time.Duration) error {
-	var first *time.Timer
-	if firstWithin > 0 {
-		first = time.AfterFunc(firstWithin, func() { _ = src.Close() })
-	}
+// reads everything src sent and then the end. It returns why it stopped.
+func pumpPrimary(src, dst relaySession) error {
 	for {
 		msg, err := src.ReadMessage()
-		if first != nil {
-			first.Stop()
-			first = nil
-		}
 		if err != nil {
 			_ = dst.CloseWrite()
 			return fmt.Errorf("read primary: %w", err)

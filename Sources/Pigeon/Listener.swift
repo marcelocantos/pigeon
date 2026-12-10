@@ -40,6 +40,21 @@ public final class PigeonListener: @unchecked Sendable {
         self.relayToken = relayToken
         self.tls = tls
         self.timeoutMs = timeoutMs
+        // Answer the relay's admit requests (docs/protocol-v2.md section
+        // 5.5) until the control connection closes: a client reaches a
+        // parked listen only once its message 1 carries the relay's
+        // challenge and comes from a key with a pairing record.
+        startAdmission(control: control, anchors: [identity, lookup]) { serve in
+            identity.withStaticKey { key in
+                var args = pigeon_session_admit_args()
+                args.identity = key
+                args.lookup = lookupTrampoline
+                args.lookup_userdata = Unmanaged.passUnretained(lookup).toOpaque()
+                return withUnsafeMutablePointer(to: &args) { a in
+                    serve(pigeon_session_admit_check, UnsafeMutableRawPointer(a))
+                }
+            }
+        }
     }
 
     /// Register `identity`'s instance on `relayURL` (proving ownership of
@@ -152,4 +167,23 @@ private let lookupTrampoline: pigeon_pairing_lookup_fn = { userdata, peerStatic,
     guard let record = box.pairing(peerID) else { return 1 }
     // The core re-checks the role, the peer key and the local key.
     return box.identity.decode(record, into: &out.pointee) == PIGEON_OK ? 0 : 1
+}
+
+/// Runs `body` on a thread of its own until `control` closes: `body` is
+/// handed `serve`, which answers the relay's admit requests on the
+/// control connection's primary stream with the given C check
+/// (pigeon_admission_serve, docs/protocol-v2.md section 5.5). `anchors`
+/// stay alive while it runs.
+func startAdmission(control: Ngtcp2Transport, anchors: [AnyObject],
+                    _ body: @escaping (_ serve: (pigeon_admit_fn, UnsafeMutableRawPointer) -> Int32) -> Int32) {
+    guard let primary = try? control.primaryHandle() else { return }
+    let thread = Thread {
+        withExtendedLifetime(anchors) {
+            _ = body { check, userdata in
+                control.withCTransport { t in pigeon_admission_serve(t, primary, check, userdata) }
+            }
+        }
+    }
+    thread.name = "pigeon admission"
+    thread.start()
 }

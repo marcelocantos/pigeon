@@ -50,7 +50,7 @@ const (
 	// DefaultHandshakeDeadline bounds the session handshake, including
 	// the confirm record (docs/protocol-v2.md section 14): on the
 	// backend from the first byte of message 1, on the client from the
-	// relay's "ok".
+	// relay's admission challenge.
 	DefaultHandshakeDeadline = 10 * time.Second
 
 	// MaxRouteLen is the longest ConnectArgs.Route, in bytes.
@@ -295,10 +295,34 @@ func Register(ctx context.Context, args *RegisterArgs) (*Listener, string, error
 		parked:     make(map[*transport]struct{}),
 		accepted:   make(chan acceptResult, 8),
 	}
+	// The relay asks before it matches a client to a parked listen
+	// (docs/protocol-v2.md section 5.5): answer on the control stream.
+	go func() {
+		err := serveBackendAdmission(control.primary, l.admit)
+		if l.ctx.Err() == nil {
+			slog.Debug("listener: admission ended", "err", err)
+		}
+	}()
 	for range listenPoolSize {
 		go l.acceptWorker()
 	}
 	return l, control.instanceID, nil
+}
+
+// admit is the backend's admission check (docs/protocol-v2.md section
+// 5.5): message 1 decrypts under this backend's key, carries the
+// relay's challenge, and comes from a client with a responder record.
+// Stateless; the handshake on the matched listen runs it again in full.
+func (l *Listener) admit(challenge, message1 []byte) bool {
+	err := cwire.SessionAdmitCheck(&cwire.SessionAdmitArgs{
+		Identity: l.args.Identity,
+		Lookup:   l.lookupRecord,
+	}, challenge, message1)
+	if err != nil {
+		slog.Debug("listener: connect not admitted", "err", err)
+		return false
+	}
+	return true
 }
 
 // ID returns the stable instance ID this Listener advertises.
@@ -578,8 +602,9 @@ func Connect(ctx context.Context, args *ConnectArgs) (*Session, error) {
 		return nil, fmt.Errorf("relay connect: %w", err)
 	}
 
-	// The relay's "ok" means this connection is bridged end to end onto a
-	// backend listen; message 1 is the first frame on the primary stream.
+	// The relay has sent its admission challenge; message 1 carries it,
+	// and the relay bridges this connection onto a backend listen only
+	// once the backend admits message 1 (section 5.5).
 	if err := setStreamDeadline(tr.primary, time.Now().Add(handshakeDeadline())); err != nil {
 		_ = tr.Close()
 		return nil, err
@@ -595,6 +620,7 @@ func Connect(ctx context.Context, args *ConnectArgs) (*Session, error) {
 		Identity:  args.Identity,
 		Record:    rec,
 		Route:     args.Route,
+		Challenge: tr.admitChallenge,
 		Datagrams: datagramList(args.Datagrams),
 	})
 	stop()

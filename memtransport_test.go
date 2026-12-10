@@ -320,6 +320,7 @@ func testSessionPair(t *testing.T, a *testPairArgs) (client, backend *Session, c
 	}()
 	ccore, cerr := cwire.Connect(&cwire.ConnectArgs{
 		Ref: cref, Primary: cph, Identity: cid, Record: crec, Route: a.route,
+		Challenge: testChallenge(t), // no relay: any R (section 5.5)
 		Datagrams: datagramList(a.datagrams),
 	})
 	<-done

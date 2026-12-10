@@ -59,7 +59,7 @@ internal class NativeConnection private constructor(private val handle: Long) {
                 Thread(r, "pigeon-handshake-deadline").apply { isDaemon = true }
             }
 
-        /** Dial `connect:<instanceID>`; returns once the relay has bridged it to a parked listen. */
+        /** Dial `connect:<instanceID>`; returns once the relay has sent its admission challenge (docs/protocol-v2.md section 5.5), which the handshake then carries in message 1. */
         fun connect(endpoint: RelayEndpoint, instanceID: String, tls: RelayTLS): NativeConnection {
             val h = PigeonNative.connectionOpen(endpoint.host, endpoint.port, instanceID, ROLE_CONNECT,
                 null, tls.insecureSkipVerify, tls.caCertFile, tls.caCertPem, tls.timeoutMs, null, null)

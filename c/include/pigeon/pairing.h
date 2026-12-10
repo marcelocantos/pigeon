@@ -6,9 +6,10 @@
 // The responder (the device that shows the QR code) mints a token: its
 // static public key, a one-time 32-byte psk, an expiry, the relay-
 // assigned instance ID P it parks listens on, and the relay URL. The
-// initiator (the device that scans it) dials connect:P and both run
-// Noise_IKpsk2 with prologue "pigeon/v2" || "pair" || P on the bridged
-// primary stream:
+// initiator (the device that scans it) dials connect:P, reads the
+// relay's admission challenge R (pigeon.h, "Connect admission"), and
+// both run Noise_IKpsk2 with prologue "pigeon/v2" || "pair" || P on the
+// bridged primary stream; message 1's payload is R:
 //
 //   initiator                                responder
 //   ---------                                ---------
@@ -77,7 +78,7 @@ extern "C" {
 #define PIGEON_PAIRING_CODE_LEN 6
 
 // The handshake deadline (section 14): on the responder from the first
-// byte of message 1, on the initiator from the relay's "ok".
+// byte of message 1, on the initiator from the relay's challenge.
 #define PIGEON_PAIRING_DEADLINE_MS 10000
 
 // Stored pairing record (section 9).
@@ -186,6 +187,10 @@ typedef struct {
     // vtable is copied.
     const pigeon_transport        *transport;
     pigeon_stream_handle          *primary;
+    // Initiator only (required): the relay's admission challenge R
+    // (PIGEON_ADMIT_CHALLENGE_LEN bytes, copied), message 1's payload.
+    // A transport with no relay (in-memory tests) supplies its own.
+    const uint8_t                 *challenge;
 } pigeon_pairing_args;
 
 // Initiator: fails with PIGEON_ERR_TOKEN_EXPIRED for an expired token
@@ -196,11 +201,13 @@ int pigeon_pairing_initiator_new(const pigeon_pairing_args *args, pigeon_pairing
 // PIGEON_ERR_TOKEN_EXPIRED or PIGEON_ERR_TOKEN_USED before any I/O.
 int pigeon_pairing_responder_new(const pigeon_pairing_args *args, pigeon_pairing **out);
 
-// Initiator: write message 1 (96 bytes).
+// Initiator: write message 1 (128 bytes; the payload is R).
 int pigeon_pairing_write_message1(pigeon_pairing *p);
 
-// Responder: read message 1 (exactly 96 bytes, checked before any DH),
-// then write message 2 with a fresh pairing secret. Re-checks the
+// Responder: read message 1 (exactly 128 bytes, checked before any DH),
+// then write message 2 with a fresh pairing secret. The payload, R, was
+// checked by pigeon_pairing_admit_check before the relay matched this
+// listen; here only its length is. Re-checks the
 // token's expiry and use after the read. Returns PIGEON_ERR_HANDSHAKE
 // for a bad message, PIGEON_ERR_TOKEN_EXPIRED / _USED, or a transport
 // error.
@@ -261,6 +268,25 @@ int pigeon_pairing_finish(pigeon_pairing *p, bool accept, pigeon_pairing_record 
 int pigeon_pairing_get_record(const pigeon_pairing *p, pigeon_pairing_record *out);
 
 bool pigeon_pairing_aborted(const pigeon_pairing *p);
+
+// --- Connect admission (🎯T97.7, docs/protocol-v2.md section 5.5) ---
+
+typedef struct {
+    pigeon_pairing_token          *token;    // the ceremony's token (responder)
+    const pigeon_noise_static_key *identity; // the responder's static key
+} pigeon_pairing_admit_args;
+
+// The responder's admission check for a pairing instance, with the
+// pigeon_admit_fn signature (userdata is a pigeon_pairing_admit_args *).
+// Stateless: the ceremony must be open (PIGEON_ERR_TOKEN_EXPIRED,
+// PIGEON_ERR_TOKEN_USED otherwise), message 1 must be 128 bytes
+// (checked before any DH), decrypt under the token's prologue and
+// static key, and carry exactly challenge as its payload
+// (PIGEON_ERR_HANDSHAKE otherwise). The psk is not used. Returns
+// PIGEON_OK to admit.
+int pigeon_pairing_admit_check(void *userdata,
+                               const uint8_t challenge[PIGEON_ADMIT_CHALLENGE_LEN],
+                               const uint8_t *message1, size_t message1_len);
 
 // Wipe every key and free. Does not close the transport. NULL is ignored.
 void pigeon_pairing_free(pigeon_pairing *p);

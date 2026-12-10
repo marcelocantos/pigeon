@@ -47,6 +47,9 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
     return 0;
 }
 
+// The relay's admission challenge for the initiator (section 5.5).
+static const uint8_t k_fuzz_challenge[PIGEON_ADMIT_CHALLENGE_LEN] = {0x52};
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     fuzz_cursor c = {data, size, 0};
@@ -67,6 +70,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         .identity = &key,
         .transport = &vt,
         .primary = (pigeon_stream_handle *)&ft.primary,
+        .challenge = k_fuzz_challenge, // the relay's R (section 5.5); the responder ignores it
     };
     pigeon_pairing *p = NULL;
     int rv = initiator ? pigeon_pairing_initiator_new(&a, &p) : pigeon_pairing_responder_new(&a, &p);

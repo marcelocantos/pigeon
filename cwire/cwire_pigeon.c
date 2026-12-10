@@ -123,6 +123,7 @@ int cwire_pairing_new(int responder,
                       pigeon_pairing_token *token,
                       const uint8_t *static_public,
                       void *identity_udata,
+                      const uint8_t *challenge,
                       const pigeon_transport *transport,
                       pigeon_pairing **out)
 {
@@ -142,6 +143,7 @@ int cwire_pairing_new(int responder,
         .identity = &key,
         .transport = transport,
         .primary = primary,
+        .challenge = challenge,
     };
     return responder ? pigeon_pairing_responder_new(&args, out)
                      : pigeon_pairing_initiator_new(&args, out);
@@ -168,6 +170,7 @@ int cwire_session_connect(const uint8_t *static_public,
                           void *identity_udata,
                           const pigeon_pairing_record *record,
                           const char *route,
+                          const uint8_t *challenge,
                           const pigeon_transport *transport,
                           pigeon_stream_handle *primary,
                           const pigeon_dgchannel_def *datagrams,
@@ -183,6 +186,7 @@ int cwire_session_connect(const uint8_t *static_public,
         .identity = &key,
         .record = record,
         .route = route,
+        .challenge = challenge,
         .transport = transport,
         .primary = primary,
         .datagrams = datagrams,
@@ -215,4 +219,43 @@ int cwire_session_accept(const uint8_t *static_public,
         .datagram_count = datagram_count,
     };
     return pigeon_session_accept(&a, out);
+}
+
+// --- Connect admission (🎯T97.7, docs/protocol-v2.md section 5.5) ---
+//
+// The backend's stateless checks on an admit request, with the static
+// key's DH and the record lookup in Go as above.
+
+int cwire_session_admit_check(const uint8_t *static_public,
+                              void *identity_udata,
+                              void *lookup_udata,
+                              const uint8_t *challenge,
+                              const uint8_t *message1, size_t message1_len)
+{
+    if (!static_public) return PIGEON_ERR;
+    pigeon_noise_static_key key;
+    memcpy(key.public_key, static_public, PIGEON_NOISE_KEY_LEN);
+    key.dh = cwire_static_dh_trampoline;
+    key.userdata = identity_udata;
+    pigeon_session_admit_args a = {
+        .identity = &key,
+        .lookup = cwire_lookup_trampoline,
+        .lookup_userdata = lookup_udata,
+    };
+    return pigeon_session_admit_check(&a, challenge, message1, message1_len);
+}
+
+int cwire_pairing_admit_check(pigeon_pairing_token *token,
+                              const uint8_t *static_public,
+                              void *identity_udata,
+                              const uint8_t *challenge,
+                              const uint8_t *message1, size_t message1_len)
+{
+    if (!static_public) return PIGEON_ERR;
+    pigeon_noise_static_key key;
+    memcpy(key.public_key, static_public, PIGEON_NOISE_KEY_LEN);
+    key.dh = cwire_static_dh_trampoline;
+    key.userdata = identity_udata;
+    pigeon_pairing_admit_args a = {.token = token, .identity = &key};
+    return pigeon_pairing_admit_check(&a, challenge, message1, message1_len);
 }

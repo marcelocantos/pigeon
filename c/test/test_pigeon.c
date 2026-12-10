@@ -825,6 +825,13 @@ static int wrong_peer_lookup(void *ud, const uint8_t peer_static[32], pigeon_pai
     return 0;
 }
 
+// The relay's admission challenge (section 5.5); with no relay in these
+// tests, any 32 bytes.
+static const uint8_t k_test_challenge[PIGEON_ADMIT_CHALLENGE_LEN] = {
+    0xc4, 0xa1, 0x1e, 0x9e, 0x5e, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,
+    0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a,
+};
+
 static pigeon_session_handshake_args client_args(paired_couple *c, pigeon_transport *t,
                                                  pigeon_stream_handle *primary, const char *route)
 {
@@ -832,6 +839,7 @@ static pigeon_session_handshake_args client_args(paired_couple *c, pigeon_transp
         .identity = &c->client_key,
         .record = &c->client_rec,
         .route = route,
+        .challenge = k_test_challenge,
         .transport = t,
         .primary = primary,
     };
@@ -958,7 +966,7 @@ static void test_session_handshake_no_plaintext_route(void)
     if (p.tb.recv_on_stream(p.tb.userdata, p.bs, msg1, sizeof(msg1), &n) != 0) {
         FAIL("read message 1"); return;
     }
-    if (n != 96 + 1 + strlen("secret-route")) { FAIL("message 1 length"); return; }
+    if (n != 96 + 32 + 1 + strlen("secret-route")) { FAIL("message 1 length"); return; }
     if (memmem(msg1, n, "secret-route", strlen("secret-route")) ||
         memmem(msg1, n, c.backend_rec.peer_instance_id, PIGEON_INSTANCE_ID_LEN) ||
         memmem(msg1, n, c.client_kp.public_key, 32)) {
@@ -1012,7 +1020,7 @@ static void test_session_handshake_message_lengths(void)
     TEST("session handshake: wrong message lengths are refused");
     paired_couple c;
     if (make_couple(&c) != 0) { FAIL("setup"); return; }
-    size_t bad_lengths[] = {0, 48, 80, 96, 226, 300};
+    size_t bad_lengths[] = {0, 48, 80, 96, 97, 128, 258, 300};
     for (size_t i = 0; i < sizeof(bad_lengths) / sizeof(bad_lengths[0]); i++) {
         handshake_pipe p;
         if (pipe_setup(&p) != 0) { FAIL("setup"); return; }
@@ -1127,6 +1135,162 @@ static void test_session_two_sessions_distinct_keys(void)
     PASS();
 }
 
+// --- Connect admission (🎯T97.7, section 5.5) ---
+
+// Writes a genuine message 1 for c's client under challenge into out.
+static int admit_message1(paired_couple *c, const uint8_t challenge[PIGEON_ADMIT_CHALLENGE_LEN],
+                          const char *route, uint8_t *out, size_t cap, size_t *n)
+{
+    handshake_pipe p;
+    if (pipe_setup(&p) != 0) return -1;
+    pigeon_session_handshake_args ca = client_args(c, &p.tc, p.cs, route);
+    ca.challenge = challenge;
+    pigeon_session_handshake *ih = NULL;
+    int rv = -1;
+    if (pigeon_session_handshake_initiator_new(&ca, &ih) == PIGEON_OK &&
+        pigeon_session_handshake_write_message1(ih) == PIGEON_OK &&
+        p.tb.recv_on_stream(p.tb.userdata, p.bs, out, cap, n) == 0) {
+        rv = 0;
+    }
+    pigeon_session_handshake_free(ih);
+    pipe_drain(&p);
+    return rv;
+}
+
+// The backend's check admits only a message 1 that carries this
+// connect's R, decrypts under its key, and comes from a paired key.
+static void test_session_admit_check(void)
+{
+    TEST("admission: session check admits only a paired message 1 under its own R");
+    paired_couple c, stranger;
+    if (make_couple(&c) != 0 || make_couple(&stranger) != 0) { FAIL("setup"); return; }
+    uint8_t r1[PIGEON_ADMIT_CHALLENGE_LEN], r2[PIGEON_ADMIT_CHALLENGE_LEN];
+    pigeon_random_bytes(r1, sizeof(r1));
+    pigeon_random_bytes(r2, sizeof(r2));
+    uint8_t m[512];
+    size_t n = 0;
+    if (admit_message1(&c, r1, "svc", m, sizeof(m), &n) != 0) { FAIL("message 1"); return; }
+    pigeon_session_admit_args a = {.identity = &c.backend_key, .lookup = couple_lookup,
+                                   .lookup_userdata = &c};
+    if (pigeon_session_admit_check(&a, r1, m, n) != PIGEON_OK) { FAIL("genuine refused"); return; }
+    // Another connection's R: a captured message 1 replayed under a new
+    // challenge.
+    if (pigeon_session_admit_check(&a, r2, m, n) != PIGEON_ERR_HANDSHAKE) {
+        FAIL("message 1 under another R admitted"); return;
+    }
+    // Any flipped byte fails to decrypt.
+    for (size_t i = 0; i < n; i++) {
+        m[i] ^= 0x01;
+        int rv = pigeon_session_admit_check(&a, r1, m, n);
+        m[i] ^= 0x01;
+        if (rv == PIGEON_OK) { FAIL("tampered message 1 admitted"); return; }
+    }
+    // Garbage of a valid length.
+    uint8_t g[200];
+    pigeon_random_bytes(g, sizeof(g));
+    if (pigeon_session_admit_check(&a, r1, g, sizeof(g)) != PIGEON_ERR_HANDSHAKE) {
+        FAIL("garbage admitted"); return;
+    }
+    // Lengths outside 129..257, before any DH.
+    size_t bad[] = {0, 96, 128, 258};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        if (pigeon_session_admit_check(&a, r1, g, bad[i]) != PIGEON_ERR_HANDSHAKE) {
+            FAIL("bad length admitted"); return;
+        }
+    }
+    // A key the backend has no record for, under the right R.
+    uint8_t sm[512];
+    size_t sn = 0;
+    memcpy(stranger.client_rec.peer_static_public, c.backend_kp.public_key, 32);
+    memcpy(stranger.client_rec.peer_instance_id, c.client_rec.peer_instance_id,
+           sizeof(c.client_rec.peer_instance_id));
+    if (admit_message1(&stranger, r1, "", sm, sizeof(sm), &sn) != 0) { FAIL("stranger message 1"); return; }
+    if (pigeon_session_admit_check(&a, r1, sm, sn) != PIGEON_ERR_UNKNOWN_PEER) {
+        FAIL("unpaired key admitted"); return;
+    }
+    pigeon_session_admit_args none = {.identity = &c.backend_key, .lookup = no_lookup};
+    if (pigeon_session_admit_check(&none, r1, m, n) != PIGEON_ERR_UNKNOWN_PEER) {
+        FAIL("admitted with no record"); return;
+    }
+    // Another backend's key cannot decrypt it.
+    pigeon_session_admit_args other = {.identity = &stranger.backend_key, .lookup = couple_lookup,
+                                       .lookup_userdata = &c};
+    if (pigeon_session_admit_check(&other, r1, m, n) != PIGEON_ERR_HANDSHAKE) {
+        FAIL("another backend's key admitted"); return;
+    }
+    PASS();
+}
+
+typedef struct {
+    pigeon_transport     *t;
+    pigeon_stream_handle *h;
+    paired_couple        *c;
+    int                   rv;
+} admit_serve_job;
+
+static void *admit_serve_main(void *arg)
+{
+    admit_serve_job *j = (admit_serve_job *)arg;
+    pigeon_session_admit_args a = {.identity = &j->c->backend_key, .lookup = couple_lookup,
+                                   .lookup_userdata = j->c};
+    j->rv = pigeon_admission_serve(j->t, j->h, pigeon_session_admit_check, &a);
+    return NULL;
+}
+
+// pigeon_admission_serve answers each admit request with its sequence
+// number and verdict, ignores a request too short for a sequence
+// number, refuses a malformed one, and returns when the stream ends.
+static void test_admission_serve(void)
+{
+    TEST("admission: serve answers seq || verdict on the control stream");
+    paired_couple c;
+    handshake_pipe p;
+    if (make_couple(&c) != 0 || pipe_setup(&p) != 0) { FAIL("setup"); return; }
+    uint8_t r[PIGEON_ADMIT_CHALLENGE_LEN];
+    pigeon_random_bytes(r, sizeof(r));
+    uint8_t m[512];
+    size_t n = 0;
+    if (admit_message1(&c, r, "x", m, sizeof(m), &n) != 0) { FAIL("message 1"); return; }
+
+    admit_serve_job j = {.t = &p.tb, .h = p.bs, .c = &c};
+    pthread_t th;
+    if (pthread_create(&th, NULL, admit_serve_main, &j) != 0) { FAIL("thread"); return; }
+
+    uint8_t req[PIGEON_ADMIT_REQUEST_MAX];
+    // seq 7: genuine.
+    memset(req, 0, sizeof(req));
+    req[0] = 7;
+    memcpy(req + 8, r, 32);
+    memcpy(req + 40, m, n);
+    p.tc.send_on_stream(p.tc.userdata, p.cs, req, 40 + n);
+    // Too short for a sequence number: ignored.
+    p.tc.send_on_stream(p.tc.userdata, p.cs, req, 5);
+    // seq 0x0102030405060708 (LE): the right R missing, so malformed.
+    uint8_t bad[12] = {8, 7, 6, 5, 4, 3, 2, 1, 9, 9, 9, 9};
+    p.tc.send_on_stream(p.tc.userdata, p.cs, bad, sizeof(bad));
+    // seq 9: another R.
+    req[0] = 9;
+    req[8] ^= 0xff;
+    p.tc.send_on_stream(p.tc.userdata, p.cs, req, 40 + n);
+
+    uint8_t v[64];
+    size_t vn = 0;
+    bool ok = p.tc.recv_on_stream(p.tc.userdata, p.cs, v, sizeof(v), &vn) == 0 && vn == 9 &&
+              v[0] == 7 && memcmp(v + 1, "\0\0\0\0\0\0\0", 7) == 0 && v[8] == PIGEON_ADMIT_ACCEPT;
+    ok = ok && p.tc.recv_on_stream(p.tc.userdata, p.cs, v, sizeof(v), &vn) == 0 && vn == 9 &&
+         memcmp(v, bad, 8) == 0 && v[8] == PIGEON_ADMIT_REJECT;
+    ok = ok && p.tc.recv_on_stream(p.tc.userdata, p.cs, v, sizeof(v), &vn) == 0 && vn == 9 &&
+         v[0] == 9 && v[8] == PIGEON_ADMIT_REJECT;
+    p.tc.close_stream(p.tc.userdata, p.cs);
+    pthread_join(th, NULL);
+    pipe_drain(&p);
+    if (!ok) { FAIL("verdicts"); return; }
+    // This loopback reports a FIN as a failure (-1), so the serve loop
+    // returns PIGEON_ERR here; what matters is that it returned.
+    if (j.rv != PIGEON_OK && j.rv != PIGEON_ERR) { FAIL("serve did not end"); return; }
+    PASS();
+}
+
 // A relay that rewrites any one byte of message 1 or message 2 makes
 // both sides fail (sections 6 and 7).
 static void test_session_tamper_handshake(void)
@@ -1135,7 +1299,7 @@ static void test_session_tamper_handshake(void)
     paired_couple c;
     if (make_couple(&c) != 0) { FAIL("setup"); return; }
     for (int which = 1; which <= 2; which++) {
-        size_t len = which == 1 ? 96 + 1 + 3 : 48;
+        size_t len = which == 1 ? 96 + 32 + 1 + 3 : 48;
         for (size_t pos = 0; pos < len; pos++) {
             handshake_pipe p;
             if (pipe_setup(&p) != 0) { FAIL("setup"); return; }
@@ -1713,6 +1877,8 @@ int main(void)
     test_session_datagram_roundtrip();
     test_session_handshake_roundtrip();
     test_session_handshake_no_plaintext_route();
+    test_session_admit_check();
+    test_admission_serve();
     test_session_handshake_unknown_peer();
     test_session_handshake_message_lengths();
     test_session_replay_rejected();

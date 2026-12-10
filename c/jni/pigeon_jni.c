@@ -1251,6 +1251,8 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_pairingInitiatorNew(
         .identity = &sk,
         .transport = pigeon_ngtcp2_as_transport(&c->transport),
         .primary = primary,
+        // The relay's admission challenge (docs/protocol-v2.md section 5.5).
+        .challenge = pigeon_ngtcp2_transport_admit_challenge(&c->transport),
     };
     int rv = pigeon_pairing_initiator_new(&args, &ph->pairing);
     pigeon_secure_zero(&sk, sizeof(sk));
@@ -1464,6 +1466,8 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_sessionConnect(
         .identity = &sk,
         .record = &rec,
         .route = route_buf,
+        // The relay's admission challenge (docs/protocol-v2.md section 5.5).
+        .challenge = pigeon_ngtcp2_transport_admit_challenge(&c->transport),
         .transport = pigeon_ngtcp2_as_transport(&c->transport),
         .primary = primary,
         .datagrams = nchans ? chans : NULL,

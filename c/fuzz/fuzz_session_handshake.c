@@ -47,6 +47,10 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
     return 0;
 }
 
+// The relay's admission challenge for the initiator (any 32 bytes: the
+// responder skips it, and the relay's check is not in this harness).
+static const uint8_t k_fuzz_challenge[PIGEON_ADMIT_CHALLENGE_LEN] = {0x52};
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     fuzz_cursor c = {data, size, 0};
@@ -85,6 +89,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         a.identity = &key;
         a.record = &rec;
         a.route = (mode & 2) ? "svc" : NULL;
+        a.challenge = k_fuzz_challenge; // the relay's R (section 5.5)
         rv = pigeon_session_connect(&a, &s);
     }
     if (rv == PIGEON_OK) {

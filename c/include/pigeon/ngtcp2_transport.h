@@ -24,8 +24,9 @@
 //      the listen capability from the register ack.
 //   5. Read the relay's framed ack: the assigned instance ID (register;
 //      followed by a 32-byte listen capability when the relay assigned
-//      the ID), the instance-ID ack (listen), or "ok" (connect, once
-//      bridged).
+//      the ID), the instance-ID ack (listen), or the 32-byte admission
+//      challenge R (connect; kept in admit_challenge for message 1, and
+//      the relay bridges only once the backend admits message 1).
 //   6. Use that stream for all subsequent pigeon_transport stream calls.
 //   7. Send/receive QUIC datagrams for pigeon_transport datagram calls.
 //
@@ -119,8 +120,10 @@ typedef void pigeon_ngtcp2_conn_handle;
 typedef enum {
     // Client side: send "connect:<instance_id>" on the primary stream.
     // instance_id identifies the peer (backend) we want to reach. The
-    // relay matches a parked listen, writes an "ok" ack, then bridges
-    // this whole connection end-to-end to the backend's listen.
+    // relay answers with an admission challenge R (admit_challenge); the
+    // caller sends handshake message 1 carrying R, and only once the
+    // backend admits it does the relay match a parked listen and bridge
+    // this whole connection end-to-end to it.
     PIGEON_ROLE_CONNECT = 0,
 
     // Backend control side: send "register[:<token>[:<instance_id>]]".
@@ -295,6 +298,10 @@ typedef struct pigeon_ngtcp2_transport {
     // capability that LISTEN dials on the assigned ID must present.
     uint8_t     listen_capability[PIGEON_LISTEN_CAPABILITY_LEN];
     bool        has_listen_capability;
+    // ---- connect admission (docs/protocol-v2.md section 5.5) ----
+    // Set by a CONNECT: the relay's challenge, which message 1 carries.
+    uint8_t     admit_challenge[PIGEON_ADMIT_CHALLENGE_LEN];
+    bool        has_admit_challenge;
     // ---- direct LAN dial (PIGEON_ROLE_LAN, 🎯T94) ----
     uint8_t     lan_cert_hash[PIGEON_LAN_CERT_HASH_LEN];
     uint8_t     lan_greeting[PIGEON_LAN_GREETING_MAX];
@@ -333,6 +340,12 @@ pigeon_ngtcp2_as_transport(pigeon_ngtcp2_transport *t)
 // pairing. Returns NULL before a successful init or after close.
 pigeon_stream_handle *
 pigeon_ngtcp2_transport_primary_handle(pigeon_ngtcp2_transport *t);
+
+// A CONNECT's admission challenge R (PIGEON_ADMIT_CHALLENGE_LEN bytes),
+// which handshake message 1 carries (docs/protocol-v2.md section 5.5);
+// NULL for any other role or before a successful init.
+const uint8_t *
+pigeon_ngtcp2_transport_admit_challenge(const pigeon_ngtcp2_transport *t);
 
 // The ngtcp2 transport a pigeon_connect connection owns (for callers
 // that need to close the transport before pigeon_connect_close). The

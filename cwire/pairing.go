@@ -13,7 +13,12 @@ package cwire
 // extern void cwire_make_go_transport(void *udata, pigeon_transport *out);
 // extern int cwire_pairing_new(int responder, pigeon_pairing_token *token,
 //                              const uint8_t *static_public, void *identity_udata,
+//                              const uint8_t *challenge,
 //                              const pigeon_transport *transport, pigeon_pairing **out);
+// extern int cwire_pairing_admit_check(pigeon_pairing_token *token,
+//                                      const uint8_t *static_public, void *identity_udata,
+//                                      const uint8_t *challenge,
+//                                      const uint8_t *message1, size_t message1_len);
 //
 // static void *cwire_calloc_responder(void) { return calloc(1, sizeof(pigeon_responder_machine)); }
 // static void *cwire_calloc_initiator(void) { return calloc(1, sizeof(pigeon_initiator_machine)); }
@@ -367,6 +372,10 @@ type PairingArgs struct {
 	// Identity is this side's long-term static key. The C core calls its
 	// ECDH during the handshake; the private key never crosses into C.
 	Identity crypto.Identity
+	// Challenge (initiator only, required) is the relay's admission
+	// challenge R (AdmitChallengeLen bytes), message 1's payload
+	// (docs/protocol-v2.md section 5.5).
+	Challenge []byte
 }
 
 // Pairing is one pairing ceremony on one connection. Calls must not
@@ -387,9 +396,17 @@ func newPairing(responder bool, args *PairingArgs) (*Pairing, error) {
 	if len(pub) != staticKeyLen {
 		return nil, errors.New("cwire: pairing: identity public key must be 32 bytes")
 	}
+	if !responder && len(args.Challenge) != AdmitChallengeLen {
+		return nil, errors.New("cwire: pairing: the initiator needs the relay's 32-byte admission challenge")
+	}
 	token, err := args.Token.handle()
 	if err != nil {
 		return nil, err
+	}
+	var challenge *C.uint8_t
+	if !responder {
+		challenge = (*C.uint8_t)(C.CBytes(args.Challenge))
+		defer C.free(unsafe.Pointer(challenge))
 	}
 	p := &Pairing{tr: newFramePipeTransport(args.Pipe)}
 	p.ref = NewGoTransportRef(p.tr)
@@ -403,7 +420,7 @@ func newPairing(responder bool, args *PairingArgs) (*Pairing, error) {
 		role = 1
 	}
 	rv := C.cwire_pairing_new(role, token, (*C.uint8_t)(unsafe.Pointer(&pub[0])),
-		unsafe.Pointer(p.idBox), &t, &p.c)
+		unsafe.Pointer(p.idBox), challenge, &t, &p.c)
 	if rv != C.PIGEON_OK {
 		p.Free()
 		return nil, pairingError("pairing new", rv)
@@ -624,4 +641,35 @@ func (m *InitiatorMachine) Free() {
 		C.free(unsafe.Pointer(m.c))
 		m.c = nil
 	}
+}
+
+// PairingAdmitCheck is the responder's admission check for a pairing
+// instance (docs/protocol-v2.md section 5.5): the ceremony is open (the
+// token unexpired and unused), and message1 is 128 bytes, decrypts
+// under the token's prologue and identity's key, and carries exactly
+// challenge as its payload. It keeps no state and sends nothing. nil
+// admits.
+func PairingAdmitCheck(token *PairingToken, identity crypto.Identity, challenge, message1 []byte) error {
+	if token == nil || identity == nil || len(challenge) != AdmitChallengeLen || len(message1) == 0 {
+		return ErrPairingHandshake
+	}
+	id, err := newIdentityBox(identity)
+	if err != nil {
+		return err
+	}
+	defer id.free()
+	token.mu.Lock()
+	defer token.mu.Unlock()
+	if token.c == nil {
+		return ErrTokenUsed
+	}
+	cc := (*C.uint8_t)(C.CBytes(challenge))
+	defer C.free(unsafe.Pointer(cc))
+	cm := (*C.uint8_t)(C.CBytes(message1))
+	defer C.free(unsafe.Pointer(cm))
+	rv := C.cwire_pairing_admit_check(token.c, id.pub, unsafe.Pointer(id.box), cc, cm, C.size_t(len(message1)))
+	if rv != C.PIGEON_OK {
+		return pairingError("pairing admit", rv)
+	}
+	return nil
 }

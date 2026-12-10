@@ -59,6 +59,14 @@ func (s *quicSession) WriteMessage(data []byte) error {
 
 func (s *quicSession) CloseWrite() error { return s.stream.Close() }
 
+// readFirstMessage reads one frame of at most max bytes within the
+// given time (a connect's message 1, admission.go).
+func (s *quicSession) readFirstMessage(max int, within time.Duration) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), within)
+	defer cancel()
+	return readGreeting(ctx, s.stream, max)
+}
+
 func (s *quicSession) SendDatagram(data []byte) error {
 	return s.conn.SendDatagram(data)
 }
@@ -123,7 +131,11 @@ func (s *QUICServer) ServeWithTLS(conn net.PacketConn, tlsConfig *tls.Config) er
 	serverTLS := tlsConfig.Clone()
 	serverTLS.NextProtos = []string{pigeonALPN}
 
-	tr := &quic.Transport{Conn: conn}
+	// Every new source address is validated with a Retry before the
+	// relay does any handshake work or keeps any state for it, so a
+	// spoofed source can neither load the relay nor make it amplify
+	// traffic at someone else (🎯T97.7).
+	tr := &quic.Transport{Conn: conn, VerifySourceAddress: validateEverySource}
 	ln, err := tr.Listen(serverTLS, &quic.Config{
 		EnableDatagrams:      true,
 		MaxIdleTimeout:       60 * time.Second,
@@ -167,9 +179,18 @@ func (s *QUICServer) acceptLoop() error {
 
 func (s *QUICServer) handleConnection(conn *quic.Conn) {
 	// Until its greeting is read the peer is unauthenticated: it holds a
-	// handshaking slot and has GreetingTimeout to send at most
-	// MaxGreetingSize bytes.
+	// handshaking slot and a slot of its source's, and has
+	// GreetingTimeout to send at most MaxGreetingSize bytes. The source
+	// slot lasts until the key proof (register, listen) or the backend's
+	// admission verdict (connect).
 	lim := s.hub.lim()
+	releaseSource := s.hub.sources.take(sourceKey(conn.RemoteAddr()), lim.MaxPerSource)
+	if releaseSource == nil {
+		slog.Warn("quic: refusing connection", "err", errRelayBusy, "reason", "source ceiling")
+		conn.CloseWithError(1, "relay at capacity")
+		return
+	}
+	defer releaseSource()
 	if !s.hub.handshaking.take(lim.MaxHandshaking) {
 		slog.Warn("quic: refusing connection", "err", errRelayBusy)
 		conn.CloseWithError(1, "relay at capacity")
@@ -197,18 +218,18 @@ func (s *QUICServer) handleConnection(conn *quic.Conn) {
 	sess := &quicSession{conn: conn, stream: stream}
 	switch dec.Variant {
 	case RelayGreetingRegister:
-		s.handleRegister(conn, sess, dec.Token, dec.InstanceId)
+		s.handleRegister(conn, sess, dec.Token, dec.InstanceId, releaseSource)
 	case RelayGreetingListen:
-		s.handleListen(conn, sess, dec.Token, dec.InstanceId)
+		s.handleListen(conn, sess, dec.Token, dec.InstanceId, releaseSource)
 	case RelayGreetingConnect:
-		s.handleConnect(conn, sess, dec.InstanceId)
+		s.handleConnect(conn, sess, dec.InstanceId, releaseSource)
 	default:
 		slog.Error("quic: unknown greeting variant", "variant", dec.Variant)
 		conn.CloseWithError(1, "unknown greeting")
 	}
 }
 
-func (s *QUICServer) handleRegister(conn *quic.Conn, sess *quicSession, token, requestedID string) {
+func (s *QUICServer) handleRegister(conn *quic.Conn, sess *quicSession, token, requestedID string, releaseSource func()) {
 	if s.auth.VerifyRegister != nil {
 		tlsState := conn.ConnectionState().TLS
 		req := &RegisterRequest{
@@ -224,6 +245,7 @@ func (s *QUICServer) handleRegister(conn *quic.Conn, sess *quicSession, token, r
 		}
 	}
 	inst, ack, err := registerOnHub(s.hub, sess, requestedID)
+	releaseSource()
 	if err != nil {
 		slog.Warn("quic register: refused", "err", err)
 		conn.CloseWithError(1, "register refused")
@@ -236,11 +258,12 @@ func (s *QUICServer) handleRegister(conn *quic.Conn, sess *quicSession, token, r
 		return
 	}
 	slog.Info("instance registered", "id", inst.id, "transport", "quic")
+	s.hub.serveAdmission(inst)
 	<-conn.Context().Done()
 	slog.Info("instance disconnected", "id", inst.id)
 }
 
-func (s *QUICServer) handleListen(conn *quic.Conn, sess *quicSession, token, instanceID string) {
+func (s *QUICServer) handleListen(conn *quic.Conn, sess *quicSession, token, instanceID string, releaseSource func()) {
 	if !validInstanceID(instanceID) {
 		slog.Warn("quic listen: invalid instance ID", "len", len(instanceID))
 		conn.CloseWithError(1, "invalid instance ID")
@@ -261,6 +284,7 @@ func (s *QUICServer) handleListen(conn *quic.Conn, sess *quicSession, token, ins
 		}
 	}
 	inst, err := listenOnHub(s.hub, sess, instanceID)
+	releaseSource()
 	if err != nil {
 		slog.Warn("quic listen: refused", "err", err)
 		conn.CloseWithError(1, "listen refused")
@@ -277,7 +301,7 @@ func (s *QUICServer) handleListen(conn *quic.Conn, sess *quicSession, token, ins
 	}
 }
 
-func (s *QUICServer) handleConnect(conn *quic.Conn, sess *quicSession, instanceID string) {
+func (s *QUICServer) handleConnect(conn *quic.Conn, sess *quicSession, instanceID string, releaseSource func()) {
 	if !validInstanceID(instanceID) {
 		slog.Warn("quic connect: invalid instance ID", "len", len(instanceID))
 		conn.CloseWithError(1, "invalid instance ID")
@@ -298,8 +322,18 @@ func (s *QUICServer) handleConnect(conn *quic.Conn, sess *quicSession, instanceI
 	}
 	inst := s.hub.get(instanceID)
 	if inst == nil {
+		// The same refusal as a failed admission (section 5.5).
 		slog.Warn("quic connect: instance not found", "id", instanceID)
-		conn.CloseWithError(1, "instance not found")
+		conn.CloseWithError(1, errConnectRefused.Error())
+		return
+	}
+	// Admission (section 5.5): no listen is touched until the backend
+	// has vouched for message 1.
+	message1, err := s.hub.admitConnect(conn.Context(), inst, sess)
+	releaseSource()
+	if err != nil {
+		slog.Info("quic connect: not admitted", "id", instanceID, "err", err)
+		conn.CloseWithError(1, errConnectRefused.Error())
 		return
 	}
 	if !s.hub.bridges.take(s.hub.lim().MaxBridges) {
@@ -314,16 +348,15 @@ func (s *QUICServer) handleConnect(conn *quic.Conn, sess *quicSession, instanceI
 		conn.CloseWithError(1, "no listener")
 		return
 	}
-	if err := sess.WriteMessage([]byte("ok")); err != nil {
-		slog.Error("quic connect: write ack failed", "err", err)
-		conn.CloseWithError(1, "write ack failed")
-		_ = listen.Close()
-		return
-	}
 	slog.Info("client connected", "instance", instanceID, "transport", "quic")
-	client, backend := s.hub.tapped(sess, listen)
-	bridge(inst, client, backend, s.hub.lim().FirstMessageTimeout)
+	client, backend := s.hub.tapped(&prefixedSession{relaySession: sess, first: message1}, listen)
+	bridge(inst, client, backend)
 }
+
+// validateEverySource is quic.Transport.VerifySourceAddress for the
+// relay's listeners: every connection attempt from an address not yet
+// validated gets a Retry first (🎯T97.7).
+func validateEverySource(net.Addr) bool { return true }
 
 // Close shuts down the QUIC server. It closes the listener and the
 // underlying PacketConn (if ServeWithTLS was called), releasing the

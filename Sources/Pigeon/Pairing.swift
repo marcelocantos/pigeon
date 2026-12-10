@@ -126,21 +126,26 @@ public final class PigeonPairing: @unchecked Sendable {
 
     /// Bind a ceremony to `primary` on `transport`. `isInitiator` picks
     /// the side; fails with `.tokenExpired` / `.tokenUsed` before any I/O.
+    /// The initiator passes the relay's admission `challenge`
+    /// (docs/protocol-v2.md section 5.5), which message 1 carries.
     init(isInitiator: Bool, token: PigeonPairingToken, identity: PigeonIdentity,
-         transport: PigeonTransport, primary: OpaquePointer,
+         transport: PigeonTransport, primary: OpaquePointer, challenge: Data? = nil,
          worker: BigStackWorker = BigStackWorker(),
          closeTransport: @escaping () -> Void = {}) throws {
         var out: OpaquePointer? = nil
         let rc: Int32 = identity.withStaticKey { key in
             transport.withCTransport { t in
-                var args = pigeon_pairing_args()
-                args.token = token.ptr
-                args.identity = key
-                args.transport = t
-                args.primary = primary
-                return isInitiator
-                    ? pigeon_pairing_initiator_new(&args, &out)
-                    : pigeon_pairing_responder_new(&args, &out)
+                (challenge ?? Data()).withUnsafeBytes { ch in
+                    var args = pigeon_pairing_args()
+                    args.token = token.ptr
+                    args.identity = key
+                    args.transport = t
+                    args.primary = primary
+                    args.challenge = challenge == nil ? nil : ch.bindMemory(to: UInt8.self).baseAddress
+                    return isInitiator
+                        ? pigeon_pairing_initiator_new(&args, &out)
+                        : pigeon_pairing_responder_new(&args, &out)
+                }
             }
         }
         guard rc == PIGEON_OK, let out else { throw PigeonPairingError(status: rc) }
@@ -177,6 +182,7 @@ public final class PigeonPairing: @unchecked Sendable {
                 let pairing = try PigeonPairing(
                     isInitiator: true, token: token, identity: identity,
                     transport: transport, primary: try transport.primaryHandle(),
+                    challenge: transport.admitChallenge,
                     worker: worker, closeTransport: { transport.close() })
                 try pairing.handshakeOnWorker()
                 return pairing
@@ -298,7 +304,7 @@ public final class PigeonPairingResponder: @unchecked Sendable {
     private init(token: PigeonPairingToken, tokenText: String, identity: PigeonIdentity,
                  control: Ngtcp2Transport, listenCapability: Data,
                  host: String, port: String, relayToken: String?,
-                 tls: RelayTLS, timeoutMs: Int32) {
+                 tls: RelayTLS, timeoutMs: Int32) throws {
         self.token = token
         self.tokenText = tokenText
         self.instanceID = control.instanceID
@@ -310,6 +316,19 @@ public final class PigeonPairingResponder: @unchecked Sendable {
         self.relayToken = relayToken
         self.tls = tls
         self.timeoutMs = timeoutMs
+        // Answer the relay's admit requests (section 5.5) until the
+        // control connection closes: the ceremony must be open and
+        // message 1 must carry the relay's challenge under this token.
+        startAdmission(control: control, anchors: [token, identity]) { serve in
+            identity.withStaticKey { key in
+                var args = pigeon_pairing_admit_args()
+                args.token = token.ptr
+                args.identity = key
+                return withUnsafeMutablePointer(to: &args) { a in
+                    serve(pigeon_pairing_admit_check, UnsafeMutableRawPointer(a))
+                }
+            }
+        }
     }
 
     /// Register a relay-assigned instance on `relayURL` and mint a token
@@ -333,7 +352,7 @@ public final class PigeonPairingResponder: @unchecked Sendable {
                 let token = try PigeonPairingToken.mint(
                     responder: identity, relayInstanceID: control.instanceID,
                     relayURL: relayURL, expiry: Date().addingTimeInterval(ttl))
-                return PigeonPairingResponder(
+                return try PigeonPairingResponder(
                     token: token, tokenText: try token.text(), identity: identity,
                     control: control, listenCapability: capability,
                     host: host, port: port, relayToken: relayToken,

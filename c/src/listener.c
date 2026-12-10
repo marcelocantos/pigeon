@@ -18,6 +18,11 @@
 //      verifies (section 7). The session ADOPTS the listen transport
 //      and closes it on pigeon_session_free.
 //
+// Admission (section 5.5): the relay sends admit requests on the
+// register control stream; a thread started by pigeon_listener_init
+// answers them with pigeon_session_admit_check before the relay matches
+// any listen, and pigeon_listener_close joins it.
+//
 // Memory: each accepted session owns its listen transport; the caller
 // owns the session. The register control transport is owned by the
 // listener and torn down by pigeon_listener_close.
@@ -29,13 +34,20 @@
 #include "record_internal.h"
 #include "session_internal.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
 struct pigeon_listener {
     // Register control transport. Kept open for the instance's
-    // lifetime; no traffic flows on it.
+    // lifetime; the relay's admit requests arrive on its primary stream.
     pigeon_transport          control;
+    pigeon_stream_handle     *control_primary;
+
+    // Answers admit requests (section 5.5) while control_primary is set.
+    pigeon_session_admit_args admit;
+    pthread_t                 admit_thread;
+    bool                      admit_running;
     char                      instance_id[PIGEON_INSTANCE_ID_LEN + 1];
     pigeon_noise_static_key   identity;
 
@@ -60,6 +72,16 @@ struct pigeon_listener {
 
     bool                      closed;
 };
+
+// The admission thread: answers the relay's admit requests on the
+// control stream until it ends or the listener closes it.
+static void *admission_main(void *arg)
+{
+    pigeon_listener *l = (pigeon_listener *)arg;
+    (void)pigeon_admission_serve(&l->control, l->control_primary, pigeon_session_admit_check,
+                                 &l->admit);
+    return NULL;
+}
 
 int pigeon_listener_init(const pigeon_listener_args *a, pigeon_listener **out)
 {
@@ -100,6 +122,19 @@ int pigeon_listener_init(const pigeon_listener_args *a, pigeon_listener **out)
     l->lookup_userdata  = a->lookup_userdata;
     for (size_t i = 0; i < a->datagram_count; i++) l->datagrams[i] = a->datagrams[i];
     l->datagram_count = a->datagram_count;
+    l->control_primary  = a->control_primary;
+    l->admit = (pigeon_session_admit_args){
+        .identity = &l->identity,
+        .lookup = l->lookup,
+        .lookup_userdata = l->lookup_userdata,
+    };
+    if (l->control_primary != NULL) {
+        if (pthread_create(&l->admit_thread, NULL, admission_main, l) != 0) {
+            free(l);
+            return -1;
+        }
+        l->admit_running = true;
+    }
     *out = l;
     return 0;
 }
@@ -152,8 +187,19 @@ void pigeon_listener_close(pigeon_listener *l)
 {
     if (!l) return;
     l->closed = true;
+    // Stop the admission thread: closing (an owned) or aborting (a
+    // borrowed) control transport fails its blocked read. Join it
+    // before the transport's memory goes.
+    if (l->owned_control != NULL && l->owned_control_close != NULL) {
+        l->owned_control_close(l->owned_control);
+    } else if (l->admit_running && l->control.abort) {
+        l->control.abort(l->control.userdata, 0);
+    }
+    if (l->admit_running) {
+        pthread_join(l->admit_thread, NULL);
+        l->admit_running = false;
+    }
     if (l->owned_control != NULL) {
-        if (l->owned_control_close != NULL) l->owned_control_close(l->owned_control);
         if (l->owned_control_free != NULL) l->owned_control_free(l->owned_control);
         l->owned_control = NULL;
     }

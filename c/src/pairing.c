@@ -66,13 +66,15 @@ _Static_assert(RECORD_URL_OFFSET == PIGEON_PAIRING_RECORD_MIN_LEN, "record fixed
 _Static_assert(RECORD_URL_OFFSET + PIGEON_PAIRING_RELAY_URL_MAX == PIGEON_PAIRING_RECORD_MAX_LEN,
                "record maximum length");
 
-// Handshake messages for the pairing purpose (section 6.7): message 1
-// has an empty payload; message 2 carries the 32-byte pairing secret.
+// Handshake messages for the pairing purpose (section 6.7): message 1's
+// payload is the relay's 32-byte admission challenge R (section 5.5);
+// message 2 carries the 32-byte pairing secret.
 #define PAIR_SECRET_LEN    PIGEON_NOISE_PSK_LEN
-#define PAIR_MESSAGE1_LEN  PIGEON_NOISE_MESSAGE1_OVERHEAD
+#define PAIR_CHALLENGE_LEN PIGEON_ADMIT_CHALLENGE_LEN
+#define PAIR_MESSAGE1_LEN  (PIGEON_NOISE_MESSAGE1_OVERHEAD + PAIR_CHALLENGE_LEN)
 #define PAIR_MESSAGE2_LEN  (PIGEON_NOISE_MESSAGE2_OVERHEAD + PAIR_SECRET_LEN)
 
-_Static_assert(PAIR_MESSAGE1_LEN == 96, "pairing message 1 is 96 bytes");
+_Static_assert(PAIR_MESSAGE1_LEN == 128, "pairing message 1 is 128 bytes");
 _Static_assert(PAIR_MESSAGE2_LEN == 80, "pairing message 2 is 80 bytes");
 
 // Primary-stream records (sections 7, 8.6, 11.4).
@@ -83,9 +85,11 @@ _Static_assert(PAIR_MESSAGE2_LEN == 80, "pairing message 2 is 80 bytes");
 #define PAIR_VERDICT_ACCEPT     0x01
 #define PAIR_VERDICT_REJECT     0x00
 
-// Every frame of the ceremony fits; a larger one is refused by the
-// transport (which never allocates more) and aborts the ceremony.
-#define PAIR_FRAME_CAP 128
+// Every frame of the ceremony fits, with room to read (and refuse as a
+// handshake failure) a session-shaped message 1; a larger one is
+// refused by the transport (which never allocates more) and aborts the
+// ceremony.
+#define PAIR_FRAME_CAP 160
 
 // Prologue (section 6.3): "pigeon/v2" || "pair" || P.
 static const char k_prologue_version[] = "pigeon/v2";
@@ -461,6 +465,7 @@ struct pigeon_pairing {
     pigeon_noise_handshake *hs;
 
     uint8_t  psk[PIGEON_NOISE_PSK_LEN]; // wiped once the handshake has used it
+    uint8_t  challenge[PAIR_CHALLENGE_LEN]; // initiator: the relay's R
     uint8_t  local_static[PIGEON_NOISE_KEY_LEN];
     uint8_t  peer_static[PIGEON_NOISE_KEY_LEN];
     uint8_t  pairing_secret[PAIR_SECRET_LEN];
@@ -590,6 +595,8 @@ static int pairing_new(const pigeon_pairing_args *a, uint8_t role, pigeon_pairin
         return PIGEON_ERR;
     }
     if (!a->transport->send_on_stream || !a->transport->recv_on_stream) return PIGEON_ERR;
+    // The initiator's message 1 carries the relay's admission challenge.
+    if (role == PIGEON_PAIRING_ROLE_INITIATOR && !a->challenge) return PIGEON_ERR;
     if (sodium_init() < 0) return PIGEON_ERR;
     // The responder's token names its own static key.
     if (role == PIGEON_PAIRING_ROLE_RESPONDER &&
@@ -605,6 +612,7 @@ static int pairing_new(const pigeon_pairing_args *a, uint8_t role, pigeon_pairin
     p->primary = a->primary;
     memcpy(p->local_static, a->identity->public_key, PIGEON_NOISE_KEY_LEN);
     memcpy(p->relay_url, a->token->relay_url, sizeof(p->relay_url));
+    if (role == PIGEON_PAIRING_ROLE_INITIATOR) memcpy(p->challenge, a->challenge, PAIR_CHALLENGE_LEN);
     pigeon_responder_machine_init(&p->responder_fsm);
     pigeon_initiator_machine_init(&p->initiator_fsm);
 
@@ -692,14 +700,16 @@ int pigeon_pairing_write_message1(pigeon_pairing *p)
         p->initiator_fsm.state != PIGEON_INITIATOR_CONNECTING_RELAY) {
         return PIGEON_ERR_STATE;
     }
+    // The payload is the relay's admission challenge (section 5.5).
     uint8_t msg[PAIR_MESSAGE1_LEN];
     size_t n = 0;
-    if (pigeon_noise_write_message1(p->hs, NULL, 0, msg, sizeof(msg), &n) != PIGEON_NOISE_OK ||
+    if (pigeon_noise_write_message1(p->hs, p->challenge, sizeof(p->challenge), msg, sizeof(msg),
+                                    &n) != PIGEON_NOISE_OK ||
         n != PAIR_MESSAGE1_LEN) {
         return pairing_abort(p, PIGEON_ERR_HANDSHAKE);
     }
-    // The initiator's deadline runs from the relay's "ok", just before
-    // this call (section 14).
+    // The initiator's deadline runs from the relay's challenge, just
+    // before this call (section 14).
     pairing_deadline(p, PIGEON_PAIRING_DEADLINE_MS, 0);
     if (pairing_send(p, msg, n) != PIGEON_OK) return pairing_abort(p, PIGEON_ERR);
     if (pigeon_pair_driver_initiator_before_message1(&p->initiator_fsm) != 0) {
@@ -734,9 +744,14 @@ int pigeon_pairing_read_message1(pigeon_pairing *p)
     }
     if (pigeon_pairing_token_used(p->token)) return pairing_abort(p, PIGEON_ERR_TOKEN_USED);
 
+    // The payload is the relay's admission challenge: the responder
+    // checked it before the relay matched this listen
+    // (pigeon_pairing_admit_check) and cannot know it here.
+    uint8_t challenge[PAIR_CHALLENGE_LEN];
     size_t payload_len = 0;
-    if (pigeon_noise_read_message1(p->hs, frame, n, NULL, 0, &payload_len) != PIGEON_NOISE_OK ||
-        payload_len != 0 ||
+    if (pigeon_noise_read_message1(p->hs, frame, n, challenge, sizeof(challenge), &payload_len) !=
+            PIGEON_NOISE_OK ||
+        payload_len != PAIR_CHALLENGE_LEN ||
         pigeon_noise_remote_static(p->hs, p->peer_static) != PIGEON_NOISE_OK) {
         return pairing_abort(p, PIGEON_ERR_HANDSHAKE);
     }
@@ -1046,4 +1061,44 @@ void pigeon_pairing_free(pigeon_pairing *p)
     pigeon_noise_handshake_free(p->hs);
     sodium_memzero(p, sizeof(*p));
     free(p);
+}
+
+// --- Connect admission (🎯T97.7, section 5.5) ---
+
+int pigeon_pairing_admit_check(void *userdata,
+                               const uint8_t challenge[PIGEON_ADMIT_CHALLENGE_LEN],
+                               const uint8_t *message1, size_t message1_len)
+{
+    const pigeon_pairing_admit_args *a = (const pigeon_pairing_admit_args *)userdata;
+    if (!a || !a->token || !a->identity || !a->identity->dh || !challenge || !message1) {
+        return PIGEON_ERR;
+    }
+    if (sodium_memcmp(a->token->responder_static, a->identity->public_key, PIGEON_NOISE_KEY_LEN) != 0) {
+        return PIGEON_ERR;
+    }
+    // The exact length is checked before any DH (section 6.7).
+    if (message1_len != PAIR_MESSAGE1_LEN) return PIGEON_ERR_HANDSHAKE;
+    // The ceremony must be open: psk unconsumed, token unexpired.
+    if (pigeon_pairing_token_expired(a->token, pairing_now())) return PIGEON_ERR_TOKEN_EXPIRED;
+    if (pigeon_pairing_token_used(a->token)) return PIGEON_ERR_TOKEN_USED;
+    if (sodium_init() < 0) return PIGEON_ERR;
+
+    uint8_t prologue[PAIR_PROLOGUE_MAX];
+    size_t prologue_len = pairing_prologue(a->token->relay_instance_id, prologue);
+    pigeon_noise_handshake *hs = NULL;
+    if (pigeon_noise_responder_new_with_static(&hs, a->identity, prologue, prologue_len) !=
+        PIGEON_NOISE_OK) {
+        return PIGEON_ERR;
+    }
+    // The responder's message 1 processing, as a pure check: the psk is
+    // not needed until message 2, and nothing is written.
+    uint8_t payload[PAIR_CHALLENGE_LEN];
+    size_t payload_len = 0;
+    int nrv = pigeon_noise_read_message1(hs, message1, message1_len, payload, sizeof(payload),
+                                         &payload_len);
+    pigeon_noise_handshake_free(hs);
+    bool ok = nrv == PIGEON_NOISE_OK && payload_len == PAIR_CHALLENGE_LEN &&
+              sodium_memcmp(payload, challenge, PAIR_CHALLENGE_LEN) == 0;
+    sodium_memzero(payload, sizeof(payload));
+    return ok ? PIGEON_OK : PIGEON_ERR_HANDSHAKE;
 }

@@ -244,7 +244,7 @@ func TestPairingOverGoIdentities(t *testing.T) {
 	ip, rp := newMemPipePair()
 	defer ip.Close()
 
-	ini, err := cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: ip, Token: iniTok, Identity: iniID})
+	ini, err := cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: ip, Token: iniTok, Identity: iniID, Challenge: testChallenge})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +290,8 @@ func TestPairingTamperedMessagesFailBothSides(t *testing.T) {
 	}{
 		{"message 1 ephemeral", true, 0},
 		{"message 1 static", true, 40},
-		{"message 1 tag", true, 95},
+		{"message 1 payload", true, 100},
+		{"message 1 tag", true, 127},
 		{"message 2 ephemeral", false, 0},
 		{"message 2 secret", false, 40},
 		{"message 2 tag", false, 79},
@@ -312,7 +313,7 @@ func TestPairingTamperedMessagesFailBothSides(t *testing.T) {
 			} else {
 				rp.tamper = flip
 			}
-			ini, err := cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: ip, Token: iniTok, Identity: iniID})
+			ini, err := cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: ip, Token: iniTok, Identity: iniID, Challenge: testChallenge})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -350,7 +351,7 @@ func TestPairingRejectStoresNothing(t *testing.T) {
 			iniTok := decodeToken(t, resTok)
 			ip, rp := newMemPipePair()
 			defer ip.Close()
-			ini, err := cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: ip, Token: iniTok, Identity: iniID})
+			ini, err := cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: ip, Token: iniTok, Identity: iniID, Challenge: testChallenge})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -406,13 +407,13 @@ func TestPairingAttackerWithTokenCannotImpersonateResponder(t *testing.T) {
 	ip, attacker := newMemPipePair()
 	defer ip.Close()
 
-	ini, err := cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: ip, Token: iniTok, Identity: iniID})
+	ini, err := cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: ip, Token: iniTok, Identity: iniID, Challenge: testChallenge})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ini.Free()
 	go func() {
-		if m1, err := attacker.ReadFrame(); err != nil || len(m1) != 96 {
+		if m1, err := attacker.ReadFrame(); err != nil || len(m1) != 128 {
 			return
 		}
 		forged := make([]byte, 80)
@@ -444,7 +445,7 @@ func TestPairingAttackerWithoutTokenCannotCompleteResponder(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer res.Free()
-	evil, err := cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: ap, Token: decodeToken(t, forged), Identity: evilID})
+	evil, err := cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: ap, Token: decodeToken(t, forged), Identity: evilID, Challenge: testChallenge})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -471,7 +472,7 @@ func TestPairingAttackerWithoutTokenCannotCompleteResponder(t *testing.T) {
 	iniID := newIdentity(t, "initiator")
 	ip, rp2 := newMemPipePair()
 	defer ip.Close()
-	ini, err := cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: ip, Token: decodeToken(t, resTok), Identity: iniID})
+	ini, err := cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: ip, Token: decodeToken(t, resTok), Identity: iniID, Challenge: testChallenge})
 	if err != nil {
 		t.Fatal(err)
 	}

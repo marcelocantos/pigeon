@@ -376,58 +376,68 @@ func TestRelayInstanceCeiling(t *testing.T) {
 	}
 }
 
-// TestRelayBridgeCeiling: a connect admitted past the waiter checks holds
-// a bridge slot until its bridge ends; beyond MaxBridges further connects
-// are refused on both transports.
+// TestRelayBridgeCeiling: an admitted connect holds a bridge slot from
+// the backend's accept, through its wait for a listen, to the end of its
+// bridge; beyond MaxBridges further admitted connects are refused on both
+// transports.
 func TestRelayBridgeCeiling(t *testing.T) {
 	relays := startLimitedTestRelays(t, Auth{}, RelayLimits{MaxBridges: 1})
-	control, err := tryRegister(t, relays[0], "", "", nil)
+	identity := newAuthTestIdentity(t, "backend")
+	control, err := tryRegister(t, relays[0], "", identity.InstanceID(), identity)
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}
 	id := control.instanceID
+	// The backend admits everything and parks no listen.
+	go func() { _ = serveBackendAdmission(control.primary, func(_, _ []byte) bool { return true }) }()
+	msg1 := make([]byte, sessionMessage1Min)
+	admitted := func(r authTestRelay) (*transport, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), authTestDialTimeout)
+		defer cancel()
+		tr, err := dialInitiator(ctx, r.url, id, authTestConfig(r, "", ""))
+		if err != nil {
+			return nil, err
+		}
+		return tr, writeMessage(tr.primary, msg1)
+	}
 
 	// The held connect waits for a listen that never comes; closing the
 	// instance's control connection ends the wait.
-	held := make(chan error, 1)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), authTestDialTimeout)
-		defer cancel()
-		tr, err := dialInitiator(ctx, relays[0].url, id, authTestConfig(relays[0], "", ""))
-		if err == nil {
-			_ = tr.Close()
-		}
-		held <- err
-	}()
+	held, err := admitted(relays[0])
+	if err != nil {
+		t.Fatalf("held connect: %v", err)
+	}
+	defer held.Close()
 	waitGauge(t, "relay", &relays[0].hub.bridges, 1)
 
 	for _, r := range relays {
 		start := time.Now()
-		dctx, dcancel := context.WithTimeout(context.Background(), authTestDialTimeout)
-		tr, err := dialInitiator(dctx, r.url, id, authTestConfig(r, "", ""))
-		dcancel()
-		if err == nil {
-			_ = tr.Close()
-			t.Fatalf("%s: connect succeeded past the bridge ceiling", r.name)
+		tr, err := admitted(r)
+		if err != nil {
+			t.Fatalf("%s: connect: %v", r.name, err)
 		}
-		if d := time.Since(start); d > refusalWindow {
-			t.Fatalf("%s: refusal took %v", r.name, d)
+		select {
+		case <-tr.connDone:
+		case <-time.After(refusalWindow):
+			t.Fatalf("%s: connect not refused past the bridge ceiling within %v", r.name, time.Since(start))
 		}
+		_ = tr.Close()
 	}
 	_ = control.Close()
 	select {
-	case <-held:
+	case <-held.connDone:
 	case <-time.After(10 * time.Second):
 		t.Fatal("held connect did not end after its instance closed")
 	}
 	waitGauge(t, "relay", &relays[0].hub.bridges, 0)
 }
 
-// TestRelayMatchedSilentClientReleased: a client matched to a listen that
-// never sends its first message is closed after FirstMessageTimeout, and
-// the backend's listen with it, so silent connects cannot stall a backend
-// (audit H5: the backend's handshake deadline starts at the first byte).
-func TestRelayMatchedSilentClientReleased(t *testing.T) {
+// TestRelaySilentConnectHoldsNoListen: a connect that reads the relay's
+// challenge and never sends message 1 is closed after
+// FirstMessageTimeout, and the backend's parked listen is never touched
+// (audit H5: the backend's handshake deadline starts at the first byte,
+// so before admission a silent connect stalled a backend's listen).
+func TestRelaySilentConnectHoldsNoListen(t *testing.T) {
 	const timeout = 300 * time.Millisecond
 	relays := startLimitedTestRelays(t, Auth{}, RelayLimits{FirstMessageTimeout: timeout})
 	for _, r := range relays {
@@ -439,20 +449,29 @@ func TestRelayMatchedSilentClientReleased(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: listen: %v", r.name, err)
 		}
+		waitGauge(t, r.name, &r.hub.listens, 1)
 		ctx, cancel := context.WithTimeout(context.Background(), authTestDialTimeout)
 		client, err := dialInitiator(ctx, r.url, control.instanceID, authTestConfig(r, "", ""))
 		cancel()
 		if err != nil {
 			t.Fatalf("%s: connect: %v", r.name, err)
 		}
-		// The bridge drains for up to bridgeDrainTimeout before it closes.
-		window := timeout + bridgeDrainTimeout + refusalWindow
+		select {
+		case <-client.connDone:
+		case <-time.After(timeout + refusalWindow):
+			t.Fatalf("%s: silent connect still open %v after the challenge", r.name, timeout+refusalWindow)
+		}
 		select {
 		case <-listen.connDone:
-		case <-time.After(window):
-			t.Fatalf("%s: backend listen still open %v after a silent client was matched", r.name, window)
+			t.Fatalf("%s: the backend's listen was closed by a silent connect", r.name)
+		default:
+		}
+		if n := r.hub.listens.n.Load(); n != 1 {
+			t.Fatalf("%s: relay holds %d parked listens, want 1", r.name, n)
 		}
 		_ = client.Close()
+		_ = listen.Close()
 		_ = control.Close()
+		waitGauge(t, r.name+" teardown", &r.hub.listens, 0)
 	}
 }

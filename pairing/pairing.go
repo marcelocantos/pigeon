@@ -62,7 +62,7 @@ const DefaultTokenTTL = 5 * time.Minute
 
 // handshakeDeadline bounds the handshake, including the confirm record
 // (section 14): on the responder from the first byte of message 1, on
-// the initiator from the relay's "ok".
+// the initiator from the relay's admission challenge.
 const handshakeDeadline = 10 * time.Second
 
 // rejectLinger bounds how long Reject keeps the connection open so the
@@ -170,11 +170,16 @@ func (p *Pairer) Accept(ctx context.Context) (*Ceremony, error) {
 	if ttl == 0 {
 		ttl = DefaultTokenTTL
 	}
+	// The token exists only once the relay has assigned P, so the
+	// admission check (section 5.5) reaches it through the ceremony.
+	cer := newCeremony(p.ctx, p.args.Identity)
 	listener, err := pigeon.ListenPairing(ctx, &pigeon.PairingListenArgs{
 		Relay: p.args.Relay,
 		TLS:   p.args.TLS,
+		Admit: cer.admit,
 	})
 	if err != nil {
+		cer.cancel()
 		return nil, fmt.Errorf("relay register: %w", err)
 	}
 	token, err := cwire.NewPairingToken(&cwire.NewPairingTokenArgs{
@@ -184,21 +189,24 @@ func (p *Pairer) Accept(ctx context.Context) (*Ceremony, error) {
 		Expiry:                time.Now().Add(ttl),
 	})
 	if err != nil {
+		cer.cancel()
 		_ = listener.Close()
 		return nil, fmt.Errorf("mint token: %w", err)
 	}
 	text, err := token.Text()
 	if err != nil {
 		token.Free()
+		cer.cancel()
 		_ = listener.Close()
 		return nil, fmt.Errorf("encode token: %w", err)
 	}
 
-	// Root the ceremony at the Pairer so Pairer.Close aborts it too.
-	cer := newCeremony(p.ctx, p.args.Identity)
+	// The ceremony is rooted at the Pairer so Pairer.Close aborts it too.
+	cer.mu.Lock()
 	cer.Token = text
 	cer.listener = listener
 	cer.token = token
+	cer.mu.Unlock()
 	// At expiry the responder discards the psk, aborts any handshake in
 	// progress and stops parking listens on P (section 8.3).
 	cer.expiry = time.AfterFunc(ttl, cer.expire)
@@ -430,6 +438,19 @@ func (c *Ceremony) Close() error {
 	return nil
 }
 
+// admit is the responder's admission check (docs/protocol-v2.md section
+// 5.5): the ceremony is open (a token, unexpired and unused, and no
+// handshake completed) and message 1 decrypts under the token with R as
+// its payload. Stateless; it runs on the listener's control reader.
+func (c *Ceremony) admit(challenge, message1 []byte) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.expired || c.token == nil || c.pairing != nil {
+		return false
+	}
+	return cwire.PairingAdmitCheck(c.token, c.identity, challenge, message1) == nil
+}
+
 // expire runs at the token's expiry on the responder.
 func (c *Ceremony) expire() {
 	c.mu.Lock()
@@ -572,7 +593,9 @@ func runInitiator(ctx context.Context, cer *Ceremony) {
 	err := pipe.SetDeadline(time.Now().Add(handshakeDeadline))
 	var p *cwire.Pairing
 	if err == nil {
-		p, err = cwire.NewPairingInitiator(&cwire.PairingArgs{Pipe: pipe, Token: token, Identity: cer.identity})
+		p, err = cwire.NewPairingInitiator(&cwire.PairingArgs{
+			Pipe: pipe, Token: token, Identity: cer.identity, Challenge: pipe.AdmitChallenge(),
+		})
 	}
 	if err == nil {
 		if err = p.Handshake(); err != nil {

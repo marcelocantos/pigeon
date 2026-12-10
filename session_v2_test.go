@@ -18,7 +18,8 @@ import (
 
 // 🎯T73.4 acceptance oracles at the relay position: a tap on the relay's
 // bridge records, replays and rewrites everything that passes between a
-// client and a backend after the relay's "ok".
+// client and a backend once the relay has admitted the client
+// (docs/protocol-v2.md section 5.5).
 
 // startTapRelay starts a raw QUIC relay and returns its URL and hub.
 func startTapRelay(t *testing.T) (string, *hub) {
@@ -338,7 +339,7 @@ func TestV2NoPlaintextIdentityRouteOrNameOnTheWire(t *testing.T) {
 
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	if len(rec.toBackend) == 0 || len(rec.toBackend[0]) != 96+1+len(route) {
+	if len(rec.toBackend) == 0 || len(rec.toBackend[0]) != 96+32+1+len(route) {
 		t.Fatalf("first client frame is not message 1 (%d frames)", len(rec.toBackend))
 	}
 	wire := rec.all.Bytes()
@@ -380,7 +381,10 @@ func TestV2ReplayedSessionNeverAccepted(t *testing.T) {
 		t.Fatalf("recording too short: %d primary frames, %d streams", len(primary), len(streams))
 	}
 
-	// Replay it, byte for byte, as a fresh client connection.
+	// Replay it, byte for byte, as a fresh client connection. Its message
+	// 1 carries the recorded connection's challenge, not this one's, so
+	// the backend refuses it at admission (section 5.5): the relay closes
+	// the connection and no listen is touched.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	tr, err := dialInitiator(ctx, relay, bid.InstanceID(), Config{TLS: authTestClientTLS()})
@@ -388,47 +392,19 @@ func TestV2ReplayedSessionNeverAccepted(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tr.Close()
-	<-records // the replay's own recording
-	for _, f := range primary {
-		if err := writeMessage(tr.primary, f); err != nil {
-			break // the backend aborted
-		}
+	if err := writeMessage(tr.primary, primary[0]); err != nil {
+		t.Fatal(err)
 	}
-	for _, frames := range streams {
-		rwc, err := tr.OpenStream()
-		if err != nil {
-			break
-		}
-		for _, f := range frames {
-			if writeMessage(rwc, f) != nil {
-				break
-			}
-		}
-	}
-	for _, d := range datagrams {
-		_ = tr.SendDatagram(d)
-	}
-
-	o := nextOutcome(t, outcomes, 2*DefaultHandshakeDeadline)
-	if o.sess != nil {
-		_ = o.sess.Close()
-		t.Fatal("the backend accepted a replayed session")
-	}
-	if !errors.Is(o.err, ErrHandshake) {
-		t.Fatalf("replay: Accept error %v, want ErrHandshake", o.err)
-	}
-	// The backend aborted the connection without delivering anything.
 	if _, err := readMessage(tr.primary); err == nil {
-		// Message 2 (fresh) may arrive first; after it the connection ends.
-		if _, err := readMessage(tr.primary); err == nil {
-			t.Fatal("the backend kept talking to the replay")
-		}
+		t.Fatal("the relay bridged a replayed message 1")
 	}
 	select {
 	case o := <-outcomes:
-		t.Fatalf("a second Accept result after the replay: %+v", o)
-	case <-time.After(200 * time.Millisecond):
+		t.Fatalf("the replay reached the backend: %+v", o)
+	case <-time.After(300 * time.Millisecond):
 	}
+	_ = streams
+	_ = datagrams
 }
 
 // A relay that rewrites any one byte of message 1 or message 2 makes the
@@ -444,7 +420,7 @@ func TestV2HandshakeTamperFailsBothSides(t *testing.T) {
 		toBackend bool
 		pos       int
 	}{
-		{true, 0}, {true, 40}, {true, 80}, {true, 96 + 1 + len(route) - 1}, // message 1: e, s, payload, tag
+		{true, 0}, {true, 40}, {true, 80}, {true, 96 + 32 + 1 + len(route) - 1}, // message 1: e, s, payload, tag
 		{false, 0}, {false, 32}, {false, 47}, // message 2: e, tag
 	}
 	for _, c := range cases {
@@ -527,9 +503,8 @@ func TestV2TwoSessionsFromOneRecordHaveDistinctKeys(t *testing.T) {
 // A client that stops part-way through the handshake is dropped at the
 // handshake deadline, and its listen-pool worker re-parks: with every
 // worker so stalled, a real client still connects. The relay forwards
-// whole frames, so the stall a relay or client can produce is a valid
-// message 1 (here a replayed one) followed by silence instead of the
-// confirm record.
+// whole frames, so the stall an admitted client can produce is its valid
+// message 1 followed by silence instead of the confirm record.
 func TestV2SilentConnectionDroppedAtDeadline(t *testing.T) {
 	const deadline = 300 * time.Millisecond
 	prev := handshakeDeadlineNs.Swap(int64(deadline))
@@ -553,10 +528,7 @@ func TestV2SilentConnectionDroppedAtDeadline(t *testing.T) {
 		_ = o.sess.Close()
 	}
 	_ = genuine.Close()
-	rec := <-records
-	rec.mu.Lock()
-	msg1 := append([]byte(nil), rec.toBackend[0]...)
-	rec.mu.Unlock()
+	<-records
 	waitFor(t, "the pool to re-park", func() bool { return l.ParkedListenCount() == listenPoolSize })
 
 	var stalled []*transport
@@ -566,10 +538,10 @@ func TestV2SilentConnectionDroppedAtDeadline(t *testing.T) {
 			t.Fatal(err)
 		}
 		stalled = append(stalled, tr)
-		<-records
-		if err := writeMessage(tr.primary, msg1); err != nil {
+		if err := writeMessage(tr.primary, testMessage1(t, cid, crec, "", tr.admitChallenge)); err != nil {
 			t.Fatal(err)
 		}
+		<-records
 	}
 	defer func() {
 		for _, tr := range stalled {
@@ -607,8 +579,9 @@ func TestV2SilentConnectionDroppedAtDeadline(t *testing.T) {
 	_ = o.sess.Close()
 }
 
-// A client with no record on the backend gets no session; the backend
-// reports the unknown peer and tells the client nothing.
+// A client with no record on the backend gets no session and never
+// reaches a parked listen: the backend refuses it at admission (section
+// 5.5), so its Accept reports nothing, and the client learns nothing.
 func TestV2UnknownClientRefused(t *testing.T) {
 	relay, _ := startTapRelay(t)
 	bid, cid := testIdentity(t, "backend"), testIdentity(t, "client")
@@ -620,8 +593,5 @@ func TestV2UnknownClientRefused(t *testing.T) {
 		_ = s.Close()
 		t.Fatal("an unpaired client got a session")
 	}
-	o := nextOutcome(t, outcomes, 5*time.Second)
-	if o.sess != nil || !errors.Is(o.err, ErrUnknownPeer) {
-		t.Fatalf("Accept: %+v, want ErrUnknownPeer", o)
-	}
+	expectNoAccept(t, "unpaired client", outcomes, 300*time.Millisecond)
 }

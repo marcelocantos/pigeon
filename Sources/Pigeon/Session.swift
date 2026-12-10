@@ -172,21 +172,29 @@ public final class PigeonSession: @unchecked Sendable {
                     transport.close()
                     throw PigeonPairingError.malformedRecord
                 }
+                guard let challenge = transport.admitChallenge else {
+                    transport.close()
+                    throw PigeonSessionError.connectFailed(PIGEON_ERR)
+                }
                 var out: OpaquePointer? = nil
                 let rc: Int32 = identity.withStaticKey { key in
                     transport.withCTransport { t in
                         route.withCString { routeC in
                             withUnsafePointer(to: &rec) { recPtr in
                                 dgArray.withUnsafeBufferPointer { dg in
+                                  challenge.withUnsafeBytes { ch in
                                     var args = pigeon_session_handshake_args()
                                     args.identity = key
                                     args.record = recPtr
                                     args.route = routeC
+                                    // The relay's admission challenge (section 5.5).
+                                    args.challenge = ch.bindMemory(to: UInt8.self).baseAddress
                                     args.transport = t
                                     args.primary = primary
                                     args.datagrams = datagramChannels.isEmpty ? nil : dg.baseAddress
                                     args.datagram_count = datagramChannels.count
                                     return pigeon_session_connect(&args, &out)
+                                  }
                                 }
                             }
                         }

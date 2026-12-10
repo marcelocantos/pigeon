@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -77,6 +78,14 @@ func (s *wtSession) WriteMessage(data []byte) error {
 }
 
 func (s *wtSession) CloseWrite() error { return s.stream.Close() }
+
+// readFirstMessage reads one frame of at most max bytes within the
+// given time (a connect's message 1, admission.go).
+func (s *wtSession) readFirstMessage(max int, within time.Duration) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), within)
+	defer cancel()
+	return readGreeting(ctx, s.stream, max)
+}
 
 func (s *wtSession) SendDatagram(data []byte) error {
 	return s.session.SendDatagram(data)
@@ -171,6 +180,10 @@ type WebTransportServer struct {
 	auth     Auth
 	addr     string
 	conn     net.PacketConn
+
+	mu sync.Mutex
+	ln *quic.EarlyListener
+	tr *quic.Transport
 }
 
 // NewWebTransportServer creates a WebTransport relay server listening on addr.
@@ -234,9 +247,18 @@ func NewWebTransportServerWithHub(addr string, tlsConfig *tls.Config, auth Auth,
 // role: register / listen / connect.
 func (s *WebTransportServer) handlePigeon(w http.ResponseWriter, r *http.Request) {
 	// Until its greeting is read the peer is unauthenticated: it holds a
-	// handshaking slot and has GreetingTimeout to send at most
-	// MaxGreetingSize bytes.
+	// handshaking slot and a slot of its source's, and has
+	// GreetingTimeout to send at most MaxGreetingSize bytes. The source
+	// slot lasts until the key proof (register, listen) or the backend's
+	// admission verdict (connect).
 	lim := s.hub.lim()
+	releaseSource := s.hub.sources.take(sourceKeyHostPort(r.RemoteAddr), lim.MaxPerSource)
+	if releaseSource == nil {
+		slog.Warn("pigeon: refusing session", "err", errRelayBusy, "reason", "source ceiling")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	defer releaseSource()
 	if !s.hub.handshaking.take(lim.MaxHandshaking) {
 		slog.Warn("pigeon: refusing session", "err", errRelayBusy)
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -277,18 +299,18 @@ func (s *WebTransportServer) handlePigeon(w http.ResponseWriter, r *http.Request
 	sess := &wtSession{session: session, stream: stream}
 	switch dec.Variant {
 	case RelayGreetingRegister:
-		s.handleRegister(r, sess, token, dec.InstanceId)
+		s.handleRegister(r, sess, token, dec.InstanceId, releaseSource)
 	case RelayGreetingListen:
-		s.handleListen(r, sess, token, dec.InstanceId)
+		s.handleListen(r, sess, token, dec.InstanceId, releaseSource)
 	case RelayGreetingConnect:
-		s.handleConnect(r, sess, dec.InstanceId)
+		s.handleConnect(r, sess, dec.InstanceId, releaseSource)
 	default:
 		slog.Error("pigeon: unknown greeting variant", "variant", dec.Variant)
 		session.CloseWithError(0, "unknown greeting")
 	}
 }
 
-func (s *WebTransportServer) handleRegister(r *http.Request, sess *wtSession, token, requestedID string) {
+func (s *WebTransportServer) handleRegister(r *http.Request, sess *wtSession, token, requestedID string, releaseSource func()) {
 	if s.auth.VerifyRegister != nil {
 		req := &RegisterRequest{
 			Token:       token,
@@ -303,6 +325,7 @@ func (s *WebTransportServer) handleRegister(r *http.Request, sess *wtSession, to
 		}
 	}
 	inst, ack, err := registerOnHub(s.hub, sess, requestedID)
+	releaseSource()
 	if err != nil {
 		slog.Warn("wt register: refused", "err", err)
 		_ = sess.Close()
@@ -315,11 +338,12 @@ func (s *WebTransportServer) handleRegister(r *http.Request, sess *wtSession, to
 		return
 	}
 	slog.Info("instance registered", "id", inst.id, "transport", "webtransport")
+	s.hub.serveAdmission(inst)
 	<-sess.Context().Done()
 	slog.Info("instance disconnected", "id", inst.id)
 }
 
-func (s *WebTransportServer) handleListen(r *http.Request, sess *wtSession, token, instanceID string) {
+func (s *WebTransportServer) handleListen(r *http.Request, sess *wtSession, token, instanceID string, releaseSource func()) {
 	if !validInstanceID(instanceID) {
 		slog.Warn("wt listen: invalid instance ID", "len", len(instanceID))
 		_ = sess.Close()
@@ -339,6 +363,7 @@ func (s *WebTransportServer) handleListen(r *http.Request, sess *wtSession, toke
 		}
 	}
 	inst, err := listenOnHub(s.hub, sess, instanceID)
+	releaseSource()
 	if err != nil {
 		slog.Warn("wt listen: refused", "err", err)
 		_ = sess.Close()
@@ -355,7 +380,7 @@ func (s *WebTransportServer) handleListen(r *http.Request, sess *wtSession, toke
 	}
 }
 
-func (s *WebTransportServer) handleConnect(r *http.Request, sess *wtSession, instanceID string) {
+func (s *WebTransportServer) handleConnect(r *http.Request, sess *wtSession, instanceID string, releaseSource func()) {
 	if !validInstanceID(instanceID) {
 		slog.Warn("wt connect: invalid instance ID", "len", len(instanceID))
 		_ = sess.Close()
@@ -375,8 +400,18 @@ func (s *WebTransportServer) handleConnect(r *http.Request, sess *wtSession, ins
 	}
 	inst := s.hub.get(instanceID)
 	if inst == nil {
+		// The same refusal as a failed admission (section 5.5).
 		slog.Warn("wt connect: instance not found", "id", instanceID)
-		_ = sess.Close()
+		_ = sess.session.CloseWithError(1, errConnectRefused.Error())
+		return
+	}
+	// Admission (section 5.5): no listen is touched until the backend
+	// has vouched for message 1.
+	message1, err := s.hub.admitConnect(r.Context(), inst, sess)
+	releaseSource()
+	if err != nil {
+		slog.Info("wt connect: not admitted", "id", instanceID, "err", err)
+		_ = sess.session.CloseWithError(1, errConnectRefused.Error())
 		return
 	}
 	if !s.hub.bridges.take(s.hub.lim().MaxBridges) {
@@ -391,15 +426,9 @@ func (s *WebTransportServer) handleConnect(r *http.Request, sess *wtSession, ins
 		_ = sess.Close()
 		return
 	}
-	if err := sess.WriteMessage([]byte("ok")); err != nil {
-		slog.Error("wt connect: write ack failed", "err", err)
-		_ = sess.Close()
-		_ = listen.Close()
-		return
-	}
 	slog.Info("client connected", "instance", instanceID, "transport", "webtransport")
-	client, backend := s.hub.tapped(sess, listen)
-	bridge(inst, client, backend, s.hub.lim().FirstMessageTimeout)
+	client, backend := s.hub.tapped(&prefixedSession{relaySession: sess, first: message1}, listen)
+	bridge(inst, client, backend)
 }
 
 // SetLimits sets the relay's RelayLimits; zero fields take their
@@ -415,9 +444,36 @@ func (s *WebTransportServer) Hub() *hub {
 }
 
 // Serve starts the WebTransport server using the provided PacketConn.
+// Every new source address is validated with a Retry before the relay
+// does any handshake work or keeps any state for it (🎯T97.7); the
+// listener is otherwise what webtransport.Server.Serve builds.
 func (s *WebTransportServer) Serve(conn net.PacketConn) error {
 	s.conn = conn
-	return s.wtServer.Serve(conn)
+	h3 := s.wtServer.H3
+	quicConf := h3.QUICConfig.Clone()
+	quicConf.EnableDatagrams = true
+	quicConf.EnableStreamResetPartialDelivery = true
+	quicConf.RequireStreamCreditRelease = true
+	tr := &quic.Transport{Conn: conn, VerifySourceAddress: validateEverySource}
+	ln, err := tr.ListenEarly(h3.TLSConfig, quicConf)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.ln, s.tr = ln, tr
+	s.mu.Unlock()
+	defer ln.Close()
+	for {
+		qconn, err := ln.Accept(context.Background())
+		if err != nil {
+			return err
+		}
+		go func() {
+			if err := s.wtServer.ServeQUICConn(qconn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.Debug("webtransport: serve connection", "err", err)
+			}
+		}()
+	}
 }
 
 // ListenAndServe starts the WebTransport server.
@@ -442,6 +498,15 @@ func (s *WebTransportServer) ListenAndServe() error {
 // and OS sockets held by the QUIC stack.
 func (s *WebTransportServer) Close() error {
 	err := s.wtServer.Close()
+	s.mu.Lock()
+	ln, tr := s.ln, s.tr
+	s.mu.Unlock()
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if tr != nil {
+		_ = tr.Close()
+	}
 	if s.conn != nil {
 		if cerr := s.conn.Close(); cerr != nil && err == nil {
 			err = cerr

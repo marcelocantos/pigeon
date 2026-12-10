@@ -52,6 +52,15 @@ type PairingListenArgs struct {
 
 	// WebTransport forces WebTransport (HTTP/3) instead of raw QUIC.
 	WebTransport bool
+
+	// Admit is the responder's admission check (docs/protocol-v2.md
+	// section 5.5), required: before the relay matches an initiator to a
+	// parked listen it sends the initiator's message 1 and the challenge
+	// R it was made under, and only a true answer admits it. Package
+	// pairing checks that the ceremony is open and message 1 decrypts
+	// under the token with R as its payload (cwire.PairingAdmitCheck).
+	// It must keep no state; it runs on the listener's control reader.
+	Admit func(challenge, message1 []byte) bool
 }
 
 // PairingListener holds a relay-assigned instance for one pairing
@@ -82,6 +91,9 @@ func ListenPairing(ctx context.Context, args *PairingListenArgs) (*PairingListen
 	if args.Relay == "" {
 		return nil, errors.New("pigeon.ListenPairing: Relay is required")
 	}
+	if args.Admit == nil {
+		return nil, errors.New("pigeon.ListenPairing: Admit is required")
+	}
 	cfg := Config{TLS: args.TLS, Token: args.Token, WebTransport: args.WebTransport}
 	control, err := dialRegister(ctx, args.Relay, cfg, nil)
 	if err != nil {
@@ -93,6 +105,9 @@ func ListenPairing(ctx context.Context, args *PairingListenArgs) (*PairingListen
 	}
 	cfg.InstanceID = control.instanceID
 	lctx, cancel := context.WithCancel(context.Background())
+	// The relay's admit requests arrive on the control stream (section
+	// 5.5); answering them ends when the control connection does.
+	go func() { _ = serveBackendAdmission(control.primary, args.Admit) }()
 	return &PairingListener{
 		relay:      args.Relay,
 		cfg:        cfg,
@@ -204,7 +219,9 @@ type PairingDialArgs struct {
 }
 
 // DialPairing dials connect:<InstanceID> and returns the pipe once the
-// relay has bridged it to a parked listen (its "ok").
+// relay has sent its admission challenge (AdmitChallenge), which message
+// 1 must carry. The relay bridges the pipe to a parked listen only once
+// the responder admits message 1 (docs/protocol-v2.md section 5.5).
 func DialPairing(ctx context.Context, args *PairingDialArgs) (*PairingPipe, error) {
 	if args == nil {
 		return nil, errors.New("pigeon.DialPairing: args is nil")
@@ -229,6 +246,13 @@ type PairingPipe struct {
 
 	writeMu   sync.Mutex
 	closeOnce sync.Once
+}
+
+// AdmitChallenge is the relay's admission challenge R on an initiator's
+// pipe (docs/protocol-v2.md section 5.5): message 1's payload. nil on a
+// responder's pipe.
+func (p *PairingPipe) AdmitChallenge() []byte {
+	return append([]byte(nil), p.tr.admitChallenge...)
 }
 
 // ReadFrame reads one frame. A length over MaxMessageSize (1 MiB) is
