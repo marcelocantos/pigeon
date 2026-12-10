@@ -66,7 +66,7 @@ func writeFrame(w io.Writer, b []byte) error {
 type recording struct {
 	mu        sync.Mutex
 	greeting  []byte
-	toBackend [][]byte // primary frames after the relay's "ok"
+	toBackend [][]byte // primary frames the relay bridged (message 1 first)
 	streams   [][]byte // raw bytes of each client-opened stream
 	datagrams [][]byte
 }

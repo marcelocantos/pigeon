@@ -252,7 +252,8 @@ func IsStreamReset(err error) bool
 // The bridged primary stream of a pairing connection: framed bytes, no
 // arrival marker, no Session. The pairing package runs the v2 handshake
 // over it in the C core.
-type PairingListenArgs struct { Relay string; TLS *tls.Config; Token string; WebTransport bool }
+type PairingListenArgs struct { Relay string; TLS *tls.Config; Token string; WebTransport bool
+    Admit func(challenge, message1 []byte) bool } // required: connect admission (🎯T97.7)
 type PairingListener struct { /* unexported fields */ }
 func ListenPairing(ctx context.Context, args *PairingListenArgs) (*PairingListener, error) // relay-assigned P
 func (l *PairingListener) InstanceID() string
@@ -260,6 +261,7 @@ func (l *PairingListener) Accept(ctx context.Context) (*PairingPipe, error) // r
 func (l *PairingListener) Close() error
 type PairingDialArgs struct { Relay, InstanceID string; TLS *tls.Config; Token string; WebTransport bool }
 func DialPairing(ctx context.Context, args *PairingDialArgs) (*PairingPipe, error)
+func (p *PairingPipe) AdmitChallenge() []byte // the relay's R; message 1's payload (🎯T97.7)
 type PairingPipe struct { /* unexported fields */ }
 func (p *PairingPipe) ReadFrame() ([]byte, error) // refuses > MaxMessageSize before allocating
 func (p *PairingPipe) WriteFrame(data []byte) error
@@ -318,8 +320,8 @@ func (s *QUICServer) Addr() net.Addr
 
 // Relay resource limits (🎯T72.5); a zero field takes its default
 type RelayLimits struct {
-    GreetingTimeout, FirstMessageTimeout time.Duration
-    MaxGreetingSize, MaxHandshaking, MaxInstances int
+    GreetingTimeout, FirstMessageTimeout, AdmitTimeout time.Duration
+    MaxGreetingSize, MaxHandshaking, MaxPerSource, MaxInstances int
     MaxListens, MaxListensPerInstance, MaxWaiters, MaxWaitersPerInstance, MaxBridges int
 }
 func DefaultRelayLimits() RelayLimits
@@ -578,7 +580,7 @@ libsodium for crypto primitives.
 the Noise_IKpsk2 "session" handshake (`docs/protocol-v2.md` section 10) on the
 bridged primary stream: prologue `pigeon/v2` || `session` || InstanceID(responder
 static key), psk = the v2 record's pairing secret, the route only inside message
-1's encrypted payload, exact message lengths (97..225 / 48) checked before any
+1's encrypted payload, exact message lengths (129..257 / 48) checked before any
 DH. The responder finds the record by the initiator's authenticated static key
 (`pigeon_pairing_lookup_fn`) and returns a session only after the confirm record
 verifies. Step API `pigeon_session_handshake_*` plus `pigeon_session_connect` /
@@ -848,7 +850,8 @@ void pigeon_pairing_record_wipe(pigeon_pairing_record *r);
 void pigeon_noise_static_key_from_keypair(pigeon_noise_static_key *out, const pigeon_keypair *kp);
 typedef struct pigeon_pairing pigeon_pairing;   // opaque
 typedef struct { pigeon_pairing_token *token; const pigeon_noise_static_key *identity;
-                 const pigeon_transport *transport; pigeon_stream_handle *primary; } pigeon_pairing_args;
+                 const pigeon_transport *transport; pigeon_stream_handle *primary;
+                 const uint8_t *challenge; } pigeon_pairing_args;   // challenge: initiator, 🎯T97.7
 int  pigeon_pairing_initiator_new(const pigeon_pairing_args *args, pigeon_pairing **out);
 int  pigeon_pairing_responder_new(const pigeon_pairing_args *args, pigeon_pairing **out);
 int  pigeon_pairing_write_message1(pigeon_pairing *p);   // initiator
@@ -866,6 +869,9 @@ int  pigeon_pairing_finish(pigeon_pairing *p, bool accept, pigeon_pairing_record
 int  pigeon_pairing_get_record(const pigeon_pairing *p, pigeon_pairing_record *out);
 bool pigeon_pairing_aborted(const pigeon_pairing *p);
 void pigeon_pairing_free(pigeon_pairing *p);
+typedef struct { pigeon_pairing_token *token; const pigeon_noise_static_key *identity; } pigeon_pairing_admit_args;
+int  pigeon_pairing_admit_check(void *admit_args, const uint8_t challenge[32],
+                                const uint8_t *message1, size_t message1_len);   // 🎯T97.7
 
 // Protocol v2 reconnect (connect.h, 🎯T73.4; docs/protocol-v2.md section 10)
 #define PIGEON_SESSION_ROUTE_MAX 128
@@ -875,6 +881,7 @@ typedef int (*pigeon_pairing_lookup_fn)(void *userdata, const uint8_t peer_stati
 typedef struct {
     const pigeon_noise_static_key *identity;
     const pigeon_pairing_record *record; const char *route;        // initiator
+    const uint8_t *challenge;                                      // initiator: the relay's R (🎯T97.7)
     pigeon_pairing_lookup_fn lookup; void *lookup_userdata;        // responder
     const pigeon_transport *transport; pigeon_stream_handle *primary;
     const pigeon_dgchannel_def *datagrams; size_t datagram_count;
@@ -890,11 +897,25 @@ void pigeon_session_handshake_free(pigeon_session_handshake *hs);
 int  pigeon_session_connect(const pigeon_session_handshake_args *a, pigeon_session **out);
 int  pigeon_session_accept(const pigeon_session_handshake_args *a, pigeon_session **out);
 
+// Connect admission (🎯T97.7; docs/protocol-v2.md section 5.5)
+#define PIGEON_ADMIT_CHALLENGE_LEN 32
+#define PIGEON_ADMIT_VERDICT_LEN 9
+typedef int (*pigeon_admit_fn)(void *userdata, const uint8_t challenge[32],
+                               const uint8_t *message1, size_t message1_len);
+typedef struct { const pigeon_noise_static_key *identity; pigeon_pairing_lookup_fn lookup;
+                 void *lookup_userdata; } pigeon_session_admit_args;
+int  pigeon_session_admit_check(void *admit_args, const uint8_t challenge[32],
+                                const uint8_t *message1, size_t message1_len);
+int  pigeon_admission_serve(const pigeon_transport *t, pigeon_stream_handle *control,
+                            pigeon_admit_fn check, void *userdata);
+const uint8_t *pigeon_ngtcp2_transport_admit_challenge(const pigeon_ngtcp2_transport *t);
+
 typedef struct pigeon_listener pigeon_listener;   // opaque
 typedef int (*pigeon_listen_dialer)(void *userdata, pigeon_transport *out_transport,
                                     pigeon_stream_handle **out_primary, void **out_owner);
 typedef struct {
-    const pigeon_transport *control; const pigeon_noise_static_key *identity;
+    const pigeon_transport *control; pigeon_stream_handle *control_primary; // admission thread
+    const pigeon_noise_static_key *identity;
     pigeon_listen_dialer dial_listen; void *dial_userdata;
     pigeon_listen_owner_fn owner_close, owner_free;
     pigeon_pairing_lookup_fn lookup; void *lookup_userdata;

@@ -109,7 +109,7 @@ func PairingCeremony() *Protocol {
 			}},
 		},
 		Messages: []Message{
-			{Type: "message1", From: "initiator", To: "responder", Desc: "Noise message 1 \"-> e, es, s, ss\" with an empty payload: initiator ephemeral (cleartext) and encrypted initiator static key; exactly 96 bytes"},
+			{Type: "message1", From: "initiator", To: "responder", Desc: "Noise message 1 \"-> e, es, s, ss\" whose payload is the relay's admission challenge R: initiator ephemeral (cleartext), encrypted initiator static key and encrypted R; exactly 128 bytes"},
 			{Type: "message2", From: "responder", To: "initiator", Desc: "Noise message 2 \"<- e, ee, se, psk\": responder ephemeral (cleartext) and the encrypted 32-byte pairing secret; exactly 80 bytes"},
 			{Type: "confirm", From: "initiator", To: "responder", Desc: "confirm record: the first primary-stream record from the initiator, data type, empty plaintext; exactly 17 bytes (section 7)"},
 			{Type: "accept_to_initiator", From: "responder", To: "initiator", Desc: "verdict record 0x01 (accept): the responder's first primary-stream record (counter 0)"},

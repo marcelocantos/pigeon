@@ -18,8 +18,9 @@
 # The token travels out of band (QR, paste); it is not a wire message.
 # On the wire, on the bridged primary stream, there are exactly:
 #
-#   message1  initiator -> responder  Noise "-> e, es, s, ss", empty
-#                                     payload, 96 bytes
+#   message1  initiator -> responder  Noise "-> e, es, s, ss", payload
+#                                     = the relay's 32-byte admission
+#                                     challenge R, 128 bytes
 #   message2  responder -> initiator  Noise "<- e, ee, se, psk", payload
 #                                     = 32-byte pairing secret, 80 bytes
 #   confirm   initiator -> responder  confirm record (section 7), 17 bytes
@@ -54,7 +55,7 @@ messages:
   message1:
     from: initiator
     to: responder
-    desc: 'Noise message 1 "-> e, es, s, ss" with an empty payload: initiator ephemeral (cleartext) and encrypted initiator static key; exactly 96 bytes'
+    desc: 'Noise message 1 "-> e, es, s, ss" whose payload is the relay''s admission challenge R: initiator ephemeral (cleartext), encrypted initiator static key and encrypted R; exactly 128 bytes'
   message2:
     from: responder
     to: initiator

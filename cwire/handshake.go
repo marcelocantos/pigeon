@@ -128,7 +128,8 @@ func freeRecordC(c *C.pigeon_pairing_record) {
 // ConnectArgs configures Connect (the initiator: the client).
 type ConnectArgs struct {
 	// Ref and Primary: the transport and its bridged primary stream (the
-	// stream that carried connect:<id> and the relay's "ok").
+	// stream that carried connect:<id> and the relay's admission
+	// challenge).
 	Ref     *GoTransportRef
 	Primary StreamHandle
 	// Identity is this client's static key; the C core calls its ECDH.
