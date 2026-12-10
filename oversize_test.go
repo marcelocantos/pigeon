@@ -220,3 +220,21 @@ func TestDatagramBeforeConfirmIsNotDelivered(t *testing.T) {
 		t.Fatal("no datagram delivered")
 	}
 }
+
+// DiscardDatagrams drops what arrived before the last frame the core read
+// (the confirm record) and keeps what arrived after it, in order.
+func TestDiscardDatagramsKeepsLaterArrivals(t *testing.T) {
+	tr := &sessionTransport{datagrams: make(chan stampedDatagram, 8)}
+	for i := uint64(1); i <= 5; i++ {
+		tr.datagrams <- stampedDatagram{data: []byte{byte(i)}, seq: i}
+	}
+	tr.readMark.Store(3) // the confirm record was read after three datagrams had arrived
+	tr.DiscardDatagrams()
+	var got []byte
+	for len(tr.datagrams) > 0 {
+		got = append(got, (<-tr.datagrams).data...)
+	}
+	if string(got) != string([]byte{4, 5}) {
+		t.Fatalf("kept datagrams %v, want [4 5]", got)
+	}
+}
