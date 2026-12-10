@@ -221,6 +221,118 @@ static void check_datagrams(void)
     seam_free(t);
 }
 
+// 🎯T97.11 L1, docs/protocol-v2.md section 4: a length prefix over
+// PIGEON_MAX_MSG is refused without reading or allocating the frame and
+// reported as PIGEON_TRANSPORT_FRAME_TOO_LARGE, so an established session
+// aborts (section 14). A length that is within the protocol but over the
+// caller's buffer (a handshake or pairing frame) is an ordinary failure.
+static void check_oversized_frame(void)
+{
+    pigeon_ngtcp2_transport *t = seam_new();
+    pigeon_stream_handle *h = peer_stream(t, 1);
+    const uint8_t over[FRAME_HEADER_LEN] = {0x00, 0x10, 0x00, 0x01}; // 1048577
+    deliver(t, 1, over, sizeof(over), false);
+    uint8_t *buf = malloc(PIGEON_MAX_MSG);
+    CHECK(buf != NULL);
+    size_t n = 99;
+    CHECK(transport_recv_on_stream(t, h, buf, PIGEON_MAX_MSG, &n) == PIGEON_TRANSPORT_FRAME_TOO_LARGE);
+    CHECK(slot_of(t, h)->peer_reset); // the stream cannot resynchronise
+    CHECK(!t->broken);                // the transport leaves the abort to the session
+
+    // The same prefix to a reader with a small buffer is the same refusal:
+    // the cap is the protocol's, not the caller's.
+    pigeon_stream_handle *h2 = peer_stream(t, 5);
+    deliver(t, 5, over, sizeof(over), false);
+    uint8_t small[225];
+    CHECK(transport_recv_on_stream(t, h2, small, sizeof(small), &n) == PIGEON_TRANSPORT_FRAME_TOO_LARGE);
+
+    // PIGEON_MAX_MSG itself is a legal length; a buffer smaller than it is
+    // an ordinary failure, not a protocol abort.
+    pigeon_stream_handle *h3 = peer_stream(t, 9);
+    const uint8_t at_max[FRAME_HEADER_LEN] = {0x00, 0x10, 0x00, 0x00}; // 1048576
+    deliver(t, 9, at_max, sizeof(at_max), false);
+    CHECK(transport_recv_on_stream(t, h3, small, sizeof(small), &n) == -1);
+
+    // A normal frame on another stream still reads.
+    pigeon_stream_handle *h4 = peer_stream(t, 13);
+    deliver(t, 13, k_frame, sizeof(k_frame), false);
+    CHECK(transport_recv_on_stream(t, h4, small, sizeof(small), &n) == 0 && n == 3);
+    free(buf);
+    seam_free(t);
+}
+
+// 🎯T97.11 L3, section 7: discard_datagrams drops what was queued before
+// key confirmation, and only that.
+static void check_discard_datagrams(void)
+{
+    pigeon_ngtcp2_transport *t = seam_new();
+    uint8_t d[32];
+    memset(d, 0x11, sizeof(d));
+    for (int i = 0; i < 5; i++) CHECK(recv_datagram_cb(NULL, 0, d, sizeof(d), t) == 0);
+    CHECK(t->dgram_count == 5);
+    transport_discard_datagrams(t);
+    CHECK(t->dgram_count == 0);
+    d[0] = 0x22; // one that arrives after the discard is delivered
+    CHECK(recv_datagram_cb(NULL, 0, d, sizeof(d), t) == 0);
+    uint8_t out[32];
+    size_t n = 0;
+    CHECK(transport_recv_datagram(t, out, sizeof(out), &n) == 0 && n == sizeof(d) && out[0] == 0x22);
+    seam_free(t);
+}
+
+// 🎯T97.11 L4, section 8.3: set_read_cap bounds a blocked read whatever
+// the read deadline does, including a FROM_FIRST_BYTE deadline whose
+// clock has not started, and consumes nothing.
+static void check_read_cap(void)
+{
+    pigeon_ngtcp2_transport *t = seam_new();
+    pigeon_stream_handle *h = peer_stream(t, 1);
+    CHECK(transport_set_read_deadline(t, 60000, PIGEON_TRANSPORT_DEADLINE_FROM_FIRST_BYTE) == 0);
+    CHECK(t->read_deadline_ns == 0 && t->deadline_pending_ns != 0); // no byte yet: no deadline
+    CHECK(transport_set_read_cap(t, 1) == 0 && t->read_cap_ns != 0);
+    struct timespec ts = {0, 5 * 1000 * 1000};
+    nanosleep(&ts, NULL);
+    uint8_t buf[8];
+    size_t n = 0;
+    CHECK(transport_recv_on_stream(t, h, buf, sizeof(buf), &n) == PIGEON_TRANSPORT_TIMEOUT);
+    CHECK(!slot_of(t, h)->peer_reset); // nothing was consumed: the stream is still readable
+    pigeon_stream_handle *acc = NULL;
+    CHECK(transport_accept_stream(t, &acc) == PIGEON_TRANSPORT_TIMEOUT);
+    CHECK(transport_recv_datagram(t, buf, sizeof(buf), &n) == PIGEON_TRANSPORT_TIMEOUT);
+
+    // Cleared, the cap no longer ends reads, and the frame arrives whole.
+    CHECK(transport_set_read_cap(t, 0) == 0 && t->read_cap_ns == 0);
+    deliver(t, 1, k_frame, sizeof(k_frame), false);
+    CHECK(transport_recv_on_stream(t, h, buf, sizeof(buf), &n) == 0 && n == 3);
+
+    // The cap and the deadline are independent: the earlier ends the read.
+    CHECK(transport_set_read_deadline(t, 1, 0) == 0);
+    CHECK(transport_set_read_cap(t, 60000) == 0);
+    nanosleep(&ts, NULL);
+    CHECK(transport_recv_datagram(t, buf, sizeof(buf), &n) == PIGEON_TRANSPORT_TIMEOUT);
+    seam_free(t);
+}
+
+// docs/protocol-v2.md section 5/7 and the audit's row 64: 0-RTT is off, so
+// no application bytes travel before the handshake completes. The client
+// context never enables early data and never resumes a session.
+static void check_no_early_data(void)
+{
+    pigeon_ngtcp2_transport *t = seam_new();
+    pigeon_ngtcp2_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.host = "127.0.0.1";
+    cfg.port = "4433";
+    cfg.instance_id = "x";
+    cfg.role = PIGEON_ROLE_CONNECT;
+    cfg.tls.insecure_skip_verify = true;
+    CHECK(init_ssl(t, &cfg) == 0);
+    CHECK(SSL_CTX_get_max_early_data((SSL_CTX *)t->ssl_ctx) == 0);
+    CHECK(SSL_get_max_early_data((SSL *)t->ssl) == 0);
+    CHECK(SSL_get_session((SSL *)t->ssl) == NULL); // nothing to resume
+    seam_free(t);
+}
+
 int main(void)
 {
     if (sodium_init() < 0) return 1;
@@ -233,6 +345,10 @@ int main(void)
     check_primary();
     check_deadline();
     check_datagrams();
+    check_oversized_frame();
+    check_discard_datagrams();
+    check_read_cap();
+    check_no_early_data();
     printf("ngtcp2 receive path, slots, deadline and datagram regressions: OK (%d checks)\n", checks);
     return 0;
 }

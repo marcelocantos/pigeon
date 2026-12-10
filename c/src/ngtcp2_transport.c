@@ -700,9 +700,19 @@ static int pump(pigeon_ngtcp2_transport *t, uint64_t limit_ns)
     return run_expiry(t);
 }
 
+// The earlier of the read deadline and the read cap, 0 when neither is set.
+static uint64_t wait_bound_ns(const pigeon_ngtcp2_transport *t)
+{
+    uint64_t d = t->read_deadline_ns;
+    uint64_t c = t->read_cap_ns;
+    if (d == 0) return c;
+    return c != 0 && c < d ? c : d;
+}
+
 static bool deadline_passed(const pigeon_ngtcp2_transport *t)
 {
-    return t->read_deadline_ns != 0 && now_ns() >= t->read_deadline_ns;
+    uint64_t limit = wait_bound_ns(t);
+    return limit != 0 && now_ns() >= limit;
 }
 
 // ---- Sending ----
@@ -861,7 +871,7 @@ static int slot_read_n(pigeon_ngtcp2_transport *t, pigeon_ngtcp2_stream_slot *s,
         // truncated length prefix or payload.
         if (s->fin_received) { rv = total == 0 ? PIGEON_TRANSPORT_STREAM_END : -1; break; }
         if (deadline_passed(t)) { rv = PIGEON_TRANSPORT_TIMEOUT; break; }
-        if (pump(t, t->read_deadline_ns) != 0) { rv = -1; break; }
+        if (pump(t, wait_bound_ns(t)) != 0) { rv = -1; break; }
     }
     *got = total;
     return rv;
@@ -879,8 +889,14 @@ static int read_frame_on(pigeon_ngtcp2_transport *t, pigeon_ngtcp2_stream_slot *
     if (rv == 0) {
         uint32_t payload_len = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) |
                                ((uint32_t)hdr[2] << 8)  |  (uint32_t)hdr[3];
-        if (payload_len > PIGEON_MAX_MSG || (size_t)payload_len > buf_len) {
-            // Section 4: refuse it without reading or allocating it.
+        if (payload_len > PIGEON_MAX_MSG) {
+            // Section 4: refuse it without reading or allocating it. The
+            // session aborts on this (section 14); a handshake fails.
+            rv = PIGEON_TRANSPORT_FRAME_TOO_LARGE;
+        } else if ((size_t)payload_len > buf_len) {
+            // Within the protocol but over this caller's cap (a handshake
+            // or pairing frame): a failure of that read, not a protocol
+            // abort on its own.
             rv = -1;
         } else {
             rv = payload_len > 0 ? slot_read_n(t, s, buf, payload_len, &got) : 0;
@@ -1043,12 +1059,23 @@ static int raw_send_datagram(pigeon_ngtcp2_transport *t, const uint8_t *data, si
 }
 
 static int raw_recv_datagram(pigeon_ngtcp2_transport *t, uint8_t *buf, size_t buf_len, size_t *out_len)
+// Drops every queued datagram (io_mu held).
+static void dgram_clear(pigeon_ngtcp2_transport *t)
+{
+    while (t->dgram_count > 0) {
+        free(t->dgram_data[t->dgram_head]);
+        t->dgram_data[t->dgram_head] = NULL;
+        t->dgram_head = (t->dgram_head + 1) % PIGEON_NGTCP2_DGRAM_QUEUE;
+        t->dgram_count--;
+    }
+}
+
 {
     for (;;) {
         if (t->closed || t->broken) return -1;
         if (t->dgram_count > 0) return dgram_dequeue(t, buf, buf_len, out_len);
         if (deadline_passed(t)) return PIGEON_TRANSPORT_TIMEOUT;
-        if (pump(t, t->read_deadline_ns) != 0) return -1;
+        if (pump(t, wait_bound_ns(t)) != 0) return -1;
     }
 }
 
@@ -1721,6 +1748,15 @@ static int transport_open_stream(void *userdata, pigeon_stream_handle **out)
     return rv;
 }
 
+// Drops the datagrams that arrived before key confirmation (section 7).
+static void transport_discard_datagrams(void *userdata)
+{
+    pigeon_ngtcp2_transport *t = userdata;
+    if (io_enter(t) != 0) return;
+    dgram_clear(t);
+    io_leave(t);
+}
+
 static int transport_accept_stream(void *userdata, pigeon_stream_handle **out)
 {
     pigeon_ngtcp2_transport *t = userdata;
@@ -1826,6 +1862,15 @@ static void send_connection_close(pigeon_ngtcp2_transport *t, uint64_t app_error
     ngtcp2_path_storage ps;
     ngtcp2_pkt_info pi;
     ngtcp2_ccerr ccerr;
+static int transport_set_read_cap(void *userdata, uint32_t timeout_ms)
+{
+    pigeon_ngtcp2_transport *t = userdata;
+    if (io_enter(t) != 0) return -1;
+    t->read_cap_ns = timeout_ms > 0 ? now_ns() + (uint64_t)timeout_ms * NS_PER_MS : 0;
+    io_leave(t);
+    return 0;
+}
+
     ngtcp2_ccerr_default(&ccerr);
     ngtcp2_ccerr_set_application_error(&ccerr, app_error_code, NULL, 0);
     ngtcp2_path_storage_zero(&ps);
@@ -1956,6 +2001,8 @@ int pigeon_ngtcp2_transport_init(pigeon_ngtcp2_transport *t,
 // application has not read yet: a clean close would reach the peer as a
 // lost session. So wait, at most CLOSE_LINGER_MS:
 //   - the side that ended its primary first waits for the other end of
+    t->transport.discard_datagrams = transport_discard_datagrams;
+    t->transport.set_read_cap      = transport_set_read_cap;
 //     it (the peer's answering close record and FIN, which the relay
 //     forwards once the peer has read ours);
 //   - the side whose peer had already ended (it answered) waits for the
@@ -2032,12 +2079,7 @@ void pigeon_ngtcp2_transport_close(pigeon_ngtcp2_transport *t)
         s->in_use = false;
     }
     t->accept_count = 0;
-    while (t->dgram_count > 0) {
-        free(t->dgram_data[t->dgram_head]);
-        t->dgram_data[t->dgram_head] = NULL;
-        t->dgram_head = (t->dgram_head + 1) % PIGEON_NGTCP2_DGRAM_QUEUE;
-        t->dgram_count--;
-    }
+    dgram_clear(t);
     sodium_memzero(t->listen_capability, sizeof(t->listen_capability));
     t->has_listen_capability = false;
     // The relay bearer token is a credential: it lives in the struct for

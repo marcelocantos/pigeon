@@ -642,7 +642,17 @@ core arms the 10 s handshake deadline with it and reports
 `PIGEON_ERR_TIMEOUT`), `abort` (called with `PIGEON_ABORT_ERROR_CODE` 0x1 on
 every session, session-handshake and pairing abort) and `release_stream`
 (`pigeon_stream_free` now releases its handle, so on a transport with that
-hook streams must be freed before the transport is freed).
+hook streams must be freed before the transport is freed). 🎯T97.11 added two
+more optional trailing callbacks and one return value: `set_read_cap` (a
+second bound on blocked reads, which the pairing responder arms at the token's
+expiry), `discard_datagrams` (the responder calls it once the confirm record
+verifies, so datagrams that arrived earlier are dropped) and
+`PIGEON_TRANSPORT_FRAME_TOO_LARGE` from `recv_on_stream` (a length prefix over
+1 MiB aborts an established session). 🎯T97.13 added the QUIC idle timeout to
+the ngtcp2 transport (`pigeon_ngtcp2_config.idle_timeout_ms`, default 60 s)
+and 🎯T97.14 made a per-channel datagram receive leave other channels'
+datagrams for their own receivers (`PIGEON_ERR_WRONG_CHANNEL` is no longer
+returned).
 `pigeon_stream_reset` no longer waits for a sender blocked in the transport.
 Fuzzing builds (`c/fuzz/`, `make fuzz`) define
 `PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG`, an identity AEAD that accepts any tag; it
@@ -701,7 +711,9 @@ typedef struct {
     int (*accept_stream)(void *userdata, pigeon_stream_handle **out_handle);
     int (*send_on_stream)(void *userdata, pigeon_stream_handle *handle, const uint8_t *data, size_t len);
     // 0, PIGEON_TRANSPORT_STREAM_END (clean FIN at a message boundary),
-    // PIGEON_TRANSPORT_TIMEOUT (read deadline passed), or -1
+    // PIGEON_TRANSPORT_TIMEOUT (read deadline passed),
+    // PIGEON_TRANSPORT_FRAME_TOO_LARGE (length prefix over 1 MiB: the core
+    // aborts the session), or -1
     int (*recv_on_stream)(void *userdata, pigeon_stream_handle *handle, uint8_t *buf, size_t buf_len, size_t *out_len);
     int (*close_stream)(void *userdata, pigeon_stream_handle *handle);
     int (*reset_stream)(void *userdata, pigeon_stream_handle *handle);
@@ -709,16 +721,19 @@ typedef struct {
     int  (*set_read_deadline)(void *userdata, uint32_t timeout_ms, unsigned flags); // 0 clears
     void (*abort)(void *userdata, uint64_t app_error_code);   // core calls it with 0x1 on every abort
     void (*release_stream)(void *userdata, pigeon_stream_handle *handle); // pigeon_stream_free calls it
+    int  (*set_read_cap)(void *userdata, uint32_t timeout_ms);            // 2nd read bound, 0 clears (pairing expiry, 🎯T97.11)
+    void (*discard_datagrams)(void *userdata);                            // responder, once the confirm record verifies (🎯T97.11)
 } pigeon_transport;
 #define PIGEON_TRANSPORT_STREAM_END 1
 #define PIGEON_TRANSPORT_TIMEOUT 2
+#define PIGEON_TRANSPORT_FRAME_TOO_LARGE 3
 #define PIGEON_TRANSPORT_DEADLINE_FROM_FIRST_BYTE 0x1u
 #define PIGEON_ABORT_ERROR_CODE 0x1
 
 // Status codes
 #define PIGEON_OK 0
 #define PIGEON_ERR (-1)
-#define PIGEON_ERR_WRONG_CHANNEL (-2)
+#define PIGEON_ERR_WRONG_CHANNEL (-2)   // no longer returned: another channel's datagram is held for its receiver (🎯T97.14)
 #define PIGEON_ERR_EOF (-3)        // verified close record
 #define PIGEON_ERR_TRUNCATED (-4)  // FIN without close record
 #define PIGEON_ERR_RESET (-5)

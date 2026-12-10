@@ -56,6 +56,11 @@ static void ev(seed *s, uint8_t tag, const uint8_t *p, size_t n)
 #define EV_DATAGRAM 2
 #define EV_FIN(k) ((uint8_t)(3 | ((k) << 2)))
 #define EV_RESET(k) ((uint8_t)(3 | ((k) << 2) | 0x10))
+// A length prefix over 1 MiB where the next frame would be (section 4):
+// the tag's 0x20 bit, and a stream index (tag >> 2) % (FT_PEER_STREAMS + 1)
+// of 0 (the primary, 14) or 1 (peer stream 0, 8).
+#define EV_OVERSIZE_PRIMARY ((uint8_t)(3 | (14 << 2)))
+#define EV_OVERSIZE_PEER0 ((uint8_t)(3 | (8 << 2)))
 
 static const char *g_dir;
 
@@ -178,6 +183,26 @@ static void session_seeds(void)
     ev(&s, EV_PRIMARY, f, rec(f, PIGEON_RECORD_TYPE_DATA, NULL, 0));
     ev(&s, EV_FIN(0), NULL, 0);
     write_seed("session_handshake", "responder-route", &s);
+
+    // A length over 1 MiB on a peer stream, and on the primary stream:
+    // each aborts the session (section 4).
+    s.n = 0;
+    put_u8(&s, 0x04);
+    ev(&s, EV_PRIMARY, m, message1(m, route_empty, sizeof(route_empty)));
+    ev(&s, EV_PRIMARY, f, rec(f, PIGEON_RECORD_TYPE_DATA, NULL, 0));
+    ev(&s, EV_STREAM(0), m, open_frame(m, 1, "chat"));
+    ev(&s, EV_OVERSIZE_PEER0, NULL, 0);
+    ev(&s, EV_OVERSIZE_PRIMARY, NULL, 0);
+    write_seed("session_handshake", "responder-oversize-stream", &s);
+
+    s.n = 0;
+    put_u8(&s, 0x04);
+    ev(&s, EV_PRIMARY, m, message1(m, route_empty, sizeof(route_empty)));
+    ev(&s, EV_PRIMARY, f, rec(f, PIGEON_RECORD_TYPE_DATA, NULL, 0));
+    ev(&s, EV_OVERSIZE_PRIMARY, NULL, 0); // the primary's next read (the peer's close)
+    ev(&s, EV_DATAGRAM, f, datagram(f, 0, FUZZ_DG_CHANNEL_B, 0, 0, 1, "pong"));
+    ev(&s, EV_DATAGRAM, f, datagram(f, 1, FUZZ_DG_CHANNEL_A, 0, 0, 1, "ping"));
+    write_seed("session_handshake", "responder-oversize-primary", &s);
 
     // Initiator: message 2, then the responder's traffic.
     s.n = 0;
@@ -524,6 +549,8 @@ static void wire_seeds(void)
 #define NG_DGRAM_IN 10
 #define NG_DGRAM_READ 11
 #define NG_DEADLINE 13
+#define NG_READ_CAP 17
+#define NG_DISCARD 18
 #define NG_GREETING_ACK 14
 #define NG_CHALLENGE 15
 #define NG_PEER_ARG 0x21
@@ -583,6 +610,31 @@ static void ngtcp2_seeds(void)
     ng_op(&s, NG_RESET, NG_PEER_ARG);
     ng_op(&s, NG_CLOSE | 0x80, NG_PEER_ARG);
     write_seed("ngtcp2_recv", "datagrams-reset", &s);
+
+    // A length over 1 MiB (section 4), the read cap, and the discard of
+    // datagrams that arrived before key confirmation (section 7).
+    s.n = 0;
+    {
+        const uint8_t over[] = {0x00, 0x10, 0x00, 0x01};
+        ng_op(&s, NG_OPEN, NG_PEER_ARG);
+        ng_data(&s, NG_DATA, NG_PEER_ARG, over, sizeof(over));
+        ng_op(&s, NG_ACCEPT, NG_PEER_ARG);
+        ng_op(&s, NG_READ, NG_PEER_ARG);
+        put_u16(&s, 8);
+        uint8_t d[16] = {9};
+        ng_data(&s, NG_DGRAM_IN, 0, d, sizeof(d));
+        ng_data(&s, NG_DGRAM_IN, 1, d, sizeof(d));
+        ng_op(&s, NG_DISCARD, 0);
+        ng_op(&s, NG_DGRAM_READ, 0);
+        put_u16(&s, 64);
+        ng_op(&s, NG_READ_CAP, 1);
+        ng_op(&s, NG_READ_CAP | 0x80, 0);
+        ng_op(&s, NG_DEADLINE | 0x40, 5);
+        ng_op(&s, NG_READ_CAP, 1);
+        ng_op(&s, NG_DGRAM_READ, 0);
+        put_u16(&s, 64);
+    }
+    write_seed("ngtcp2_recv", "oversize-cap-discard", &s);
 
     // The relay's greeting ack (a REGISTER ack: instance ID, then a
     // 32-byte listen capability) and its 32-byte ownership challenge.

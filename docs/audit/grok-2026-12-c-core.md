@@ -274,15 +274,29 @@ Fuzz: `make fuzz FUZZ_TIME=300 FUZZ_JOBS=3`, compiler Homebrew clang 23.1.6 (App
 - MemorySanitizer, so L2 is Read rather than Reproduced.
 - Whether ngtcp2 itself honours `initial_max_data` against a peer that lies in a transport parameter. The ring rejects a write past `PIGEON_NGTCP2_STREAM_WINDOW` even if ngtcp2 delivered it (`check_window`).
 
-## Status (2026-12-10, parent session)
+## Status (2026-12-11)
 
-All four findings were confirmed by reading the code at `24c0034`. None
-lets an attacker read or forge data. They are tracked together as
-🎯T97.11.
+Findings L1, L3 and L4 were confirmed by reading the code at `24c0034` and
+are fixed. L2 was checked again against the code and is not a defect. None
+of the four let an attacker read or forge data. They were tracked together
+as 🎯T97.11.
 
 | Finding | Status | Evidence |
 |---|---|---|
-| L1 oversized frame does not abort a session | Confirmed, open (🎯T97.11) | `read_frame_on` returns `-1`; `session.c` maps it to `PIGEON_ERR_RESET` |
-| L2 empty open body reads `body[0]` | Confirmed, open (🎯T97.11) | `c/src/record.c:397` |
-| L3 early datagrams queued, not dropped | Confirmed, open (🎯T97.11) | `recv_datagram_cb` enqueues with no handshake state |
-| L4 expiry does not wake a parked pairing listen | Confirmed, open (🎯T97.11) | `c/src/pairing.c` checks expiry only after `pairing_recv` returns |
+| L1 oversized frame does not abort a session | Fixed (🎯T97.11) | `read_frame_on` returns `PIGEON_TRANSPORT_FRAME_TOO_LARGE` for a length over 1 MiB; `session.c` aborts on it in a stream read, an accept's first frame and the primary read. Tests: `check_oversized_frame` (`c/test/test_ngtcp2_fin.c`) and `frames: a length over 1 MiB aborts the session` (`c/test/test_record.c`); the out-of-tree regression is removed. Go's and WebAssembly's own transports (`cwire/gotransport.go`, `web/wasm/pigeon_wasm.c`) still report an oversized frame as a plain failure (a reset of that stream): they need to return the new code. |
+| L2 empty open body reads `body[0]` | Not a defect | `pigeon_record_open_frame_open` calls `pigeon_record_open_frame_number` first, which refuses any frame shorter than 26 bytes (`PIGEON_RECORD_OPEN_FRAME_OVERHEAD + PIGEON_RECORD_NAME_MIN`). A frame of 26 bytes or more carries at least one authenticated body byte (frame length less 8, less 17), so `body_len` is never 0 when `body[0]` is read, and the cipher is not touched for a 25-byte frame. The code is unchanged. `streams: an empty open body is a protocol error, refused before decryption` (`c/test/test_record.c`) seals the empty body the review had in mind and checks both. |
+| L3 early datagrams queued, not dropped | Fixed (🎯T97.11) | New optional transport hook `discard_datagrams`, called once on the responder when the confirm record verifies (`pigeon_session_new_from_masters`); the ngtcp2, loopback and listener transports implement it. Tests: `datagrams: one that arrives before the confirm record verifies is dropped` (with a control that has no hook), `check_discard_datagrams`. A datagram that the transport had already read in the same packet as the confirm record is dropped too: the session cannot tell it from an early one, and a datagram may always be lost. WebAssembly's transport (`web/wasm/pigeon_wasm.c`) queues datagrams and does not implement the hook yet. |
+| L4 expiry does not wake a parked pairing listen | Fixed (🎯T97.11) | New optional transport hook `set_read_cap`, a second read bound independent of the handshake deadline; the responder arms it at the token's expiry in `pigeon_pairing_read_message1` and clears it when the handshake completes or aborts; a read that times out after the expiry reports `PIGEON_ERR_TOKEN_EXPIRED`. Tests: `pairing expiry: a listen parked before the first byte wakes at expiry` (the alarm kills the run if it hangs), `check_read_cap`. |
+| `make test-c-asan` aborts on macOS | Fixed (🎯T97.11) | The Makefile target takes `NOISE_ASAN_LEAKS` (0 on Darwin) like the other sanitizer runs. |
+| Relay-auth `r` is not wiped in the Go relay (section 5.4) | Left (Go) | `crypto/ecdh` cannot wipe a private key. It is not fixable in the C core. |
+
+### Statements with code and no test
+
+| Statement | Outcome |
+|---|---|
+| A peer stream that ends before its first frame is discarded without touching the seen-number window | Test: `streams: one that ends before its first frame leaves the seen window alone` |
+| A verdict record whose plaintext is not the single byte 0x00 or 0x01 aborts | Deliberately untested in this pass. Forging one needs the pairing ceremony's own send cipher, which only the library holds (`struct pigeon_pairing` is private to `pairing.c`), and the fuzz harness `pairing_ceremony` drives the same check with arbitrary verdict bytes under the identity cipher without an oracle for the plaintext. The check is a length and value comparison at `c/src/pairing.c` `pigeon_pairing_read_verdict`. |
+| `MaxDatagramPayload` defaults to 1200 | Test: `datagrams: the default MaxDatagramPayload is 1200 (1160 payload bytes)` |
+| A correctly sealed open body with an illegal name aborts the session | Test: `streams: a correctly sealed open body with an illegal name aborts` (seven bodies) |
+| 0-RTT is left off | Test: `check_no_early_data` (`c/test/test_ngtcp2_fin.c`) |
+| Datagrams before key confirmation are dropped (row 24); expiry wakes a listen (row 30); empty open body (row 51); oversized frame (row 60) | The L3, L4, L2 and L1 tests above |

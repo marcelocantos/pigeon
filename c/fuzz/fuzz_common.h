@@ -89,7 +89,8 @@ static inline void fuzz_keypair(pigeon_keypair *kp, uint8_t seed)
 //                  the first frame of a stream queues it for accept
 //   tag & 3 == 2   a datagram
 //   tag & 3 == 3   the end of stream (tag >> 2) % (FT_PEER_STREAMS + 1)
-//                  (0 = primary): bit 4 set = reset, clear = FIN
+//                  (index 0 is the primary); tag bit 0x20 makes it a length
+//                  prefix over 1 MiB, else bit 0x10 a reset, else a clean end
 //
 // Frames are parsed up front into per-stream queues; a read pops the
 // next frame and, when the queue is empty, reports the stream's end
@@ -105,13 +106,16 @@ static inline void fuzz_keypair(pigeon_keypair *kp, uint8_t seed)
 typedef struct {
     const uint8_t *data;
     size_t         len;
+    size_t         after;   // datagrams: primary frames scripted before it
+    bool           dropped; // datagrams: discarded at key confirmation
 } ft_frame;
 
 typedef struct {
     ft_frame frames[FT_MAX_FRAMES];
     size_t   count;
     size_t   next;
-    int      end; // 0: none scripted (read fails), PIGEON_TRANSPORT_STREAM_END, or -1 (reset)
+    int      end; // 0: none scripted (read fails), PIGEON_TRANSPORT_STREAM_END, -1 (reset),
+                  // or PIGEON_TRANSPORT_FRAME_TOO_LARGE (a length prefix over 1 MiB)
     bool     seen;
     bool     write_closed;
     bool     reset;
@@ -167,13 +171,15 @@ static inline void ft_parse(fuzz_transport *t, fuzz_cursor *c)
             if (t->datagram_count < FT_MAX_DATAGRAMS) {
                 t->datagrams[t->datagram_count].data = p;
                 t->datagrams[t->datagram_count].len = got;
+                t->datagrams[t->datagram_count].after = t->primary.count;
                 t->datagram_count++;
             }
             break;
         default: {
             int k = (tag >> 2) % (FT_PEER_STREAMS + 1);
             ft_stream *s = k == 0 ? &t->primary : &t->peer[k - 1];
-            s->end = (tag & 0x10) ? -1 : PIGEON_TRANSPORT_STREAM_END;
+            s->end = (tag & 0x20) ? PIGEON_TRANSPORT_FRAME_TOO_LARGE
+                   : (tag & 0x10) ? -1 : PIGEON_TRANSPORT_STREAM_END;
             break;
         }
         }
@@ -255,11 +261,34 @@ static int ft_send_datagram(void *ud, const uint8_t *data, size_t len)
 static int ft_recv_datagram(void *ud, uint8_t *buf, size_t cap, size_t *out_len)
 {
     fuzz_transport *t = (fuzz_transport *)ud;
+    while (t->datagram_next < t->datagram_count && t->datagrams[t->datagram_next].dropped) {
+        t->datagram_next++;
+    }
     if (t->datagram_next >= t->datagram_count) return -1;
     ft_frame *f = &t->datagrams[t->datagram_next++];
     if (f->len > cap) return -1;
     if (f->len > 0) memcpy(buf, f->data, f->len);
     *out_len = f->len;
+    return 0;
+}
+
+// The responder's key confirmation (section 7): datagrams scripted before
+// the primary frame it has just read (the confirm record) are dropped;
+// those scripted after it arrive once the session exists.
+static void ft_discard_datagrams(void *ud)
+{
+    fuzz_transport *t = (fuzz_transport *)ud;
+    for (size_t i = t->datagram_next; i < t->datagram_count; i++) {
+        if (t->datagrams[i].after < t->primary.next) t->datagrams[i].dropped = true;
+    }
+}
+
+// The pairing responder's expiry bound (section 8.3): the scripted
+// transport never blocks, so the bound is accepted and never fires.
+static int ft_set_read_cap(void *ud, uint32_t timeout_ms)
+{
+    (void)ud;
+    (void)timeout_ms;
     return 0;
 }
 
@@ -275,6 +304,8 @@ static inline void ft_vtable(pigeon_transport *vt, fuzz_transport *t)
     vt->reset_stream = ft_reset_stream;
     vt->send_datagram = ft_send_datagram;
     vt->recv_datagram = ft_recv_datagram;
+    vt->discard_datagrams = ft_discard_datagrams;
+    vt->set_read_cap = ft_set_read_cap;
 }
 
 // --- After a handshake: drive the session's record layer ---

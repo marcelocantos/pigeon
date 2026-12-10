@@ -384,6 +384,18 @@ static void sw_release_stream(void *u, pigeon_stream_handle *h)
     c->active->release_stream(c->active->userdata, sw_handle(c, h));
 }
 
+static int sw_set_read_cap(void *u, uint32_t timeout_ms)
+{
+    pigeon_transport *a = ((pigeon_connection *)u)->active;
+    return a->set_read_cap ? a->set_read_cap(a->userdata, timeout_ms) : -1;
+}
+
+static void sw_discard_datagrams(void *u)
+{
+    pigeon_transport *a = ((pigeon_connection *)u)->active;
+    if (a->discard_datagrams) a->discard_datagrams(a->userdata);
+}
+
 static void sw_init(pigeon_connection *c)
 {
     c->active = pigeon_ngtcp2_as_transport(c->transport);
@@ -400,6 +412,8 @@ static void sw_init(pigeon_connection *c)
         .set_read_deadline = sw_set_read_deadline,
         .abort             = sw_abort,
         .release_stream    = sw_release_stream,
+        .set_read_cap      = sw_set_read_cap,
+        .discard_datagrams = sw_discard_datagrams,
     };
 }
 

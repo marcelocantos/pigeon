@@ -48,6 +48,11 @@ static int tests_passed = 0;
 // The expiry test waits past a token this short-lived.
 #define TEST_SHORT_TTL_SECONDS 1
 #define TEST_SHORT_TTL_WAIT_SECONDS 2
+// A listen parked on a token that expires in TEST_SHORT_TTL_SECONDS must
+// return within TEST_PARKED_BOUND_MS of the call; the alarm kills the
+// process (a red run) if it hangs instead.
+#define TEST_PARKED_BOUND_MS 3000
+#define TEST_PARKED_ALARM_SECONDS 15
 
 static const char k_relay_id[] = "0123456789abcdef0123456789abcdef"; // relay-assigned: 32 hex
 static const char k_relay_url[] = "https://relay.example.com/p"; // 75 + 32 + 27: not a multiple of 3
@@ -811,6 +816,73 @@ out:
     ctl_pair_free(p);
 }
 
+// 🎯T97.11 L4, section 8.3: a responder parked before the first byte is
+// woken at token expiry and fails with the token-expired error. The
+// handshake deadline does not run before the first byte, so only the
+// expiry can end this wait; a hang is the failure, and the alarm turns
+// it into one.
+static void test_expiry_wakes_parked_listen(void)
+{
+    TEST("pairing expiry: a listen parked before the first byte wakes at expiry");
+    fixture f;
+    ctl_pair *p = ctl_pair_new();
+    uint64_t expiry = now_seconds() + TEST_SHORT_TTL_SECONDS;
+    CHECK(fixture_init(&f, expiry) == 0, "fixture");
+    pigeon_stream_handle *rp = NULL;
+    p->end[0].vt.open_stream(&p->end[0], &rp);
+    pigeon_stream_handle *res_primary = NULL;
+    p->end[1].vt.accept_stream(&p->end[1], &res_primary);
+    pigeon_pairing_args ra = {.token = f.res_token, .identity = &f.res_id,
+                              .transport = &p->end[1].vt, .primary = res_primary};
+    CHECK(pigeon_pairing_responder_new(&ra, &f.res) == PIGEON_OK, "new");
+    alarm(TEST_PARKED_ALARM_SECONDS);
+    uint64_t t0 = ctl_now_ns();
+    int rv = pigeon_pairing_read_message1(f.res); // no peer ever sends
+    alarm(0);
+    CHECK(rv == PIGEON_ERR_TOKEN_EXPIRED, "token expired");
+    CHECK(now_seconds() >= expiry, "not before the expiry");
+    CHECK(ctl_ms_since(t0) < TEST_PARKED_BOUND_MS, "within a second or so of the expiry");
+    CHECK(p->end[1].cap_arms == 1 && p->end[1].cap_ms <= TEST_SHORT_TTL_SECONDS * 1000u,
+          "the read was capped at the time left to expiry");
+    CHECK(p->end[1].armed_flags == PIGEON_TRANSPORT_DEADLINE_FROM_FIRST_BYTE,
+          "the handshake deadline stays armed from the first byte");
+    CHECK(p->aborted && p->abort_code == PIGEON_ABORT_ERROR_CODE, "aborted with 0x1");
+    CHECK(p->end[1].cap_ns == 0 && p->end[1].cap_clears >= 1, "the cap is cleared on abort");
+    CHECK(pigeon_pairing_aborted(f.res) && !pigeon_pairing_token_used(f.res_token), "psk not consumed");
+    PASS();
+out:
+    alarm(0);
+    fixture_free(&f);
+    ctl_pair_free(p);
+}
+
+// A wake with the token still valid is a timeout, not an expiry: the
+// handshake deadline firing first keeps its own error.
+static void test_cap_does_not_relabel_timeouts(void)
+{
+    TEST("pairing expiry: a timeout before the expiry stays a timeout");
+    fixture f;
+    ctl_pair *p = ctl_pair_new();
+    CHECK(fixture_init(&f, now_seconds() + TEST_TOKEN_TTL_SECONDS) == 0, "fixture");
+    pigeon_stream_handle *ip = NULL, *rp = NULL;
+    p->end[0].vt.open_stream(&p->end[0], &ip);
+    p->end[1].vt.accept_stream(&p->end[1], &rp);
+    pigeon_pairing_args ia = {.token = f.ini_token, .identity = &f.ini_id,
+                              .transport = &p->end[0].vt, .primary = ip};
+    pigeon_pairing_args ra = {.token = f.res_token, .identity = &f.res_id,
+                              .transport = &p->end[1].vt, .primary = rp};
+    CHECK(pigeon_pairing_initiator_new(&ia, &f.ini) == PIGEON_OK &&
+          pigeon_pairing_responder_new(&ra, &f.res) == PIGEON_OK, "new");
+    CHECK(pigeon_pairing_write_message1(f.ini) == PIGEON_OK, "message 1");
+    CHECK(pigeon_pairing_handshake(f.res) == PIGEON_ERR_TIMEOUT, "the deadline, not the expiry");
+    CHECK(p->end[1].cap_arms >= 1 && p->end[1].cap_ms > TEST_SHORT_TTL_SECONDS * 1000u,
+          "capped at the far expiry");
+    PASS();
+out:
+    fixture_free(&f);
+    ctl_pair_free(p);
+}
+
 int main(void)
 {
     if (sodium_init() < 0) {
@@ -833,6 +905,8 @@ int main(void)
     test_record_codec();
     test_deadline_responder();
     test_deadline_initiator();
+    test_expiry_wakes_parked_listen();
+    test_cap_does_not_relabel_timeouts();
 
     printf("\n%d/%d tests passed\n", tests_passed, tests_run);
     return tests_passed == tests_run ? 0 : 1;
