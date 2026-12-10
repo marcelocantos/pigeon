@@ -10,6 +10,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/marcelocantos/pigeon"
 )
 
 // A UDP echo socket stands in for the QUIC listener: every datagram framed
@@ -39,7 +41,7 @@ func TestDatagramTunnelRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	go serveDatagramTunnel(ln, echo.LocalAddr().(*net.UDPAddr), 4, 4)
+	go serveDatagramTunnel(ln, echo.LocalAddr().(*net.UDPAddr), nil, 4, 4)
 
 	roundTrip := func(c net.Conn, payload []byte) {
 		t.Helper()
@@ -113,7 +115,7 @@ func TestDatagramTunnelClosesOnZeroLengthFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	go serveDatagramTunnel(ln, quic.LocalAddr().(*net.UDPAddr), 2, 2)
+	go serveDatagramTunnel(ln, quic.LocalAddr().(*net.UDPAddr), nil, 2, 2)
 
 	c, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
@@ -161,7 +163,7 @@ func TestDatagramTunnelClosesWithoutListenerReplies(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	go serveDatagramTunnel(ln, quic.LocalAddr().(*net.UDPAddr), 2, 2)
+	go serveDatagramTunnel(ln, quic.LocalAddr().(*net.UDPAddr), nil, 2, 2)
 
 	c, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
@@ -204,7 +206,7 @@ func TestDatagramTunnelPerSourceLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	go serveDatagramTunnel(ln, quic.LocalAddr().(*net.UDPAddr), 8, 1)
+	go serveDatagramTunnel(ln, quic.LocalAddr().(*net.UDPAddr), nil, 8, 1)
 
 	first, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
@@ -220,5 +222,68 @@ func TestDatagramTunnelPerSourceLimit(t *testing.T) {
 	second.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if _, err := second.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatalf("a second connection from one source: read gave %v, want EOF", err)
+	}
+}
+
+// The tunnel enters each connection's UDP socket in the relay's source
+// map under the TCP peer's address (🎯T97.16), and takes it out when the
+// connection ends, so the QUIC server's per-source limit counts the peer.
+func TestDatagramTunnelNamesItsPeer(t *testing.T) {
+	echo, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	froms := make(chan net.Addr, 4)
+	go func() {
+		buf := make([]byte, tunnelMaxDatagram)
+		for {
+			_, from, err := echo.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			froms <- from
+		}
+	}()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	sources := &pigeon.TunnelSources{}
+	go serveDatagramTunnel(ln, echo.LocalAddr().(*net.UDPAddr), sources, 4, 4)
+
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Write(append(binary.BigEndian.AppendUint16(nil, 5), "hello"...)); err != nil {
+		t.Fatal(err)
+	}
+	var from net.Addr
+	select {
+	case from = <-froms:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the datagram never reached the listener")
+	}
+	real, ok := sources.Lookup(from)
+	if !ok {
+		t.Fatalf("the tunnel socket %v is not in the source map", from)
+	}
+	if real.String() != c.LocalAddr().String() {
+		t.Fatalf("the source map names %v for the TCP peer %v", real, c.LocalAddr())
+	}
+
+	c.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, ok := sources.Lookup(from); !ok {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the source map kept a closed tunnel connection")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

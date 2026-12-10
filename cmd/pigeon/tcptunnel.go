@@ -12,6 +12,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"github.com/marcelocantos/pigeon"
 )
 
 // TCP datagram tunnel: a fallback for networks that drop or throttle UDP to
@@ -48,7 +50,10 @@ var (
 // relaying each to the raw QUIC listener at quicAddr. At most maxConns
 // connections are served at once, and at most maxPerSource from one
 // source (an IPv4 address or IPv6 /64); further ones are closed on accept.
-func serveDatagramTunnel(ln net.Listener, quicAddr *net.UDPAddr, maxConns, maxPerSource int) {
+// Each connection's UDP socket is entered in sources, so the QUIC
+// server's own per-source limit counts the TCP peer and not the relay's
+// address (🎯T97.16). sources may be nil.
+func serveDatagramTunnel(ln net.Listener, quicAddr *net.UDPAddr, sources *pigeon.TunnelSources, maxConns, maxPerSource int) {
 	slots := make(chan struct{}, maxConns)
 	var mu sync.Mutex
 	perSource := make(map[string]int)
@@ -86,7 +91,7 @@ func serveDatagramTunnel(ln net.Listener, quicAddr *net.UDPAddr, maxConns, maxPe
 			go func() {
 				defer func() { <-slots }()
 				defer release()
-				relayTunnelConn(c, quicAddr)
+				relayTunnelConn(c, quicAddr, sources)
 			}()
 		default:
 			release()
@@ -111,7 +116,7 @@ func tunnelSourceKey(addr net.Addr) string {
 
 // relayTunnelConn pumps datagrams between one tunnel connection and the QUIC
 // listener until either side fails.
-func relayTunnelConn(c net.Conn, quicAddr *net.UDPAddr) {
+func relayTunnelConn(c net.Conn, quicAddr *net.UDPAddr, sources *pigeon.TunnelSources) {
 	defer c.Close()
 	uc, err := net.DialUDP("udp", nil, quicAddr)
 	if err != nil {
@@ -119,6 +124,9 @@ func relayTunnelConn(c net.Conn, quicAddr *net.UDPAddr) {
 		return
 	}
 	defer uc.Close()
+	// Before the first datagram, so the QUIC server never sees this
+	// socket as anything but the TCP peer's.
+	defer sources.Register(uc.LocalAddr(), c.RemoteAddr())()
 	remote := c.RemoteAddr().String()
 	slog.Info("tcp tunnel: connection open", "remote", remote)
 

@@ -109,6 +109,10 @@ type QUICServer struct {
 	listener  *quic.Listener
 	conn      net.PacketConn
 	tlsConfig *tls.Config
+	// Tunnel, when set before Serve, names the real peer behind each
+	// connection that arrives through the TCP tunnel, so the per-source
+	// limit counts that peer and not the relay's own address.
+	Tunnel *TunnelSources
 }
 
 // NewQUICServer creates a raw QUIC relay server. The hub is shared with
@@ -184,7 +188,7 @@ func (s *QUICServer) handleConnection(conn *quic.Conn) {
 	// slot lasts until the key proof (register, listen) or the backend's
 	// admission verdict (connect).
 	lim := s.hub.lim()
-	releaseSource := s.hub.sources.take(sourceKey(conn.RemoteAddr()), lim.MaxPerSource)
+	releaseSource := s.hub.sources.take(sourceKey(s.Tunnel.resolve(conn.RemoteAddr())), lim.MaxPerSource)
 	if releaseSource == nil {
 		slog.Warn("quic: refusing connection", "err", errRelayBusy, "reason", "source ceiling")
 		conn.CloseWithError(1, "relay at capacity")
