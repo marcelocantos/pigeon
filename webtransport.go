@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/marcelocantos/pigeon/cwire"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/webtransport-go"
@@ -153,7 +154,9 @@ func readMessage(stream io.Reader) ([]byte, error) {
 	}
 	length := binary.BigEndian.Uint32(hdr[:])
 	if length > maxMessageSize {
-		return nil, fmt.Errorf("message too large: %d > %d", length, maxMessageSize)
+		// Section 4: refused before anything is allocated. A session's C core
+		// aborts on this error (cwire.ErrFrameTooLarge).
+		return nil, fmt.Errorf("message too large: %d > %d: %w", length, maxMessageSize, cwire.ErrFrameTooLarge)
 	}
 	buf := make([]byte, length)
 	if _, err := io.ReadFull(stream, buf); err != nil {

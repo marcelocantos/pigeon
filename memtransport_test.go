@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -287,6 +288,9 @@ type testPairArgs struct {
 	datagrams map[string]uint64
 	streams   []string // backend allowlist
 	route     string
+	// backendAborts, when set, counts the times the backend's session
+	// closes its carrier with the v2 abort (application error 0x1).
+	backendAborts *atomic.Int32
 }
 
 func testSessionPair(t *testing.T, a *testPairArgs) (client, backend *Session, cc, bc *memConn) {
@@ -297,6 +301,10 @@ func testSessionPair(t *testing.T, a *testPairArgs) (client, backend *Session, c
 	cid, bid := testIdentity(t, "client"), testIdentity(t, "backend")
 	crec, brec := testRecords(t, cid, bid, "mem://relay")
 	ctr, btr, cc, bc := newMemCarrierPair()
+	if a.backendAborts != nil {
+		prev := btr.abort
+		btr.abort = func() error { a.backendAborts.Add(1); return prev() }
+	}
 
 	cctx, ccancel := context.WithCancel(context.Background())
 	bctx, bcancel := context.WithCancel(context.Background())

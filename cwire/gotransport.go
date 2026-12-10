@@ -21,6 +21,7 @@ package cwire
 // extern int cwireGoSendDatagram(void *udata, uint8_t *data, size_t len);
 // extern int cwireGoRecvDatagram(void *udata, uint8_t *buf, size_t buf_len, size_t *out_len);
 // extern void cwireGoAbort(void *udata, uint64_t app_error_code);
+// extern void cwireGoDiscardDatagrams(void *udata);
 //
 // // Defined in cwire_pigeon.c.
 // extern void cwire_make_go_transport(void *udata, pigeon_transport *out);
@@ -56,8 +57,9 @@ import (
 //
 // Each message is one frame (a 4-byte big-endian length prefix on the
 // wire, docs/protocol-v2.md section 4). RecvOnStream returns io.EOF for
-// a clean end of the peer's direction (FIN) at a frame boundary and any
-// other error for a reset or failure. CloseStream ends this side's
+// a clean end of the peer's direction (FIN) at a frame boundary, an error
+// wrapping ErrFrameTooLarge for a length over 1 MiB and any other error for
+// a reset or failure. CloseStream ends this side's
 // direction (FIN) and must leave the receive direction readable;
 // ResetStream aborts both directions.
 type GoTransport interface {
@@ -69,6 +71,21 @@ type GoTransport interface {
 	ResetStream(handle unsafe.Pointer) error
 	SendDatagram(payload []byte) error
 	RecvDatagram() ([]byte, error)
+}
+
+// ErrFrameTooLarge is what RecvOnStream returns (wrapped is fine) for a
+// frame whose length prefix is over 1 MiB (docs/protocol-v2.md section 4).
+// The C core aborts the session on it (section 14), in a stream read, a
+// peer stream's first frame and the primary stream alike; any other
+// RecvOnStream failure only resets that stream.
+var ErrFrameTooLarge = errors.New("pigeon: frame length over 1 MiB")
+
+// DatagramDiscarder is implemented by a GoTransport that queues received
+// datagrams: the core calls DiscardDatagrams once on the responder, when
+// the confirm record verifies, and every datagram received before then is
+// dropped, not delivered afterwards (section 7).
+type DatagramDiscarder interface {
+	DiscardDatagrams()
 }
 
 // Aborter is implemented by a GoTransport whose connection the C core can
@@ -198,6 +215,9 @@ func cwireGoRecvOnStream(udata unsafe.Pointer, h *C.pigeon_stream_handle, buf *C
 		// truncation unless a verified close record came first.
 		return C.PIGEON_TRANSPORT_STREAM_END
 	}
+	if errors.Is(err, ErrFrameTooLarge) {
+		return C.PIGEON_TRANSPORT_FRAME_TOO_LARGE
+	}
 	if err != nil {
 		return -1
 	}
@@ -258,6 +278,13 @@ func cwireGoRecvDatagram(udata unsafe.Pointer, buf *C.uint8_t, buflen C.size_t, 
 	}
 	*outlen = C.size_t(len(msg))
 	return 0
+}
+
+//export cwireGoDiscardDatagrams
+func cwireGoDiscardDatagrams(udata unsafe.Pointer) {
+	if d, ok := recoverGoTransport(udata).(DatagramDiscarder); ok {
+		d.DiscardDatagrams()
+	}
 }
 
 //export cwireGoAbort

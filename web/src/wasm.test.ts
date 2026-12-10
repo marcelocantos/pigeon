@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
-import { CoreToken, Identity, loadCore, PigeonError, Status } from "./core.js";
+import { CoreConn, CoreToken, Identity, loadCore, PigeonError, Status } from "./core.js";
 import { Datagram, MAX_DATAGRAM_QUEUE, pair } from "./relay.js";
 
 const REPO = path.resolve(import.meta.dirname, "../..");
@@ -101,6 +101,28 @@ describe("Datagram queue", () => {
       d.deliver({ msgID: 0, index: 0, total: 1, payload: Uint8Array.of(i) });
     }
     assert.equal(d.dropped, 10);
+  });
+});
+
+// 🎯T97.11 L3, section 7: the transport's discard_datagrams hook drops the
+// datagrams queued before key confirmation and nothing that arrives after
+// it. The web SDK only initiates, so the core never calls the hook on this
+// transport; it is implemented (and driven here through the vtable) so a
+// responder driver on it is correct.
+describe("datagrams before key confirmation", () => {
+  it("are dropped by the transport's discard hook, later ones are kept", async () => {
+    const m = await loadCore();
+    const conn = new CoreConn(m);
+    try {
+      for (let i = 0; i < 5; i++) assert.ok(conn.pushDatagram(Uint8Array.of(i)));
+      assert.equal(conn.datagramsQueued, 5);
+      conn.discardDatagrams();
+      assert.equal(conn.datagramsQueued, 0, "the early datagrams are dropped");
+      assert.ok(conn.pushDatagram(Uint8Array.of(9)));
+      assert.equal(conn.datagramsQueued, 1, "one that arrives afterwards is kept");
+    } finally {
+      conn.free();
+    }
   });
 });
 
