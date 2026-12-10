@@ -7,14 +7,12 @@
 // A TLC run that reports no invariant violated proves nothing if the
 // behaviour the invariants talk about never happens. Pigeon's first
 // pairing model (681c231, March 2026) passed seven invariants over
-// 420,488 states while its server never left Idle. So for each model
-// tlcgate runs TLC twice:
-//
-//  1. the model with its own cfg, which must complete with no error;
-//  2. a witness run over the same state space: every witness (see
-//     deriveWitnesses) becomes an always-true invariant that prints a
-//     marker when a state first satisfies it, and every witness must be
-//     reported reached.
+// 420,488 states while its server never left Idle. So tlcgate runs TLC
+// on each model with its own cfg plus one invariant per witness (see
+// deriveWitnesses). A witness invariant always holds; it prints a marker
+// the first time a state satisfies the witness. The run must complete
+// with no error, so the model's own invariants and properties hold, and
+// every witness must be reported reached.
 //
 // A witness that is not reached fails the gate unless the model's cfg
 // declares it out of scope with a reason:
@@ -49,13 +47,12 @@ import (
 type checkArgs struct {
 	jar     string
 	model   string // path to Model.tla
-	workers string // TLC -workers for both runs
-
+	workers string // TLC -workers
 }
 
 type result struct {
 	model       string
-	states      string // distinct states of the model run
+	states      string // distinct states TLC found
 	elapsed     time.Duration
 	witnesses   []witness
 	reached     map[string]bool
@@ -111,18 +108,6 @@ func check(a checkArgs) (*result, error) {
 		return nil, err
 	}
 
-	// 1. The model as configured.
-	start := time.Now()
-	out, _ := runTLC(dir, jar, "", "-workers", a.workers, "-metadir", filepath.Join(tmp, "model"), "-config", cfgPath, model)
-	r := &result{model: base, elapsed: time.Since(start), witnesses: ws, reached: map[string]bool{}}
-	if !strings.Contains(out, "Model checking completed. No error has been found.") || strings.Contains(out, "\nError:") {
-		return r, fmt.Errorf("TLC did not pass %s:\n%s", base, out)
-	}
-	if mm := distinctRe.FindStringSubmatch(out); mm != nil {
-		r.states = mm[1]
-	}
-
-	// 2. The witness run.
 	vtla, vcfg := vacuityModule(base, cfg, ws)
 	if err := os.WriteFile(filepath.Join(tmp, "TLCGateVacuity.tla"), []byte(vtla), 0o644); err != nil {
 		return nil, err
@@ -130,12 +115,15 @@ func check(a checkArgs) (*result, error) {
 	if err := os.WriteFile(filepath.Join(tmp, "TLCGateVacuity.cfg"), []byte(vcfg), 0o644); err != nil {
 		return nil, err
 	}
-	out, _ = runTLC(tmp, jar, dir, "-workers", a.workers, "-metadir", filepath.Join(tmp, "witness"),
+	start := time.Now()
+	out, _ := runTLC(tmp, jar, dir, "-workers", a.workers, "-metadir", filepath.Join(tmp, "states"),
 		"-config", "TLCGateVacuity.cfg", "TLCGateVacuity.tla")
-	if !strings.Contains(out, "Model checking completed. No error has been found.") || strings.Contains(out, "\nError:") ||
-		!distinctRe.MatchString(out) {
-		return r, fmt.Errorf("witness run of %s failed:\n%s\n--- wrapper module ---\n%s", base, out, vtla)
+	r := &result{model: base, elapsed: time.Since(start), witnesses: ws, reached: map[string]bool{}}
+	mm := distinctRe.FindStringSubmatch(out)
+	if !strings.Contains(out, "Model checking completed. No error has been found.") || strings.Contains(out, "\nError:") || mm == nil {
+		return r, fmt.Errorf("TLC did not pass %s:\n%s\n--- wrapper module ---\n%s", base, out, vtla)
 	}
+	r.states = mm[1]
 	for _, mm := range reachedRe.FindAllStringSubmatch(out, -1) {
 		k, _ := strconv.Atoi(mm[1])
 		if k >= 1 && k <= len(ws) {

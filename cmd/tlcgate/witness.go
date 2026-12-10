@@ -130,13 +130,14 @@ func deriveWitnesses(m *module, cfg *tlcConfig) ([]witness, error) {
 	return ws, nil
 }
 
-// vacuityModule writes the wrapper module and cfg for the witness run.
-// Each witness k becomes an invariant that always holds but prints a
-// marker the first time a state satisfies the witness (a TLC register
-// remembers the hit, per worker), so the run reports each reachable
-// witness a bounded number of times and is never stopped by a
-// violation. TLC checks every invariant on every distinct state, so a
-// witness that holds in any reachable state is reported.
+// vacuityModule writes the wrapper module and cfg TLC runs. The cfg is
+// the model's own, with each witness k added as an invariant that always
+// holds but prints a marker the first time a state satisfies the witness
+// (a TLC register remembers the hit, per worker, so each reachable
+// witness is reported a bounded number of times). TLC checks every
+// invariant on every distinct state, so a witness that holds in any
+// reachable state is reported, and the model's own invariants are checked
+// over the same states in the same run.
 func vacuityModule(model string, cfg *tlcConfig, ws []witness) (tla, cfgText string) {
 	var b strings.Builder
 	b.WriteString("---- MODULE TLCGateVacuity ----\n")
@@ -151,8 +152,11 @@ func vacuityModule(model string, cfg *tlcConfig, ws []witness) (tla, cfgText str
 	b.WriteString("====\n")
 
 	var c strings.Builder
-	c.WriteString(cfg.without("INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES", "CHECK_DEADLOCK", "POSTCONDITION", "ALIAS"))
-	c.WriteString("CHECK_DEADLOCK FALSE\nINVARIANTS\n")
+	c.WriteString(cfg.without("INVARIANT", "INVARIANTS"))
+	c.WriteString("INVARIANTS\n")
+	for _, inv := range cfg.invariants() {
+		fmt.Fprintf(&c, "  %s\n", inv)
+	}
 	for i := range ws {
 		fmt.Fprintf(&c, "  TLCGate_V%d\n", i+1)
 	}
