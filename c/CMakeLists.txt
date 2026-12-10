@@ -5,6 +5,9 @@ cmake_minimum_required(VERSION 3.20)
 project(pigeon C)
 
 set(CMAKE_C_STANDARD 11)
+# Position-independent objects, so the library links into PIE executables
+# and shared objects without text relocations (🎯T97.5).
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # option() is for booleans: a value given to it is a help string's
 # default and the variable becomes ON/OFF. These are values, so cache

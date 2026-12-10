@@ -561,14 +561,24 @@ bullseye-prereq: $(SODIUM_SENTINEL)
 # 🎯T97.5: the C core's hardening checks, which make bullseye runs:
 #   check-fuzz-surface   every attack-surface entry point has a fuzz harness
 #   check-secrets        no variable-time comparison; key material wiped
-.PHONY: c-security check-fuzz-surface check-secrets
-c-security: check-fuzz-surface check-secrets
+#   check-hardening-tests  the hardening inspector fails on each missing flag
+# check-hardening (below) inspects built artifacts and is not part of it.
+.PHONY: c-security check-fuzz-surface check-secrets check-hardening-tests check-hardening
+c-security: check-fuzz-surface check-secrets check-hardening-tests
 
 check-fuzz-surface:
 	python3 -I scripts/check-fuzz-surface.py
 
 check-secrets:
 	python3 -I scripts/check-secrets.py
+
+check-hardening-tests:
+	python3 -I scripts/tests/test_check_hardening.py
+
+# Builds the artifacts that ship (the relay, the C library, and the
+# Android .so per ABI that has its vendored deps) and inspects them.
+check-hardening:
+	bash scripts/check-hardening-build.sh
 
 # Symbolic models of the v2 handshake (formal/proverif/): every lemma
 # proved on the base models and falsified on its mutant. Needs OCaml to

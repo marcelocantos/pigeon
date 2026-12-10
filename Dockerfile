@@ -53,8 +53,11 @@ COPY cmd/pigeon/ cmd/pigeon/
 # resolver and user lookup in Go), so the runtime image needs no libc.
 ARG VERSION=dev
 ARG COMMIT=
-RUN CGO_ENABLED=1 go build -trimpath -tags netgo,osusergo \
-    -ldflags "-linkmode external -extldflags -static -X main.version=${VERSION} -X github.com/marcelocantos/pigeon.Commit=${COMMIT}" \
+# 🎯T97.5: a static position-independent executable, with full RELRO and a
+# non-executable stack. scripts/check-hardening.py inspects the built file
+# (ci.yml: hardening).
+RUN CGO_ENABLED=1 go build -trimpath -buildmode=pie -tags netgo,osusergo \
+    -ldflags "-linkmode external -extldflags '-static-pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack' -X main.version=${VERSION} -X github.com/marcelocantos/pigeon.Commit=${COMMIT}" \
     -o /pigeon ./cmd/pigeon \
  && setcap cap_net_bind_service=+ep /pigeon \
  && mkdir -p /rootfs/data/certmagic

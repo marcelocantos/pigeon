@@ -119,7 +119,16 @@ jobs:
           CGO_ENABLED: "1"
           VERSION: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
-          go build -ldflags "-X main.version=${VERSION}" -o pigeon ./cmd/pigeon
+          # 🎯T97.5: position-independent everywhere; on Linux also full
+          # RELRO and a non-executable stack (Apple's linker has no -z).
+          # The core's stack protection and fortified calls come from
+          # cwire's #cgo CFLAGS. scripts/check-hardening.py (ci.yml)
+          # inspects the result.
+          EXTLD=""
+          if [ "${{ matrix.os }}" = linux ]; then
+            EXTLD="-Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack"
+          fi
+          go build -buildmode=pie -ldflags "-X main.version=${VERSION} -extldflags '${EXTLD}'" -o pigeon ./cmd/pigeon
 
       # The binary carries its toolchain's stdlib; a source scan does not
       # see stdlib advisories against the Go release that built it.

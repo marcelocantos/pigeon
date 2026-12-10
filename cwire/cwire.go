@@ -13,6 +13,7 @@
 package cwire
 
 // #cgo CFLAGS: -I${SRCDIR}/../dist -I${SRCDIR}/../c/src -DPIGEON_CRYPTO_LIBSODIUM
+// #cgo CFLAGS: -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
 // #cgo pkg-config: libsodium
 // #include <stdlib.h>
 // #include <string.h>
