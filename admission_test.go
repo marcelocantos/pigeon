@@ -9,6 +9,8 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -532,5 +534,71 @@ func TestAdmissionRelayChecksLength(t *testing.T) {
 	}
 	if n := r.hub.listens.n.Load(); n != 1 {
 		t.Fatalf("relay holds %d parked listens, want 1", n)
+	}
+}
+
+// sendsRetry sends a QUIC v1 Initial from a fresh UDP socket to addr and
+// reports whether the listener answered with a Retry (RFC 9000 section
+// 17.2.5: a long header with packet type 3). A listener that validates
+// every new source answers an unvalidated Initial with a Retry and
+// nothing else; one that does not tries the handshake instead (and,
+// for this undecryptable Initial, sends nothing).
+func sendsRetry(t *testing.T, addr string) bool {
+	t.Helper()
+	raddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := net.DialUDP("udp", nil, raddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	const minInitial = 1200         // RFC 9000 section 14.1
+	pkt := []byte{0xc3, 0, 0, 0, 1} // long header, Initial, 4-byte packet number; version 1
+	dcid, scid := make([]byte, 8), make([]byte, 8)
+	_, _ = rand.Read(dcid)
+	_, _ = rand.Read(scid)
+	pkt = append(pkt, byte(len(dcid)))
+	pkt = append(pkt, dcid...)
+	pkt = append(pkt, byte(len(scid)))
+	pkt = append(pkt, scid...)
+	pkt = append(pkt, 0) // no token
+	rest := minInitial - len(pkt) - 2
+	pkt = append(pkt, 0x40|byte(rest>>8), byte(rest)) // 2-byte varint length
+	body := make([]byte, rest)
+	_, _ = rand.Read(body)
+	pkt = append(pkt, body...)
+	if _, err := c.Write(pkt); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 2048)
+	n, err := c.Read(buf)
+	if err != nil {
+		return false
+	}
+	return n > 0 && buf[0]&0xf0 == 0xf0
+}
+
+// TestListenersValidateSourceAddresses: both relay listeners and the
+// backend's LAN listener answer a first Initial from an unvalidated
+// source with a Retry (🎯T97.7), so a spoofed source gets no handshake
+// work, no state and no amplification.
+func TestListenersValidateSourceAddresses(t *testing.T) {
+	relays := startLimitedTestRelays(t, Auth{}, RelayLimits{})
+	for _, r := range relays {
+		host := strings.TrimPrefix(r.url, "https://")
+		if !sendsRetry(t, host) {
+			t.Errorf("%s: no Retry for an unvalidated source", r.name)
+		}
+	}
+	lan, err := NewLANServer("127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lan.Close()
+	if !sendsRetry(t, lan.listener.Addr().String()) {
+		t.Error("LAN listener: no Retry for an unvalidated source")
 	}
 }
