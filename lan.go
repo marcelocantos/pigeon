@@ -13,6 +13,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -65,6 +66,8 @@ const (
 //	})
 type LANServer struct {
 	listener *quic.Listener
+	tr       *quic.Transport
+	conn     *net.UDPConn
 	addr     string // "ip:port" on the LAN
 	certHash []byte // SHA-256 of DER cert for browser serverCertificateHashes
 	mu       sync.Mutex
@@ -109,13 +112,27 @@ func newLANServer(addr string, tlsConfig *tls.Config, verifyTimeout time.Duratio
 		tlsConfig.NextProtos = []string{"pigeon-lan"}
 	}
 
-	listener, err := quic.ListenAddr(addr, tlsConfig, &quic.Config{
+	udpAddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("LAN listen: %w", err)
+	}
+	conn, err := net.ListenUDP("udp", udpAddr)
+	if err != nil {
+		return nil, fmt.Errorf("LAN listen: %w", err)
+	}
+	// As on the relay (🎯T97.7): a source address is validated with a
+	// Retry before the listener does any handshake work or keeps any
+	// state for it, so a spoofed source can neither load it nor make it
+	// amplify traffic.
+	tr := &quic.Transport{Conn: conn, VerifySourceAddress: validateEverySource}
+	listener, err := tr.Listen(tlsConfig, &quic.Config{
 		EnableDatagrams:      true,
 		MaxIdleTimeout:       60 * time.Second,
 		KeepAlivePeriod:      10 * time.Second,
 		HandshakeIdleTimeout: 30 * time.Second,
 	})
 	if err != nil {
+		_ = conn.Close()
 		return nil, fmt.Errorf("LAN listen: %w", err)
 	}
 
@@ -137,6 +154,8 @@ func newLANServer(addr string, tlsConfig *tls.Config, verifyTimeout time.Duratio
 
 	s := &LANServer{
 		listener: listener,
+		tr:       tr,
+		conn:     conn,
 		addr:     advertised,
 		certHash: certHash,
 		conns:    make(map[string]*pendingLAN),
@@ -160,7 +179,12 @@ func (s *LANServer) CertHash() []byte { return s.certHash }
 
 // Close stops the LAN server.
 func (s *LANServer) Close() error {
-	return s.listener.Close()
+	err := s.listener.Close()
+	_ = s.tr.Close()
+	if cerr := s.conn.Close(); cerr != nil && err == nil && !errors.Is(cerr, net.ErrClosed) {
+		err = cerr
+	}
+	return err
 }
 
 // RegisterPending records a challenge for a pending LAN upgrade keyed by

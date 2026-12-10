@@ -164,8 +164,10 @@ func main() {
 	certValidity := flag.Int("cert-validity", 365, "self-signed certificate validity in days (use ≤14 for WebTransport serverCertificateHashes)")
 	defLimits := pigeon.DefaultRelayLimits()
 	greetingTimeout := flag.Duration("greeting-timeout", defLimits.GreetingTimeout, "time a new connection has to send its greeting")
-	firstMessageTimeout := flag.Duration("first-message-timeout", defLimits.FirstMessageTimeout, "time a matched client has to send its first message")
-	maxHandshaking := flag.Int("max-handshaking", defLimits.MaxHandshaking, "connections allowed in the greeting or key-proof phase at once")
+	firstMessageTimeout := flag.Duration("first-message-timeout", defLimits.FirstMessageTimeout, "time a connecting client has to send handshake message 1 after the admission challenge")
+	admitTimeout := flag.Duration("admit-timeout", defLimits.AdmitTimeout, "time a backend has to admit or refuse a connect's message 1")
+	maxHandshaking := flag.Int("max-handshaking", defLimits.MaxHandshaking, "connections allowed in the greeting, key-proof or message 1 phase at once")
+	maxPerSource := flag.Int("max-per-source", defLimits.MaxPerSource, "unauthenticated connections allowed per source address (IPv4) or /64 (IPv6)")
 	maxInstances := flag.Int("max-instances", defLimits.MaxInstances, "registered instances allowed")
 	maxListens := flag.Int("max-listens", defLimits.MaxListens, "parked backend listens allowed across all instances")
 	maxListensPerInstance := flag.Int("max-listens-per-instance", defLimits.MaxListensPerInstance, "parked backend listens allowed per instance")
@@ -288,8 +290,10 @@ func main() {
 	srv.SetLimits(pigeon.RelayLimits{
 		GreetingTimeout:       *greetingTimeout,
 		FirstMessageTimeout:   *firstMessageTimeout,
+		AdmitTimeout:          *admitTimeout,
 		MaxGreetingSize:       defLimits.MaxGreetingSize,
 		MaxHandshaking:        *maxHandshaking,
+		MaxPerSource:          *maxPerSource,
 		MaxInstances:          *maxInstances,
 		MaxListens:            *maxListens,
 		MaxListensPerInstance: *maxListensPerInstance,
@@ -400,7 +404,7 @@ func main() {
 		}
 		slog.Info("tcp tunnel listening", "addr", tln.Addr().String(), "quic", quicTarget.String())
 		// Each bridge joins two connections; handshaking ones come on top.
-		go serveDatagramTunnel(tln, quicTarget, 2*(*maxBridges)+*maxHandshaking)
+		go serveDatagramTunnel(tln, quicTarget, 2*(*maxBridges)+*maxHandshaking, *maxPerSource)
 	}
 
 	// Start raw QUIC server in background.

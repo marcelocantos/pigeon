@@ -31,16 +31,27 @@ import (
 const (
 	tunnelMaxDatagram = 65535
 	tunnelFrameHeader = 2
-	// QUIC's own idle timeout is shorter; this only reaps a TCP peer that
-	// went silent without closing.
-	tunnelIdleTimeout = 5 * time.Minute
+)
+
+// Tunnel liveness is keyed on traffic coming back from the QUIC listener,
+// which answers only valid packets (🎯T97.7): junk from the TCP peer keeps
+// nothing alive. A connection whose listener has not answered within
+// tunnelFirstReply is closed, and so is one whose listener has been
+// silent for tunnelIdle (QUIC's own keepalives, every 10 s, keep a live
+// connection well inside it). Variables so a test can shorten them.
+var (
+	tunnelFirstReply = 10 * time.Second
+	tunnelIdle       = 2 * time.Minute
 )
 
 // serveDatagramTunnel accepts tunnel connections on ln until it is closed,
 // relaying each to the raw QUIC listener at quicAddr. At most maxConns
-// connections are served at once; further ones are closed on accept.
-func serveDatagramTunnel(ln net.Listener, quicAddr *net.UDPAddr, maxConns int) {
+// connections are served at once, and at most maxPerSource from one
+// source (an IPv4 address or IPv6 /64); further ones are closed on accept.
+func serveDatagramTunnel(ln net.Listener, quicAddr *net.UDPAddr, maxConns, maxPerSource int) {
 	slots := make(chan struct{}, maxConns)
+	var mu sync.Mutex
+	perSource := make(map[string]int)
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -51,17 +62,51 @@ func serveDatagramTunnel(ln net.Listener, quicAddr *net.UDPAddr, maxConns int) {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
+		src := tunnelSourceKey(c.RemoteAddr())
+		mu.Lock()
+		full := perSource[src] >= maxPerSource
+		if !full {
+			perSource[src]++
+		}
+		mu.Unlock()
+		if full {
+			slog.Warn("tcp tunnel: source limit reached", "remote", c.RemoteAddr().String())
+			c.Close()
+			continue
+		}
+		release := func() {
+			mu.Lock()
+			if perSource[src]--; perSource[src] <= 0 {
+				delete(perSource, src)
+			}
+			mu.Unlock()
+		}
 		select {
 		case slots <- struct{}{}:
 			go func() {
 				defer func() { <-slots }()
+				defer release()
 				relayTunnelConn(c, quicAddr)
 			}()
 		default:
+			release()
 			slog.Warn("tcp tunnel: connection limit reached", "remote", c.RemoteAddr().String())
 			c.Close()
 		}
 	}
+}
+
+// tunnelSourceKey is the per-source key of a tunnel peer: its IPv4
+// address, or the /64 of its IPv6 address.
+func tunnelSourceKey(addr net.Addr) string {
+	a, ok := addr.(*net.TCPAddr)
+	if !ok {
+		return addr.String()
+	}
+	if ip4 := a.IP.To4(); ip4 != nil {
+		return ip4.String()
+	}
+	return a.IP.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }
 
 // relayTunnelConn pumps datagrams between one tunnel connection and the QUIC
@@ -84,6 +129,13 @@ func relayTunnelConn(c net.Conn, quicAddr *net.UDPAddr) {
 			uc.Close()
 		})
 	}
+	// The listener must answer within tunnelFirstReply, and then at
+	// least every tunnelIdle; only its replies reset the watchdog.
+	watchdog := time.AfterFunc(tunnelFirstReply, func() {
+		slog.Info("tcp tunnel: QUIC listener silent, closing", "remote", remote)
+		stop()
+	})
+	defer watchdog.Stop()
 
 	// QUIC listener → TCP.
 	go func() {
@@ -94,21 +146,22 @@ func relayTunnelConn(c net.Conn, quicAddr *net.UDPAddr) {
 			if err != nil {
 				return
 			}
+			watchdog.Reset(tunnelIdle)
 			binary.BigEndian.PutUint16(frame, uint16(n))
-			c.SetWriteDeadline(time.Now().Add(tunnelIdleTimeout))
+			c.SetWriteDeadline(time.Now().Add(tunnelIdle))
 			if _, err := c.Write(frame[:tunnelFrameHeader+n]); err != nil {
 				return
 			}
 		}
 	}()
 
-	// TCP → QUIC listener.
+	// TCP → QUIC listener. Reads have no deadline of their own: the
+	// watchdog closes the connection.
 	defer stop()
 	r := bufio.NewReaderSize(c, 1<<16)
 	buf := make([]byte, tunnelMaxDatagram)
 	var hdr [tunnelFrameHeader]byte
 	for {
-		c.SetReadDeadline(time.Now().Add(tunnelIdleTimeout))
 		if _, err := io.ReadFull(r, hdr[:]); err != nil {
 			break
 		}
