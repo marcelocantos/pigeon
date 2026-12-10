@@ -136,7 +136,7 @@ LANPath is not run by the gate yet: TLC finds NoSilentPath violated by a
 race between offerLAN's timeout and LANServer.handleConn's onVerify
 (trace in `formal/testdata/LANPath-NoSilentPath.trace.txt`).
 `bash scripts/ci-run-tlc.sh` runs every model through the vacuity gate
-(`cmd/tlcgate`, 🎯T97.1): TLC must pass the model, and a second run must
+(`cmd/tlcgate`, 🎯T97.1): TLC must pass the model, and the same run must
 reach every state of every honest actor (each `X_state` variable's
 `X_S == "..."` constants), the premise of every checked `A => B` or
 `A ~> B`, and every `Reach_*` / `Premise_*` the model declares. A
