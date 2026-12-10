@@ -105,6 +105,7 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
     // struct itself is caller-allocated per the C-side memory model.
     // We free it after pigeon_ngtcp2_transport_close.
     private let cTransport: UnsafeMutablePointer<pigeon_ngtcp2_transport>
+    private let closeLock = NSLock()
     private var closed: Bool = false
 
     /// The instance ID associated with this transport. For
@@ -296,9 +297,7 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
     deinit {
         // close() is idempotent; safe to call from deinit even if the
         // caller already invoked it explicitly.
-        if !closed {
-            pigeon_ngtcp2_transport_close(cTransport)
-        }
+        close()
         // The struct was zero-initialised via memset (NOT via
         // .initialize(to:)) — it holds no Swift-managed values, so
         // we skip .deinitialize() to avoid a phantom struct copy.
@@ -308,10 +307,16 @@ public final class Ngtcp2Transport: PigeonTransport, @unchecked Sendable {
     /// Tear down the QUIC connection. Idempotent. After this call the
     /// transport must not be used; any PigeonSession built on it
     /// will see I/O errors on subsequent send/recv calls.
+    ///
+    /// May be called from any thread, and while calls are parked in the
+    /// transport: they wake and fail (the C transport joins them before it
+    /// tears the connection down).
     public func close() {
-        if closed { return }
+        closeLock.lock()
+        let first = !closed
         closed = true
-        pigeon_ngtcp2_transport_close(cTransport)
+        closeLock.unlock()
+        if first { pigeon_ngtcp2_transport_close(cTransport) }
     }
 
     /// Hand the underlying `pigeon_transport` vtable to the session.

@@ -193,20 +193,6 @@ func primaryScenarios() []*scenario {
 	}
 }
 
-// Defects the harness found in the product (see the report of 🎯T97.4).
-var (
-)
-
-// D3: the Swift and Kotlin SDKs read the primary stream only when the
-// application waits for the peer's close (the C core's await_close), so a
-// record a relay puts after message 2 (docs/protocol-v2.md section 11.4: an
-// unexpected primary record aborts the session) is found only then, if at
-// all. The Go and TypeScript SDKs read it from the start. Nothing is
-// delivered; the abort is late.
-func defectPrimaryUnread(sdk string) knownDefect {
-	return knownDefect{"D3", sdk, "the primary stream is read only at close, so a stray primary record aborts late or never", false}
-}
-
 var tamperRegistry struct {
 	sync.Once
 	list []*scenario
@@ -222,11 +208,6 @@ func allScenarios() []*scenario {
 		tamperRegistry.list = append(tamperRegistry.list, primaryScenarios()...)
 		for _, sc := range tamperRegistry.list {
 			sc.seed = scenarioSeed(sc.name)
-			base := sc.name[:strings.Index(sc.name, "/")]
-			switch base {
-			case "m2-dup":
-				sc.known = []knownDefect{defectPrimaryUnread("swift"), defectPrimaryUnread("kotlin")}
-			}
 		}
 	})
 	return tamperRegistry.list

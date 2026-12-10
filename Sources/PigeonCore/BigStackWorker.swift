@@ -24,16 +24,51 @@ public final class BigStackWorker: @unchecked Sendable {
     // bridging frames; 4 MiB leaves ample margin.
     private static let stackBytes = 4 * 1024 * 1024
 
-    private let lock = NSLock()
-    private var queue: [() -> Void] = []
-    private let semaphore = DispatchSemaphore(value: 0)
-    private var stopping = false
-    private var thread: Thread!
+    /// The queue and the thread's loop. The thread holds this, never the
+    /// worker: a thread that held the worker would keep it alive for as
+    /// long as it waits for a job, so the worker could not be released and
+    /// its thread would never end.
+    private final class Loop: @unchecked Sendable {
+        private let lock = NSLock()
+        private var queue: [() -> Void] = []
+        private let semaphore = DispatchSemaphore(value: 0)
+        private var stopping = false
+
+        func stop() {
+            lock.lock()
+            stopping = true
+            lock.unlock()
+            semaphore.signal()
+        }
+
+        func enqueue(_ job: @escaping () -> Void) {
+            lock.lock()
+            queue.append(job)
+            lock.unlock()
+            semaphore.signal()
+        }
+
+        func run() {
+            while true {
+                semaphore.wait()
+                lock.lock()
+                if stopping && queue.isEmpty {
+                    lock.unlock()
+                    return
+                }
+                let job = queue.isEmpty ? nil : queue.removeFirst()
+                lock.unlock()
+                job?()
+            }
+        }
+    }
+
+    private let loop = Loop()
+    private let thread: Thread
 
     public init() {
-        let t = Thread { [weak self] in
-            self?.runLoop()
-        }
+        let loop = self.loop
+        let t = Thread { loop.run() }
         t.stackSize = BigStackWorker.stackBytes
         t.qualityOfService = .userInitiated
         t.name = "com.pigeon.BigStackWorker"
@@ -42,28 +77,9 @@ public final class BigStackWorker: @unchecked Sendable {
     }
 
     deinit {
-        // Tell the loop to exit and wake it.
-        lock.lock()
-        stopping = true
-        lock.unlock()
-        semaphore.signal()
-        // Don't join — Thread joining isn't directly supported and
-        // the daemon thread will exit on its own once the loop
-        // sees `stopping`.
-    }
-
-    private func runLoop() {
-        while true {
-            semaphore.wait()
-            lock.lock()
-            if stopping && queue.isEmpty {
-                lock.unlock()
-                return
-            }
-            let job = queue.isEmpty ? nil : queue.removeFirst()
-            lock.unlock()
-            job?()
-        }
+        // Tell the loop to exit and wake it. It finishes the jobs already
+        // queued first. Don't join: the daemon thread ends on its own.
+        loop.stop()
     }
 
     /// Schedule `body` on the worker thread and await its result.
@@ -71,13 +87,10 @@ public final class BigStackWorker: @unchecked Sendable {
     /// continuation is resumed back in the caller's executor.
     public func run<T>(_ body: @escaping () -> T) async -> T {
         await withCheckedContinuation { (cont: CheckedContinuation<T, Never>) in
-            lock.lock()
-            queue.append { [body] in
+            loop.enqueue { [body] in
                 let v = body()
                 cont.resume(returning: v)
             }
-            lock.unlock()
-            semaphore.signal()
         }
     }
 }

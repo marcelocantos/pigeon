@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/marcelocantos/pigeon"
+	"github.com/marcelocantos/pigeon/cwire"
 )
 
 var releaseCarriers = []struct {
@@ -209,6 +210,67 @@ func TestE2EAbandonedStreamsReturnTheirSlot(t *testing.T) {
 			if n := client.LiveStreams(); n != 0 {
 				t.Errorf("client holds %d streams", n)
 			}
+		})
+	}
+}
+
+// TestE2ECloseEndsBlockedRecv (🎯T97.12): Close does not wait for a Recv
+// in progress on the stream: it stops the read (the QUIC stream's
+// CancelRead), the Recv returns an error naming the close, and the peer,
+// still sending, is told to stop.
+func TestE2ECloseEndsBlockedRecv(t *testing.T) {
+	for _, carrier := range releaseCarriers {
+		t.Run(carrier.name, func(t *testing.T) {
+			t.Parallel()
+			backend, client, ctx, _ := pairedSessionCarrier(t, nil, carrier.webTransport)
+
+			up, err := client.OpenStream(ctx, "idle")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := up.Send([]byte("hello")); err != nil {
+				t.Fatal(err)
+			}
+			down, err := backend.AcceptStream(ctx, "idle")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := down.Recv(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			recvErr := make(chan error, 1)
+			go func() {
+				_, err := down.Recv(context.Background()) // parks: the peer says nothing more
+				recvErr <- err
+			}()
+			time.Sleep(200 * time.Millisecond)
+
+			closed := make(chan error, 1)
+			go func() { closed <- down.Close() }()
+			select {
+			case err := <-closed:
+				if err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("Close waited for the Recv in progress")
+			}
+			select {
+			case err := <-recvErr:
+				if !errors.Is(err, cwire.ErrClosed) {
+					t.Fatalf("Recv in progress at Close: %v, want ErrClosed", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the Recv in progress never returned")
+			}
+			// The peer sees the responder's close record and then a stop.
+			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			if _, err := up.Recv(rctx); !errors.Is(err, io.EOF) {
+				t.Fatalf("the peer's Recv after the Close: %v, want io.EOF", err)
+			}
+			_ = up.Close()
 		})
 	}
 }

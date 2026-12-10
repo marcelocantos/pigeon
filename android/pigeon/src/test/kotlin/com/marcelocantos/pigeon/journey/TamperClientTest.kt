@@ -152,6 +152,8 @@ class TamperClientTest {
                     if (st != null) open[name] = st else lg.add("END", name, "open:timeout")
                 } catch (e: Throwable) {
                     lg.add("END", name, "open:${kind(e)}")
+                    // The session's watcher may already have aborted it (a stray primary record).
+                    note(kind(e))
                 }
             }
 

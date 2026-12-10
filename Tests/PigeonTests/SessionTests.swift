@@ -106,7 +106,7 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(String(decoding: m2, as: UTF8.self), "world")
 
         // A's close record is a clean end for B.
-        try aChat.close()
+        try aChat.closeWrite()
         do {
             _ = try await bChat.recv()
             XCTFail("recv after the peer's close should end the stream")
@@ -152,7 +152,7 @@ final class SessionTests: XCTestCase {
         try await aChat.send(Data("one".utf8))
         try await aChat.send(Data("two".utf8))
         try await aChat.send(Data("three".utf8))
-        try aChat.close()
+        try aChat.closeWrite()
 
         var seen: [String] = []
         for try await m in bChat.messages {

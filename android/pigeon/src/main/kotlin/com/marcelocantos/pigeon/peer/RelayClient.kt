@@ -87,7 +87,7 @@ suspend fun connectPaired(
                 priv.fill(0)
                 rec.fill(0)
             }
-            Session(h, conn)
+            Session(h, conn).also { it.startWatcher() }
         } catch (t: Throwable) {
             conn.close()
             throw t

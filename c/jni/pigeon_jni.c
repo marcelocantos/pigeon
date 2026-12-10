@@ -457,6 +457,25 @@ Java_com_marcelocantos_pigeon_jni_PigeonNative_sessionClose(
     if (rv != PIGEON_OK) throw_pigeon(env, "session close", rv);
 }
 
+// Kotlin: sessionAwaitClose(session). Reads the primary stream until the
+// peer's verified close record (returns), the end of the stream or the
+// connection without one (PIGEON_ERR_SESSION_LOST), or a record the
+// primary stream may not carry (the core aborts the session). Blocks on
+// the transport: Kotlin runs it on a watcher thread from the session's
+// start, so a stray primary record aborts the session when it arrives,
+// not at close (section 11.4); connectionShutdown wakes it. At most one
+// runs at a time.
+JNIEXPORT void JNICALL
+Java_com_marcelocantos_pigeon_jni_PigeonNative_sessionAwaitClose(
+    JNIEnv *env, jclass cls, jlong handle)
+{
+    (void)cls;
+    session_holder *h = (session_holder *)(intptr_t)handle;
+    if (!h) { throw_argument(env, "null session"); return; }
+    int rv = pigeon_session_await_close(h->session);
+    if (rv != PIGEON_OK) throw_pigeon(env, "session await close", rv);
+}
+
 // Kotlin: sessionFree(session). Kotlin calls it only once no call is in
 // flight on the session and its streams and datagrams are freed.
 JNIEXPORT void JNICALL

@@ -27,6 +27,12 @@ public final class PigeonListener: @unchecked Sendable {
     private let tls: RelayTLS
     private let timeoutMs: Int32
 
+    // The listen transports whose `accept` is parked waiting for a client,
+    // so `close()` can end them.
+    private let acceptLock = NSLock()
+    private var isClosed = false
+    private var parked: [ObjectIdentifier: Ngtcp2Transport] = [:]
+
     private init(identity: PigeonIdentity, control: Ngtcp2Transport, lookup: LookupBox,
                  datagramChannels: [DatagramChannelDef], host: String, port: String,
                  relayToken: String?, tls: RelayTLS, timeoutMs: Int32) {
@@ -100,10 +106,17 @@ public final class PigeonListener: @unchecked Sendable {
         let worker = BigStackWorker()
         let result: Result<PigeonSession, Error> = await worker.run {
             Result {
+                guard !self.closedNow else { throw PigeonSessionError.closed }
                 let transport = try Ngtcp2Transport(
                     host: self.host, port: self.port,
                     role: .listen(instanceID: self.instanceID, token: self.relayToken),
                     identity: self.identity, tls: self.tls, timeoutMs: self.timeoutMs)
+                // Parked from here: close() ends the wait for a client.
+                guard self.park(transport) else {
+                    transport.close()
+                    throw PigeonSessionError.closed
+                }
+                defer { self.unpark(transport) }
                 let primary: OpaquePointer
                 do {
                     primary = try transport.primaryHandle()
@@ -129,20 +142,52 @@ public final class PigeonListener: @unchecked Sendable {
                 }
                 guard rc == PIGEON_OK, let out else {
                     transport.close()
+                    if self.closedNow { throw PigeonSessionError.closed }
                     if rc == PIGEON_ERR_UNKNOWN_PEER { throw PigeonSessionError.unknownPeer }
                     throw PigeonSessionError.connectFailed(rc)
                 }
                 return PigeonSession(adopting: out, transportAnchors: [transport, self.identity],
-                                     worker: worker, closeTransport: { transport.close() })
+                                     worker: worker, closeTransport: { transport.close() },
+                                     watchPrimary: true)
             }
         }
         return try result.get()
     }
 
-    /// Deregister: close the control connection. Sessions already
-    /// accepted are unaffected.
+    /// Deregister: close the control connection, and end every `accept`
+    /// that is waiting for a client (each throws
+    /// `PigeonSessionError.closed`); later `accept` calls throw it too.
+    /// Sessions already accepted are unaffected.
     public func close() {
+        acceptLock.lock()
+        isClosed = true
+        let waiting = Array(parked.values)
+        parked.removeAll()
+        acceptLock.unlock()
+        for t in waiting { t.close() }
         control.close()
+    }
+
+    private var closedNow: Bool {
+        acceptLock.lock()
+        defer { acceptLock.unlock() }
+        return isClosed
+    }
+
+    /// Records a listen transport as waiting for a client; false if the
+    /// listener has been closed.
+    private func park(_ t: Ngtcp2Transport) -> Bool {
+        acceptLock.lock()
+        defer { acceptLock.unlock() }
+        if isClosed { return false }
+        parked[ObjectIdentifier(t)] = t
+        return true
+    }
+
+    private func unpark(_ t: Ngtcp2Transport) {
+        acceptLock.lock()
+        parked[ObjectIdentifier(t)] = nil
+        acceptLock.unlock()
     }
 }
 

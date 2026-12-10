@@ -282,6 +282,200 @@ final class RelayE2ETests: XCTestCase {
         try await server.awaitClose()
     }
 
+    // MARK: - Stream lifecycle (🎯T97.12, 🎯T97.13)
+
+    private final class StreamBag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var all: [PigeonStream] = []
+        func add(_ s: PigeonStream) { lock.lock(); all.append(s); lock.unlock() }
+        var count: Int { lock.lock(); defer { lock.unlock() }; return all.count }
+    }
+
+    /// A paired Swift client and Swift backend session through the relay.
+    private func pairedSwiftSessions(
+        channels: [DatagramChannelDef] = []
+    ) async throws -> (client: PigeonSession, server: PigeonSession, listener: PigeonListener) {
+        let backendID = try PigeonIdentity.generate()
+        let clientID = try PigeonIdentity.generate()
+        let responder = try await PigeonPairingResponder.register(relayURL: relayURL, identity: backendID, tls: relayTLS)
+        defer { responder.close() }
+        async let accepted = responder.accept()
+        let clientPairing = try await PigeonPairing.initiate(token: responder.tokenText, identity: clientID, tls: relayTLS)
+        let backendPairing = try await accepted
+        async let backendConfirm = backendPairing.confirm()
+        let clientRecord = try await clientPairing.confirm()
+        let backendRecord = try await backendConfirm
+        let listener = try await PigeonListener.register(
+            relayURL: relayURL, identity: backendID, datagramChannels: channels, tls: relayTLS
+        ) { peerID in peerID == clientID.instanceID ? backendRecord : nil }
+        async let serverSession = listener.accept()
+        let client = try await PigeonSession.connect(
+            record: clientRecord, identity: clientID, datagramChannels: channels, tls: relayTLS)
+        return (client, try await serverSession, listener)
+    }
+
+    private final class Once: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        func first() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            defer { done = true }
+            return !done
+        }
+    }
+
+    /// The result of `op`, or nil if it has not returned after `seconds`
+    /// (the call is then abandoned, not cancelled): a failing test says so
+    /// instead of hanging.
+    private func within<T: Sendable>(_ seconds: Double, _ op: @escaping @Sendable () async -> T) async -> T? {
+        await withCheckedContinuation { (cont: CheckedContinuation<T?, Never>) in
+            let once = Once()
+            Task { let v = await op(); if once.first() { cont.resume(returning: v) } }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
+                if once.first() { cont.resume(returning: nil) }
+            }
+        }
+    }
+
+    /// 🎯T97.12: a session runs far more request/response streams than a
+    /// QUIC peer allows open at once (100) where the responder replies,
+    /// closes and never reads the requester's end; then streams the
+    /// responder closes the moment they arrive, which the requester is
+    /// still sending on. Each side's close returns the stream's slot, so
+    /// every stream goes through.
+    func testStreamsFinishedWithCloseReturnTheirSlots() async throws {
+        let (client, server, listener) = try await pairedSwiftSessions()
+        defer { listener.close() }
+        let rounds = 250
+        // Every stream object stays alive to the end: dropping one would
+        // release it too, so only `close()` can have returned its slot.
+        let kept = StreamBag()
+
+        let responder = Task {
+            for _ in 0..<rounds {
+                let st = try await server.acceptStream(name: "rpc")
+                kept.add(st)
+                let req = try await st.recv()
+                try await st.send(Data("rpc: ".utf8) + req)
+                try st.close() // never reads the requester's close record or FIN
+            }
+        }
+        for i in 0..<rounds {
+            let st = try await client.openStream(name: "rpc")
+            kept.add(st)
+            try await st.send(Data("req \(i)".utf8))
+            try st.closeWrite()
+            let reply = try await st.recv()
+            XCTAssertEqual(String(decoding: reply, as: UTF8.self), "rpc: req \(i)")
+            do {
+                _ = try await st.recv()
+                XCTFail("stream \(i): expected the responder's close record")
+            } catch PigeonSessionError.endOfStream {
+            }
+            try st.close()
+        }
+        try await responder.value
+
+        // Streams closed on arrival, never read, while the requester sends.
+        let abandoner = Task {
+            for _ in 0..<rounds {
+                let st = try await server.acceptStream(name: "drop")
+                kept.add(st)
+                try st.close()
+            }
+        }
+        for i in 0..<rounds {
+            let st = try await client.openStream(name: "drop")
+            kept.add(st)
+            // The responder may already have stopped reading: not an error here.
+            try? await st.send(Data("never read \(i)".utf8))
+            do {
+                _ = try await st.recv()
+                XCTFail("stream \(i): expected an end")
+            } catch PigeonSessionError.endOfStream {
+            } catch PigeonSessionError.streamRecv {
+            }
+            try st.close()
+        }
+        try await abandoner.value
+        try await client.close()
+        XCTAssertEqual(kept.count, 4 * rounds)
+    }
+
+    /// 🎯T97.13: `close()` does not queue behind a receive parked in the
+    /// transport: it returns while a stream receive and a datagram receive
+    /// are blocked, and those receives then fail with a closed error. (The
+    /// receives used to share one worker thread with `close`, so `close`
+    /// started only when the receive returned, which for an idle stream is
+    /// never.)
+    func testCloseDoesNotWaitBehindABlockedRecv() async throws {
+        let channels = [DatagramChannelDef(name: "dg", channelID: 7)]
+        let (client, server, listener) = try await pairedSwiftSessions(channels: channels)
+        defer { listener.close() }
+
+        let up = try await client.openStream(name: "idle")
+        try await up.send(Data("hello".utf8))
+        let down = try await server.acceptStream(name: "idle")
+        _ = try await down.recv()
+        let dg = try server.datagram(named: "dg")
+
+        // An idle stream and an idle channel: both receives park.
+        let streamRecv = Task { () -> Error? in
+            do { _ = try await down.recv(); return nil } catch { return error }
+        }
+        let dgRecv = Task { () -> Error? in
+            do { _ = try await dg.recv(); return nil } catch { return error }
+        }
+        try await Task.sleep(nanoseconds: 500_000_000)
+
+        let closed = await within(10) { try? await server.close() }
+        guard closed != nil else {
+            return XCTFail("close waited behind a blocked receive")
+        }
+
+        let streamErr = await within(10) { await streamRecv.value } ?? nil
+        let dgErr = await within(10) { await dgRecv.value } ?? nil
+        guard case .some(PigeonSessionError.closed) = streamErr else {
+            return XCTFail("stream receive ended with \(String(describing: streamErr)), want .closed")
+        }
+        guard case .some(PigeonSessionError.closed) = dgErr else {
+            return XCTFail("datagram receive ended with \(String(describing: dgErr)), want .closed")
+        }
+        try await client.close()
+    }
+
+    /// 🎯T97.13: `PigeonListener.close()` ends an `accept()` that is parked
+    /// waiting for a client, and later accepts fail at once.
+    func testListenerCloseEndsAParkedAccept() async throws {
+        let backendID = try PigeonIdentity.generate()
+        let listener = try await PigeonListener.register(
+            relayURL: relayURL, identity: backendID, tls: relayTLS
+        ) { _ in nil }
+        let parked = Task { () -> Error? in
+            do { _ = try await listener.accept(); return nil } catch { return error }
+        }
+        try await Task.sleep(nanoseconds: 1_000_000_000) // let the accept park at the relay
+        let started = Date()
+        listener.close()
+        guard let result = await within(10, { await parked.value }) else {
+            return XCTFail("accept stayed parked after close")
+        }
+        // The listener ends the wait itself; it does not leave it to the
+        // relay to notice that the control connection went.
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.0, "the parked accept took long to end")
+        let err = result
+        guard case .some(PigeonSessionError.closed) = err else {
+            return XCTFail("a parked accept ended with \(String(describing: err)), want .closed")
+        }
+        do {
+            _ = try await listener.accept()
+            XCTFail("accept on a closed listener returned a session")
+        } catch PigeonSessionError.closed {
+        }
+    }
+
     /// 🎯T72.2: with the default `RelayTLS` the client verifies the relay's
     /// certificate against the system's roots, so a relay with a
     /// self-signed certificate is refused, before the greeting: a backend

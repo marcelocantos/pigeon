@@ -131,7 +131,8 @@ internal class GoFixture private constructor(
         fun freePort(tcp: Boolean): Int = if (tcp) ServerSocket(0).use { it.localPort }
             else DatagramSocket(0).use { it.localPort }
 
-        fun start(): GoFixture {
+        /** [serveRpc]: the backend also answers "rpc" streams after the chat (🎯T97.12). */
+        fun start(serveRpc: Boolean = false): GoFixture {
             val (relayBin, fixtureBin) = binaries
             val tmp = Files.createTempDirectory("pigeon-go-fixture-")
             // The relay binds its own free ports (0) and reports them once
@@ -152,8 +153,9 @@ internal class GoFixture private constructor(
                 val udp = waitForLine(relay, "relay", relayLog, RELAY_READY)
                 check(Files.exists(cert)) { "relay listening without its certificate: ${text(relayLog)}" }
                 val log = tmp.resolve("fixture.log")
-                fixture = ProcessBuilder(fixtureBin.toString(), "-relay", "https://127.0.0.1:$udp",
-                    "-control", "127.0.0.1:0", "-timeout", "150s", "-relay-ca", cert.toString())
+                fixture = ProcessBuilder(listOf(fixtureBin.toString(), "-relay", "https://127.0.0.1:$udp",
+                    "-control", "127.0.0.1:0", "-timeout", "150s", "-relay-ca", cert.toString()) +
+                    (if (serveRpc) listOf("-serve-rpc") else emptyList()))
                     .redirectErrorStream(true).redirectOutput(log.toFile()).start()
                 val controlPort = waitForLine(fixture, "fixture", log, FIXTURE_READY)
                 return GoFixture(tmp, relay, fixture, udp, cert.toString(), "http://127.0.0.1:$controlPort")
