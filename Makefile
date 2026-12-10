@@ -306,9 +306,9 @@ fuzz-seeds: amalgamate $(SODIUM_SENTINEL)
 		-DPIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG -DPIGEON_NOISE_TEST_HOOKS \
 		-DPIGEON_CRYPTO_LIBSODIUM -Idist -Ic/src -Ic/include -Ic/fuzz $(SODIUM_CFLAGS) \
 		c/fuzz/gen_seeds.c dist/pigeon.c $(SODIUM_LDFLAGS) -lpthread -o $(FUZZ_SEED_BIN)
-	rm -rf c/fuzz/corpus/session_handshake c/fuzz/corpus/pairing_ceremony \
-		c/fuzz/corpus/noise c/fuzz/corpus/pairing_codec c/fuzz/corpus/record c/fuzz/corpus/wire \
-		c/fuzz/corpus/ngtcp2_recv c/fuzz/corpus/trust c/fuzz/corpus/lan_offer
+	@# The corpus also holds the inputs the deep runs grew and the
+	@# reproducers of past findings (named by hash): only the named seeds
+	@# are written here, never removed.
 	./$(FUZZ_SEED_BIN) c/fuzz/corpus
 
 # --- Sanitiser-instrumented C tests ---
