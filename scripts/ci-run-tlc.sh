@@ -31,7 +31,11 @@ cleanup() {
 trap cleanup EXIT
 go build -o "$gate/tlcgate" ./cmd/tlcgate
 
-models=(PairingCeremony SessionMachine PathSwitch)
+# Every model in formal/ is listed here, except LANPath (🎯T97.2), which
+# TLC finds violating NoSilentPath against the current Go backend; see
+# formal/testdata/LANPath-NoSilentPath.trace.txt. Add it once the race
+# is fixed. protocol/ci_wiring_test.go keeps this list complete.
+models=(PairingCeremony SessionMachine PathSwitch RecordLayer)
 model_files=()
 for mod in "${models[@]}"; do model_files+=("formal/$mod.tla"); done
 "$gate/tlcgate" -jar formal/tla2tools.jar "${model_files[@]}"
@@ -81,5 +85,35 @@ check_mutant PairingCeremony HonestPairingMatchesCodes \
 # A successful path change leaves the backoff level raised.
 check_mutant SessionMachine BackoffResetsOnSuccess "backoff_level' = 0" "backoff_level' = 1"
 check_mutant PathSwitch BackoffResetsOnSuccess "backoff_level' = 0" "backoff_level' = 1"
+
+# RecordLayer (🎯T97.2): each invariant against a receiver or key
+# schedule with one check removed.
+# The datagram replay window's check is skipped: a replay is delivered.
+check_mutant RecordLayer DatagramAtMostOnce \
+    "/\\ WCheck(dgWin, DatagramWindow, q, ReservedSeq)" "/\\ q /= ReservedSeq"
+# Stream keys do not bind the stream number: one stream's records open
+# on another.
+check_mutant RecordLayer NoCrossStream \
+    'StreamKey(sess, o, n) == <<"stream", sess, o, n>>' 'StreamKey(sess, o, n) == <<"stream", sess, o>>'
+# The record counter check accepts a later record: records are skipped.
+check_mutant RecordLayer StreamInOrder \
+    "f.n = slot[i].ctr /\\ f.type = ty" "f.n >= slot[i].ctr /\\ f.type = ty"
+# A FIN ends a stream cleanly without a verified close record.
+check_mutant RecordLayer CleanCloseOnlyAfterClose \
+    'ELSE IF slot[i].rclosed THEN "eof" ELSE "truncated"]' 'ELSE "eof"]'
+# The type byte is not authenticated: a data record read as a close.
+check_mutant RecordLayer CleanCloseOnlyAfterClose \
+    "f.n = slot[i].ctr /\\ f.type = ty" "f.n = slot[i].ctr"
+# The datagram key does not bind the direction: the peer's datagrams
+# surface as this direction's.
+check_mutant RecordLayer NoCrossChannel \
+    'DatagramKey(sess) == <<"datagram", sess>>' 'DatagramKey(sess) == <<"datagram">>'
+# The seen-stream-number rule is skipped: a replayed first frame opens
+# the stream again.
+check_mutant RecordLayer StreamOpenedOnce \
+    "ELSE IF ~WCheck(seen, StreamWindow, num, ReservedNumber) THEN Abort" "ELSE IF FALSE THEN Abort"
+# A datagram whose tag fails still moves the replay window.
+check_mutant RecordLayer WindowFollowsAccepted \
+    "/\\ dgWin' = dgWin \\* the tag failed" "/\\ dgWin' = WCommit(dgWin, DatagramWindow, q) \\* the tag failed"
 
 echo "tlc: ${#models[@]} models passed the vacuity gate; the March 2026 model was rejected; ${#mutants[@]} mutants failed as they must"

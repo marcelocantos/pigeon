@@ -1,0 +1,253 @@
+Counterexample: LANPath.tla violates NoSilentPath (🎯T97.2), 2026-12-10.
+
+TLC 2.19, formal/LANPath.cfg (MaxAttackerDials = 2), `cd formal && ./tlc LANPath`.
+No attacker action is needed: the violation is a scheduling race in the Go
+backend between offerLAN's timeout and LANServer.handleConn.
+
+  1 BOffer         B registers challenge chB for C and sends the sealed offer
+  2 CRecvOffer     C receives the offer
+  3 CDial("B")     C dials B's LAN server (certificate matches) and sends verify
+  4 BServerVerify  handleConn (lan.go) matches chB, deletes the pending entry,
+                   writes "ok"
+  5 BTimeout       offerLAN's 10 s context expires; it returns (lan_upgrade.go)
+  6 CRecvOK        C reads "ok" and swaps its carrier to the LAN connection
+  7 BOnVerify      handleConn calls onVerify, whose `verified <- v` succeeds into
+                   the buffered channel (capacity 1) that nobody will read; the
+                   connection is neither swapped in nor closed
+
+From here C closes its relay carrier after the grace period, B's session sees
+the relay close and reports the session lost, and C stays on a live QUIC
+connection (keep-alives on both ends) whose server end nobody serves: C's
+streams and datagrams vanish and C is never told, against sections 13 and 18
+of docs/protocol-v2.md (loss surfaces as an error: a connection that ends
+without a close record is a lost session).
+
+Full TLC output:
+
+Error: Invariant NoSilentPath is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ b_carrier = 0
+/\ pending = "none"
+/\ attKnows = {"chA"}
+/\ client_state = "client_Relay"
+/\ offer = "none"
+/\ relayUp = TRUE
+/\ c_carrier = 0
+/\ conns = << [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ],
+   [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ],
+   [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ] >>
+/\ backend_state = "backend_Relay"
+
+State 2: <BOffer line 109, col 5 to line 113, col 81 of module LANPath>
+/\ b_carrier = 0
+/\ pending = "chB"
+/\ attKnows = {"chA"}
+/\ client_state = "client_Relay"
+/\ offer = "sent"
+/\ relayUp = TRUE
+/\ c_carrier = 0
+/\ conns = << [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ],
+   [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ],
+   [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ] >>
+/\ backend_state = "backend_Offered"
+
+State 3: <CRecvOffer line 173, col 5 to line 177, col 91 of module LANPath>
+/\ b_carrier = 0
+/\ pending = "chB"
+/\ attKnows = {"chA"}
+/\ client_state = "client_Dialing"
+/\ offer = "delivered"
+/\ relayUp = TRUE
+/\ c_carrier = 0
+/\ conns = << [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ],
+   [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ],
+   [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ] >>
+/\ backend_state = "backend_Offered"
+
+State 4: <CDial line 183, col 5 to line 193, col 81 of module LANPath>
+/\ b_carrier = 0
+/\ pending = "chB"
+/\ attKnows = {"chA"}
+/\ client_state = "client_AwaitOK"
+/\ offer = "delivered"
+/\ relayUp = TRUE
+/\ c_carrier = 0
+/\ conns = << [ dialer |-> "C",
+     server |-> "B",
+     verify |-> "chB",
+     cend |-> "open",
+     send |-> "accepted",
+     ok |-> FALSE ],
+   [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ],
+   [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ] >>
+/\ backend_state = "backend_Offered"
+
+State 5: <BServerVerify line 127, col 5 to line 135, col 96 of module LANPath>
+/\ b_carrier = 0
+/\ pending = "none"
+/\ attKnows = {"chA"}
+/\ client_state = "client_AwaitOK"
+/\ offer = "delivered"
+/\ relayUp = TRUE
+/\ c_carrier = 0
+/\ conns = << [ dialer |-> "C",
+     server |-> "B",
+     verify |-> "chB",
+     cend |-> "open",
+     send |-> "verified",
+     ok |-> TRUE ],
+   [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ],
+   [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ] >>
+/\ backend_state = "backend_Offered"
+
+State 6: <BTimeout line 118, col 5 to line 121, col 88 of module LANPath>
+/\ b_carrier = 0
+/\ pending = "none"
+/\ attKnows = {"chA"}
+/\ client_state = "client_AwaitOK"
+/\ offer = "delivered"
+/\ relayUp = TRUE
+/\ c_carrier = 0
+/\ conns = << [ dialer |-> "C",
+     server |-> "B",
+     verify |-> "chB",
+     cend |-> "open",
+     send |-> "verified",
+     ok |-> TRUE ],
+   [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ],
+   [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ] >>
+/\ backend_state = "backend_Expired"
+
+State 7: <CRecvOK line 198, col 5 to line 203, col 87 of module LANPath>
+/\ b_carrier = 0
+/\ pending = "none"
+/\ attKnows = {"chA"}
+/\ client_state = "client_LAN"
+/\ offer = "delivered"
+/\ relayUp = TRUE
+/\ c_carrier = 1
+/\ conns = << [ dialer |-> "C",
+     server |-> "B",
+     verify |-> "chB",
+     cend |-> "open",
+     send |-> "verified",
+     ok |-> TRUE ],
+   [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ],
+   [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ] >>
+/\ backend_state = "backend_Expired"
+
+State 8: <BOnVerify line 143, col 5 to line 150, col 79 of module LANPath>
+/\ b_carrier = 0
+/\ pending = "none"
+/\ attKnows = {"chA"}
+/\ client_state = "client_LAN"
+/\ offer = "delivered"
+/\ relayUp = TRUE
+/\ c_carrier = 1
+/\ conns = << [ dialer |-> "C",
+     server |-> "B",
+     verify |-> "chB",
+     cend |-> "open",
+     send |-> "orphaned",
+     ok |-> TRUE ],
+   [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ],
+   [ dialer |-> "none",
+     server |-> "none",
+     verify |-> "none",
+     cend |-> "none",
+     send |-> "none",
+     ok |-> FALSE ] >>
+/\ backend_state = "backend_Expired"
+
+5827 states generated, 1479 distinct states found, 456 states left on queue.
