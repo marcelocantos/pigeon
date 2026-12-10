@@ -2,7 +2,7 @@
 # Copyright 2026 Marcelo Cantos
 # SPDX-License-Identifier: Apache-2.0
 #
-# Cross-compile vendored libsodium, quictls and ngtcp2 for Android ABIs.
+# Cross-compile vendored libsodium, OpenSSL and ngtcp2 for Android ABIs.
 #
 # Usage:
 #   ./c/vendor/build-android.sh [arm64-v8a|x86_64|all]
@@ -30,11 +30,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=c/vendor/pins.sh
+source "$SCRIPT_DIR/pins.sh"
 VENDOR="$SCRIPT_DIR"
-LIBSODIUM_SRC="$VENDOR/github.com/jedisct1/libsodium"
 OUT_ROOT="$VENDOR/build-android"
-OPENSSL_SRC="$VENDOR/github.com/quictls/openssl"
-NGTCP2_SRC="$VENDOR/github.com/ngtcp2/ngtcp2"
 
 # --- NDK resolution -------------------------------------------------------
 NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
@@ -55,18 +54,24 @@ echo "==> Using NDK: $ANDROID_NDK_HOME"
 
 NDK_API="${ANDROID_NDK_API:-33}"
 
-# Fresh git checkouts (including bin/gate -clean) contain only gitlinks.
-# Fetch the repository-pinned sources before attempting cross-compilation.
-if [ ! -f "$LIBSODIUM_SRC/autogen.sh" ] || [ ! -f "$OPENSSL_SRC/Configure" ] || [ ! -f "$NGTCP2_SRC/CMakeLists.txt" ]; then
-    git -C "$VENDOR/../.." submodule update --init \
-        c/vendor/github.com/jedisct1/libsodium \
-        c/vendor/github.com/quictls/openssl \
-        c/vendor/github.com/ngtcp2/ngtcp2
-fi
-if [ ! -f "$LIBSODIUM_SRC/autogen.sh" ] || [ ! -f "$OPENSSL_SRC/Configure" ] || [ ! -f "$NGTCP2_SRC/CMakeLists.txt" ]; then
-    echo "error: vendored libsodium, quictls or ngtcp2 submodule unavailable" >&2
-    exit 1
-fi
+# Every source at its pinned commit (c/vendor/pins.txt), fetched if a
+# fresh checkout (bin/gate -clean, JitPack) holds only gitlinks.
+LIBSODIUM_PIN="$(pinned_source libsodium)"
+OPENSSL_PIN="$(pinned_source openssl)"
+NGTCP2_SRC="$(pinned_source ngtcp2)"
+
+# Build from pristine exports of the verified commits: build.sh configures
+# libsodium and OpenSSL inside their submodules for the host, and both
+# refuse an out-of-tree build from a configured source tree.
+export_source() {
+    rm -rf "$2"
+    mkdir -p "$2"
+    git -C "$1" archive --format=tar HEAD | tar -x -C "$2"
+}
+LIBSODIUM_SRC="$OUT_ROOT/src/libsodium"
+OPENSSL_SRC="$OUT_ROOT/src/openssl"
+export_source "$LIBSODIUM_PIN" "$LIBSODIUM_SRC"
+export_source "$OPENSSL_PIN" "$OPENSSL_SRC"
 
 host_tag="$(uname | tr '[:upper:]' '[:lower:]')-x86_64"
 toolchain_bin="$NDK/toolchains/llvm/prebuilt/${host_tag}/bin"
@@ -155,10 +160,10 @@ build_abi() {
         arm64-v8a) openssl_target=android-arm64 ;;
         x86_64) openssl_target=android-x86_64 ;;
     esac
-    local openssl_build="$OUT_ROOT/build-quictls-$abi"
+    local openssl_build="$OUT_ROOT/build-openssl-$abi"
     rm -rf "$openssl_build"
     mkdir -p "$openssl_build"
-    echo "==> Building quictls for $abi..."
+    echo "==> Building OpenSSL for $abi..."
     (
         cd "$openssl_build"
         export PATH="$toolchain_bin:$PATH"
@@ -167,7 +172,7 @@ build_abi() {
         "$OPENSSL_SRC/Configure" "$openssl_target" \
             -D__ANDROID_API__="$NDK_API" \
             --prefix="$out" --openssldir="$out/etc/ssl" \
-            no-shared no-tests enable-quic -fPIC
+            no-shared no-tests -fPIC
         make -j"$nproc" build_libs
         make install_dev
     )
@@ -189,7 +194,7 @@ build_abi() {
         -DENABLE_PICOTLS=OFF -DBUILD_TESTING=OFF
     cmake --build "$ngtcp2_build" --parallel "$nproc"
     cmake --install "$ngtcp2_build"
-    for lib in libssl.a libcrypto.a libngtcp2.a libngtcp2_crypto_quictls.a; do
+    for lib in libssl.a libcrypto.a libngtcp2.a libngtcp2_crypto_ossl.a; do
         if [ ! -s "$out/lib/$lib" ]; then
             echo "error: missing Android $abi archive: $out/lib/$lib" >&2
             exit 1

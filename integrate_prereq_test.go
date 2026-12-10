@@ -11,7 +11,7 @@ import (
 
 // TestT70IntegratePrereqBuildsFullVendorForCsdke2e (🎯T70) guards the wiring
 // between test_tags and the prerequisite script: csdke2e links vendored
-// ngtcp2/quictls as well as libsodium, so integrator gate -clean must not
+// ngtcp2/OpenSSL as well as libsodium, so integrator gate -clean must not
 // stop at sodium alone.
 func TestT70IntegratePrereqBuildsFullVendorForCsdke2e(t *testing.T) {
 	raw, err := os.ReadFile(".jevons-integrate-prereq.yaml")

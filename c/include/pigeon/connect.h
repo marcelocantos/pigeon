@@ -213,7 +213,7 @@ void pigeon_listener_close(pigeon_listener *l);
 // --- pigeon_register / pigeon_connect (ngtcp2) ---
 //
 // Live in c/src/listener_ngtcp2.c because they depend on the ngtcp2
-// transport (vendored ngtcp2 + quictls), which the amalgamated build does
+// transport (vendored ngtcp2 + OpenSSL), which the amalgamated build does
 // not link.
 
 typedef struct {

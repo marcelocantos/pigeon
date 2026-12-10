@@ -1,0 +1,26 @@
+# Copyright 2026 Marcelo Cantos
+# SPDX-License-Identifier: Apache-2.0
+#
+# Vendored C sources: the exact upstream commit each build uses.
+# c/vendor/pins.sh checks every build against this table and the
+# submodule gitlink; a mismatch stops the build. Update a pin by moving
+# the submodule to a release tag and changing its row here in the same
+# commit. .github/workflows/vendor-scan.yml checks these commits against
+# OSV on a schedule (go run ./scripts/vendorosv locally).
+#
+# Support status (checked 2026-12-10):
+#   libsodium 1.0.22  latest release (2026-04-09); fixes land on its
+#                     stable branch and ship as point releases.
+#   OpenSSL 3.5.10    3.5 is OpenSSL's LTS line, security fixes until
+#                     2030-04-08; 3.5.10 is its newest release.
+#   ngtcp2 v1.26.0    latest release (2026-11-02); ngtcp2 fixes ship as
+#                     new releases on the current line.
+# Before 🎯T97.6 the TLS backend was quictls/openssl (OpenSSL 3.1.7+quic),
+# a fork archived in 2025-02 on a line OpenSSL ended on 2025-03-14, and
+# one OSV cannot match by commit; ngtcp2's ossl backend now drives
+# upstream OpenSSL 3.5's QUIC TLS API instead.
+#
+# name       path                                    version          commit                                    url
+libsodium    c/vendor/github.com/jedisct1/libsodium  1.0.22-RELEASE   77e1ce5d6dee871c49ef211222ba18ef0c486bda  https://github.com/jedisct1/libsodium.git
+openssl      c/vendor/github.com/openssl/openssl     openssl-3.5.10   938b2b47eb2a7c2d12fd0f23aa14b560249883ca  https://github.com/openssl/openssl.git
+ngtcp2       c/vendor/github.com/ngtcp2/ngtcp2       v1.26.0          6a22a4d7a111f6b52391910e40ad3681a09cfb9c  https://github.com/ngtcp2/ngtcp2.git

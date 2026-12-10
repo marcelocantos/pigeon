@@ -7,7 +7,7 @@
 // package csdke2e:
 //
 //   * c/src/ngtcp2_transport.c — QUIC transport backed by vendored
-//                                ngtcp2 + quictls (linked via
+//                                ngtcp2 + OpenSSL (linked via
 //                                cgo LDFLAGS to the static .a libs).
 //   * c/src/listener_ngtcp2.c  — pigeon_register / pigeon_connect
 //                                fused wrappers that bind the ngtcp2

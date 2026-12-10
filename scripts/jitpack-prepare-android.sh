@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # git's safe.directory is set in jitpack.yml before any submodule operation.
-# Autotools is needed to cross-compile pinned libsodium; quictls needs Perl.
+# Autotools is needed to cross-compile pinned libsodium; OpenSSL needs Perl.
 #
 # JitPack's build container has no root and no noninteractive sudo, so
 # apt-get install is unavailable. When autoconf/automake/libtoolize are
@@ -228,4 +228,4 @@ fi
 # sdkmanager's CMake package does not put cmake on PATH; both the native
 # archive build and AGP need the pinned SDK binary, not an apt fallback.
 test -x "$sdk/cmake/3.22.1/bin/cmake" || { echo "SDK CMake 3.22.1 missing" >&2; exit 1; }
-git submodule update --init c/vendor/github.com/jedisct1/libsodium c/vendor/github.com/quictls/openssl c/vendor/github.com/ngtcp2/ngtcp2
+git submodule update --init c/vendor/github.com/jedisct1/libsodium c/vendor/github.com/openssl/openssl c/vendor/github.com/ngtcp2/ngtcp2

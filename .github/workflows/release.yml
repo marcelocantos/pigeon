@@ -66,7 +66,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: c/vendor/build
-          key: libsodium-${{ matrix.os }}-${{ matrix.arch }}-${{ steps.libsodium-sha.outputs.sha }}-${{ hashFiles('c/vendor/build.sh') }}
+          key: libsodium-${{ matrix.os }}-${{ matrix.arch }}-${{ steps.libsodium-sha.outputs.sha }}-${{ hashFiles('c/vendor/build.sh', 'c/vendor/pins.sh', 'c/vendor/pins.txt') }}
 
       - name: Init vendored libsodium submodule
         if: steps.cache-libsodium.outputs.cache-hit != 'true'

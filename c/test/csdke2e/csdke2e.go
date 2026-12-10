@@ -8,7 +8,7 @@
 //
 // Build tag: this package only compiles when -tags csdke2e is in
 // effect. The default Go build skips it because the link line
-// requires the vendored ngtcp2 + quictls static libraries (built by
+// requires the vendored ngtcp2 + OpenSSL static libraries (built by
 // `make build-vendor-deps`), which most callers (and `go test ./...`
 // inside `make bullseye`) do not have on hand.
 //
@@ -29,7 +29,7 @@ package csdke2e
 // #cgo CFLAGS: -I${SRCDIR}/../../../c/vendor/build/include
 // #cgo CFLAGS: -DPIGEON_CRYPTO_LIBSODIUM
 // #cgo CFLAGS: -DCSDKE2E_BUILD
-// #cgo LDFLAGS: ${SRCDIR}/../../../c/vendor/build/lib/libngtcp2_crypto_quictls.a
+// #cgo LDFLAGS: ${SRCDIR}/../../../c/vendor/build/lib/libngtcp2_crypto_ossl.a
 // #cgo LDFLAGS: ${SRCDIR}/../../../c/vendor/build/lib/libngtcp2.a
 // #cgo LDFLAGS: ${SRCDIR}/../../../c/vendor/build/lib/libssl.a
 // #cgo LDFLAGS: ${SRCDIR}/../../../c/vendor/build/lib/libcrypto.a

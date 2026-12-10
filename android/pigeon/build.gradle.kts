@@ -193,13 +193,13 @@ val buildVendoredSodium = tasks.register<Exec>("buildVendoredSodium") {
     onlyIf { !sodiumStaticLib.exists() }
 }
 
-val hostQuicLib = file("$vendorBuildDir/lib/libngtcp2_crypto_quictls.a")
+val hostQuicLib = file("$vendorBuildDir/lib/libngtcp2_crypto_ossl.a")
 val buildVendoredQuic = tasks.register<Exec>("buildVendoredQuic") {
-    description = "Build host quictls and ngtcp2 archives for desktop JNI tests."
+    description = "Build host OpenSSL and ngtcp2 archives for desktop JNI tests."
     group = "build"
     workingDir = repoRoot
     commandLine = listOf("bash", "c/vendor/build.sh", "all")
-    outputs.files(listOf("libsodium.a", "libssl.a", "libcrypto.a", "libngtcp2.a", "libngtcp2_crypto_quictls.a")
+    outputs.files(listOf("libsodium.a", "libssl.a", "libcrypto.a", "libngtcp2.a", "libngtcp2_crypto_ossl.a")
         .map { file("$vendorBuildDir/lib/$it") })
     onlyIf { !hostQuicLib.exists() }
 }
@@ -251,7 +251,7 @@ val compileNativeLibrary = tasks.register<Exec>("compileNativeLibrary") {
         cmd += "$repoRoot/c/src/ngtcp2_transport.c"
         cmd += "$repoRoot/c/src/listener_ngtcp2.c"
         cmd += listOf(
-            "$vendorBuildDir/lib/libngtcp2_crypto_quictls.a",
+            "$vendorBuildDir/lib/libngtcp2_crypto_ossl.a",
             "$vendorBuildDir/lib/libngtcp2.a",
             "$vendorBuildDir/lib/libssl.a",
             "$vendorBuildDir/lib/libcrypto.a",
@@ -285,14 +285,14 @@ val compileNativeLibrary = tasks.register<Exec>("compileNativeLibrary") {
 
 val buildAndroidNativeTasks = supportedAbis.map { abi ->
     tasks.register<Exec>("buildAndroidNative-$abi") {
-        description = "Cross-compile libsodium, quictls and ngtcp2 for Android ABI $abi."
+        description = "Cross-compile libsodium, OpenSSL and ngtcp2 for Android ABI $abi."
         group = "build"
         workingDir = repoRoot
         commandLine = listOf("bash", "c/vendor/build-android.sh", abi)
-        outputs.files(listOf("libsodium.a", "libssl.a", "libcrypto.a", "libngtcp2.a", "libngtcp2_crypto_quictls.a").map { file("$androidSodiumRoot/$abi/lib/$it") })
+        outputs.files(listOf("libsodium.a", "libssl.a", "libcrypto.a", "libngtcp2.a", "libngtcp2_crypto_ossl.a").map { file("$androidSodiumRoot/$abi/lib/$it") })
         outputs.dir(file("$androidSodiumRoot/$abi/include"))
         onlyIf {
-            !listOf("libsodium.a", "libssl.a", "libcrypto.a", "libngtcp2.a", "libngtcp2_crypto_quictls.a").all { file("$androidSodiumRoot/$abi/lib/$it").exists() }
+            !listOf("libsodium.a", "libssl.a", "libcrypto.a", "libngtcp2.a", "libngtcp2_crypto_ossl.a").all { file("$androidSodiumRoot/$abi/lib/$it").exists() }
         }
     }
 }

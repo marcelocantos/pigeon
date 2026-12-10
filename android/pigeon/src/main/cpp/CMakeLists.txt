@@ -60,7 +60,7 @@ set_target_properties(sodium_static PROPERTIES
 
 # Static Android archives from the same ABI and API level. Fail during
 # configuration, rather than silently linking host libraries from PATH.
-foreach(dep ngtcp2_crypto_quictls ngtcp2 ssl crypto)
+foreach(dep ngtcp2_crypto_ossl ngtcp2 ssl crypto)
     set(archive "${PIGEON_SODIUM_ROOT}/lib/lib${dep}.a")
     if(NOT EXISTS "${archive}")
         message(FATAL_ERROR "Missing Android ${ANDROID_ABI} ${dep}: ${archive}\nRun: bash c/vendor/build-android.sh ${ANDROID_ABI}")
@@ -109,7 +109,7 @@ find_library(ANDROID_LOG_LIB log)
 target_link_libraries(pigeon-jni
     PRIVATE
         sodium_static
-        ngtcp2_crypto_quictls_android
+        ngtcp2_crypto_ossl_android
         ngtcp2_android
         ssl_android
         crypto_android

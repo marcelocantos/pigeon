@@ -5,10 +5,10 @@
 .PHONY: test-go
 
 test-go:
-	git submodule update --init --recursive -- \
+	git submodule update --init -- \
 		c/vendor/github.com/jedisct1/libsodium \
 		c/vendor/github.com/ngtcp2/ngtcp2 \
-		c/vendor/github.com/quictls/openssl
+		c/vendor/github.com/openssl/openssl
 	$(MAKE) build-vendor-deps
 	bash c/amalgamate.sh dist
 	$(MAKE) test-c-ngtcp2

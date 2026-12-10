@@ -206,29 +206,11 @@ included in all copies or substantial portions of the Software.
 
 --------------------------------------------------------------------------------
 
-github.com/ngtcp2/nghttp3 (vendored as a git submodule under
-c/vendor/github.com/ngtcp2/nghttp3; required dependency of ngtcp2)
-License: MIT
-Copyright (c) 2019 nghttp3 contributors
-
-Permission is hereby granted, free of charge, to any person obtaining
-a copy of this software and associated documentation files (the
-"Software"), to deal in the Software without restriction, including
-without limitation the rights to use, copy, modify, merge, publish,
-distribute, sublicense, and/or sell copies of the Software, and to
-permit persons to whom the Software is furnished to do so, subject to
-the following conditions:
-
-The above copyright notice and this permission notice shall be
-included in all copies or substantial portions of the Software.
-
---------------------------------------------------------------------------------
-
-github.com/quictls/openssl (vendored as a git submodule under
-c/vendor/github.com/quictls/openssl; QUIC-enabled OpenSSL fork used as
-the TLS backend for ngtcp2)
+github.com/openssl/openssl (vendored as a git submodule under
+c/vendor/github.com/openssl/openssl; OpenSSL 3.5 LTS, whose QUIC TLS
+API is the TLS backend for ngtcp2)
 License: Apache-2.0
-Copyright OpenSSL contributors
+Copyright 1995-2026 The OpenSSL Project Authors
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.

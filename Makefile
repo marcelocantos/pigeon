@@ -40,7 +40,7 @@ build-swift:
 test: test-go test-swift test-kotlin test-web
 
 # Pairing Go tests invoke SwiftPM; both suites compile CPigeon against vendored
-# ngtcp2/quictls, which gate-clean checkouts do not pre-populate.
+# ngtcp2/OpenSSL, which gate-clean checkouts do not pre-populate.
 test-go: build-vendor-deps
 	go test -count=1 -timeout=60s ./...
 
@@ -327,7 +327,7 @@ test-c-asan: amalgamate $(SODIUM_SENTINEL)
 test-go-race:
 	go test -race -count=1 -timeout=120s ./cwire/ ./crypto/ ./
 
-# --- Vendored C dependencies (libsodium + ngtcp2 + quictls/openssl) ---
+# --- Vendored C dependencies (libsodium + ngtcp2 + OpenSSL 3.5) ---
 #
 # Builds static libs under vendor/build/. libsodium is split out
 # because test-c only needs it (not openssl/ngtcp2), so a fast loop
@@ -337,13 +337,13 @@ test-go-race:
 #   vendor/build/lib/libssl.a
 #   vendor/build/lib/libcrypto.a
 #   vendor/build/lib/libngtcp2.a
-#   vendor/build/lib/libngtcp2_crypto_quictls.a
+#   vendor/build/lib/libngtcp2_crypto_ossl.a
 #
 # Requires: cmake, make, perl (for OpenSSL Configure), autoconf +
 # automake + libtool (for libsodium's autogen.sh).
 # Run once; subsequent builds skip if the sentinel file exists.
 
-VENDOR_SENTINEL = $(VENDOR_BUILD)/lib/libngtcp2_crypto_quictls.a
+VENDOR_SENTINEL = $(VENDOR_BUILD)/lib/libngtcp2_crypto_ossl.a
 
 build-vendor-deps: $(SODIUM_SENTINEL) $(VENDOR_SENTINEL)
 
@@ -353,6 +353,12 @@ $(SODIUM_SENTINEL):
 $(VENDOR_SENTINEL):
 	bash c/vendor/build.sh openssl
 	bash c/vendor/build.sh ngtcp2
+
+# 🎯T97.6: the pinned vendored commits (c/vendor/pins.txt) against OSV.
+# Needs the network; CI runs it weekly (.github/workflows/vendor-scan.yml).
+.PHONY: vendor-osv
+vendor-osv:
+	go run ./scripts/vendorosv -pins c/vendor/pins.txt
 
 # iOS (🎯T76): the same five libraries for iphoneos and iphonesimulator
 # (arm64), one XCFramework each under c/vendor/build-ios/xcframeworks/,
@@ -383,7 +389,7 @@ NGTCP2_CFLAGS = \
 	-Idist
 
 NGTCP2_LDFLAGS = \
-	$(VENDOR_BUILD)/lib/libngtcp2_crypto_quictls.a \
+	$(VENDOR_BUILD)/lib/libngtcp2_crypto_ossl.a \
 	$(VENDOR_BUILD)/lib/libngtcp2.a \
 	$(VENDOR_BUILD)/lib/libssl.a \
 	$(VENDOR_BUILD)/lib/libcrypto.a \
@@ -417,7 +423,7 @@ test-c-ngtcp2: build-vendor-deps amalgamate
 	@# (pigeon_register / pigeon_connect / pigeon_listener_accept)
 	@# against an in-process Go relay (pigeon.NewQUICServer). Build
 	@# tag csdke2e keeps the package out of the default Go build —
-	@# only callers with the vendored ngtcp2 + quictls static libs
+	@# only callers with the vendored ngtcp2 + OpenSSL static libs
 	@# already built (which `build-vendor-deps` above guarantees)
 	@# can link it.
 	go test -tags csdke2e -count=1 -timeout=120s ./c/test/csdke2e/
@@ -507,7 +513,7 @@ formal-proverif:
 bullseye: bullseye-prereq
 	@rm -rf /tmp/bullseye && mkdir -p /tmp/bullseye
 	@# Tracked files only: a worktree with the vendored submodules checked
-	@# out recursively holds third-party Go (quictls's pyca-cryptography).
+	@# out recursively holds third-party Go (OpenSSL's pyca-cryptography).
 	@( out=$$(git ls-files -z '*.go' | xargs -0 gofmt -l); \
 	   if test -z "$$out"; then echo ok > /tmp/bullseye/gofmt.status; \
 	   else { echo "$$out" > /tmp/bullseye/gofmt.log; echo fail > /tmp/bullseye/gofmt.status; }; fi ) & \
@@ -545,7 +551,7 @@ bullseye: bullseye-prereq
 	       && echo ok > /tmp/bullseye/interop.status \
 	       || echo fail > /tmp/bullseye/interop.status; \
 	   else \
-	     echo "skipped: vendored ngtcp2/quictls not built (run 'make build-vendor-deps' to enable)" > /tmp/bullseye/interop.log; \
+	     echo "skipped: vendored ngtcp2/OpenSSL not built (run 'make build-vendor-deps' to enable)" > /tmp/bullseye/interop.log; \
 	     echo ok-skipped > /tmp/bullseye/interop.status; \
 	   fi ) & \
 	 wait

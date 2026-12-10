@@ -9,7 +9,7 @@
 //
 // dist/pigeon.c (compiled by cpigeon.c) does NOT include this file
 // — the ngtcp2 transport opts in at link time and brings in the
-// vendored static libraries libngtcp2, libngtcp2_crypto_quictls,
+// vendored static libraries libngtcp2, libngtcp2_crypto_ossl,
 // libssl and libcrypto. The SwiftPM target adds those to its linker
 // settings.
 //

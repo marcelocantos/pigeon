@@ -2,7 +2,7 @@
 # Copyright 2026 Marcelo Cantos
 # SPDX-License-Identifier: Apache-2.0
 #
-# Cross-compile vendored libsodium, quictls and ngtcp2 for iOS (🎯T76),
+# Cross-compile vendored libsodium, OpenSSL and ngtcp2 for iOS (🎯T76),
 # and package them as XCFrameworks that Package.swift links on iOS.
 #
 # Usage:
@@ -10,7 +10,7 @@
 #
 # Output layout:
 #   c/vendor/build-ios/<sdk>/lib/{libsodium,libssl,libcrypto,libngtcp2,
-#                                 libngtcp2_crypto_quictls}.a
+#                                 libngtcp2_crypto_ossl}.a
 #   c/vendor/build-ios/<sdk>/include/   (per-SDK headers)
 #   c/vendor/build-ios/include/         (headers CPigeon compiles against
 #                                        on iOS; identical across SDKs,
@@ -26,21 +26,20 @@
 #
 # Sources are exported from the submodules' HEAD with `git archive`
 # rather than configured in place: build.sh configures libsodium and
-# quictls in their source trees for the host, and an out-of-tree build
+# OpenSSL in their source trees for the host, and an out-of-tree build
 # from a configured tree would pick up the host's generated headers.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=c/vendor/pins.sh
+source "$SCRIPT_DIR/pins.sh"
 VENDOR="$SCRIPT_DIR"
 OUT_ROOT="$VENDOR/build-ios"
-LIBSODIUM_SRC="$VENDOR/github.com/jedisct1/libsodium"
-OPENSSL_SRC="$VENDOR/github.com/quictls/openssl"
-NGTCP2_SRC="$VENDOR/github.com/ngtcp2/ngtcp2"
 
 # Package.swift's iOS floor.
 IOS_MIN="${IOS_DEPLOYMENT_TARGET:-16.0}"
-LIBS="libsodium libssl libcrypto libngtcp2 libngtcp2_crypto_quictls"
+LIBS="libsodium libssl libcrypto libngtcp2 libngtcp2_crypto_ossl"
 
 JOBS="$(sysctl -n hw.logicalcpu 2>/dev/null || echo 4)"
 
@@ -49,16 +48,10 @@ if [ "$(uname)" != "Darwin" ]; then
     exit 1
 fi
 
-if [ ! -f "$LIBSODIUM_SRC/autogen.sh" ] || [ ! -f "$OPENSSL_SRC/Configure" ] || [ ! -f "$NGTCP2_SRC/CMakeLists.txt" ]; then
-    git -C "$VENDOR/../.." submodule update --init \
-        c/vendor/github.com/jedisct1/libsodium \
-        c/vendor/github.com/quictls/openssl \
-        c/vendor/github.com/ngtcp2/ngtcp2
-fi
-if [ ! -f "$LIBSODIUM_SRC/autogen.sh" ] || [ ! -f "$OPENSSL_SRC/Configure" ] || [ ! -f "$NGTCP2_SRC/CMakeLists.txt" ]; then
-    echo "error: vendored libsodium, quictls or ngtcp2 submodule unavailable" >&2
-    exit 1
-fi
+# Every source at its pinned commit (c/vendor/pins.txt).
+LIBSODIUM_SRC="$(pinned_source libsodium)"
+OPENSSL_SRC="$(pinned_source openssl)"
+NGTCP2_SRC="$(pinned_source ngtcp2)"
 
 # export_source <git dir> <dest>: a pristine copy of the submodule's HEAD.
 export_source() {
@@ -69,9 +62,9 @@ export_source() {
 
 build_sdk() {
     local sdk="$1"
-    # openssl_flag pins quictls's deployment target: the target's own
+    # openssl_flag pins OpenSSL's deployment target: the target's own
     # -m*-version-min=7.0.0 comes first, and the later flag wins.
-    # iossimulator-arm64-xcrun is defined in quictls-ios.conf.
+    # pigeon-iossimulator-arm64-xcrun is defined in openssl-ios.conf.
     local target openssl_target openssl_flag
     case "$sdk" in
         iphoneos)
@@ -81,7 +74,7 @@ build_sdk() {
             ;;
         iphonesimulator)
             target="arm64-apple-ios$IOS_MIN-simulator"
-            openssl_target=iossimulator-arm64-xcrun
+            openssl_target=pigeon-iossimulator-arm64-xcrun
             openssl_flag="-mios-simulator-version-min=$IOS_MIN"
             ;;
         *)
@@ -113,14 +106,14 @@ build_sdk() {
     )
 
     echo
-    echo "==> Building quictls for $sdk ($openssl_target)..."
-    export_source "$OPENSSL_SRC" "$work/quictls"
+    echo "==> Building OpenSSL for $sdk ($openssl_target)..."
+    export_source "$OPENSSL_SRC" "$work/openssl"
     (
-        cd "$work/quictls"
+        cd "$work/openssl"
         # The xcrun targets set CC to `xcrun -sdk <sdk> cc`.
-        ./Configure --config="$VENDOR/quictls-ios.conf" "$openssl_target" \
+        ./Configure --config="$VENDOR/openssl-ios.conf" "$openssl_target" \
             --prefix="$out" --openssldir="$out/etc/ssl" \
-            no-shared no-tests enable-quic \
+            no-shared no-tests \
             "$openssl_flag" -fPIC
         make -j"$JOBS" build_libs
         make install_dev

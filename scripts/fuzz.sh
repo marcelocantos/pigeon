@@ -59,7 +59,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
 fi
 sodium_lib=("$vendor/lib/libsodium.a")
 ngtcp2_libs=(
-    "$vendor/lib/libngtcp2_crypto_quictls.a" "$vendor/lib/libngtcp2.a"
+    "$vendor/lib/libngtcp2_crypto_ossl.a" "$vendor/lib/libngtcp2.a"
     "$vendor/lib/libssl.a" "$vendor/lib/libcrypto.a"
 )
 # The transport's Apple trust path (🎯T72.2) needs the Security framework.

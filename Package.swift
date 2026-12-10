@@ -14,8 +14,8 @@ import PackageDescription
 // AEAD primitives from libsodium; the ngtcp2 transport build unit
 // (Sources/CPigeon/cpigeon_ngtcp2.c, added in 🎯T37) compiles
 // c/src/ngtcp2_transport.c + c/src/listener_ngtcp2.c against the vendored
-// ngtcp2 + quictls headers. All four static libraries (libsodium,
-// libngtcp2, libngtcp2_crypto_quictls, libssl, libcrypto) live under
+// ngtcp2 + OpenSSL headers. All four static libraries (libsodium,
+// libngtcp2, libngtcp2_crypto_ossl, libssl, libcrypto) live under
 // c/vendor/build/lib/.
 //
 // The vendored static libs are in-tree at a stable path, so we hard-code
@@ -61,7 +61,7 @@ let packageRoot = URL(fileURLWithPath: #filePath)
 let vendorLibDir = packageRoot + "/c/vendor/build/lib"
 
 let iosVendorLibs = [
-    "libngtcp2_crypto_quictls", "libngtcp2", "libssl", "libcrypto", "libsodium",
+    "libngtcp2_crypto_ossl", "libngtcp2", "libssl", "libcrypto", "libsodium",
 ]
 let iosXCFrameworkDir = "c/vendor/build-ios/xcframeworks"
 let haveIOSVendor = iosVendorLibs.allSatisfy {
@@ -84,7 +84,7 @@ let cpigeonCSettings: [CSetting] = [
 
 let cpigeonLinkerSettings: [LinkerSetting] = [
     .unsafeFlags([
-        vendorLibDir + "/libngtcp2_crypto_quictls.a",
+        vendorLibDir + "/libngtcp2_crypto_ossl.a",
         vendorLibDir + "/libngtcp2.a",
         vendorLibDir + "/libssl.a",
         vendorLibDir + "/libcrypto.a",

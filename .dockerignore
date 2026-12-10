@@ -9,3 +9,9 @@ formal/states/
 docs/
 *.test
 .DS_Store
+# Vendored sources are fetched by pinned commit inside the build
+# (c/vendor/pins.sh), never taken from the context.
+c/vendor/github.com/
+c/vendor/build/
+c/vendor/build-android/
+c/vendor/build-ios/
