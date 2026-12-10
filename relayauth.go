@@ -104,6 +104,7 @@ func relayAuthProof(id crypto.Identity, role byte, instanceID string, challenge 
 	if err != nil {
 		return nil, fmt.Errorf("relay auth: derive key: %w", err)
 	}
+	defer clear(key)
 	staticPub := id.PublicKey()
 	if len(staticPub) != x25519KeySize {
 		return nil, fmt.Errorf("relay auth: identity public key is %d bytes, want %d", len(staticPub), x25519KeySize)
@@ -135,6 +136,7 @@ func verifyRelayAuthProof(eph *ecdh.PrivateKey, role byte, instanceID string, pr
 	if err != nil {
 		return errRelayAuthRejected
 	}
+	defer clear(key)
 	want := relayAuthTag(key, role, instanceID, eph.PublicKey().Bytes(), staticPub)
 	if !hmac.Equal(tag, want) {
 		return errRelayAuthRejected

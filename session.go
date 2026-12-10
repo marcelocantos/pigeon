@@ -124,15 +124,25 @@ func newHub() *hub {
 // is ownership-checked and will not disturb the new instance.
 func (h *hub) register(inst *instance) error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	cur, ok := h.instances[inst.id]
 	if ok && cur.ctx.Err() == nil {
+		h.mu.Unlock()
 		return fmt.Errorf("instance %q already registered", inst.id)
 	}
 	if !ok && len(h.instances) >= h.lim().MaxInstances {
-		return fmt.Errorf("register: %w (%d instances)", errRelayBusy, len(h.instances))
+		n := len(h.instances)
+		h.mu.Unlock()
+		return fmt.Errorf("register: %w (%d instances)", errRelayBusy, n)
 	}
 	h.instances[inst.id] = inst
+	h.mu.Unlock()
+	if ok {
+		// The displaced instance's unregister no longer owns the slot
+		// and will drop nothing, so its queued listens are dropped
+		// here. A listen queued on it after this drops itself in
+		// parkListen, because its context is done.
+		h.dropListens(cur)
+	}
 	return nil
 }
 

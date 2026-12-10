@@ -30,6 +30,20 @@ import (
 // it out of the application name space (apps use plain names like "chat").
 const lanControlStreamName = "\x00pigeon.lan"
 
+const (
+	// lanVerifyTimeout bounds an accepted LAN connection from accept to
+	// a matched challenge. It equals lanUpgradeTimeout: a verify that
+	// arrives later finds no pending entry anyway.
+	lanVerifyTimeout = lanUpgradeTimeout
+	// lanMaxVerifySize caps the verify message. A 32-byte challenge and
+	// an instance ID encode to under 200 bytes of JSON.
+	lanMaxVerifySize = 1024
+	// lanMaxUnverified caps the connections that have been accepted but
+	// have not yet matched a challenge. Further ones are closed on
+	// accept; the client they belonged to stays on the relay.
+	lanMaxUnverified = 32
+)
+
 // LANServer is a local QUIC listener that accepts direct connections
 // from clients on the same LAN. It is the local counterpart of the
 // relay server — same protocol, no relay in between.
@@ -55,6 +69,9 @@ type LANServer struct {
 	certHash []byte // SHA-256 of DER cert for browser serverCertificateHashes
 	mu       sync.Mutex
 	conns    map[string]*pendingLAN // pending key → challenge + callback
+
+	verifyTimeout time.Duration
+	unverified    gauge
 }
 
 // pendingLAN tracks a client that should connect via LAN.
@@ -68,6 +85,12 @@ type pendingLAN struct {
 // "127.0.0.1:44333" for a fixed address). If addr is empty, ":0"
 // is used. If tlsConfig is nil, a self-signed certificate is generated.
 func NewLANServer(addr string, tlsConfig *tls.Config) (*LANServer, error) {
+	return newLANServer(addr, tlsConfig, lanVerifyTimeout)
+}
+
+// newLANServer is NewLANServer with the verify budget given, so a test
+// can shorten or lengthen it.
+func newLANServer(addr string, tlsConfig *tls.Config, verifyTimeout time.Duration) (*LANServer, error) {
 	if addr == "" {
 		addr = ":0"
 	}
@@ -117,6 +140,8 @@ func NewLANServer(addr string, tlsConfig *tls.Config) (*LANServer, error) {
 		addr:     advertised,
 		certHash: certHash,
 		conns:    make(map[string]*pendingLAN),
+
+		verifyTimeout: verifyTimeout,
 	}
 
 	go s.acceptLoop()
@@ -164,19 +189,32 @@ func (s *LANServer) UnregisterPending(id string) {
 	s.mu.Unlock()
 }
 
-// acceptLoop accepts incoming LAN connections and verifies them.
+// acceptLoop accepts incoming LAN connections and verifies them. At most
+// lanMaxUnverified are being verified at once.
 func (s *LANServer) acceptLoop() {
 	for {
 		conn, err := s.listener.Accept(context.Background())
 		if err != nil {
 			return
 		}
+		if !s.unverified.take(lanMaxUnverified) {
+			slog.Warn("LAN: too many unverified connections", "remote", conn.RemoteAddr().String())
+			conn.CloseWithError(1, "busy")
+			continue
+		}
 		go s.handleConn(conn)
 	}
 }
 
+// handleConn verifies one accepted connection, which holds a slot in
+// s.unverified until it is verified or closed. The peer has
+// s.verifyTimeout, from accept, to open a stream, send a verify message
+// of at most lanMaxVerifySize bytes and take the confirmation.
 func (s *LANServer) handleConn(conn *quic.Conn) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	release := sync.OnceFunc(s.unverified.release)
+	defer release()
+
+	ctx, cancel := context.WithTimeout(context.Background(), s.verifyTimeout)
 	defer cancel()
 
 	stream, err := conn.AcceptStream(ctx)
@@ -185,7 +223,7 @@ func (s *LANServer) handleConn(conn *quic.Conn) {
 		return
 	}
 
-	data, err := readMessage(stream)
+	data, err := readGreeting(ctx, stream, lanMaxVerifySize)
 	if err != nil {
 		conn.CloseWithError(1, "read verify failed")
 		return
@@ -213,13 +251,18 @@ func (s *LANServer) handleConn(conn *quic.Conn) {
 		return
 	}
 
-	// Send confirmation.
+	// Send confirmation, inside the same budget.
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = stream.SetWriteDeadline(deadline)
+	}
 	if err := writeMessage(stream, []byte("ok")); err != nil {
 		conn.CloseWithError(1, "write confirm failed")
 		return
 	}
+	_ = stream.SetWriteDeadline(time.Time{})
 
 	slog.Info("LAN connection verified", "peer", verify.InstanceID)
+	release()
 
 	if pending.onVerify != nil {
 		pending.onVerify(stream, conn)

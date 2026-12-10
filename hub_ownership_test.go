@@ -154,3 +154,62 @@ func TestHubUnregisterOwnershipNoCrossCancel(t *testing.T) {
 		t.Fatalf("owner unregister did not cancel its own instance")
 	}
 }
+
+// Taking over a dead instance's slot drops the listens still queued on
+// it and returns their slots. The displaced instance's unregister no
+// longer owns the ID and drops nothing, so without this the slots are
+// lost for the life of the relay. (Grok relay review 2026-12, L1.)
+func TestHubTakeoverDropsDisplacedListens(t *testing.T) {
+	h := newHub()
+	h.setLimits(RelayLimits{MaxListens: 1, MaxListensPerInstance: 1})
+
+	ctrlA := newFakeRelaySession()
+	a := newInstance("backend", ctrlA)
+	if err := h.register(a); err != nil {
+		t.Fatalf("register(a): %v", err)
+	}
+	parked := newFakeRelaySession()
+	if err := h.parkListen(context.Background(), a, parked); err != nil {
+		t.Fatalf("parkListen(a): %v", err)
+	}
+	if got := h.listens.n.Load(); got != 1 {
+		t.Fatalf("listen gauge after park = %d, want 1", got)
+	}
+
+	// The control connection is gone and its handler has not reached
+	// unregister. A reconnect takes the dead slot.
+	ctrlA.cancel()
+	b := newInstance("backend", newFakeRelaySession())
+	if err := h.register(b); err != nil {
+		t.Fatalf("register(b) on a dead slot: %v", err)
+	}
+	if got := h.listens.n.Load(); got != 0 {
+		t.Fatalf("listen gauge after the takeover = %d, want 0", got)
+	}
+	if queued := len(a.listens); queued != 0 {
+		t.Fatalf("displaced instance still queues %d listens", queued)
+	}
+	if parked.Context().Err() == nil {
+		t.Fatal("the displaced instance's parked listen was not closed")
+	}
+	h.unregister(a)
+	if h.get("backend") != b || b.ctx.Err() != nil {
+		t.Fatal("the stale unregister disturbed the new instance")
+	}
+
+	if err := h.parkListen(context.Background(), b, newFakeRelaySession()); err != nil {
+		t.Fatalf("new owner could not park a listen: %v", err)
+	}
+
+	// A listen that loses the race and is queued on the displaced
+	// instance after the takeover drops itself.
+	h.setLimits(RelayLimits{MaxListens: 2, MaxListensPerInstance: 1})
+	late := newFakeRelaySession()
+	_ = h.parkListen(context.Background(), a, late)
+	if got := h.listens.n.Load(); got != 1 {
+		t.Fatalf("listen gauge after a late park on the displaced instance = %d, want 1", got)
+	}
+	if queued := len(a.listens); queued != 0 {
+		t.Fatalf("displaced instance queues %d listens after a late park", queued)
+	}
+}

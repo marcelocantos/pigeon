@@ -143,6 +143,7 @@ func (f *fileIdentity) DeriveSharedSecret(peerPub, info []byte) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
+	defer clear(shared)
 	return hkdfDerive(shared, info)
 }
 

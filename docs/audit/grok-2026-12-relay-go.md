@@ -310,3 +310,37 @@ Job 1665 re-ran the two regressions and the two tests that had failed in both su
 - A live timing attempt of L1 over two real QUIC connections. The reproduction calls the hub in the order `TestHubUnregisterOwnershipNoCrossCancel` already uses.
 - Any deployed relay. Nothing was sent off the machine.
 - `bullseye.yaml` was not edited. 🎯T97.10 stays for the parent to accept or reject against this note.
+
+## Status (2026-12-11, parent session)
+
+Both findings were confirmed by reading the code at `e8eb406` and are
+fixed in the commit that adds this section. The reviewer's two
+regression files are replaced by tests in the default suite. Each new
+test was run against a build with its defence removed and failed there.
+
+| Finding | Status | Test | Seen red on |
+|---|---|---|---|
+| M1 verify read has no deadline | Fixed. The verify budget (10 s from accept) covers the stream accept, the read and the confirmation write | `TestLANUnverifiedConnectionClosedAtDeadline` | Read without the deadline: "a stream that stopped inside the length: still open after 8s" |
+| M1 verify message up to 1 MiB | Fixed. The message is capped at 1 KiB and refused on its length | `TestLANOversizedVerifyRefused` | Cap restored to 1 MiB: "still open after 8s" |
+| M1 no cap on accepted connections | Fixed. At most 32 connections are being verified at once; a further one is closed on accept and existing ones are not evicted | `TestLANUnverifiedConnectionCap` | Cap removed: "a connection beyond the unverified cap: still open after 8s" |
+| L1 takeover leaks listen slots | Fixed. `register` drops the displaced instance's queued listens; a listen queued on it later drops itself | `TestHubTakeoverDropsDisplacedListens` | Drop removed: "listen gauge after the takeover = 1, want 0" |
+
+The C client's direct-path tests (`TestCClientLAN*`, tag `csdke2e`)
+pass against the changed listener.
+
+Residue:
+
+- A party on the LAN can still fill the 32 slots for 10 seconds at a
+  time. A client that is refused stays on the relay, so this delays the
+  direct path and does not interrupt a session.
+- The LAN listener, like the relay's, completes a QUIC handshake for
+  any source address before a limit applies. That is recorded under
+  🎯T97.7.
+- "Checked, and not filed", spec section 5.4 wipe of `r`: the derived
+  relay-auth key and the raw shared secret in `fileIdentity` are now
+  cleared after use. The ephemeral private key itself is a
+  `crypto/ecdh` value, which Go gives no way to wipe. Recorded under
+  🎯T97.11.
+- The suite failures the reviewer lists happened at a load average of
+  240 to 400 and are deadline misses. They are not rechecked here; the
+  full gate runs when the delegates' work is integrated.
