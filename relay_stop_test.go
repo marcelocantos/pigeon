@@ -104,6 +104,12 @@ func TestRelayPassesAReceiversStopToTheSender(t *testing.T) {
 				time.Sleep(20 * time.Millisecond)
 			}
 
+			// A half-close of a stream the receiver has stopped is not an error:
+			// a request sent just before the responder replied and closed.
+			if err := last.CloseWrite(); err != nil {
+				t.Fatalf("CloseWrite of a stopped stream: %v", err)
+			}
+
 			// The slots are back: the sender opens a second allowance's worth
 			// without having finished or closed a single stream.
 			for i := 0; i < len(senders); i++ {

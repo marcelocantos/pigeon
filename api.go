@@ -767,6 +767,7 @@ type Session struct {
 	maxBufferedPerName int
 	draining           bool
 	deliverAfterPop    func() // test hook: runs after waiter pop, before send
+	afterWaiter        func() // test hook: AcceptStream, after it registered its waiter, before it waits
 
 	// Datagrams are pre-declared by name → channel ID at construction.
 	dgConfig  map[string]uint64
@@ -976,6 +977,13 @@ func (s *Session) AcceptStream(ctx context.Context, name string) (*Stream, error
 	if !validStreamName(name) {
 		return nil, fmt.Errorf("AcceptStream: %w", ErrStreamName)
 	}
+	// Once the session has ended AcceptStream hands out no stream, however
+	// the end and an arriving stream interleave: it is decided here and
+	// where a stream is taken, never left to a select between two ready
+	// channels (🎯T97.14).
+	if s.ended() {
+		return nil, s.endedError()
+	}
 	s.streamMu.Lock()
 	if buf := s.bufferedStreams[name]; len(buf) > 0 {
 		core := buf[0]
@@ -984,14 +992,26 @@ func (s *Session) AcceptStream(ctx context.Context, name string) (*Stream, error
 			delete(s.bufferedStreams, name)
 		}
 		s.streamMu.Unlock()
+		if s.ended() {
+			_ = core.Reset()
+			return nil, s.endedError()
+		}
 		return s.wrapStream(core), nil
 	}
 	w := &streamWaiter{ch: make(chan *cwire.Stream, 1)}
 	s.pendingOpens[name] = append(s.pendingOpens[name], w)
 	s.streamMu.Unlock()
+	if s.afterWaiter != nil {
+		s.afterWaiter()
+	}
 
 	select {
 	case core := <-w.ch:
+		if s.ended() {
+			// A stream that arrived as the session ended is not delivered.
+			_ = core.Reset()
+			return nil, s.endedError()
+		}
 		return s.wrapStream(core), nil
 	case <-ctx.Done():
 		s.removePending(name, w)
@@ -1007,6 +1027,16 @@ func (s *Session) AcceptStream(ctx context.Context, name string) (*Stream, error
 		s.removePending(name, w)
 		s.abandonWaiter(w)
 		return nil, s.endedError()
+	}
+}
+
+// ended reports whether the session has ended (Done is closed).
+func (s *Session) ended() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1048,6 +1078,10 @@ func (s *Session) abandonWaiter(w *streamWaiter) {
 // AcceptStream waiter, or parks it for the rendezvous window, or resets
 // it (not admitted, draining, or over the per-name cap).
 func (s *Session) deliverIncomingStream(name string, core *cwire.Stream) {
+	if s.ended() {
+		_ = core.Reset()
+		return
+	}
 	s.streamMu.Lock()
 	if s.draining || (s.allowedStreams != nil && !nameAllowed(s.allowedStreams, name)) {
 		s.streamMu.Unlock()
@@ -1316,16 +1350,28 @@ func (d *Datagram) Send(payload []byte) error {
 // returns one DatagramPart as soon as its QUIC datagram is received —
 // multi-part messages are not reassembled by the library (🎯T59).
 func (d *Datagram) Recv(ctx context.Context) (DatagramPart, error) {
+	// Once the session has ended Recv returns nothing but the end, whatever
+	// is still queued (decided here, not by a select between ready
+	// channels), and a Recv that is waiting returns when the session ends,
+	// not only when this side closes it.
+	if d.session.ended() {
+		return DatagramPart{}, d.session.endedError()
+	}
 	select {
 	case part, ok := <-d.rx:
 		if !ok {
 			return DatagramPart{}, io.ErrClosedPipe
 		}
+		if d.session.ended() {
+			return DatagramPart{}, d.session.endedError()
+		}
 		return part, nil
 	case <-ctx.Done():
 		return DatagramPart{}, ctx.Err()
+	case <-d.session.done:
+		return DatagramPart{}, d.session.endedError()
 	case <-d.session.ctx.Done():
-		return DatagramPart{}, io.ErrClosedPipe
+		return DatagramPart{}, d.session.endedError()
 	}
 }
 

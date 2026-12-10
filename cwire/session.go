@@ -639,7 +639,13 @@ func (st *Stream) CloseWrite() error {
 	rv := C.pigeon_stream_close_write(st.c)
 	st.leave()
 	st.endSend()
-	if rv != 0 {
+	// A close record that cannot be delivered because the peer has stopped
+	// reading (STOP_SENDING, docs/protocol-v2.md section 11.7) or the
+	// transport has failed is not a failure of the half-close: the sender's
+	// direction is over either way, and a responder that replies and closes
+	// at once makes this the usual outcome of a request sent just before.
+	// Aborts and counter exhaustion are still errors.
+	if rv != 0 && rv != C.PIGEON_ERR {
 		return recordError("stream close", rv)
 	}
 	return nil

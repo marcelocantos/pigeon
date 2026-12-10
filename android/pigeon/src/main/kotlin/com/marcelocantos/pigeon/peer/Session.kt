@@ -253,7 +253,15 @@ class Stream internal constructor(
         }.flowOn(Dispatchers.IO)
 
     /** End this side's direction (a close record, then FIN); [recv] still works. */
-    fun closeWrite() = ref.use { PigeonNative.streamClose(handle) }
+    fun closeWrite() = ref.use {
+        try {
+            PigeonNative.streamClose(handle)
+        } catch (e: PigeonException) {
+            // A close record the peer's stop (STOP_SENDING) kept from being sent is
+            // not a failure: the direction is over either way.
+            if (e.code != PigeonException.ERR) throw e
+        }
+    }
 
     /**
      * Close the stream. With no call in flight it ends gracefully (a

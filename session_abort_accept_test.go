@@ -10,6 +10,8 @@ import (
 	"io"
 	"testing"
 	"time"
+
+	"github.com/marcelocantos/pigeon/cwire"
 )
 
 // TestAcceptStreamReturnsWhenSessionAborts (🎯T97.14, D1): a session that
@@ -79,5 +81,91 @@ func TestAcceptStreamReturnsWhenSessionAborts(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("AcceptStream on an aborted session blocked")
+	}
+}
+
+// TestAcceptStreamNeverDeliversAfterTheSessionEnded (🎯T97.14): a stream
+// that arrives as the session ends is not handed to AcceptStream. With the
+// stream in the waiter's channel and the session's end both ready when
+// AcceptStream reaches its select, it used to pick between them by chance
+// and could return the stream of a session that had ended (a harness saw
+// "a second stream was delivered" after an abort). The test makes both
+// ready before the select runs, sixty times.
+func TestAcceptStreamNeverDeliversAfterTheSessionEnded(t *testing.T) {
+	for i := 0; i < 60; i++ {
+		client, backend, _, _ := testSessionPair(t, nil)
+		client.start()
+		backend.start()
+
+		// A real incoming stream, from a pair of loopback sessions.
+		a, b, err := cwire.NewLoopbackSessionPair(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.OpenStream("x"); err != nil {
+			t.Fatal(err)
+		}
+		core, err := b.AcceptIncomingStream("x")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		backend.afterWaiter = func() {
+			backend.afterWaiter = nil
+			backend.deliverIncomingStream("x", core) // into the waiter's channel
+			backend.end(ErrSessionLost)               // and the session is over
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		st, err := backend.AcceptStream(ctx, "x")
+		cancel()
+		if err == nil {
+			_ = st.Close()
+			t.Fatalf("round %d: AcceptStream handed out a stream after the session ended", i)
+		}
+		if !errors.Is(err, ErrSessionLost) {
+			t.Fatalf("round %d: AcceptStream: %v, want the session's end", i, err)
+		}
+		// And later calls hand out nothing either.
+		if _, err := backend.AcceptStream(context.Background(), "x"); err == nil {
+			t.Fatalf("round %d: a later AcceptStream returned a stream", i)
+		}
+		a.Close()
+		b.Close()
+	}
+}
+
+// TestDatagramRecvReturnsWhenSessionAborts (🎯T97.14): a datagram receive
+// that is waiting returns when the session aborts, with the abort as its
+// error, as AcceptStream does; before, it returned only when this side
+// closed the session (or its own context ended).
+func TestDatagramRecvReturnsWhenSessionAborts(t *testing.T) {
+	client, backend, cc, _ := testSessionPair(t, &testPairArgs{datagrams: map[string]uint64{"dg": 1}})
+	client.start()
+	backend.start()
+
+	got := make(chan error, 1)
+	go func() {
+		_, err := backend.Datagram("dg").Recv(context.Background()) // no deadline
+		got <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	raw, err := cc.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMessage(raw, bytes.Repeat([]byte{0x42}, 40)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-got:
+		if !errors.Is(err, ErrSessionAborted) {
+			t.Fatalf("Datagram.Recv after the abort: %v, want the session's abort", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Datagram.Recv did not return after the session aborted")
+	}
+	if _, err := backend.Datagram("dg").Recv(context.Background()); !errors.Is(err, ErrSessionAborted) {
+		t.Fatalf("a later Datagram.Recv: %v", err)
 	}
 }

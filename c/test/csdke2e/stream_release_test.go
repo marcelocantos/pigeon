@@ -15,26 +15,6 @@ import (
 	"github.com/marcelocantos/pigeon/crypto"
 )
 
-// openWhenCredit opens a stream, servicing the connection and trying again
-// for a few seconds when the transport has no slot for it yet. The C SDK has
-// no I/O thread: a stream just freed gives its slot back only when the
-// transport reads the peer's acknowledgement, inside a later call, so a loop
-// that opens streams back to back finds the table full now and then (an
-// application's event loop drives the connection between them). A stream
-// whose release is broken never gives its slot back, and this fails after
-// the wait.
-func openWhenCredit(s *sessionHandle, name string) (*streamHandle, error) {
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		s.drive(2)
-		st, err := s.openStream(name)
-		if err == nil || time.Now().After(deadline) {
-			return st, err
-		}
-		s.drive(20)
-	}
-}
-
 // 🎯T97.12: a stream the C SDK has finished with holds nothing. The C
 // client finishes a stream with pigeon_stream_close_write and
 // pigeon_stream_free: the free stops reading (STOP_SENDING for a read half
@@ -134,7 +114,7 @@ func TestCSDKStreamsFinishedByFreeReturnTheirSlots(t *testing.T) {
 
 	// 1. Read the reply and the end, then free.
 	for i := 0; i < rounds; i++ {
-		st, err := openWhenCredit(csess, "rpc")
+		st, err := csess.openStream("rpc")
 		if err != nil {
 			t.Fatalf("round %d: open: %v", i, err)
 		}
@@ -156,7 +136,7 @@ func TestCSDKStreamsFinishedByFreeReturnTheirSlots(t *testing.T) {
 
 	// 2. Free right after the reply: the end is never read.
 	for i := 0; i < rounds; i++ {
-		st, err := openWhenCredit(csess, "rpc")
+		st, err := csess.openStream("rpc")
 		if err != nil {
 			t.Fatalf("abandon %d: open: %v", i, err)
 		}
@@ -173,7 +153,7 @@ func TestCSDKStreamsFinishedByFreeReturnTheirSlots(t *testing.T) {
 
 	// 3. Streams the backend opens: read one message and free.
 	for i := 0; i < rounds; i++ {
-		rpc, err := openWhenCredit(csess, "rpc")
+		rpc, err := csess.openStream("rpc")
 		if err != nil {
 			t.Fatalf("tick %d: open: %v", i, err)
 		}

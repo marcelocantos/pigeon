@@ -9,7 +9,8 @@
 // Multiplex, both directions: type u8 || stream id u32 BE || length u32
 // BE || payload. Types: 1 open, 2 data, 3 fin, 4 reset, 5 datagram,
 // 6 close (id = application error code), 7 stop (STOP_SENDING: this
-// side stops reading the stream; its write side is untouched). This side numbers the streams
+// side stops reading the stream; its write side is untouched), 8 stopped (the
+// bridge's peer stopped reading the stream: this side's writes fail, its reads go on). This side numbers the streams
 // it opens 1, 3, 5, ...; the bridge numbers the others 2, 4, 6, ...
 
 import net from "node:net";
@@ -23,6 +24,7 @@ const RESET = 4;
 const DATAGRAM = 5;
 const CLOSE = 6;
 const STOP = 7;
+const STOPPED = 8;
 const HEADER = 9;
 
 interface Remote {
@@ -39,6 +41,7 @@ class TcpTransport implements PigeonTransport {
   private sock: net.Socket;
   private nextID = 1;
   private remotes = new Map<number, Remote>();
+  private writers = new Map<number, WritableStreamDefaultController>();
   private incoming!: ReadableStreamDefaultController<PigeonBidiStream>;
   private dgIn!: ReadableStreamDefaultController<Uint8Array>;
   private buf = Buffer.alloc(0);
@@ -87,6 +90,7 @@ class TcpTransport implements PigeonTransport {
       },
     });
     const writable = new WritableStream<Uint8Array>({
+      start: (c) => { this.writers.set(id, c); },
       write: (d) => this.send(DATA, id, d),
       close: () => this.send(FIN, id, new Uint8Array(0)),
       abort: () => this.send(RESET, id, new Uint8Array(0)),
@@ -127,6 +131,10 @@ class TcpTransport implements PigeonTransport {
         break;
       case FIN:
         if (r && !r.ended) { r.ended = true; r.readable.close(); }
+        break;
+      case STOPPED:
+        // The peer stopped reading: writes fail, the readable carries on.
+        this.writers.get(id)?.error(new Error("stream stopped by the peer"));
         break;
       case RESET:
         if (r && !r.ended) { r.ended = true; r.readable.error(new Error("stream reset")); }

@@ -683,7 +683,9 @@ public final class PigeonStream: @unchecked Sendable {
         guard let p = ref.enter() else { return }
         defer { ref.leave() }
         let rc = pigeon_stream_close_write(p)
-        if rc != 0 { throw PigeonSessionError.streamClose(rc) }
+        // A close record the peer's stop (STOP_SENDING) kept from being sent is
+        // not a failure: the direction is over either way.
+        if rc != 0 && rc != PIGEON_ERR { throw PigeonSessionError.streamClose(rc) }
     }
 
     /// Finish the stream in both directions: this side's close record and

@@ -415,6 +415,7 @@ const (
 	muxDatagram = 5
 	muxClose    = 6
 	muxStop     = 7
+	muxStopped  = 8
 
 	muxHeaderLen = 9
 	// Larger than any v2 frame (1 MiB + prefix) or QUIC datagram.
@@ -532,7 +533,13 @@ func (b *bridge) tcpLoop() error {
 		case muxData:
 			if s := b.stream(id); s != nil {
 				if _, err := s.Write(payload); err != nil {
-					_ = b.send(muxReset, id, nil)
+					// The peer stopped reading this stream (STOP_SENDING): the
+					// client's writes fail, its reads go on. A reset here would
+					// discard a reply still on its way to the client.
+					// (webtransport-go has the application release the stream's place
+					// explicitly: end the write side here, as a browser would.)
+					s.CancelWrite(resetCode)
+					_ = b.send(muxStopped, id, nil)
 				}
 			}
 		case muxFin:

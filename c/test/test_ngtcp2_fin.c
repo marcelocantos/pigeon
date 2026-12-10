@@ -75,6 +75,31 @@ static void check_frame(size_t size, uint32_t close_flags, bool expect_reply)
     seam_free(t);
 }
 
+// A stream ngtcp2 closes with an application error code. Whose error it is
+// decides what the application may still read (🎯T97.12): a RESET_STREAM
+// from the peer, or a close before the peer's FIN, aborts what it sent; the
+// code of a STOP_SENDING (the peer stopped reading while still answering)
+// is the write half's, and the reply the peer sent before its FIN is whole.
+static void check_error_close(bool fin, bool peer_reset, bool expect_reply)
+{
+    pigeon_ngtcp2_transport *t = seam_new();
+    pigeon_stream_handle *h = peer_stream(t, 1);
+    deliver(t, 1, k_frame, sizeof(k_frame), fin);
+    if (peer_reset) CHECK(stream_reset_cb(NULL, 1, sizeof(k_frame), 7, t, NULL) == 0);
+    CHECK(stream_close_cb(NULL, NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET, 1, 0, t, NULL) == 0);
+    uint8_t reply[16] = {0};
+    size_t n = 99;
+    int rc = transport_recv_on_stream(t, h, reply, sizeof(reply), &n);
+    if (expect_reply) {
+        CHECK(rc == 0 && n == 3 && memcmp(reply, "yes", 3) == 0);
+        CHECK(transport_recv_on_stream(t, h, reply, sizeof(reply), &n) == PIGEON_TRANSPORT_STREAM_END);
+    } else {
+        CHECK(rc == -1);
+    }
+    CHECK(slot_of(t, h) == NULL);
+    seam_free(t);
+}
+
 // Bytes beyond the stream window are a hard failure, never a silent
 // truncation; within it nothing is lost however the bytes arrive.
 static void check_window(void)
@@ -399,7 +424,10 @@ int main(void)
     check_frame(sizeof(k_frame), 0, true);
     check_frame(2, 0, false);              // truncated prefix
     check_frame(6, 0, false);              // truncated payload
-    check_frame(sizeof(k_frame), NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET, false); // reset
+    check_frame(sizeof(k_frame), NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET, true); // the write half's error
+    check_error_close(true, false, true);   // STOP_SENDING after the peer's FIN: the reply is whole
+    check_error_close(true, true, false);   // RESET_STREAM after the FIN: reset
+    check_error_close(false, false, false); // an error close before any FIN: reset
     check_window();
     check_slots();
     check_primary();

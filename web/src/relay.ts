@@ -878,7 +878,9 @@ export class Stream {
     this.writeDone = true;
     const rv = this.core.closeWrite();
     this.session.carrier.flush();
-    if (rv < 0) {
+    // A close record the peer's stop (STOP_SENDING) kept from being sent is
+    // not a failure: the direction is over either way.
+    if (rv < 0 && rv !== Status.ERR) {
       const err = new PigeonError(rv, `stream "${this.name}" close`);
       this.session.fail(err);
       throw err;
