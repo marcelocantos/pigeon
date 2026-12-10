@@ -87,6 +87,7 @@ type tamperRelay struct {
 }
 
 var (
+	trustOnce     sync.Once
 	tamperBinOnce sync.Once
 	tamperBinPath string
 	tamperBinErr  error
@@ -126,7 +127,9 @@ func startTamperRelay(t *testing.T) *tamperRelay {
 	t.Helper()
 	bin := tamperRelayBinary(t)
 	cert, certPEM := testRelayCert(t)
-	trustRelayCert(certPEM)
+	// csdke2e_set_ca_pem frees the previous copy: set it once, not once
+	// per parallel test.
+	trustOnce.Do(func() { trustRelayCert(certPEM) })
 	key, ok := cert.PrivateKey.(*ecdsa.PrivateKey)
 	if !ok {
 		t.Fatalf("test relay key is %T", cert.PrivateKey)

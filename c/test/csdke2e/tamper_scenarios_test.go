@@ -84,6 +84,8 @@ func dataScenarios(dir string, rng *rand.Rand) []*scenario {
 		mk("reorder-data", wantAbort, "reorder", r(dir, s1, f(j), "reorder")),
 		// A record of this stream delivered on another stream.
 		mk("splice-streams", wantAbort, "splice", tamperRule{Dir: dir, Chan: s1, N: f(j), Action: "splice", Target: s2}),
+		// A record of the other stream put in this stream's place (same index).
+		mk("splice-copy", wantAbort, "splicein", tamperRule{Dir: dir, Chan: s2, N: f(j), Action: "splicein", Target: s1}),
 		// An earlier record replayed later in the same stream.
 		mk("replay-in-stream", wantAbort, "replay", ra(dir, s1, f(j+1), "replay", f(0))),
 		// Bytes after the close record.
@@ -177,6 +179,8 @@ func primaryScenarios() []*scenario {
 		hs("m2-inject/b2c", "c", ra("b2c", p, 0, "inject", 48)),
 		{name: "m2-dup/b2c", rules: []tamperRule{r("b2c", p, 0, "dup")}, want: wantAbort, recv: "c", fires: []string{"dup"}},
 		hs("confirm-flip/c2b", "b", ra("c2b", p, 1, "flip", -1)),
+		// Late, not lost: the confirm record arrives 1.5 s after the handshake.
+		{name: "confirm-delay/c2b", rules: []tamperRule{ra("c2b", p, 1, "delay", 1500)}, want: wantClean, recv: "b", fires: []string{"delay"}},
 		{name: "confirm-dup/c2b", rules: []tamperRule{r("c2b", p, 1, "dup")}, want: wantAbort, recv: "b", fires: []string{"dup"}},
 		hs("confirm-inject/c2b", "b", ra("c2b", p, 1, "inject", 40)),
 		// The close record: flipped, and dropped (the connection then ends without one).
@@ -194,14 +198,14 @@ var (
 	// reported as an authentication failure or protocol error) leaves
 	// every pending AcceptStream blocked until the application's own
 	// timeout, with no error naming the abort.
-	defectAcceptStream = knownDefect{"D1", sdkGo, "AcceptStream does not return when the session aborts"}
+	defectAcceptStream = knownDefect{"D1", sdkGo, "AcceptStream does not return when the session aborts", true}
 	// D2: after the close record the Go SDK caches the end of the stream
 	// (cwire Stream.Recv returns the stored io.EOF) and frees the
 	// stream, so bytes the relay appends after a close record are never
 	// read and the session does not abort (protocol-v2 section 11.7).
 	// Nothing is delivered. The C core aborts when the stream is read
 	// again.
-	defectDataAfterClose = knownDefect{"D2", sdkGo, "bytes after a close record are not read, so the session does not abort"}
+	defectDataAfterClose = knownDefect{"D2", sdkGo, "bytes after a close record are not read, so the session does not abort", false}
 )
 
 var tamperRegistry struct {
