@@ -1020,6 +1020,18 @@ sequence would be `2^64 − 1`, sending a datagram returns an exhaustion
 error. Before key confirmation the responder drops every datagram
 (section 7).
 
+**One channel's receive never consumes another channel's datagram.** A
+receiver that reads the datagrams of one channel may draw a valid
+datagram of another declared channel first. The library keeps it for
+that channel's receiver and reads on. It holds at most 16 such parts per
+channel (`PIGEON_SESSION_DATAGRAM_QUEUE`); when a channel's queue is full
+it drops that channel's oldest part and counts it with the other drops,
+as a full transport queue does. A receive of any channel returns the held
+parts first, in arrival order. A datagram of an undeclared channel is
+dropped, not held. The datagram receive side accepts one caller at a
+time, so a receiver blocked on one channel is not woken by a datagram
+that arrives for another.
+
 ### 12.6 Sizes
 
 `MaxDatagramPayload` is 1200 bytes per QUIC datagram. The overhead is

@@ -211,20 +211,12 @@ func verdict(sc *scenario, cc combo, r *runResult) []string {
 			}
 		}
 		if sc.minDg != nil {
-			from, to, rsdk := r.cli, r.resp, cc.resp
+			from, to := r.cli, r.resp
 			if sc.recv == "c" {
-				from, to, rsdk = r.resp, r.cli, cc.client
+				from, to = r.resp, r.cli
 			}
 			g, s := deliveredDatagrams(from, to)
 			min := sc.minDg(s)
-			if rsdk != sdkGo && rsdk != "typescript" && min > 0 {
-				// pigeon_datagram_recv consumes a datagram of another
-				// channel (PIGEON_ERR_WRONG_CHANNEL) and the C core's
-				// queue is short, so a receiver on the C core's per-channel
-				// receive (the C, Swift and Kotlin SDKs) of two interleaved
-				// channels sees a fraction; it must still see some.
-				min = 1
-			}
 			if g < min {
 				bad = append(bad, fmt.Sprintf("delivered %d of %d datagrams, want at least %d", g, s, min))
 			}

@@ -279,7 +279,7 @@ int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out);
 
 #define PIGEON_OK                  0
 #define PIGEON_ERR                (-1)  // bad argument, allocation or transport failure
-#define PIGEON_ERR_WRONG_CHANNEL  (-2)  // datagram for another declared channel (consumed)
+#define PIGEON_ERR_WRONG_CHANNEL  (-2)  // no longer returned: another channel's datagram is queued for its own receiver
 #define PIGEON_ERR_EOF            (-3)  // the peer closed its direction with a verified close record
 #define PIGEON_ERR_TRUNCATED      (-4)  // the stream ended (FIN) without a close record
 #define PIGEON_ERR_RESET          (-5)  // the stream was reset, or the transport failed
@@ -334,6 +334,11 @@ int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out);
 // Maximum number of peer-opened streams buffered per session while the
 // application waits for a differently-named stream.
 #define PIGEON_SESSION_MAX_INCOMING 8
+
+// Maximum number of verified datagram parts the session holds per channel
+// for a receiver that is not asking for that channel yet (section 12.5).
+// When a channel's queue is full the oldest part is dropped and counted.
+#define PIGEON_SESSION_DATAGRAM_QUEUE 16
 
 typedef struct {
     char     name[PIGEON_MAX_NAME_LEN];
@@ -486,12 +491,16 @@ int pigeon_session_get_datagram(pigeon_session *s,
 int pigeon_datagram_send(pigeon_datagram *d,
                          const uint8_t *payload, size_t payload_len);
 
-// Receive the next datagram part. Datagrams that fail the replay
-// window, the tag or plaintext checks, or name an undeclared channel,
-// are dropped and counted, and the call reads the next one. Returns the
-// chunk length and fills *part; PIGEON_ERR_WRONG_CHANNEL if the next
-// valid datagram belongs to another declared channel (it is consumed);
-// or an error from the transport.
+// Receive the next datagram part of this channel. Datagrams that fail
+// the replay window, the tag or plaintext checks, or name an undeclared
+// channel, are dropped and counted, and the call reads the next one. A
+// valid datagram of another declared channel is not consumed: the
+// session holds it (at most PIGEON_SESSION_DATAGRAM_QUEUE per channel,
+// the oldest dropped and counted beyond that) for a receive on that
+// channel, and this call reads on. Returns the chunk length and fills
+// *part, or an error from the transport. Datagram receives accept one
+// caller at a time, so a receiver of one channel is not woken by a
+// datagram that arrives for another.
 int pigeon_datagram_recv(pigeon_datagram *d,
                          uint8_t *buf, size_t buf_len,
                          pigeon_datagram_part *part);

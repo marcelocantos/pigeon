@@ -1034,8 +1034,11 @@ static void test_datagram_roundtrip_and_split(void)
         CHECK(part.msg_id != 0 && part.msg_id == msg_id, "message ID");
     }
     CHECK(pigeon_datagram_send(&da, (const uint8_t *)"x", 1) == 0, "another");
-    CHECK(pigeon_datagram_recv(&dm, buf, sizeof(buf), &part) == PIGEON_ERR_WRONG_CHANNEL,
-          "other channel");
+    // A receive on "metric" draws the "ping" datagram: it is held for
+    // "ping", not consumed (🎯T97.14), and the receive reads on.
+    CHECK(pigeon_datagram_recv(&dm, buf, sizeof(buf), &part) == PIGEON_ERR, "nothing for metric");
+    CHECK(pigeon_datagram_recv(&db, buf, sizeof(buf), &part) == 1 && buf[0] == 'x',
+          "the ping datagram is still there");
     CHECK(pigeon_session_datagrams_dropped(f.sb) == 0, "nothing dropped");
     fixture_free(&f);
     PASS();
@@ -1198,6 +1201,138 @@ static void test_datagram_exhaustion(void)
     CHECK(pigeon_datagram_send(&da, (const uint8_t *)"abc", 3) == PIGEON_ERR_EXHAUSTED,
           "a split message that would need 2^64-1 sends nothing");
     CHECK(f.wa.frame_count == frames, "nothing sent");
+    fixture_free(&f);
+    PASS();
+}
+
+// 🎯T97.14: a receive on one channel never consumes another channel's
+// datagram. Two channels interleave and each receiver gets its own, in
+// order.
+static void test_datagram_channels_interleaved(void)
+{
+    TEST("datagrams: a receive on one channel leaves the other channel's datagrams");
+    fixture f;
+    CHECK(fixture_init(&f) == 0, "handshake");
+    pigeon_datagram ping_tx, metric_tx, ping_rx, metric_rx;
+    CHECK(pigeon_session_get_datagram(f.sa, "ping", &ping_tx) == 0, "ping tx");
+    CHECK(pigeon_session_get_datagram(f.sa, "metric", &metric_tx) == 0, "metric tx");
+    CHECK(pigeon_session_get_datagram(f.sb, "ping", &ping_rx) == 0, "ping rx");
+    CHECK(pigeon_session_get_datagram(f.sb, "metric", &metric_rx) == 0, "metric rx");
+    uint8_t buf[16];
+    pigeon_datagram_part part;
+
+    // p0 m0 p1 m1 p2 m2 p3 m3
+    for (uint8_t i = 0; i < 4; i++) {
+        uint8_t p = (uint8_t)(0x10 + i), m = (uint8_t)(0x20 + i);
+        CHECK(pigeon_datagram_send(&ping_tx, &p, 1) == 0, "send ping");
+        CHECK(pigeon_datagram_send(&metric_tx, &m, 1) == 0, "send metric");
+    }
+    // The metric receiver goes first and has to read past every ping.
+    for (uint8_t i = 0; i < 4; i++) {
+        CHECK(pigeon_datagram_recv(&metric_rx, buf, sizeof(buf), &part) == 1 && buf[0] == 0x20 + i,
+              "metric datagram, in order");
+    }
+    CHECK(pigeon_datagram_recv(&metric_rx, buf, sizeof(buf), &part) == PIGEON_ERR, "metric drained");
+    for (uint8_t i = 0; i < 4; i++) {
+        CHECK(pigeon_datagram_recv(&ping_rx, buf, sizeof(buf), &part) == 1 && buf[0] == 0x10 + i,
+              "ping datagram, in order, none lost to the metric receive");
+    }
+    CHECK(pigeon_datagram_recv(&ping_rx, buf, sizeof(buf), &part) == PIGEON_ERR, "ping drained");
+    CHECK(pigeon_session_datagrams_dropped(f.sb) == 0, "nothing dropped");
+
+    // A receive of any channel takes the held parts in arrival order.
+    for (uint8_t i = 0; i < 3; i++) {
+        uint8_t p = (uint8_t)(0x30 + i), m = (uint8_t)(0x40 + i);
+        CHECK(pigeon_datagram_send(&ping_tx, &p, 1) == 0, "send ping");
+        CHECK(pigeon_datagram_send(&metric_tx, &m, 1) == 0, "send metric");
+    }
+    CHECK(pigeon_datagram_recv(&metric_rx, buf, sizeof(buf), &part) == 1 && buf[0] == 0x40, "metric 0");
+    uint64_t chan = 0;
+    CHECK(pigeon_session_datagram_recv_any(f.sb, buf, sizeof(buf), &chan, &part) == 1 &&
+          chan == 1 && buf[0] == 0x30, "any: the held ping first");
+    CHECK(pigeon_session_datagram_recv_any(f.sb, buf, sizeof(buf), &chan, &part) == 1 &&
+          chan == 1 && buf[0] == 0x31, "any: then the next arrival, a ping");
+    CHECK(pigeon_session_datagram_recv_any(f.sb, buf, sizeof(buf), &chan, &part) == 1 &&
+          chan == 2 && buf[0] == 0x41, "any: then the next metric");
+    fixture_free(&f);
+    PASS();
+}
+
+// The held parts are bounded: PIGEON_SESSION_DATAGRAM_QUEUE per channel,
+// the oldest dropped and counted.
+static void test_datagram_held_queue_bound(void)
+{
+    TEST("datagrams: held parts are bounded per channel, oldest dropped and counted");
+    fixture f;
+    CHECK(fixture_init(&f) == 0, "handshake");
+    pigeon_datagram ping_tx, metric_tx, ping_rx, metric_rx;
+    pigeon_session_get_datagram(f.sa, "ping", &ping_tx);
+    pigeon_session_get_datagram(f.sa, "metric", &metric_tx);
+    pigeon_session_get_datagram(f.sb, "ping", &ping_rx);
+    pigeon_session_get_datagram(f.sb, "metric", &metric_rx);
+    uint8_t buf[16];
+    pigeon_datagram_part part;
+
+    const int sent = PIGEON_SESSION_DATAGRAM_QUEUE + 4;
+    for (int i = 0; i < sent; i++) {
+        uint8_t p = (uint8_t)i;
+        CHECK(pigeon_datagram_send(&ping_tx, &p, 1) == 0, "send ping");
+    }
+    uint8_t m = 0x77;
+    CHECK(pigeon_datagram_send(&metric_tx, &m, 1) == 0, "send metric");
+    // Reading for "metric" holds every ping (the queue keeps the newest).
+    CHECK(pigeon_datagram_recv(&metric_rx, buf, sizeof(buf), &part) == 1 && buf[0] == 0x77, "metric");
+    CHECK(pigeon_session_datagrams_dropped(f.sb) == 4, "the 4 oldest pings dropped and counted");
+    for (int i = 4; i < sent; i++) {
+        CHECK(pigeon_datagram_recv(&ping_rx, buf, sizeof(buf), &part) == 1 && buf[0] == (uint8_t)i,
+              "the newest PIGEON_SESSION_DATAGRAM_QUEUE pings, in order");
+    }
+    CHECK(pigeon_datagram_recv(&ping_rx, buf, sizeof(buf), &part) == PIGEON_ERR, "drained");
+
+    // One channel's overflow does not cost the other its held parts.
+    for (int i = 0; i < PIGEON_SESSION_DATAGRAM_QUEUE; i++) {
+        uint8_t v = (uint8_t)(0x80 + i);
+        CHECK(pigeon_datagram_send(&metric_tx, &v, 1) == 0, "send metric");
+    }
+    uint8_t p = 0x55;
+    CHECK(pigeon_datagram_send(&ping_tx, &p, 1) == 0, "send ping");
+    for (int i = 0; i < PIGEON_SESSION_DATAGRAM_QUEUE + 2; i++) {
+        uint8_t v = (uint8_t)(0xA0 + i);
+        CHECK(pigeon_datagram_send(&ping_tx, &v, 1) == 0, "more ping");
+    }
+    CHECK(pigeon_datagram_recv(&ping_rx, buf, sizeof(buf), &part) == 1, "ping read, metrics held");
+    for (int i = 0; i < PIGEON_SESSION_DATAGRAM_QUEUE; i++) {
+        CHECK(pigeon_datagram_recv(&metric_rx, buf, sizeof(buf), &part) == 1 &&
+              buf[0] == (uint8_t)(0x80 + i), "all 16 metric parts survive");
+    }
+    fixture_free(&f);
+    PASS();
+}
+
+// A held part larger than the receiver's buffer is that receiver's to
+// refuse; one for another channel is not refused to this one.
+static void test_datagram_held_too_large(void)
+{
+    TEST("datagrams: a part too big for the buffer is refused to its own channel only");
+    fixture f;
+    CHECK(fixture_init(&f) == 0, "handshake");
+    pigeon_datagram ping_tx, ping_rx, metric_rx;
+    pigeon_session_get_datagram(f.sa, "ping", &ping_tx);
+    pigeon_session_get_datagram(f.sb, "ping", &ping_rx);
+    pigeon_session_get_datagram(f.sb, "metric", &metric_rx);
+    uint8_t big[100];
+    memset(big, 0x42, sizeof(big));
+    uint8_t buf[16];
+    pigeon_datagram_part part;
+    CHECK(pigeon_datagram_send(&ping_tx, big, sizeof(big)) == 0, "send");
+    // The metric receiver's small buffer does not matter: it is not its datagram.
+    CHECK(pigeon_datagram_recv(&metric_rx, buf, sizeof(buf), &part) == PIGEON_ERR, "held, not refused");
+    uint8_t out[128];
+    CHECK(pigeon_datagram_recv(&ping_rx, out, sizeof(out), &part) == (int)sizeof(big) &&
+          memcmp(out, big, sizeof(big)) == 0, "delivered whole to ping");
+    CHECK(pigeon_datagram_send(&ping_tx, big, sizeof(big)) == 0, "send again");
+    CHECK(pigeon_datagram_recv(&ping_rx, buf, sizeof(buf), &part) == PIGEON_ERR_TOO_LARGE,
+          "its own channel's too-big datagram is refused (and consumed)");
     fixture_free(&f);
     PASS();
 }
@@ -1636,6 +1771,9 @@ int main(int argc, char **argv)
         test_datagram_reordered_and_old();
         test_datagram_plaintext_rules();
         test_datagram_exhaustion();
+        test_datagram_channels_interleaved();
+        test_datagram_held_queue_bound();
+        test_datagram_held_too_large();
         test_early_datagrams_dropped();
         test_oversized_frame_aborts_session();
         test_empty_open_body();

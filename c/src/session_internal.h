@@ -17,6 +17,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// A verified datagram part held for the receive of its own channel
+// (section 12.5). The chunk is application plaintext; it is wiped when it
+// is delivered, dropped or freed with the session.
+typedef struct pigeon_dg_part pigeon_dg_part;
+struct pigeon_dg_part {
+    pigeon_dg_part               *next;
+    pigeon_record_datagram_header hdr;
+    size_t                        len;
+    uint8_t                       data[];
+};
+
 struct pigeon_stream {
     pigeon_session       *session;
     pigeon_stream_handle *handle;
@@ -99,9 +110,14 @@ struct pigeon_session {
     uint64_t              dg_next_seq;
     uint32_t              dg_next_msg_id; // per-session, from 1, skips 0
 
+    // Receive: dg_recv_mu guards the key, the window and the queue of
+    // parts a receive of one channel drew for another (oldest first, at
+    // most PIGEON_SESSION_DATAGRAM_QUEUE per channel).
     pthread_mutex_t       dg_recv_mu;
     uint8_t               dg_recv_key[PIGEON_RECORD_KEY_LEN];
     pigeon_record_window  dg_window;
+    pigeon_dg_part       *dg_queue_head;
+    pigeon_dg_part       *dg_queue_tail;
     atomic_uint_fast64_t  dg_dropped;
 
     // An adopted listen transport (pigeon_listener_accept): closed and
@@ -171,7 +187,8 @@ const uint8_t *pigeon_stream_name_bytes(const pigeon_stream *st, size_t *out_len
 // pigeon_stream_free).
 pigeon_stream_handle *pigeon_stream_transport_handle(const pigeon_stream *st);
 
-// Receive the next valid datagram on any declared channel. Datagrams
+// Receive the next valid datagram on any declared channel (parts held by
+// earlier per-channel receives first, oldest first). Datagrams
 // that fail the replay window, the tag or plaintext checks, or name an
 // undeclared channel, are dropped and counted. Returns the chunk length
 // and fills *channel_id and *part, PIGEON_ERR_TOO_LARGE when buf cannot
