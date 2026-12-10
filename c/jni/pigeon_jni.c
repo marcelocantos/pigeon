@@ -132,7 +132,6 @@ static void throw_state(JNIEnv *env, const char *msg)
 static const char *pigeon_error_name(int rv)
 {
     switch (rv) {
-    case PIGEON_ERR_WRONG_CHANNEL: return "datagram for another channel";
     case PIGEON_ERR_EOF:           return "end of stream";
     case PIGEON_ERR_TRUNCATED:     return "stream truncated";
     case PIGEON_ERR_RESET:         return "stream reset";

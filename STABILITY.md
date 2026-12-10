@@ -528,7 +528,7 @@ use and expose `OpenStream`, `OpenLibraryStream`, `AcceptNextStream`,
 `RecvDatagram`, `SendClose`, `AwaitClose`, `PeerStatic`, `PeerInstanceID`, `Route`. Errors:
 `ErrHandshake`, `ErrUnknownPeer`, `ErrStreamTruncated`, `ErrStreamReset`,
 `ErrAuthentication`, `ErrProtocol`, `ErrSessionAborted`, `ErrExhausted`,
-`ErrStreamName`, `ErrTooLarge`, `ErrClosed`, `ErrWrongChannel`, `ErrSessionLost`.
+`ErrStreamName`, `ErrTooLarge`, `ErrClosed`, `ErrSessionLost`.
 `GoTransport` gains `ResetStream`; `StreamReleaser` is optional.
 
 Removed: `Channel`, `NewChannel`, `SessionMaterial`, `ExpandKey`,
@@ -653,8 +653,8 @@ verifies, so datagrams that arrived earlier are dropped) and
 1 MiB aborts an established session). 🎯T97.13 added the QUIC idle timeout to
 the ngtcp2 transport (`pigeon_ngtcp2_config.idle_timeout_ms`, default 60 s)
 and 🎯T97.14 made a per-channel datagram receive leave other channels'
-datagrams for their own receivers (`PIGEON_ERR_WRONG_CHANNEL` is no longer
-returned).
+datagrams for their own receivers (`PIGEON_ERR_WRONG_CHANNEL`, -2, is gone:
+nothing returns it).
 `pigeon_stream_reset` no longer waits for a sender blocked in the transport.
 Fuzzing builds (`c/fuzz/`, `make fuzz`) define
 `PIGEON_FUZZ_UNSAFE_ACCEPT_ANY_TAG`, an identity AEAD that accepts any tag; it
@@ -735,7 +735,7 @@ typedef struct {
 // Status codes
 #define PIGEON_OK 0
 #define PIGEON_ERR (-1)
-#define PIGEON_ERR_WRONG_CHANNEL (-2)   // no longer returned: another channel's datagram is held for its receiver (🎯T97.14)
+// -2 was PIGEON_ERR_WRONG_CHANNEL: removed (🎯T97.14), a receive no longer consumes another channel's datagram
 #define PIGEON_ERR_EOF (-3)        // verified close record
 #define PIGEON_ERR_TRUNCATED (-4)  // FIN without close record
 #define PIGEON_ERR_RESET (-5)
@@ -1284,7 +1284,7 @@ public final class PigeonStream: @unchecked Sendable {
 public final class PigeonDatagram: @unchecked Sendable {
     public struct Part: Sendable { msgID, index, total, payload }
     public func send(_ payload: Data) async throws
-    public func recv() async throws -> Part?         // nil = for another channel
+    public func recv() async throws -> Part?         // never nil now; another channel's datagram is held for its receiver
 }
 
 // Generated machines: PairingCeremonyResponderMachine / InitiatorMachine (v2),

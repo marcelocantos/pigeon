@@ -279,7 +279,8 @@ int pigeon_uvarint_decode(const uint8_t *buf, size_t buf_len, uint64_t *out);
 
 #define PIGEON_OK                  0
 #define PIGEON_ERR                (-1)  // bad argument, allocation or transport failure
-#define PIGEON_ERR_WRONG_CHANNEL  (-2)  // no longer returned: another channel's datagram is queued for its own receiver
+// (-2 was PIGEON_ERR_WRONG_CHANNEL: removed, nothing returns it; a receive on one
+// channel holds another channel's datagram for its own receiver)
 #define PIGEON_ERR_EOF            (-3)  // the peer closed its direction with a verified close record
 #define PIGEON_ERR_TRUNCATED      (-4)  // the stream ended (FIN) without a close record
 #define PIGEON_ERR_RESET          (-5)  // the stream was reset, or the transport failed

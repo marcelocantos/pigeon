@@ -18,7 +18,6 @@ import createPigeonCore from "./wasm/pigeon_core.mjs";
 export const Status = {
   OK: 0,
   ERR: -1,
-  WRONG_CHANNEL: -2,
   EOF: -3,
   TRUNCATED: -4,
   RESET: -5,
@@ -87,10 +86,10 @@ interface CoreModule {
   _pw_conn_primary_id(): number;
   _pw_conn_incoming(c: number): number;
   _pw_conn_push_frame(c: number, id: number, data: number, len: number): number;
+  _pw_conn_push_end(c: number, id: number, reset: number): number;
   _pw_conn_push_oversize(c: number, id: number): number;
   _pw_conn_discard_datagrams(c: number): void;
   _pw_conn_datagrams_queued(c: number): number;
-  _pw_conn_push_end(c: number, id: number, reset: number): number;
   _pw_conn_queue_accept(c: number, id: number): number;
   _pw_conn_push_datagram(c: number, data: number, len: number): number;
   _pw_conn_out_kind(c: number): number;
@@ -381,6 +380,7 @@ export class CoreConn {
   pushEnd(id: number, reset: boolean): void {
     check(this.m._pw_conn_push_end(this.ptr, id, reset ? 1 : 0), "push end");
   }
+
   /**
    * The next frame on stream id has a length prefix over 1 MiB (section
    * 4). The core aborts the session when it reads it (section 14); it is
@@ -389,7 +389,6 @@ export class CoreConn {
   pushOversize(id: number): void {
     check(this.m._pw_conn_push_oversize(this.ptr, id), "push oversize");
   }
-
 
   queueAccept(id: number): void {
     check(this.m._pw_conn_queue_accept(this.ptr, id), "queue accept");
@@ -404,6 +403,7 @@ export class CoreConn {
       this.m._free(p);
     }
   }
+
   /**
    * @internal Drops the datagrams queued so far, as the core does on a
    * responder when key confirmation succeeds (section 7). The web SDK
@@ -417,7 +417,6 @@ export class CoreConn {
   get datagramsQueued(): number {
     return this.m._pw_conn_datagrams_queued(this.ptr);
   }
-
 
   release(id: number): void {
     if (this.ptr) this.m._pw_conn_release(this.ptr, id);
