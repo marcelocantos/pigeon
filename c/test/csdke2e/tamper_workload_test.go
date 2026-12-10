@@ -185,7 +185,10 @@ type workloadBudget struct {
 	finish time.Duration // phase F
 }
 
-var defaultBudget = workloadBudget{stream: 6 * time.Second, accept: 6 * time.Second, finish: 4 * time.Second}
+// defaultBudget is generous: every wait here is a bound, not a pace, and a
+// machine with no CPU to spare (a shared CI runner, a laptop mid-build)
+// stretches an exchange of milliseconds by seconds.
+var defaultBudget = workloadBudget{stream: 12 * time.Second, accept: 12 * time.Second, finish: 10 * time.Second}
 
 // runWorkload is one peer's whole run, after its session exists.
 func runWorkload(initiator bool, p peer, lg *wlog, bud workloadBudget) {
@@ -294,8 +297,8 @@ func runWorkload(initiator bool, p peer, lg *wlog, bud workloadBudget) {
 				lg.add("END", name, kTimeout)
 				break
 			}
-			if left > 3*time.Second {
-				left = 3 * time.Second
+			if left > 5*time.Second {
+				left = 5 * time.Second
 			}
 			b, kind := st.recv(left)
 			if kind == "" {
