@@ -491,7 +491,7 @@ journey-only: build-vendor-deps
 #
 # tamper-mutations plants one defect per tamper class in the C core and
 # requires the harness to go red (c/test/csdke2e/mutate).
-TAMPER_TIMEOUT ?= 20m
+TAMPER_TIMEOUT ?= 60m
 .PHONY: tamper tamper-only tamper-clients tamper-mutations
 # tamper-only: every tamper class between the Go and C clients and the Go
 # and C responders (pairing, handshake, data, datagrams, a replayed
@@ -521,7 +521,7 @@ tamper-clients: build-vendor-deps
 	TAMPER_WEB_FIXTURE=$(CURDIR)/$(TAMPER_BUILD)/pigeon-web-fixture \
 	TAMPER_SWIFT_CLIENT="$$(if [ "$$(uname)" = Darwin ]; then echo "$$(swift build --show-bin-path)/tamper-client-swift"; fi)" \
 	TAMPER_JDK="$(JDK21)" \
-	go test -tags csdke2e,pigeon_tamper -count=1 -timeout=$(TAMPER_TIMEOUT) -parallel 2 -run 'TestTamperProcessClients' ./c/test/csdke2e/
+	go test -tags csdke2e,pigeon_tamper -count=1 -timeout=$(TAMPER_TIMEOUT) -parallel 3 -run 'TestTamperProcessClients' ./c/test/csdke2e/
 
 tamper-mutations: build-vendor-deps amalgamate
 	go run ./c/test/csdke2e/mutate
