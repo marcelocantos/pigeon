@@ -3,7 +3,7 @@
   "libsodium": "77e1ce5d6dee871c49ef211222ba18ef0c486bda",
   "inputs": {
     "dist/pigeon.c": "127a39c405a4d014b39cc10154317741d3fbd6793ad2f41bec5623403d1f088b",
-    "dist/pigeon.h": "83045dd8f0b3a875ef47afb079d788511c7017cef8237e0e719a30abd2e2cd38",
+    "dist/pigeon.h": "c0c3a24e661d7e625d4d81366f25e4f7d701e9e3ddb658e1ab431db2b0bca457",
     "dist/loopback.h": "f654f42362cb5ad06d8b155a4537c7001a6a17f8d7efb340288ded4c0af7e26b",
     "dist/pairing_driver_fsm.h": "2cc02423f0213550cbeebb2420c91baa55b903ea22f0c0fbf8fb7a7e98b89eb7",
     "web/wasm/pigeon_wasm.c": "2944b775a87039d93d6bde77ccdbff6b505f91f981548761f53fdcead721fcb0",
