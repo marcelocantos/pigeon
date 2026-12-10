@@ -403,6 +403,33 @@ func TestTestTargetCheckIsAGateStepAndInCI(t *testing.T) {
 	}
 }
 
+// 🎯T99: the TypeScript, Swift and Kotlin clients against the hostile relay
+// are a step of `make bullseye` (alone, after the rest) and, through `make
+// tamper`, of CI's tamper job.
+func TestBullseyeRunsTheTamperClients(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join(repoRoot(t), "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bullseye := makeTarget(t, string(b), "bullseye")
+	if !strings.Contains(bullseye, "tamper-clients > $(BULLSEYE_OUT)/tamper-clients.log") {
+		t.Fatal("bullseye does not run tamper-clients into its own step")
+	}
+	var steps string
+	for _, line := range strings.Split(bullseye, "\n") {
+		if _, after, ok := strings.Cut(line, "for step in "); ok {
+			steps, _, _ = strings.Cut(after, ";")
+		}
+	}
+	if !slicesContains(strings.Fields(steps), "tamper-clients") {
+		t.Fatalf("bullseye's summary does not check the tamper-clients step (steps: %q)", steps)
+	}
+	if !strings.Contains(makeTarget(t, string(b), "tamper"), "tamper-only tamper-clients") {
+		t.Fatal("make tamper (CI's tamper job) does not run tamper-clients")
+	}
+	findStep(t, parseCIWorkflow(t), "tamper", "scripts/ci-tamper.sh")
+}
+
 func slicesContains(xs []string, x string) bool {
 	for _, v := range xs {
 		if v == x {
