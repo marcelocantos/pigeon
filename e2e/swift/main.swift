@@ -128,26 +128,38 @@ class LocalRelay {
             throw NSError(domain: "Build", code: 1, userInfo: [NSLocalizedDescriptionKey: "go build failed"])
         }
 
-        let port = findFreePort()
         let certFile = FileManager.default.temporaryDirectory
             .appendingPathComponent("pigeon-e2e-relay-\(getpid()).pem").path
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: relayBin)
-        proc.arguments = ["--udp-host", "127.0.0.1", "--port", "0", "--quic-port", String(port), "--cert-out", certFile]
+        proc.arguments = ["--udp-host", "127.0.0.1", "--port", "0", "--quic-port", "0", "--cert-out", certFile]
         proc.standardOutput = FileHandle.nullDevice
         let pipe = Pipe()
         proc.standardError = pipe
         try proc.run()
 
-        // Wait for server ready.
+        // Wait for server ready. The relay picks its UDP port (0 above) and
+        // names it on the "pigeon starting" line: a port probed beforehand
+        // could be taken before the relay binds it.
         let deadline = Date().addingTimeInterval(10)
-        var ready = false
+        let lock = NSLock()
+        var seen = ""
+        var boundPort: UInt16?
         pipe.fileHandleForReading.readabilityHandler = { h in
-            if let s = String(data: h.availableData, encoding: .utf8), s.contains("pigeon starting") { ready = true }
+            let chunk = String(decoding: h.availableData, as: UTF8.self)
+            lock.lock(); defer { lock.unlock() }
+            seen += chunk
+            if boundPort == nil,
+               let re = try? NSRegularExpression(pattern: #"pigeon starting" wt-addr=\S*:(\d+) quic-addr=\S*:(\d+)"#),
+               let m = re.firstMatch(in: seen, range: NSRange(seen.startIndex..., in: seen)),
+               let r = Range(m.range(at: 2), in: seen) {
+                boundPort = UInt16(seen[r])
+            }
         }
-        while !ready && Date() < deadline { Thread.sleep(forTimeInterval: 0.1) }
+        func bound() -> UInt16? { lock.lock(); defer { lock.unlock() }; return boundPort }
+        while bound() == nil && Date() < deadline { Thread.sleep(forTimeInterval: 0.1) }
         pipe.fileHandleForReading.readabilityHandler = nil
-        guard ready else { proc.terminate(); throw NSError(domain: "Server", code: 2, userInfo: [NSLocalizedDescriptionKey: "timeout"]) }
+        guard let port = bound() else { proc.terminate(); throw NSError(domain: "Server", code: 2, userInfo: [NSLocalizedDescriptionKey: "timeout"]) }
 
         return LocalRelay(process: proc, quicPort: port, certFile: certFile)
     }
@@ -157,19 +169,6 @@ class LocalRelay {
         self.process = process; self.quicPort = quicPort; self.certFile = certFile
     }
     func stop() { process.terminate(); process.waitUntilExit() }
-
-    private static func findFreePort() -> UInt16 {
-        let sock = socket(AF_INET, SOCK_DGRAM, 0)
-        defer { close(sock) }
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0
-        addr.sin_addr.s_addr = INADDR_ANY.bigEndian
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { _ = bind(sock, $0, len) } }
-        withUnsafeMutablePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { _ = getsockname(sock, $0, &len) } }
-        return UInt16(bigEndian: addr.sin_port)
-    }
 }
 
 // MARK: - Test runner

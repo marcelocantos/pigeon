@@ -49,9 +49,6 @@ final class RelayE2ETests: XCTestCase {
                           userInfo: [NSLocalizedDescriptionKey: "go build failed (\(build.terminationStatus))"])
         }
 
-        // Find a free UDP port.
-        relayPort = Self.findFreePort()
-
         // Start the relay. Keep its stderr streaming to the test process's
         // stderr so CI logs capture relay-side events — useful for
         // diagnosing failures that only reproduce in CI.
@@ -59,31 +56,38 @@ final class RelayE2ETests: XCTestCase {
             .appendingPathComponent("pigeon-e2e-relay-\(UUID().uuidString).pem").path
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: relayBin)
-        proc.arguments = ["--udp-host", "127.0.0.1", "--port", "0", "--quic-port", String(relayPort), "--cert-out", relayCertFile]
+        proc.arguments = ["--udp-host", "127.0.0.1", "--port", "0", "--quic-port", "0", "--cert-out", relayCertFile]
         proc.standardOutput = FileHandle.nullDevice
         let pipe = Pipe()
         proc.standardError = pipe
         try proc.run()
 
-        // Wait for "pigeon starting" on stderr, then keep draining stderr
-        // forward to the test process's stderr so the pipe never fills up
-        // and slog lines show up in CI output.
+        // Wait for "pigeon starting" on stderr, which names the UDP port the
+        // relay bound (the port is 0 above: the relay picks it, so no other
+        // process or checkout can take it between a probe and the bind),
+        // then keep draining stderr forward to the test process's stderr so
+        // the pipe never fills up and slog lines show up in CI output.
         let ready = DispatchSemaphore(value: 0)
         let readyFlag = NSLock()
         var didSignal = false
+        var seen = ""
+        var boundPort: UInt16?
         pipe.fileHandleForReading.readabilityHandler = { h in
             let data = h.availableData
             guard !data.isEmpty else { return }
             FileHandle.standardError.write(data)
             readyFlag.lock()
-            let already = didSignal
-            if !already, let s = String(data: data, encoding: .utf8),
-               s.contains("pigeon starting") {
-                didSignal = true
+            if !didSignal {
+                seen += String(decoding: data, as: UTF8.self)
+                if let port = Self.quicPort(inRelayLog: seen) {
+                    boundPort = port
+                    didSignal = true
+                    readyFlag.unlock()
+                    ready.signal()
+                    return
+                }
             }
-            let shouldSignal = !already && didSignal
             readyFlag.unlock()
-            if shouldSignal { ready.signal() }
         }
 
         guard ready.wait(timeout: .now() + 15) == .success else {
@@ -92,6 +96,9 @@ final class RelayE2ETests: XCTestCase {
                           userInfo: [NSLocalizedDescriptionKey: "relay did not start within 15s"])
         }
 
+        readyFlag.lock()
+        relayPort = boundPort
+        readyFlag.unlock()
         relayProcess = proc
     }
 
@@ -673,21 +680,14 @@ final class RelayE2ETests: XCTestCase {
 
     // MARK: - Port helper
 
-    private static func findFreePort() -> UInt16 {
-        let sock = socket(AF_INET, SOCK_DGRAM, 0)
-        defer { close(sock) }
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0
-        addr.sin_addr.s_addr = INADDR_ANY.bigEndian
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { _ = Darwin.bind(sock, $0, len) }
-        }
-        withUnsafeMutablePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { _ = getsockname(sock, $0, &len) }
-        }
-        return UInt16(bigEndian: addr.sin_port)
+    /// The raw QUIC port in the relay's "pigeon starting" line
+    /// (`wt-addr=127.0.0.1:A quic-addr=127.0.0.1:B`), once it is there.
+    private static func quicPort(inRelayLog log: String) -> UInt16? {
+        guard let re = try? NSRegularExpression(
+            pattern: #"pigeon starting" wt-addr=\S*:(\d+) quic-addr=\S*:(\d+)"#),
+              let m = re.firstMatch(in: log, range: NSRange(log.startIndex..., in: log)),
+              let r = Range(m.range(at: 2), in: log) else { return nil }
+        return UInt16(log[r])
     }
 }
 
