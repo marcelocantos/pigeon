@@ -47,6 +47,17 @@ type Profile struct {
 	// Reorder is the probability [0,1] that a packet is delayed by an
 	// extra 0-3× Latency, causing it to arrive out of order.
 	Reorder float64
+	// Duplicate is the probability [0,1] that a packet is delivered twice
+	// (the copy a little after the original).
+	Duplicate float64
+	// ReorderDelay is the longest extra delay a reordered packet gets
+	// when Latency is zero (default 20ms; with a Latency, 3× Latency).
+	ReorderDelay time.Duration
+	// Seed, when non-zero, makes every random choice of the proxy
+	// (loss, duplication, reordering, jitter, corruption) come from one
+	// seeded generator, so a run can be repeated. A seeded run is still
+	// subject to goroutine timing; the choices, in packet order, repeat.
+	Seed int64
 	// Corrupt is the probability [0,1] that a random byte in the packet
 	// is flipped. The packet is still delivered (QUIC will reject it).
 	Corrupt float64
@@ -75,11 +86,12 @@ type Profile struct {
 
 // Stats tracks proxy traffic counters.
 type Stats struct {
-	PacketsForwarded atomic.Int64
-	PacketsDropped   atomic.Int64
-	PacketsCorrupted atomic.Int64
-	PacketsReordered atomic.Int64
-	BytesForwarded   atomic.Int64
+	PacketsForwarded  atomic.Int64
+	PacketsDropped    atomic.Int64
+	PacketsCorrupted  atomic.Int64
+	PacketsReordered  atomic.Int64
+	PacketsDuplicated atomic.Int64
+	BytesForwarded    atomic.Int64
 }
 
 // Proxy is a transparent UDP fault-injection proxy.
@@ -95,6 +107,38 @@ type Proxy struct {
 	clients    map[string]*net.UDPConn // client addr -> upstream conn
 	throttle   *throttle
 	blackholed atomic.Bool
+
+	rngMu sync.Mutex
+	rng   *rand.Rand // nil: the global generator
+}
+
+// float, intN and int64N draw from the proxy's seeded generator, or the
+// global one when the profile has no seed.
+func (p *Proxy) float() float64 {
+	p.rngMu.Lock()
+	defer p.rngMu.Unlock()
+	if p.rng != nil {
+		return p.rng.Float64()
+	}
+	return rand.Float64()
+}
+
+func (p *Proxy) intN(n int) int {
+	p.rngMu.Lock()
+	defer p.rngMu.Unlock()
+	if p.rng != nil {
+		return p.rng.IntN(n)
+	}
+	return rand.IntN(n)
+}
+
+func (p *Proxy) int64N(n int64) int64 {
+	p.rngMu.Lock()
+	defer p.rngMu.Unlock()
+	if p.rng != nil {
+		return p.rng.Int64N(n)
+	}
+	return rand.Int64N(n)
 }
 
 // New creates and starts a fault-injection proxy that forwards UDP
@@ -124,6 +168,9 @@ func New(target string, profile *Profile) (*Proxy, error) {
 		clients: make(map[string]*net.UDPConn),
 	}
 
+	if pProfile.Seed != 0 {
+		p.rng = rand.New(rand.NewPCG(uint64(pProfile.Seed), 0x9e3779b97f4a7c15))
+	}
 	if pProfile.BandwidthBytesPerSec > 0 {
 		p.throttle = newThrottle(pProfile.BandwidthBytesPerSec)
 	}
@@ -294,17 +341,17 @@ func (p *Proxy) forward(pkt []byte, upstream *net.UDPConn, clientAddr *net.UDPAd
 	}
 
 	// Packet loss.
-	if profile.PacketLoss > 0 && rand.Float64() < profile.PacketLoss {
+	if profile.PacketLoss > 0 && p.float() < profile.PacketLoss {
 		p.stats.PacketsDropped.Add(1)
 		return
 	}
 
 	// Corruption: flip a random byte.
-	if profile.Corrupt > 0 && rand.Float64() < profile.Corrupt && len(pkt) > 0 {
+	if profile.Corrupt > 0 && p.float() < profile.Corrupt && len(pkt) > 0 {
 		corrupted := make([]byte, len(pkt))
 		copy(corrupted, pkt)
-		idx := rand.IntN(len(corrupted))
-		corrupted[idx] ^= byte(rand.IntN(255) + 1)
+		idx := p.intN(len(corrupted))
+		corrupted[idx] ^= byte(p.intN(255) + 1)
 		pkt = corrupted
 		p.stats.PacketsCorrupted.Add(1)
 	}
@@ -317,13 +364,20 @@ func (p *Proxy) forward(pkt []byte, upstream *net.UDPConn, clientAddr *net.UDPAd
 	// Calculate delay.
 	delay := profile.Latency
 	if profile.Jitter > 0 {
-		jitter := time.Duration(rand.Int64N(int64(2*profile.Jitter))) - profile.Jitter
+		jitter := time.Duration(p.int64N(int64(2*profile.Jitter))) - profile.Jitter
 		delay += jitter
 	}
 
 	// Reorder: add extra random delay.
-	if profile.Reorder > 0 && rand.Float64() < profile.Reorder {
-		extra := time.Duration(rand.Int64N(int64(3 * profile.Latency)))
+	if profile.Reorder > 0 && p.float() < profile.Reorder {
+		span := 3 * profile.Latency
+		if profile.Latency == 0 {
+			span = profile.ReorderDelay
+			if span == 0 {
+				span = 20 * time.Millisecond
+			}
+		}
+		extra := time.Duration(p.int64N(int64(span)))
 		delay += extra
 		p.stats.PacketsReordered.Add(1)
 	}
@@ -341,18 +395,26 @@ func (p *Proxy) forward(pkt []byte, upstream *net.UDPConn, clientAddr *net.UDPAd
 		}
 	}
 
-	if delay > 0 {
+	after := func(d time.Duration, f func()) {
+		if d <= 0 {
+			f()
+			return
+		}
 		go func() {
-			timer := time.NewTimer(delay)
+			timer := time.NewTimer(d)
 			select {
 			case <-timer.C:
-				send()
+				f()
 			case <-p.done:
 				timer.Stop()
 			}
 		}()
-	} else {
-		send()
+	}
+	after(delay, send)
+	// Duplication: the same packet again, a little later.
+	if profile.Duplicate > 0 && p.float() < profile.Duplicate {
+		p.stats.PacketsDuplicated.Add(1)
+		after(delay+time.Duration(1+p.int64N(int64(5*time.Millisecond))), send)
 	}
 }
 

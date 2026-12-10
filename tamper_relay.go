@@ -31,6 +31,7 @@ package pigeon
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -47,9 +48,12 @@ import (
 type TamperRule struct {
 	// Dir is "c2b" (client to backend) or "b2c".
 	Dir string `json:"dir"`
-	// Chan names the carrier: "primary", "dg" (datagrams), or
-	// "stream:c<k>" / "stream:b<k>", the k-th stream opened by the
-	// client / backend (1-based, in the order the relay accepted them).
+	// Chan names the carrier: "primary", "dg" (datagrams), "stream:<N>",
+	// the stream whose cleartext number in its open frame is N (1, 2, 3
+	// ... in the order an SDK opens its streams: stable whatever order
+	// the relay happens to accept them in), or "stream:c<k>" /
+	// "stream:b<k>", the k-th stream the relay accepted from the client /
+	// backend.
 	Chan string `json:"chan"`
 	// N is the 0-based index of the frame within (Dir, Chan). The first
 	// frame of a stream is its open frame.
@@ -193,7 +197,7 @@ func (t *Tamper) fire(e TamperEvent) {
 // tap is the hub's bridge tap: it wraps both ends of one bridge.
 func (t *Tamper) tap(client, backend relaySession) (relaySession, relaySession) {
 	t.mu.Lock()
-	b := &tamperBridge{t: t, ordinal: len(t.bridges) + 1, rec: map[string][][]byte{}, pipes: map[string]*tamperPipe{}, pending: map[string][]string{}, opened: map[string]int{}}
+	b := &tamperBridge{t: t, ordinal: len(t.bridges) + 1, rec: map[string][][]byte{}, pipes: map[string]*tamperPipe{}, pending: map[string][]*tamperPair{}, opened: map[string]int{}}
 	if t.plan != nil {
 		t.planBridges++
 		if t.plan.Bridge == 0 || t.plan.Bridge == t.planBridges {
@@ -225,10 +229,10 @@ type tamperBridge struct {
 	client, backend *tamperSession
 
 	mu      sync.Mutex
-	rec     map[string][][]byte    // "<dir>/<chan>" -> frames as read from the source
-	pipes   map[string]*tamperPipe // "<dir>/<chan>" -> reader pipe
-	pending map[string][]string    // role -> chans accepted there, not yet opened on the other side
-	opened  map[string]int         // role -> streams accepted
+	rec     map[string][][]byte      // "<dir>/<chan>" -> frames as read from the source
+	pipes   map[string]*tamperPipe   // "<dir>/<chan>" -> reader pipe
+	pending map[string][]*tamperPair // role -> streams accepted there, not yet opened on the other side
+	opened  map[string]int           // role -> streams accepted
 }
 
 func (b *tamperBridge) rng(dir string) *rand.Rand {
@@ -250,13 +254,15 @@ func (b *tamperBridge) key(dir, ch string) string { return dir + "/" + ch }
 func (b *tamperBridge) recordedFrame(dir, ch string, idx int, wait time.Duration) []byte {
 	deadline := time.Now().Add(wait)
 	for {
-		b.mu.Lock()
-		fr := b.rec[b.key(dir, ch)]
 		var out []byte
-		if idx < len(fr) {
-			out = append([]byte(nil), fr[idx]...)
+		if p := b.pipeFor(dir, ch); p != nil {
+			b.mu.Lock()
+			fr := b.rec[b.key(p.dir, p.ch)]
+			if idx < len(fr) {
+				out = append([]byte(nil), fr[idx]...)
+			}
+			b.mu.Unlock()
 		}
-		b.mu.Unlock()
 		if out != nil || time.Now().After(deadline) {
 			return out
 		}
@@ -267,7 +273,15 @@ func (b *tamperBridge) recordedFrame(dir, ch string, idx int, wait time.Duration
 func (b *tamperBridge) pipeFor(dir, ch string) *tamperPipe {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.pipes[b.key(dir, ch)]
+	if p := b.pipes[b.key(dir, ch)]; p != nil {
+		return p
+	}
+	for _, p := range b.pipes {
+		if p.dir == dir && p.is(ch) {
+			return p
+		}
+	}
+	return nil
 }
 
 // tamperSession wraps one end of a bridge.
@@ -314,6 +328,21 @@ func (s *tamperSession) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 	return s.dg.next(ctx)
 }
 
+// tamperPair is one bridged stream, seen from both directions. Its number
+// is read from the cleartext of the opener's first frame.
+type tamperPair struct {
+	name  string // "stream:c<k>" or "stream:b<k>": the order the relay accepted it
+	mu    sync.Mutex
+	num   uint64
+	known bool
+}
+
+func (pr *tamperPair) number() (uint64, bool) {
+	pr.mu.Lock()
+	defer pr.mu.Unlock()
+	return pr.num, pr.known
+}
+
 func (s *tamperSession) AcceptStream(ctx context.Context) (readWriteCloserPair, error) {
 	if s.replay != nil && s.role == "c" {
 		s.startReplayFeed()
@@ -326,10 +355,10 @@ func (s *tamperSession) AcceptStream(ctx context.Context) (readWriteCloserPair, 
 	b := s.b
 	b.mu.Lock()
 	b.opened[s.role]++
-	ch := fmt.Sprintf("stream:%s%d", s.role, b.opened[s.role])
-	b.pending[s.role] = append(b.pending[s.role], ch)
+	pair := &tamperPair{name: fmt.Sprintf("stream:%s%d", s.role, b.opened[s.role])}
+	b.pending[s.role] = append(b.pending[s.role], pair)
 	b.mu.Unlock()
-	return b.newStream(s.dir, ch, in), nil
+	return b.newStream(s.dir, pair, in), nil
 }
 
 func (s *tamperSession) OpenStream() (readWriteCloserPair, error) {
@@ -344,15 +373,15 @@ func (s *tamperSession) OpenStream() (readWriteCloserPair, error) {
 	}
 	b := s.b
 	b.mu.Lock()
-	ch := ""
+	var pair *tamperPair
 	if q := b.pending[other]; len(q) > 0 {
-		ch, b.pending[other] = q[0], q[1:]
+		pair, b.pending[other] = q[0], q[1:]
 	}
 	b.mu.Unlock()
-	if ch == "" {
-		ch = "stream:?"
+	if pair == nil {
+		pair = &tamperPair{name: "stream:?"}
 	}
-	return b.newStream(s.dir, ch, in), nil
+	return b.newStream(s.dir, pair, in), nil
 }
 
 // drainLive discards what the live client sends while a recording is
@@ -449,8 +478,10 @@ func (s *tamperSession) acceptReplayed(ctx context.Context) (readWriteCloserPair
 		s.repNext++
 		s.repMu.Unlock()
 		b := s.b
+		pair := &tamperPair{name: p.ch}
+		p.pair = pair
 		b.mu.Lock()
-		b.pending["c"] = append(b.pending["c"], p.ch)
+		b.pending["c"] = append(b.pending["c"], pair)
 		b.mu.Unlock()
 		return &tamperStream{pipe: p, inner: nil}, nil
 	}
@@ -470,6 +501,7 @@ type item struct {
 // chan, through the plan, to the bridge pump that reads it.
 type tamperPipe struct {
 	b        *tamperBridge
+	pair     *tamperPair // streams only
 	dir, ch  string
 	read     func(ctx context.Context) ([]byte, error)
 	datagram bool
@@ -491,8 +523,9 @@ func (b *tamperBridge) newPipe(dir, ch string, read func(ctx context.Context) ([
 	return p
 }
 
-func (b *tamperBridge) newStream(dir, ch string, inner readWriteCloserPair) *tamperStream {
-	p := b.newPipe(dir, ch, func(context.Context) ([]byte, error) { return inner.ReadMessage() })
+func (b *tamperBridge) newStream(dir string, pair *tamperPair, inner readWriteCloserPair) *tamperStream {
+	p := b.newPipe(dir, pair.name, func(context.Context) ([]byte, error) { return inner.ReadMessage() })
+	p.pair = pair
 	return &tamperStream{pipe: p, inner: inner}
 }
 
@@ -550,6 +583,14 @@ func (p *tamperPipe) handle(msg []byte) bool {
 	b := p.b
 	n := p.n
 	p.n++
+	// The opener's first frame starts with its stream number in the clear.
+	if p.pair != nil && n == 0 && len(msg) >= 8 && p.dir == openerDir(p.pair.name) {
+		p.pair.mu.Lock()
+		if !p.pair.known {
+			p.pair.num, p.pair.known = binary.LittleEndian.Uint64(msg[:8]), true
+		}
+		p.pair.mu.Unlock()
+	}
 	key := b.key(p.dir, p.ch)
 	b.mu.Lock()
 	b.rec[key] = append(b.rec[key], append([]byte(nil), msg...))
@@ -570,7 +611,7 @@ func (p *tamperPipe) handle(msg []byte) bool {
 		b.t.fire(TamperEvent{Bridge: b.ordinal, Dir: p.dir, Chan: p.ch, N: n, Action: r.Action, Detail: detail})
 	}
 	for _, r := range plan.Rules {
-		if r.Dir != p.dir || r.Chan != p.ch {
+		if r.Dir != p.dir || !p.is(r.Chan) {
 			continue
 		}
 		cnt := r.Count
@@ -724,6 +765,28 @@ func (p *tamperPipe) handle(msg []byte) bool {
 		return false
 	}
 	return true
+}
+
+// openerDir is the direction the opener of a stream (named by the order
+// the relay accepted it) sends in.
+func openerDir(name string) string {
+	if strings.HasPrefix(name, "stream:b") {
+		return "b2c"
+	}
+	return "c2b"
+}
+
+// is reports whether name names this pipe's carrier.
+func (p *tamperPipe) is(name string) bool {
+	if name == p.ch {
+		return true
+	}
+	if p.pair != nil {
+		if num, ok := p.pair.number(); ok && name == fmt.Sprintf("stream:%d", num) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *tamperPipe) flush(frames [][]byte) {

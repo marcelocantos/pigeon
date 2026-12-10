@@ -281,6 +281,51 @@ jobs:
       - name: Journey (every SDK through the relay binary; replay and tamper at the relay position)
         run: bash scripts/ci-journey.sh
 
+  # 🎯T97.4: the misbehaving relay. A tag-gated build of the relay drops,
+  # duplicates, reorders, delays, truncates, flips, injects, splices,
+  # replays and resets what it bridges between every pair of Go and C
+  # peers (and runs seeded datagram loss, duplication and reordering);
+  # the oracle is on delivered application data and on the error each
+  # side reports. Mutation runs (make tamper-mutations) prove it can fail.
+  tamper:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - name: Resolve vendor pinned SHAs
+        id: vendor-shas
+        run: |
+          {
+            echo "libsodium=$(git ls-tree HEAD c/vendor/github.com/jedisct1/libsodium | awk '{print $3}')"
+            echo "openssl=$(git ls-tree HEAD c/vendor/github.com/quictls/openssl | awk '{print $3}')"
+            echo "ngtcp2=$(git ls-tree HEAD c/vendor/github.com/ngtcp2/ngtcp2 | awk '{print $3}')"
+          } >> "$GITHUB_OUTPUT"
+      - name: Cache vendored C deps
+        id: cache-vendor
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: c/vendor/build
+          key: vendor-${{ runner.os }}-sodium-${{ steps.vendor-shas.outputs.libsodium }}-ossl-${{ steps.vendor-shas.outputs.openssl }}-ngtcp2-${{ steps.vendor-shas.outputs.ngtcp2 }}-${{ hashFiles('c/vendor/build.sh') }}
+      - name: Init vendored submodules
+        if: steps.cache-vendor.outputs.cache-hit != 'true'
+        run: |
+          git submodule update --init --depth 1 c/vendor/github.com/jedisct1/libsodium
+          git submodule update --init --depth 1 c/vendor/github.com/quictls/openssl
+          git submodule update --init --depth 1 c/vendor/github.com/ngtcp2/ngtcp2
+      - name: Build vendored C deps
+        if: steps.cache-vendor.outputs.cache-hit != 'true'
+        run: |
+          bash c/vendor/build.sh libsodium
+          bash c/vendor/build.sh openssl
+          bash c/vendor/build.sh ngtcp2
+      - name: Increase UDP buffer size for QUIC
+        run: sudo sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032
+      - name: Tamper harness (every tamper class, Go and C peers)
+        run: make tamper
+
   sdlc:
     runs-on: ubuntu-24.04
     steps:
@@ -301,7 +346,7 @@ jobs:
 
   deploy:
     name: Deploy to Fly.io
-    needs: [test, web-e2e, amalgamate, swift-test, fuzz, tlc, kotlin, journey, sdlc]
+    needs: [test, web-e2e, amalgamate, swift-test, fuzz, tlc, kotlin, journey, tamper, sdlc]
     if: github.ref == 'refs/heads/master' && github.event_name == 'push'
     runs-on: ubuntu-24.04
     steps:

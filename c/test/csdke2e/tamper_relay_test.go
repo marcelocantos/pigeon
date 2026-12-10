@@ -81,6 +81,7 @@ type tamperReport struct {
 // tamperRelay is one running tamper relay.
 type tamperRelay struct {
 	relayFixture
+	wtURL   string // the relay's WebTransport endpoint (the TypeScript client's carrier)
 	control string
 	cmd     *exec.Cmd
 	log     string
@@ -178,6 +179,7 @@ func startTamperRelay(t *testing.T) *tamperRelay {
 		if pm != nil && cm != nil {
 			r.host, r.port = "127.0.0.1", string(pm[2])
 			r.url = "https://127.0.0.1:" + r.port
+			r.wtURL = "https://127.0.0.1:" + string(pm[1])
 			r.control = string(cm[1])
 			break
 		}
