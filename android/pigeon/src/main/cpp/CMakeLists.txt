@@ -94,6 +94,10 @@ target_compile_options(pigeon-jni PRIVATE
 # The vendored static libraries (libsodium, OpenSSL, ngtcp2) were built
 # with default visibility; keep their symbols out of the dynamic table too.
 target_link_options(pigeon-jni PRIVATE "-Wl,--exclude-libs,ALL")
+# Full RELRO and a non-executable stack, stated rather than left to the
+# NDK's defaults (🎯T97.5: scripts/check-hardening.py inspects the .so).
+target_link_options(pigeon-jni PRIVATE
+    "-Wl,-z,relro" "-Wl,-z,now" "-Wl,-z,noexecstack")
 
 target_include_directories(pigeon-jni PRIVATE
     "${PIGEON_DIST_DIR}"

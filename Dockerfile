@@ -30,8 +30,10 @@ COPY cmd/pigeon/ cmd/pigeon/
 # docker builds default to "dev" with an empty commit.
 ARG VERSION=dev
 ARG COMMIT=
-RUN CGO_ENABLED=1 go build \
-    -ldflags "-X main.version=${VERSION} -X github.com/marcelocantos/pigeon.Commit=${COMMIT}" \
+# 🎯T97.5: position-independent, with full RELRO and a non-executable stack.
+# scripts/check-hardening.py inspects the built file (ci.yml: hardening).
+RUN CGO_ENABLED=1 go build -buildmode=pie \
+    -ldflags "-X main.version=${VERSION} -X github.com/marcelocantos/pigeon.Commit=${COMMIT} -linkmode=external -extldflags '-Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack'" \
     -o /pigeon ./cmd/pigeon
 
 FROM alpine:3.21

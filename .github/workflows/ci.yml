@@ -210,6 +210,67 @@ jobs:
             c/fuzz/work/artifacts
             c/fuzz/work/*.log
 
+  # 🎯T97.5: the builds that ship carry stack protection, fortified libc
+  # calls, full RELRO, PIE and a non-executable stack, where the platform
+  # has them. scripts/check-hardening.py inspects the built files: the
+  # relay (host build, and the Dockerfile's image build), the core object
+  # as cgo compiles it, libpigeon.a, and libpigeon-jni.so for each ABI.
+  # The inspector's own tests build files with each flag removed and
+  # expect the failure. Not in deploy's needs: that list is pinned by
+  # protocol/ci_wiring_test.go; this job gates the pull request.
+  hardening:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - name: The inspector fails on each missing flag
+        run: make check-hardening-tests
+      - name: Resolve vendor pinned SHAs
+        id: vendor-shas
+        run: |
+          {
+            echo "libsodium=$(git ls-tree HEAD c/vendor/github.com/jedisct1/libsodium | awk '{print $3}')"
+            echo "openssl=$(git ls-tree HEAD c/vendor/github.com/quictls/openssl | awk '{print $3}')"
+            echo "ngtcp2=$(git ls-tree HEAD c/vendor/github.com/ngtcp2/ngtcp2 | awk '{print $3}')"
+          } >> "$GITHUB_OUTPUT"
+      - name: Cache vendored libsodium build
+        id: cache-libsodium
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: c/vendor/build
+          key: libsodium-${{ runner.os }}-${{ steps.vendor-shas.outputs.libsodium }}-${{ hashFiles('c/vendor/build.sh') }}
+      - name: Build vendored libsodium
+        if: steps.cache-libsodium.outputs.cache-hit != 'true'
+        run: |
+          git submodule update --init --depth 1 c/vendor/github.com/jedisct1/libsodium
+          bash c/vendor/build.sh libsodium
+      - name: Cache vendored Android deps (both ABIs)
+        id: cache-android
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: c/vendor/build-android
+          key: vendor-android-${{ runner.os }}-sodium-${{ steps.vendor-shas.outputs.libsodium }}-ossl-${{ steps.vendor-shas.outputs.openssl }}-ngtcp2-${{ steps.vendor-shas.outputs.ngtcp2 }}-${{ hashFiles('c/vendor/build-android.sh') }}
+      - name: Build vendored Android deps (both ABIs)
+        if: steps.cache-android.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends autoconf automake libtool
+          git submodule update --init --depth 1 c/vendor/github.com/jedisct1/libsodium
+          git submodule update --init --depth 1 c/vendor/github.com/quictls/openssl
+          git submodule update --init --depth 1 c/vendor/github.com/ngtcp2/ngtcp2
+          bash c/vendor/build-android.sh all
+      - name: Make dist current
+        run: make amalgamate
+      - name: Inspect the relay, the core, libpigeon.a, both Android .so files and the relay image
+        env:
+          PKG_CONFIG_PATH: ${{ github.workspace }}/c/vendor/build/lib/pkgconfig
+          HARDENING_REQUIRE_ANDROID: "1"
+          HARDENING_DOCKER: "1"
+        run: bash scripts/check-hardening-build.sh
+
   tlc:
     runs-on: ubuntu-24.04
     steps:
