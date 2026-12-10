@@ -76,9 +76,11 @@ under `examples/`, and test fixtures and harnesses (`cmd/pigeon-journey`,
     clean close; record contents are secret.
   - Relay authentication: each register or listen the relay accepts for
     a key-derived instance ID matches a distinct proof by the key's
-    holder for that challenge and role. The proof does not name the
-    relay, so a relay the endpoint also uses can forward another relay's
-    challenge and register or listen as the endpoint there.
+    holder for that challenge and role, made on a connection to that
+    relay: the proof covers the TLS exporter of its connection
+    (🎯T97.15), so a relay the endpoint also uses cannot forward another
+    relay's challenge and register or listen as the endpoint there. The
+    model assumes TLS 1.3 gives every handshake its own exporter.
   The limits are listed at the top of `formal/proverif/pigeon-v2.pvl`:
   perfect cryptography; record counters and replay windows left to the
   TLA+ models; compromise of a static key with the pairing secrets

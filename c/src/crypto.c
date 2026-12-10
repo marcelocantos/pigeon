@@ -106,9 +106,10 @@ int pigeon_relay_auth_proof(const pigeon_keypair *identity,
                             uint8_t role,
                             const char *instance_id, size_t instance_id_len,
                             const uint8_t *challenge,
+                            const uint8_t *binding,
                             uint8_t *out_proof)
 {
-    if (!identity || !instance_id || !challenge || !out_proof) return -1;
+    if (!identity || !instance_id || !challenge || !binding || !out_proof) return -1;
     if (role != PIGEON_RELAY_AUTH_ROLE_REGISTER &&
         role != PIGEON_RELAY_AUTH_ROLE_LISTEN) return -1;
 
@@ -138,7 +139,7 @@ int pigeon_relay_auth_proof(const pigeon_keypair *identity,
     }
     varint[varint_len++] = (uint8_t)n;
 
-    // tag = HMAC(key, role || uvarint(len(id)) || id || R || S)
+    // tag = HMAC(key, role || uvarint(len(id)) || id || R || S || E)
     crypto_auth_hmacsha256_state st;
     crypto_auth_hmacsha256_init(&st, key, sizeof(key));
     crypto_auth_hmacsha256_update(&st, &role, 1);
@@ -146,6 +147,7 @@ int pigeon_relay_auth_proof(const pigeon_keypair *identity,
     crypto_auth_hmacsha256_update(&st, (const uint8_t *)instance_id, instance_id_len);
     crypto_auth_hmacsha256_update(&st, challenge, PIGEON_RELAY_AUTH_CHALLENGE_LEN);
     crypto_auth_hmacsha256_update(&st, identity->public_key, 32);
+    crypto_auth_hmacsha256_update(&st, binding, PIGEON_RELAY_AUTH_BINDING_LEN);
     memcpy(out_proof, identity->public_key, 32);
     crypto_auth_hmacsha256_final(&st, out_proof + 32);
     sodium_memzero(key, sizeof(key));

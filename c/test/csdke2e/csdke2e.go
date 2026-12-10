@@ -52,6 +52,10 @@ package csdke2e
 //                         const char *token, const char *ca_pem, int insecure,
 //                         char *err, size_t err_cap);
 //
+// extern int csdke2e_dial_proof(const char *host, const char *port, int role,
+//                               const char *instance_id, const pigeon_keypair *identity,
+//                               char *err, size_t err_cap);
+//
 // extern int csdke2eLookupTrampoline(void *userdata, uint8_t *peer_static, pigeon_pairing_record *out);
 //
 // // csdke2e_pigeon.c: a client that sends message 1 and goes silent.
@@ -140,6 +144,7 @@ func cStringOrNil(s string) *C.char {
 const (
 	roleConnect  = int(C.PIGEON_ROLE_CONNECT)
 	roleRegister = int(C.PIGEON_ROLE_REGISTER)
+	roleListen   = int(C.PIGEON_ROLE_LISTEN)
 )
 
 // dialC dials one raw C transport (REGISTER with a relay-assigned ID, or
@@ -161,6 +166,28 @@ func dialC(host, port string, role int, instanceID, token, caPEM string, insecur
 	}
 	var msg [256]C.char
 	if C.csdke2e_dial(cHost, cPort, C.int(role), cID, cTok, cCA, ins, &msg[0], C.size_t(len(msg))) != 0 {
+		return errors.New(C.GoString(&msg[0]))
+	}
+	return nil
+}
+
+// dialCProof dials one raw C REGISTER or LISTEN transport on instanceID
+// (whose keypair newIdentity recorded), answering the relay's ownership
+// challenge with a key proof, and trusting the shared test relay
+// certificate. It returns nil once the relay acked.
+func dialCProof(host, port string, role int, instanceID string) error {
+	v, ok := identityKeys.Load(instanceID)
+	if !ok {
+		return fmt.Errorf("no keypair recorded for %s", instanceID)
+	}
+	kp := v.(C.pigeon_keypair)
+	defer C.pigeon_secure_zero(unsafe.Pointer(&kp), C.sizeof_pigeon_keypair)
+	cHost, cPort, cID := C.CString(host), C.CString(port), C.CString(instanceID)
+	defer C.free(unsafe.Pointer(cHost))
+	defer C.free(unsafe.Pointer(cPort))
+	defer C.free(unsafe.Pointer(cID))
+	var msg [256]C.char
+	if C.csdke2e_dial_proof(cHost, cPort, C.int(role), cID, &kp, &msg[0], C.size_t(len(msg))) != 0 {
 		return errors.New(C.GoString(&msg[0]))
 	}
 	return nil

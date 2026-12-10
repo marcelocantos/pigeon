@@ -212,7 +212,12 @@ void pigeon_random_bytes(uint8_t *buf, size_t n);
 // static public key and
 //
 //   key = HKDF-SHA256(X25519(s, R), salt = empty, info = "pigeon/v2/relay-auth")
-//   tag = HMAC-SHA256(key, role || uvarint(len(id)) || id || R || S)
+//   E   = TLS-Exporter(PIGEON_RELAY_AUTH_EXPORTER_LABEL, empty context, 32)
+//   tag = HMAC-SHA256(key, role || uvarint(len(id)) || id || R || S || E)
+//
+// E is the TLS 1.3 exporter (RFC 8446 section 7.5) of the connection
+// that carries the proof, so a proof is accepted only on the
+// connection it was made on (🎯T97.15, docs/protocol-v2.md section 5.3).
 //
 // A register with an empty instance ID skips the proof; the relay
 // appends a PIGEON_LISTEN_CAPABILITY_LEN-byte listen capability to the
@@ -222,6 +227,8 @@ void pigeon_random_bytes(uint8_t *buf, size_t n);
 #define PIGEON_RELAY_AUTH_ROLE_LISTEN   0x02
 #define PIGEON_RELAY_AUTH_CHALLENGE_LEN 32
 #define PIGEON_RELAY_AUTH_PROOF_LEN     64
+#define PIGEON_RELAY_AUTH_BINDING_LEN   32
+#define PIGEON_RELAY_AUTH_EXPORTER_LABEL "EXPORTER-pigeon/v2/relay-auth"
 #define PIGEON_LISTEN_CAPABILITY_LEN    32
 
 // Instance-ID length (excluding NUL) for a key-derived ID.
@@ -235,13 +242,16 @@ int pigeon_instance_id_from_public_key(const uint8_t *public_key,
 
 // Compute the reply to a relay ownership challenge. role is
 // PIGEON_RELAY_AUTH_ROLE_REGISTER or _LISTEN; challenge is the relay's
-// PIGEON_RELAY_AUTH_CHALLENGE_LEN-byte ephemeral public key. Writes
-// PIGEON_RELAY_AUTH_PROOF_LEN bytes (S || tag) to out_proof. Returns 0
-// on success, -1 on error (including an all-zero DH result).
+// PIGEON_RELAY_AUTH_CHALLENGE_LEN-byte ephemeral public key; binding is
+// the PIGEON_RELAY_AUTH_BINDING_LEN-byte channel binding E of the
+// connection the proof is sent on. Writes PIGEON_RELAY_AUTH_PROOF_LEN
+// bytes (S || tag) to out_proof. Returns 0 on success, -1 on error
+// (including an all-zero DH result).
 int pigeon_relay_auth_proof(const pigeon_keypair *identity,
                             uint8_t role,
                             const char *instance_id, size_t instance_id_len,
                             const uint8_t *challenge,
+                            const uint8_t *binding,
                             uint8_t *out_proof);
 
 // --- Wire framing ---

@@ -76,6 +76,30 @@ int csdke2e_dial(const char *host, const char *port, int role, const char *insta
     return rv;
 }
 
+// Dials one raw REGISTER or LISTEN transport on instance_id, answering
+// the relay's ownership challenge with identity's key proof, against
+// the trusted test relay certificate, then closes it. Returns 0 if the
+// relay acked (greeting, proof and ack done), or -1 with last_error in
+// err. 🎯T97.15's relay X test points it at a relay that forwards the
+// primary stream to another relay.
+int csdke2e_dial_proof(const char *host, const char *port, int role,
+                       const char *instance_id, const pigeon_keypair *identity,
+                       char *err, size_t err_cap)
+{
+    pigeon_ngtcp2_transport *t = calloc(1, sizeof(*t));
+    if (!t) return -1;
+    pigeon_ngtcp2_config cfg = {
+        .host = host, .port = port, .instance_id = instance_id,
+        .role = (pigeon_role)role, .identity = identity, .timeout_ms = 5000,
+        .tls = csdke2e_tls(),
+    };
+    int rv = pigeon_ngtcp2_transport_init(t, &cfg);
+    snprintf(err, err_cap, "%s", rv == 0 ? "" : t->last_error);
+    if (rv == 0) pigeon_ngtcp2_transport_close(t);
+    free(t);
+    return rv;
+}
+
 // --- v2 pairing over the native C stack (🎯T73.5) ---
 //
 // The C side of the C <-> Go cross-implementation pairing tests: the

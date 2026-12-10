@@ -48,7 +48,7 @@ L5p pairing true not (event(InitDone(pair,q,exp(g,skA[]),exp(g,skB[]),empty,ps,k
 L6 pairing true event(RespAccept(pair,q,ri,exp(g,skB[]),empty,p2,k1,k2)) ==> event(InitDone(pair,q,ri,exp(g,skB[]),empty,p2,k1,k2)) || event(QRLeaked(q))
 S3 pairing false not event(RespAccept(pair,q,exp(g,skA[]),exp(g,skB[]),empty,p2,k1,k2))
 RA1 relayauth true inj-event(RelayAccept(relayY[],role,instid(exp(g,skB[])),R,S)) ==> inj-event(EndpointProve(rel,role,instid(exp(g,skB[])),R,S))
-RC1 relayauth false event(RelayAccept(relayY[],role,instid(exp(g,skB[])),R,S)) ==> event(EndpointProve(relayY[],role,instid(exp(g,skB[])),R,S))
+RC1 relayauth true event(RelayAccept(relayY[],role,instid(exp(g,skB[])),R,S)) ==> event(EndpointProve(relayY[],role,instid(exp(g,skB[])),R,S))
 RS1 relayauth false not event(RelayAccept(relayY[],role_listen,instid(exp(g,skB[])),R,S))
 RL1 records true event(RecvRec(x,y,k,o,n,t,m)) ==> event(SentRec(y,x,k,o,n,t,m))
 RL2 records true event(RecvRec(x,y,k,o,n,rec_close,m)) ==> event(SentRec(y,x,k,o,n,rec_close,m))
@@ -94,9 +94,10 @@ M1 kci-a KA3a,KA3b MixKey and MixKeyAndHash ignore their input key material
 M1 kci-b KB3a,KB3b,KB3c,KB3d MixKey and MixKeyAndHash ignore their input key material
 M5 kci-a KA3c,KA3d no ee DH in message 2
 M7 relayauth RA1 the relay does not check id = InstanceID(S)
-M8 relayauth RA1 the role is not in the tag
+M8 relayauth RA1 the role is not in the tag, nor the channel binding
 M9 relayauth RA1 the tag key does not depend on the endpoint's private key
-M10 relayauth RA1 the relay reuses one challenge
+M10 relayauth RA1 the relay reuses one challenge, and the tag has no channel binding
+M22 relayauth RC1 the tag does not cover the connection's TLS exporter
 M11 records RL1,RL2 the stream key ignores the stream number
 M12 records RL1,RL2 the stream key ignores the opener role
 M13 records RL1 the datagram key is the primary stream's key

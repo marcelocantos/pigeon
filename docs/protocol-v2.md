@@ -81,6 +81,7 @@ greetings; it stays big-endian and v2 does not change it.
 | `pigeon/v2/datagram` | 18 | `706967656f6e2f76322f646174616772616d` |
 | `pigeon/v2/pair-code` | 19 | `706967656f6e2f76322f706169722d636f6465` |
 | `pigeon/v2/relay-auth` | 20 | `706967656f6e2f76322f72656c61792d61757468` |
+| `EXPORTER-pigeon/v2/relay-auth` | 29 | `4558504f525445522d706967656f6e2f76322f72656c61792d61757468` |
 
 ---
 
@@ -235,6 +236,9 @@ Sections 5.1 to 5.4 are the proof of key possession for 🎯T73.10. It stops an
 endpoint from registering or parking listens on an instance ID unless
 it holds the private key the ID is derived from. It is between an
 endpoint and the relay; it is not part of the end-to-end protocol.
+The proof is bound to the TLS connection it travels on (section 5.3,
+🎯T97.15), so it is accepted only by the relay connection it was made
+for.
 
 ### 5.1 When the proof is required
 
@@ -250,6 +254,12 @@ endpoint and the relay; it is not part of the end-to-end protocol.
   capability from its register ack instead of `S || tag`. The relay
   compares it with the stored capability in constant time. This binds
   listens on relay-assigned IDs to their registrant.
+
+Only an endpoint that can read its connection's TLS exporter (section
+5.3) can make a key proof. Every backend SDK can (Go, and the C core
+under Swift and Kotlin). A browser cannot, and the TypeScript SDK only
+connects: it never sends `register` or `listen`, so it never sends a
+proof.
 
 The relay sends the challenge only after any configured bearer-token
 check (`pigeon.Auth.VerifyRegister`) has passed, so an unauthenticated
@@ -284,7 +294,8 @@ Step 3 layout:
 ```
 role   = 0x01 for register, 0x02 for listen
 id     = the instance ID from the greeting, ASCII, 1..64 bytes
-msg    = role || u8(len(id)) || id || R || S
+E      = TLS-Exporter("EXPORTER-pigeon/v2/relay-auth", empty, 32)
+msg    = role || u8(len(id)) || id || R || S || E
 key    = KDF( ikm = DH(s, R), info = "pigeon/v2/relay-auth" )
 tag    = HMAC(key, msg)
 ```
@@ -292,6 +303,30 @@ tag    = HMAC(key, msg)
 The endpoint MUST abort if `DH(s, R)` is all zero. Because `id` is at
 most 64 bytes, `u8(len(id))` is the same single byte as its unsigned
 varint (LEB128) encoding; implementations may write either.
+
+**Channel binding.** `E` is 32 bytes of the TLS 1.3 exporter (RFC 8446
+section 7.5) of the QUIC connection that carries the greeting, with the
+label `EXPORTER-pigeon/v2/relay-auth` (section 1) and a zero-length
+context. On WebTransport it is the exporter of the QUIC connection that
+carries the WebTransport session. The endpoint computes `E` from its
+own side of that connection, after the TLS handshake has completed and
+the relay's certificate has been verified (section 4.1); the relay
+computes it from its side. Both ends of one TLS 1.3 connection get the
+same `E`, and no other connection has it. Neither end ever sends `E`.
+If the connection is not TLS 1.3 or the exporter is unavailable, the
+endpoint MUST NOT send a proof, and the relay refuses the greeting.
+
+Without `E`, the proof names no relay, and an endpoint uses one static
+key at every relay it registers with. A relay X that the endpoint also
+uses could then open its own connection to relay Y, send the endpoint
+Y's challenge as X's own, and forward the endpoint's answer to Y: Y
+would register, or park a listen for, the endpoint's instance ID on X's
+connection (ProVerif lemma RC1, `formal/proverif/relayauth.pv`). With
+`E`, the answer covers the endpoint's connection to X, and Y's check
+uses Y's connection to X, so it fails. `E` binds the connection rather
+than a relay name: a relay that serves one certificate for any server
+name would let the attacker choose the name, while every TLS
+handshake has its own exporter and needs no configuration.
 
 ### 5.4 Relay checks
 
@@ -301,7 +336,8 @@ passes:
 1. `id == InstanceID(S)`.
 2. `DH(r, S)` is not all zero.
 3. `HMAC(KDF(DH(r, S), "pigeon/v2/relay-auth"), msg)` equals `tag`,
-   compared in constant time.
+   compared in constant time, where `msg` uses the `E` the relay
+   computes from its own side of this connection.
 
 On any failure the relay closes the connection with "unauthorized" and
 does not register, replace or park anything. The relay wipes `r` after
@@ -1245,6 +1281,7 @@ There is none. v2 speaks only v2.
 | 2. One long-term X25519 static key per endpoint; pairing psk and responder static key from the QR; fresh 32-byte pairing secret in message 2; both sides store {peer static key, pairing secret}; reconnect with psk = pairing secret; un-pairing deletes the record | sections 3, 6.7, 8.2, 9, 10 |
 | 3. Route, device identity and activation data in encrypted payloads; prologue = `pigeon/v2` \|\| purpose \|\| relay instance ID | sections 6.3, 6.7 |
 | 🎯T97.7: a connect occupies a listen only after the backend admits its message 1, which carries the relay's fresh challenge `R` first in its payload | sections 4, 5.5, 6.7, 8.1, 10, 14 |
+| 🎯T97.15: the relay-auth tag covers the TLS exporter of the connection it is sent on, so a relay accepts only a proof made on a connection to it | sections 1, 5.3, 5.4 |
 | 4. Responder established only after the first initiator transport record verifies; nothing delivered before | section 7 |
 | 5. Split gives two directional masters; stream key = KDF(master, `pigeon/v2/stream` \|\| opener role \|\| u64 stream number); receiver rejects seen numbers; name inside the first sealed record; record type in the AAD; FIN without close is an error; datagrams with their own key, explicit u64 sequence, 64-entry window; channel ID and fragment header inside the plaintext; replay state changes only after the tag verifies | sections 6.8, 11, 12 |
 | 6. The C core is the only handshake and AEAD implementation | section 2 |

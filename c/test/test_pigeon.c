@@ -61,7 +61,7 @@ static void test_keypair(void)
 //
 // Frozen cross-language vector shared with relay_auth_test.go
 // (TestRelayAuthVector): static private key 0x01..0x20, relay ephemeral
-// private key 0x40..0x5f.
+// private key 0x40..0x5f, channel binding E 0x80..0x9f (🎯T97.15).
 
 // Defined with the cross-language vector tests below.
 static int hex_decode(const char *hex, uint8_t *buf, size_t buf_len);
@@ -72,15 +72,16 @@ static void test_relay_auth_vector(void)
     static const char *want_id = "qqj_9wO1CyKX9PbhNQj3JA";
     static const char *want_register =
         "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c"
-        "dd4e88c058660f50fe61ae0d909f417d7638cd7ccf897ba8da7f02e638ea0a79";
+        "abf949429f768aacea29e7481303eb3b4f7a5bc8f236ae3fff68062cad7b844c";
     static const char *want_listen =
         "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c"
-        "2f23f15ba06e40bd5f883ef238c635c2da9f918fc0830c1521f6b5932738541a";
+        "760cafa7d8674d7802fde7c982e100fb69b912a45bf6f12e0dce88fdae50f052";
 
-    uint8_t priv[32], eph_priv[32];
+    uint8_t priv[32], eph_priv[32], binding[PIGEON_RELAY_AUTH_BINDING_LEN];
     for (int i = 0; i < 32; i++) {
         priv[i] = (uint8_t)(0x01 + i);
         eph_priv[i] = (uint8_t)(0x40 + i);
+        binding[i] = (uint8_t)(0x80 + i);
     }
     pigeon_keypair identity, eph;
     if (pigeon_keypair_from_private(&identity, priv) != 0 ||
@@ -94,13 +95,13 @@ static void test_relay_auth_vector(void)
     }
     uint8_t want[PIGEON_RELAY_AUTH_PROOF_LEN], got[PIGEON_RELAY_AUTH_PROOF_LEN];
     if (pigeon_relay_auth_proof(&identity, PIGEON_RELAY_AUTH_ROLE_REGISTER,
-                                id, strlen(id), eph.public_key, got) != 0 ||
+                                id, strlen(id), eph.public_key, binding, got) != 0 ||
         hex_decode(want_register, want, sizeof(want)) != (int)sizeof(want) ||
         memcmp(got, want, sizeof(want)) != 0) {
         FAIL("register proof mismatch"); return;
     }
     if (pigeon_relay_auth_proof(&identity, PIGEON_RELAY_AUTH_ROLE_LISTEN,
-                                id, strlen(id), eph.public_key, got) != 0 ||
+                                id, strlen(id), eph.public_key, binding, got) != 0 ||
         hex_decode(want_listen, want, sizeof(want)) != (int)sizeof(want) ||
         memcmp(got, want, sizeof(want)) != 0) {
         FAIL("listen proof mismatch"); return;
@@ -108,12 +109,16 @@ static void test_relay_auth_vector(void)
     // A low-order (all-zero) challenge yields an all-zero DH result.
     uint8_t zero[32] = {0};
     if (pigeon_relay_auth_proof(&identity, PIGEON_RELAY_AUTH_ROLE_REGISTER,
-                                id, strlen(id), zero, got) == 0) {
+                                id, strlen(id), zero, binding, got) == 0) {
         FAIL("all-zero DH accepted"); return;
     }
     if (pigeon_relay_auth_proof(&identity, 0x03, id, strlen(id),
-                                eph.public_key, got) == 0) {
+                                eph.public_key, binding, got) == 0) {
         FAIL("unknown role accepted"); return;
+    }
+    if (pigeon_relay_auth_proof(&identity, PIGEON_RELAY_AUTH_ROLE_REGISTER,
+                                id, strlen(id), eph.public_key, NULL, got) == 0) {
+        FAIL("proof made with no channel binding"); return;
     }
     PASS();
 }

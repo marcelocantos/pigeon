@@ -7,8 +7,17 @@
    An endpoint registers or listens on its key-derived instance ID
    InstanceID(S). The relay answers the greeting with a fresh X25519
    challenge R; the endpoint replies S || tag with
-   tag = HMAC(KDF(DH(s, R), "pigeon/v2/relay-auth"), role || id || R || S);
+   tag = HMAC(KDF(DH(s, R), "pigeon/v2/relay-auth"), role || id || R || S || E);
    the relay checks id = InstanceID(S) and the tag (section 5.4).
+
+   E is the channel binding: the TLS 1.3 exporter of the connection
+   between the endpoint and the relay (🎯T97.15). Each connection here
+   has a fresh name for its exporter, which both of its ends hold. It is
+   secret when both ends are honest, and the attacker learns it when it
+   is one of the ends (its own connections to Y, and A's and B's
+   connections to X). The attacker never chooses it: that is the
+   property of TLS 1.3 this model assumes, that two handshakes with
+   different peers never share an exporter.
 
    Y is an honest relay. Its connections from A and B are TLS connections
    that the client has authenticated (section 4.1): a private channel per
@@ -43,10 +52,14 @@ query role: bitstring, R: G, S: G, rel: bitstring;    (* @RA1 *)
   inj-event(RelayAccept(relayY, role, instid(exp(g, skB)), R, S))
   ==> inj-event(EndpointProve(rel, role, instid(exp(g, skB)), R, S)).
 
-(* RC1, expected FALSE: the proof is not bound to the relay it is given
-   to. Relay X forwards a challenge from Y to B and B's answer back to Y,
-   and Y accepts B's ID on X's connection. Section 5.3's msg names no
-   relay, and B answers X with the same key it uses at Y. *)
+(* RC1: a proof is accepted only by the relay it was made for. Each time
+   Y accepts a register or listen for InstanceID(B), B answered that
+   challenge on a connection to Y. Relay X can forward Y's challenge to B
+   and B's answer back to Y, but B's tag covers the exporter of B's
+   connection to X and Y checks it against the exporter of X's own
+   connection to Y. Without E (mutant M22) this is false: section 5.3's
+   msg would name no relay, and B answers X with the same key it uses at
+   Y. *)
 query role: bitstring, R: G, S: G;    (* @RC1 *)
   event(RelayAccept(relayY, role, instid(exp(g, skB)), R, S))
   ==> event(EndpointProve(relayY, role, instid(exp(g, skB)), R, S)).
@@ -59,15 +72,15 @@ query R: G, S: G;    (* @RS1 *)
 
 (* An endpoint with static key s greets relay rel with role on its own
    key-derived ID over ch, and answers whatever challenge comes back. *)
-let Endpoint(s: privkey, rel: bitstring, role: bitstring, ch: channel) =
+let Endpoint(s: privkey, rel: bitstring, role: bitstring, ch: channel, e: bitstring) =
   let S = exp(g, s) in
   out(ch, (role, instid(S)));
   in(ch, R: G);
   event EndpointProve(rel, role, instid(S), R, S);
-  out(ch, (S, ra_tag(s, role, R))).
+  out(ch, (S, ra_tag(s, role, R, e))).
 
-(* Relay Y on one connection ch (section 5.4). *)
-let RelayY(ch: channel) =
+(* Relay Y on one connection ch whose exporter is e (section 5.4). *)
+let RelayY(ch: channel, e: bitstring) =
   in(ch, (role: bitstring, id: bitstring));
   new r[]: privkey;                                           (* not:M10 *)
   (*only:M10 let r = r_fixed in *)
@@ -75,23 +88,29 @@ let RelayY(ch: channel) =
   out(ch, R);
   in(ch, (S: G, tag: bitstring));
   if id = instid(S) then                                      (* not:M7 *)
-  if tag = hmac(ra_key_relay(S, r), ra_msg(ra_role(role), id, R, S)) then
+  if tag = hmac(ra_key_relay(S, r), ra_msg(ra_role(role), id, R, S, ra_bind(e))) then
   event RelayAccept(relayY, role, id, R, S).
 
 process
   out(c, exp(g, skA));
   out(c, exp(g, skB));
   (
-    (* A and B at Y over authenticated TLS. *)
-    (! new tls[]: channel; (RelayY(tls) | Endpoint(skB, relayY, role_register, tls)))
-  | (! new tls[]: channel; (RelayY(tls) | Endpoint(skB, relayY, role_listen, tls)))
-  | (! new tls[]: channel; (RelayY(tls) | Endpoint(skA, relayY, role_register, tls)))
-  | (! new tls[]: channel; (RelayY(tls) | Endpoint(skA, relayY, role_listen, tls)))
-    (* The attacker's own connections to Y. *)
-  | (! RelayY(c))
-    (* A and B at X, which the attacker runs. *)
-  | (! Endpoint(skB, relayX, role_register, c))
-  | (! Endpoint(skB, relayX, role_listen, c))
-  | (! Endpoint(skA, relayX, role_register, c))
-  | (! Endpoint(skA, relayX, role_listen, c))
+    (* A and B at Y over authenticated TLS: a private channel and an
+       exporter only the two ends hold. *)
+    (! new tls[]: channel; new ex[]: bitstring;
+       (RelayY(tls, ex) | Endpoint(skB, relayY, role_register, tls, ex)))
+  | (! new tls[]: channel; new ex[]: bitstring;
+       (RelayY(tls, ex) | Endpoint(skB, relayY, role_listen, tls, ex)))
+  | (! new tls[]: channel; new ex[]: bitstring;
+       (RelayY(tls, ex) | Endpoint(skA, relayY, role_register, tls, ex)))
+  | (! new tls[]: channel; new ex[]: bitstring;
+       (RelayY(tls, ex) | Endpoint(skA, relayY, role_listen, tls, ex)))
+    (* The attacker's own connections to Y: it is one end, so it holds
+       the exporter. *)
+  | (! new ex[]: bitstring; out(c, ex); RelayY(c, ex))
+    (* A and B at X, which the attacker runs: X is one end. *)
+  | (! new ex[]: bitstring; out(c, ex); Endpoint(skB, relayX, role_register, c, ex))
+  | (! new ex[]: bitstring; out(c, ex); Endpoint(skB, relayX, role_listen, c, ex))
+  | (! new ex[]: bitstring; out(c, ex); Endpoint(skA, relayX, role_register, c, ex))
+  | (! new ex[]: bitstring; out(c, ex); Endpoint(skA, relayX, role_listen, c, ex))
   )

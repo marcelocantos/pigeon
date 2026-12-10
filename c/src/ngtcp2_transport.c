@@ -1638,10 +1638,30 @@ static int send_pigeon_handshake(pigeon_ngtcp2_transport *t)
     return send_frame(t, (const uint8_t *)msg, (size_t)msg_len);
 }
 
+// The channel binding E of the connection to the relay (🎯T97.15,
+// docs/protocol-v2.md section 5.3): the TLS 1.3 exporter with
+// PIGEON_RELAY_AUTH_EXPORTER_LABEL and an empty context. The relay
+// computes the same value from its side of this connection, so a proof
+// that covers it is accepted on this connection only.
+static int relay_auth_binding(pigeon_ngtcp2_transport *t, uint8_t *out)
+{
+    static const char label[] = PIGEON_RELAY_AUTH_EXPORTER_LABEL;
+    SSL *ssl = (SSL *)t->ssl;
+    if (!ssl || SSL_version(ssl) != TLS1_3_VERSION ||
+        SSL_export_keying_material(ssl, out, PIGEON_RELAY_AUTH_BINDING_LEN,
+                                   label, sizeof(label) - 1,
+                                   NULL, 0, 0) != 1) {
+        set_error(t, "relay auth: cannot export the TLS channel binding");
+        return -1;
+    }
+    return 0;
+}
+
 // Answer the relay's ownership challenge (🎯T73.10) for a REGISTER with
 // a requested instance ID or any LISTEN. Reads the relay's ephemeral
 // public key and replies with the listen capability (LISTEN on a
-// relay-assigned ID) or a key proof from cfg->identity.
+// relay-assigned ID) or a key proof from cfg->identity, bound to this
+// connection (relay_auth_binding).
 static int answer_relay_challenge(pigeon_ngtcp2_transport *t,
                                   const pigeon_ngtcp2_config *cfg)
 {
@@ -1665,10 +1685,12 @@ static int answer_relay_challenge(pigeon_ngtcp2_transport *t,
     uint8_t role = (t->role == PIGEON_ROLE_REGISTER)
                  ? PIGEON_RELAY_AUTH_ROLE_REGISTER
                  : PIGEON_RELAY_AUTH_ROLE_LISTEN;
+    uint8_t binding[PIGEON_RELAY_AUTH_BINDING_LEN];
+    if (relay_auth_binding(t, binding) != 0) return -1;
     uint8_t proof[PIGEON_RELAY_AUTH_PROOF_LEN];
     if (pigeon_relay_auth_proof(cfg->identity, role,
                                 t->instance_id, strlen(t->instance_id),
-                                challenge, proof) != 0) {
+                                challenge, binding, proof) != 0) {
         set_error(t, "relay auth proof failed");
         return -1;
     }

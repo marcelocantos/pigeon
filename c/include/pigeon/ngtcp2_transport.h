@@ -20,8 +20,9 @@
 //   4. REGISTER with an instance ID, and every LISTEN: answer the relay's
 //      ownership challenge (🎯T73.10). The relay sends a framed 32-byte
 //      ephemeral public key; reply with a framed key proof
-//      (pigeon_relay_auth_proof) or, for a LISTEN on a relay-assigned ID,
-//      the listen capability from the register ack.
+//      (pigeon_relay_auth_proof, bound to this connection's TLS exporter,
+//      🎯T97.15) or, for a LISTEN on a relay-assigned ID, the listen
+//      capability from the register ack.
 //   5. Read the relay's framed ack: the assigned instance ID (register;
 //      followed by a 32-byte listen capability when the relay assigned
 //      the ID), the instance-ID ack (listen), or the 32-byte admission

@@ -151,7 +151,8 @@ func dialRegister(ctx context.Context, relayURL string, c Config, identity crypt
 	if err != nil {
 		return nil, fmt.Errorf("register: %w", err)
 	}
-	id, capability, err := registerHandshake(stream, c, identity)
+	cs := conn.ConnectionState().TLS
+	id, capability, err := registerHandshake(stream, c, identity, &cs)
 	if err != nil {
 		conn.CloseWithError(0, "register handshake")
 		return nil, err
@@ -162,15 +163,21 @@ func dialRegister(ctx context.Context, relayURL string, c Config, identity crypt
 }
 
 // registerHandshake runs the register greeting, the ownership proof (for
-// a requested ID) and the ack on the primary stream. Returns the assigned
-// instance ID and, for a relay-assigned ID, the listen capability.
-func registerHandshake(stream io.ReadWriter, c Config, identity crypto.Identity) (string, []byte, error) {
+// a requested ID) and the ack on the primary stream. cs is the relay
+// connection's TLS state, whose exporter the proof is bound to. Returns
+// the assigned instance ID and, for a relay-assigned ID, the listen
+// capability.
+func registerHandshake(stream io.ReadWriter, c Config, identity crypto.Identity, cs *tls.ConnectionState) (string, []byte, error) {
 	if err := writeMessage(stream, EncodeRelayGreetingRegister(c.Token, c.InstanceID)); err != nil {
 		return "", nil, fmt.Errorf("register: handshake: %w", err)
 	}
 	if c.InstanceID != "" {
+		binding, err := relayAuthBinding(cs)
+		if err != nil {
+			return "", nil, fmt.Errorf("register: %w", err)
+		}
 		cred := relayCredential{identity: identity}
-		if err := answerRelayChallenge(stream, relayAuthRoleRegister, c.InstanceID, cred); err != nil {
+		if err := answerRelayChallenge(stream, relayAuthRoleRegister, c.InstanceID, cred, binding); err != nil {
 			return "", nil, fmt.Errorf("register: %w", err)
 		}
 	}
@@ -186,12 +193,17 @@ func registerHandshake(stream io.ReadWriter, c Config, identity crypto.Identity)
 }
 
 // listenHandshake runs the listen greeting, the ownership proof and the
-// ack on the primary stream.
-func listenHandshake(stream io.ReadWriter, instanceID string, c Config, cred relayCredential) error {
+// ack on the primary stream. cs is the relay connection's TLS state,
+// whose exporter the proof is bound to.
+func listenHandshake(stream io.ReadWriter, instanceID string, c Config, cred relayCredential, cs *tls.ConnectionState) error {
+	binding, err := relayAuthBinding(cs)
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
 	if err := writeMessage(stream, EncodeRelayGreetingListen(c.Token, instanceID)); err != nil {
 		return fmt.Errorf("listen: handshake: %w", err)
 	}
-	if err := answerRelayChallenge(stream, relayAuthRoleListen, instanceID, cred); err != nil {
+	if err := answerRelayChallenge(stream, relayAuthRoleListen, instanceID, cred, binding); err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
 	if _, err := readMessage(stream); err != nil {
@@ -215,7 +227,8 @@ func dialListen(ctx context.Context, relayURL, instanceID string, c Config, cred
 	if err != nil {
 		return nil, fmt.Errorf("listen: %w", err)
 	}
-	if err := listenHandshake(stream, instanceID, c, cred); err != nil {
+	cs := conn.ConnectionState().TLS
+	if err := listenHandshake(stream, instanceID, c, cred, &cs); err != nil {
 		conn.CloseWithError(0, "listen handshake")
 		return nil, err
 	}
@@ -300,7 +313,8 @@ func dialRegisterWebTransport(ctx context.Context, relayURL string, c Config, id
 	if err != nil {
 		return nil, fmt.Errorf("register: %w", err)
 	}
-	id, capability, err := registerHandshake(stream, c, identity)
+	cs := session.SessionState().ConnectionState.TLS
+	id, capability, err := registerHandshake(stream, c, identity, &cs)
 	if err != nil {
 		session.CloseWithError(0, "register handshake")
 		return nil, err
@@ -315,7 +329,8 @@ func dialListenWebTransport(ctx context.Context, relayURL, instanceID string, c 
 	if err != nil {
 		return nil, fmt.Errorf("listen: %w", err)
 	}
-	if err := listenHandshake(stream, instanceID, c, cred); err != nil {
+	cs := session.SessionState().ConnectionState.TLS
+	if err := listenHandshake(stream, instanceID, c, cred, &cs); err != nil {
 		session.CloseWithError(0, "listen handshake")
 		return nil, err
 	}

@@ -338,7 +338,8 @@ func TestRelayAuthAssignedIDNeedsCapability(t *testing.T) {
 }
 
 // TestRelayAuthProofBinding exercises the proof primitives: it verifies
-// for its own role and ID only, and rejects tampering and low-order keys.
+// for its own role, ID and connection only, and rejects tampering and
+// low-order keys.
 func TestRelayAuthProofBinding(t *testing.T) {
 	owner := newAuthTestIdentity(t, "owner")
 	other := newAuthTestIdentity(t, "other")
@@ -346,30 +347,43 @@ func TestRelayAuthProofBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	binding := make([]byte, relayAuthBindingSize)
+	otherBinding := make([]byte, relayAuthBindingSize)
+	_, _ = rand.Read(binding)
+	_, _ = rand.Read(otherBinding)
 	challenge := eph.PublicKey().Bytes()
-	proof, err := relayAuthProof(owner, relayAuthRoleRegister, owner.InstanceID(), challenge)
+	proof, err := relayAuthProof(owner, relayAuthRoleRegister, owner.InstanceID(), challenge, binding)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyRelayAuthProof(eph, relayAuthRoleRegister, owner.InstanceID(), proof); err != nil {
+	if err := verifyRelayAuthProof(eph, relayAuthRoleRegister, owner.InstanceID(), proof, binding); err != nil {
 		t.Fatalf("valid proof rejected: %v", err)
 	}
-	if err := verifyRelayAuthProof(eph, relayAuthRoleListen, owner.InstanceID(), proof); err == nil {
+	if err := verifyRelayAuthProof(eph, relayAuthRoleRegister, owner.InstanceID(), proof, otherBinding); err == nil {
+		t.Fatal("proof accepted on another connection (channel binding)")
+	}
+	if err := verifyRelayAuthProof(eph, relayAuthRoleRegister, owner.InstanceID(), proof, nil); err == nil {
+		t.Fatal("proof accepted with no channel binding")
+	}
+	if _, err := relayAuthProof(owner, relayAuthRoleRegister, owner.InstanceID(), challenge, nil); err == nil {
+		t.Fatal("proof made with no channel binding")
+	}
+	if err := verifyRelayAuthProof(eph, relayAuthRoleListen, owner.InstanceID(), proof, binding); err == nil {
 		t.Fatal("register proof accepted as a listen proof")
 	}
-	if err := verifyRelayAuthProof(eph, relayAuthRoleRegister, other.InstanceID(), proof); err == nil {
+	if err := verifyRelayAuthProof(eph, relayAuthRoleRegister, other.InstanceID(), proof, binding); err == nil {
 		t.Fatal("proof accepted for another instance ID")
 	}
 	tampered := bytes.Clone(proof)
 	tampered[len(tampered)-1] ^= 0x01
-	if err := verifyRelayAuthProof(eph, relayAuthRoleRegister, owner.InstanceID(), tampered); err == nil {
+	if err := verifyRelayAuthProof(eph, relayAuthRoleRegister, owner.InstanceID(), tampered, binding); err == nil {
 		t.Fatal("tampered tag accepted")
 	}
 	freshEph, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyRelayAuthProof(freshEph, relayAuthRoleRegister, owner.InstanceID(), proof); err == nil {
+	if err := verifyRelayAuthProof(freshEph, relayAuthRoleRegister, owner.InstanceID(), proof, binding); err == nil {
 		t.Fatal("proof replayed against a fresh challenge")
 	}
 
@@ -382,20 +396,21 @@ func TestRelayAuthProofBinding(t *testing.T) {
 	if _, err := io.ReadFull(hkdf.New(sha256.New, make([]byte, x25519KeySize), nil, []byte(relayAuthInfo)), zeroKey); err != nil {
 		t.Fatal(err)
 	}
-	lowOrder := append(bytes.Clone(zeroPub), relayAuthTag(zeroKey, relayAuthRoleRegister, zeroID, challenge, zeroPub)...)
-	if err := verifyRelayAuthProof(eph, relayAuthRoleRegister, zeroID, lowOrder); err == nil {
+	lowOrder := append(bytes.Clone(zeroPub), relayAuthTag(zeroKey, relayAuthRoleRegister, zeroID, challenge, zeroPub, binding)...)
+	if err := verifyRelayAuthProof(eph, relayAuthRoleRegister, zeroID, lowOrder, binding); err == nil {
 		t.Fatal("low-order public key accepted")
 	}
 }
 
-// Frozen cross-language vector for the relay-auth proof. The C, Kotlin
-// and Swift ports assert the same bytes. Static private key s = 0x01..0x20,
-// relay ephemeral private key r = 0x40..0x5f.
+// Frozen cross-language vector for the relay-auth proof. The C port
+// asserts the same bytes (Swift and Kotlin call the C core). Static
+// private key s = 0x01..0x20, relay ephemeral private key r = 0x40..0x5f,
+// channel binding E = 0x80..0x9f.
 const (
 	relayAuthVectorID            = "qqj_9wO1CyKX9PbhNQj3JA"
 	relayAuthVectorChallenge     = "79a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a"
-	relayAuthVectorRegisterProof = "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7cdd4e88c058660f50fe61ae0d909f417d7638cd7ccf897ba8da7f02e638ea0a79"
-	relayAuthVectorListenProof   = "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c2f23f15ba06e40bd5f883ef238c635c2da9f918fc0830c1521f6b5932738541a"
+	relayAuthVectorRegisterProof = "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7cabf949429f768aacea29e7481303eb3b4f7a5bc8f236ae3fff68062cad7b844c"
+	relayAuthVectorListenProof   = "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c760cafa7d8674d7802fde7c982e100fb69b912a45bf6f12e0dce88fdae50f052"
 )
 
 // vectorIdentity is a crypto.Identity over a fixed X25519 key.
@@ -441,6 +456,10 @@ func TestRelayAuthVector(t *testing.T) {
 		t.Fatalf("instance ID = %s, want %s", id.InstanceID(), relayAuthVectorID)
 	}
 	challenge := rk.PublicKey().Bytes()
+	binding := make([]byte, relayAuthBindingSize)
+	for i := range binding {
+		binding[i] = byte(0x80 + i)
+	}
 	if got := hex.EncodeToString(challenge); got != relayAuthVectorChallenge {
 		t.Fatalf("challenge = %s", got)
 	}
@@ -451,14 +470,14 @@ func TestRelayAuthVector(t *testing.T) {
 		{relayAuthRoleRegister, relayAuthVectorRegisterProof},
 		{relayAuthRoleListen, relayAuthVectorListenProof},
 	} {
-		proof, err := relayAuthProof(id, tc.role, relayAuthVectorID, challenge)
+		proof, err := relayAuthProof(id, tc.role, relayAuthVectorID, challenge, binding)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if got := hex.EncodeToString(proof); got != tc.want {
 			t.Fatalf("role %d proof = %s, want %s", tc.role, got, tc.want)
 		}
-		if err := verifyRelayAuthProof(rk, tc.role, relayAuthVectorID, proof); err != nil {
+		if err := verifyRelayAuthProof(rk, tc.role, relayAuthVectorID, proof, binding); err != nil {
 			t.Fatalf("role %d: vector does not verify: %v", tc.role, err)
 		}
 	}

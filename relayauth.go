@@ -16,9 +16,15 @@ package pigeon
 //	peer → relay: S || tag       S = 32-byte static public key, tag = 32 bytes
 //
 //	key = HKDF-SHA256(ikm = X25519(s, R), salt = empty, info = "pigeon/v2/relay-auth")
-//	tag = HMAC-SHA256(key, role || uvarint(len(id)) || id || R || S)
+//	E   = TLS-Exporter("EXPORTER-pigeon/v2/relay-auth", empty context, 32)
+//	tag = HMAC-SHA256(key, role || uvarint(len(id)) || id || R || S || E)
 //
-// role is 0x01 for register and 0x02 for listen. The relay checks that
+// role is 0x01 for register and 0x02 for listen. E is the TLS 1.3
+// exporter (RFC 8446 section 7.5) of the connection between the peer and
+// the relay, which each end computes from its own side of that
+// connection (🎯T97.15). A proof made on one connection therefore fails
+// on any other: a relay the peer also uses cannot pass another relay's
+// challenge to the peer and forward the answer. The relay checks that
 // id == InstanceIDFromPublicKey(S), recomputes the tag from its ephemeral
 // private key and S, and compares in constant time. An all-zero DH result
 // is rejected. Any failure closes the connection. relayAuthTimeout bounds
@@ -38,6 +44,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -69,6 +76,14 @@ const (
 
 	// relayAuthTimeout bounds the challenge/proof round trip.
 	relayAuthTimeout = 10 * time.Second
+
+	// relayAuthExporterLabel is the TLS exporter label of the channel
+	// binding E (docs/protocol-v2.md section 5.3), exported with an
+	// empty context.
+	relayAuthExporterLabel = "EXPORTER-pigeon/v2/relay-auth"
+
+	// relayAuthBindingSize is the length of E.
+	relayAuthBindingSize = 32
 )
 
 // errRelayAuthRejected is returned when a proof or capability does not
@@ -84,22 +99,68 @@ type relayCredential struct {
 	listenCapability []byte
 }
 
-// relayAuthTag computes HMAC-SHA256(key, role || uvarint(len(id)) || id || R || S).
-func relayAuthTag(key []byte, role byte, instanceID string, challenge, staticPub []byte) []byte {
+// relayAuthBinding is the channel binding E of a relay connection: the
+// TLS 1.3 exporter with relayAuthExporterLabel and an empty context.
+// Both ends get the same value from their own connection state.
+func relayAuthBinding(cs *tls.ConnectionState) ([]byte, error) {
+	if cs.Version != tls.VersionTLS13 {
+		return nil, fmt.Errorf("relay auth: connection is not TLS 1.3 (version %#x)", cs.Version)
+	}
+	e, err := cs.ExportKeyingMaterial(relayAuthExporterLabel, nil, relayAuthBindingSize)
+	if err != nil {
+		return nil, fmt.Errorf("relay auth: export channel binding: %w", err)
+	}
+	return e, nil
+}
+
+// relayAuthBinder is a relay session that can export its connection's
+// channel binding. quicSession and wtSession implement it; a session
+// that does not cannot be challenged, so register and listen fail.
+type relayAuthBinder interface {
+	relayAuthBinding() ([]byte, error)
+}
+
+func (s *quicSession) relayAuthBinding() ([]byte, error) {
+	cs := s.conn.ConnectionState().TLS
+	return relayAuthBinding(&cs)
+}
+
+func (s *wtSession) relayAuthBinding() ([]byte, error) {
+	cs := s.session.SessionState().ConnectionState.TLS
+	return relayAuthBinding(&cs)
+}
+
+// sessionRelayAuthBinding returns sess's channel binding.
+func sessionRelayAuthBinding(sess relaySession) ([]byte, error) {
+	b, ok := sess.(relayAuthBinder)
+	if !ok {
+		return nil, errors.New("relay auth: connection has no TLS channel binding")
+	}
+	return b.relayAuthBinding()
+}
+
+// relayAuthTag computes
+// HMAC-SHA256(key, role || uvarint(len(id)) || id || R || S || E).
+func relayAuthTag(key []byte, role byte, instanceID string, challenge, staticPub, binding []byte) []byte {
 	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte{role})
 	mac.Write(binary.AppendUvarint(nil, uint64(len(instanceID))))
 	mac.Write([]byte(instanceID))
 	mac.Write(challenge)
 	mac.Write(staticPub)
+	mac.Write(binding)
 	return mac.Sum(nil)
 }
 
-// relayAuthProof builds the peer's reply S || tag for challenge R. The
-// private key never leaves id: the DH and HKDF run inside
-// Identity.DeriveSharedSecret, whose HKDF (empty salt, 32-byte output)
-// is exactly the relay-auth key derivation.
-func relayAuthProof(id crypto.Identity, role byte, instanceID string, challenge []byte) ([]byte, error) {
+// relayAuthProof builds the peer's reply S || tag for challenge R on the
+// connection whose channel binding is binding. The private key never
+// leaves id: the DH and HKDF run inside Identity.DeriveSharedSecret,
+// whose HKDF (empty salt, 32-byte output) is exactly the relay-auth key
+// derivation.
+func relayAuthProof(id crypto.Identity, role byte, instanceID string, challenge, binding []byte) ([]byte, error) {
+	if len(binding) != relayAuthBindingSize {
+		return nil, fmt.Errorf("relay auth: channel binding is %d bytes, want %d", len(binding), relayAuthBindingSize)
+	}
 	key, err := id.DeriveSharedSecret(challenge, []byte(relayAuthInfo))
 	if err != nil {
 		return nil, fmt.Errorf("relay auth: derive key: %w", err)
@@ -111,14 +172,15 @@ func relayAuthProof(id crypto.Identity, role byte, instanceID string, challenge 
 	}
 	proof := make([]byte, 0, relayAuthProofSize)
 	proof = append(proof, staticPub...)
-	proof = append(proof, relayAuthTag(key, role, instanceID, challenge, staticPub)...)
+	proof = append(proof, relayAuthTag(key, role, instanceID, challenge, staticPub, binding)...)
 	return proof, nil
 }
 
 // verifyRelayAuthProof checks a peer's S || tag against the relay's
-// ephemeral key for the given role and instance ID.
-func verifyRelayAuthProof(eph *ecdh.PrivateKey, role byte, instanceID string, proof []byte) error {
-	if len(proof) != relayAuthProofSize {
+// ephemeral key for the given role and instance ID, on the connection
+// whose channel binding is binding.
+func verifyRelayAuthProof(eph *ecdh.PrivateKey, role byte, instanceID string, proof, binding []byte) error {
+	if len(proof) != relayAuthProofSize || len(binding) != relayAuthBindingSize {
 		return errRelayAuthRejected
 	}
 	staticPub, tag := proof[:x25519KeySize], proof[x25519KeySize:]
@@ -137,7 +199,7 @@ func verifyRelayAuthProof(eph *ecdh.PrivateKey, role byte, instanceID string, pr
 		return errRelayAuthRejected
 	}
 	defer clear(key)
-	want := relayAuthTag(key, role, instanceID, eph.PublicKey().Bytes(), staticPub)
+	want := relayAuthTag(key, role, instanceID, eph.PublicKey().Bytes(), staticPub, binding)
 	if !hmac.Equal(tag, want) {
 		return errRelayAuthRejected
 	}
@@ -186,11 +248,15 @@ func registerOnHub(h *hub, sess relaySession, requestedID string) (*instance, []
 		if !validInstanceID(requestedID) {
 			return nil, nil, fmt.Errorf("register: invalid instance ID (%d bytes)", len(requestedID))
 		}
+		binding, err := sessionRelayAuthBinding(sess)
+		if err != nil {
+			return nil, nil, err
+		}
 		eph, reply, err := challengeRelayPeer(h, sess)
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := verifyRelayAuthProof(eph, relayAuthRoleRegister, requestedID, reply); err != nil {
+		if err := verifyRelayAuthProof(eph, relayAuthRoleRegister, requestedID, reply, binding); err != nil {
 			return nil, nil, err
 		}
 	} else {
@@ -221,6 +287,10 @@ func listenOnHub(h *hub, sess relaySession, instanceID string) (*instance, error
 	if inst == nil {
 		return nil, fmt.Errorf("instance %q not found", instanceID)
 	}
+	binding, err := sessionRelayAuthBinding(sess)
+	if err != nil {
+		return nil, err
+	}
 	eph, reply, err := challengeRelayPeer(h, sess)
 	if err != nil {
 		return nil, err
@@ -231,7 +301,7 @@ func listenOnHub(h *hub, sess relaySession, instanceID string) (*instance, error
 		}
 		return inst, nil
 	}
-	if err := verifyRelayAuthProof(eph, relayAuthRoleListen, instanceID, reply); err != nil {
+	if err := verifyRelayAuthProof(eph, relayAuthRoleListen, instanceID, reply, binding); err != nil {
 		return nil, err
 	}
 	return inst, nil
@@ -239,8 +309,9 @@ func listenOnHub(h *hub, sess relaySession, instanceID string) (*instance, error
 
 // answerRelayChallenge is the backend side of the proof: read the
 // relay's challenge from the primary stream and reply with the
-// capability (listen on a relay-assigned ID) or a key proof.
-func answerRelayChallenge(rw io.ReadWriter, role byte, instanceID string, cred relayCredential) error {
+// capability (listen on a relay-assigned ID) or a key proof over the
+// connection's channel binding.
+func answerRelayChallenge(rw io.ReadWriter, role byte, instanceID string, cred relayCredential, binding []byte) error {
 	challenge, err := readMessage(rw)
 	if err != nil {
 		return fmt.Errorf("relay auth: read challenge: %w", err)
@@ -253,7 +324,7 @@ func answerRelayChallenge(rw io.ReadWriter, role byte, instanceID string, cred r
 	case role == relayAuthRoleListen && cred.listenCapability != nil:
 		reply = cred.listenCapability
 	case cred.identity != nil:
-		reply, err = relayAuthProof(cred.identity, role, instanceID, challenge)
+		reply, err = relayAuthProof(cred.identity, role, instanceID, challenge, binding)
 		if err != nil {
 			return err
 		}

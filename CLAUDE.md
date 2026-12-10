@@ -162,8 +162,9 @@ falsified on a mutant, within the abstractions listed at the top of
   accepted only for the stream, direction, channel and type its sender
   sealed it for; truncation never reads as a clean close.
 - `relayauth.pv`: relay authentication (section 5). Injective agreement
-  with the key holder on role, ID and challenge; the proof is not bound
-  to the relay (RC1, a known finding).
+  with the key holder on role, ID and challenge (RA1); the proof covers
+  the TLS exporter of its connection, so a relay accepts only a proof
+  made on a connection to it (RC1, 🎯T97.15).
 Not modelled: counters and replay windows (TLA+'s), a static key leaked
 with the pairing secrets intact, both parties compromised at once,
 token expiry, and composition of the models with each other.

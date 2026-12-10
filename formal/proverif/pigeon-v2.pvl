@@ -49,7 +49,11 @@
    - Relay authentication (relayauth.pv) is a model of its own: it is
      not composed with the handshakes that use the same static keys.
      Bearer tokens, deadlines and the relay-assigned listen capability
-     (a bearer secret whose protection is TLS's) are absent.
+     (a bearer secret whose protection is TLS's) are absent. TLS is a
+     private channel per connection with a fresh exporter that both
+     ends hold and the attacker learns only as one of the ends; that
+     two TLS 1.3 handshakes never share an exporter is assumed, not
+     proved here.
    - Names. A fresh value is named by its replication indices plus the
      values listed in "new x[...]", to keep saturation finite. Where that
      merges runs the real protocol keeps apart, a lemma can fail to be
@@ -134,10 +138,12 @@ fun dg_nonce(bitstring): nonce.
 (* Relay authentication (section 5.3). ra_kdf is
    KDF(ikm = DH, info = "pigeon/v2/relay-auth"): a function symbol of its
    own, which is what the info label buys (section 5.4, last paragraph).
-   ra_msg is role || u8(len(id)) || id || R || S. *)
+   ra_msg is role || u8(len(id)) || id || R || S || E, where E is the TLS
+   exporter of the connection the proof travels on (relayauth.pv says
+   how it is modelled). *)
 fun ra_kdf(G): key.
 fun hmac(key, bitstring): bitstring.
-fun ra_msg(bitstring, bitstring, G, G): bitstring [data].
+fun ra_msg(bitstring, bitstring, G, G, bitstring): bitstring [data].
 const role_register: bitstring.
 const role_listen: bitstring.
 letfun ra_role(role: bitstring) = role.                              (* not:M8 *)
@@ -148,8 +154,17 @@ letfun ra_key_endpoint(R: G, s: privkey) = ra_kdf(exp(R, s)).        (* not:M9 *
 letfun ra_key_relay(S: G, r: privkey) = ra_kdf(exp(S, r)).           (* not:M9 *)
 (*only:M9 letfun ra_key_endpoint(R: G, s: privkey) = ra_kdf(R). *)
 (*only:M9 letfun ra_key_relay(S: G, r: privkey) = ra_kdf(exp(g, r)). *)
-letfun ra_tag(s: privkey, role: bitstring, R: G) =
-  hmac(ra_key_endpoint(R, s), ra_msg(ra_role(role), instid(exp(g, s)), R, exp(g, s))).
+(* The channel binding E. With it, RA1 holds even without the role
+   byte or a fresh challenge: a proof made on one connection is useless
+   on any other, and the attacker cannot reach inside an honest one. So
+   mutants M8 and M10 remove E as well as the role byte or the fresh
+   challenge, to show that each is what RA1 rests on when E is absent. *)
+letfun ra_bind(e: bitstring) = e.                    (* not:M8 not:M10 not:M22 *)
+(*only:M22 letfun ra_bind(e: bitstring) = empty. *)
+(*only:M8 letfun ra_bind(e: bitstring) = empty. *)
+(*only:M10 letfun ra_bind(e: bitstring) = empty. *)
+letfun ra_tag(s: privkey, role: bitstring, R: G, e: bitstring) =
+  hmac(ra_key_endpoint(R, s), ra_msg(ra_role(role), instid(exp(g, s)), R, exp(g, s), ra_bind(e))).
 
 free skA: privkey [private].     (* A: the honest initiator device *)
 free skB: privkey [private].     (* B: the honest responder *)

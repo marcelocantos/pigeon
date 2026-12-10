@@ -187,7 +187,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
         case 15: {
             // The relay's ownership challenge: a frame of exactly 32 bytes
-            // is answered (the write then fails: no connection).
+            // is answered with the capability (the write then fails: no
+            // connection); a key proof needs the TLS exporter, which a
+            // transport with no TLS object cannot give, so it fails
+            // before the proof (🎯T97.15).
             uint8_t cap[PIGEON_LISTEN_CAPABILITY_LEN] = {0};
             pigeon_keypair kp;
             memset(&kp, 0x11, sizeof(kp));
@@ -197,6 +200,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             cfg.listen_capability = (arg & 2) ? cap : NULL;
             cfg.identity = (arg & 4) ? &kp : NULL;
             FUZZ_ASSERT(answer_relay_challenge(t, &cfg) == -1);
+            // The proof itself over a challenge the relay chose (arg 0
+            // gives the all-zero point, which must fail), the role
+            // byte, and a fixed binding.
+            uint8_t chal[PIGEON_RELAY_AUTH_CHALLENGE_LEN];
+            uint8_t binding[PIGEON_RELAY_AUTH_BINDING_LEN];
+            uint8_t proof[PIGEON_RELAY_AUTH_PROOF_LEN];
+            memset(chal, arg, sizeof(chal));
+            memset(binding, 0x5a, sizeof(binding));
+            int prv = pigeon_relay_auth_proof(&kp, (uint8_t)(op >> 6), "preset", 6,
+                                              chal, binding, proof);
+            FUZZ_ASSERT(prv == 0 || prv == -1);
+            if (arg == 0) FUZZ_ASSERT(prv == -1);
             break;
         }
         case 17:
