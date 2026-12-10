@@ -14,6 +14,7 @@ noise               core
 pairing_codec       core
 session_handshake   core
 pairing_ceremony    core
+admission           core
 record              core
 wire                core
 ngtcp2_recv         transport
