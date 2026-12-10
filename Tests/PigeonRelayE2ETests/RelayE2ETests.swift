@@ -33,7 +33,10 @@ final class RelayE2ETests: XCTestCase {
 
         let build = Process()
         build.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        build.arguments = ["go", "build", "-o", "/tmp/pigeon-e2e-server", "./cmd/pigeon"]
+        // Built inside this checkout: a fixed /tmp path was shared by every
+        // checkout on the machine, so one tree's tests could run another's relay.
+        let relayBin = repoRoot.appendingPathComponent(".build/pigeon-e2e-server").path
+        build.arguments = ["go", "build", "-o", relayBin, "./cmd/pigeon"]
         build.currentDirectoryURL = repoRoot
         // The repo is its own module; ignore any go.work above it.
         build.environment = ProcessInfo.processInfo.environment.merging(["GOWORK": "off"]) { _, new in new }
@@ -55,8 +58,8 @@ final class RelayE2ETests: XCTestCase {
         relayCertFile = FileManager.default.temporaryDirectory
             .appendingPathComponent("pigeon-e2e-relay-\(UUID().uuidString).pem").path
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/tmp/pigeon-e2e-server")
-        proc.arguments = ["--quic-port", String(relayPort), "--cert-out", relayCertFile]
+        proc.executableURL = URL(fileURLWithPath: relayBin)
+        proc.arguments = ["--udp-host", "127.0.0.1", "--quic-port", String(relayPort), "--cert-out", relayCertFile]
         proc.standardOutput = FileHandle.nullDevice
         let pipe = Pipe()
         proc.standardError = pipe

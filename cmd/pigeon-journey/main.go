@@ -263,7 +263,7 @@ func startRelay(ctx context.Context, bin, runDir string, pki *journeyPKI) (*rela
 	// Port 0: the relay binds free ports itself and names them in its
 	// readiness line, so no other process can take a port between a
 	// probe here and the relay's bind.
-	cmd := exec.Command(bin, "-port", "0", "-quic-port", "0", "-cert", certPath, "-key", keyPath)
+	cmd := exec.Command(bin, "-udp-host", "127.0.0.1", "-port", "0", "-quic-port", "0", "-cert", certPath, "-key", keyPath)
 	cmd.Env = append(os.Environ(), "PIGEON_TOKEN=", "PORT=", "QUIC_PORT=")
 	cmd.Stdout, cmd.Stderr = logf, logf
 	if err := cmd.Start(); err != nil {

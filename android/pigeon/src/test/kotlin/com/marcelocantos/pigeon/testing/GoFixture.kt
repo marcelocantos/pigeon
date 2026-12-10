@@ -143,7 +143,7 @@ internal class GoFixture private constructor(
             // trust explicitly (🎯T72.2).
             val cert = tmp.resolve("relay-cert.pem")
             val relayLog = tmp.resolve("relay.log")
-            val relay = ProcessBuilder(relayBin.toString(), "-port", "0", "-quic-port", "0",
+            val relay = ProcessBuilder(relayBin.toString(), "-udp-host", "127.0.0.1", "-port", "0", "-quic-port", "0",
                 "-cert-out", cert.toString())
                 .redirectErrorStream(true).redirectOutput(relayLog.toFile())
                 .apply { environment()["PIGEON_TOKEN"] = "" }.start()

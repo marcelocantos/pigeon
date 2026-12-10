@@ -87,6 +87,16 @@ type tamperRelay struct {
 	log     string
 }
 
+// loopbackHost is where every test relay binds. A relay bound to all
+// interfaces on a kernel-chosen port (":0") can be handed a port that a
+// 127.0.0.1 socket of any process already holds (macOS checks the two
+// address families separately); datagrams to 127.0.0.1 then reach that
+// other socket and never the relay. Seen as a registration that times
+// out, or one answered by another test's server with the wrong
+// certificate. Binding the loopback address itself makes the kernel keep
+// the port unique.
+const loopbackHost = "127.0.0.1"
+
 var (
 	trustOnce     sync.Once
 	tamperBinOnce sync.Once
@@ -157,7 +167,7 @@ func startTamperRelay(t *testing.T) *tamperRelay {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(bin, "-port", "0", "-quic-port", "0", "-cert", certPath, "-key", keyPath, "-tamper-control", "127.0.0.1:0")
+	cmd := exec.Command(bin, "-udp-host", loopbackHost, "-port", "0", "-quic-port", "0", "-cert", certPath, "-key", keyPath, "-tamper-control", "127.0.0.1:0")
 	cmd.Env = append(os.Environ(), "PIGEON_TOKEN=", "PORT=", "QUIC_PORT=")
 	cmd.Stdout, cmd.Stderr = logf, logf
 	if err := cmd.Start(); err != nil {
@@ -171,6 +181,26 @@ func startTamperRelay(t *testing.T) *tamperRelay {
 		<-exited
 	}
 	t.Cleanup(stop)
+	// A failed scenario shows what its relay said: a registration or a
+	// connect that times out says nothing itself about why. Registered
+	// after stop, so it runs first, while the log is still being written.
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		b, _ := os.ReadFile(logPath)
+		const tail = 8 << 10
+		if len(b) > tail {
+			b = b[len(b)-tail:]
+		}
+		alive := "still running"
+		select {
+		case <-exited:
+			alive = "already exited: " + cmd.ProcessState.String()
+		default:
+		}
+		t.Logf("tamper relay (pid %d, %s), last of its log:\n%s", cmd.Process.Pid, alive, b)
+	})
 	deadline := time.Now().Add(60 * time.Second)
 	for {
 		b, _ := os.ReadFile(logPath)
