@@ -90,8 +90,11 @@ func kind(_ e: Error) -> String {
         case .truncated: return "truncated"
         case .streamRecv(let rc), .streamSend(let rc), .streamClose(let rc), .datagramSend(let rc),
              .datagramRecv(let rc), .openStream(let rc), .acceptStream(let rc), .connectFailed(let rc),
-             .sessionInit(let rc), .close(let rc):
+             .sessionInit(let rc):
             return rcKind(rc)
+        case .close(let rc):
+            // PIGEON_ERR from closing a connection the peer already ended.
+            return rc == PIGEON_ERR ? "lost" : rcKind(rc)
         case .unknownPeer: return "unknown-peer"
         default: return "other:\(e)"
         }
@@ -207,7 +210,9 @@ func runScenario(_ i: Int) async throws {
             guard let r = await within(5, { try await dgChan[ch]!.send(Data(pl.utf8)) }) else { stuck(ch) }
             if case .failure(let e) = r { log("SENDERR", ch, "dg:\(kind(e))") }
         }
-        for ch in channels where receiving {
+        // Only the first rounds are received: a receive that never returns
+        // (the peer's queue lost a datagram) would end the run.
+        for ch in channels where receiving && j < 12 {
             guard let r = await within(8, { try await dgChan[ch]!.recv() }) else { stuck(ch) }
             switch r {
             case .success(let p):
