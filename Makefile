@@ -139,7 +139,7 @@ endif
 UV ?= uv
 
 hygiene:
-	$(UV) run ./hygiene_check.py
+	$(UV) run --locked --script ./hygiene_check.py
 
 # --- Server ---
 
