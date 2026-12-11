@@ -127,6 +127,31 @@ func dgReceiveLimit(client string) int {
 	return 0
 }
 
+// ngtcp2DgramQueue is PIGEON_NGTCP2_DGRAM_QUEUE (c/include/pigeon/
+// ngtcp2_transport.h): the datagrams the C transport holds for a receiver
+// that is not reading, for every channel together.
+const ngtcp2DgramQueue = 16
+
+// transportQueueLoss is how many of the datagrams that reached a C peer's
+// transport it dropped itself: those that arrived, less those it still
+// queues, those the application received and those the session dropped
+// and counted. ok is false when the peer gives no account (a Go or process
+// client peer).
+func transportQueueLoss(l *wlog) (lost uint64, ok bool) {
+	var arrived, queued, dropped uint64
+	if n, err := fmt.Sscanf(l.first("DGACCT", ""), "arrived=%d queued=%d dropped=%d", &arrived, &queued, &dropped); n != 3 || err != nil {
+		return 0, false
+	}
+	var received uint64
+	for _, ch := range wlChannels {
+		received += uint64(len(l.of("DGRECV", ch)))
+	}
+	if accounted := queued + received + dropped; arrived > accounted {
+		return arrived - accounted, true
+	}
+	return 0, true
+}
+
 // want is what a tamper must end in.
 type want int
 
@@ -232,6 +257,28 @@ func verdict(sc *scenario, cc combo, r *runResult) []string {
 			}
 			g, s := deliveredDatagrams(from, to)
 			min := sc.minDg(s)
+			// A C receiver's transport keeps PIGEON_NGTCP2_DGRAM_QUEUE (16)
+			// datagrams, all channels together, and drops the oldest when
+			// more arrive between two reads; a receiver the machine does not
+			// schedule for as long as 16 datagrams take to arrive loses
+			// datagrams to that bound however sound the SDK is. The
+			// transport's count says how many it dropped: a shortfall is
+			// excused by exactly that many arrivals (each lost datagram cost
+			// at least one, or two when the relay duplicates every datagram),
+			// and by nothing else: a datagram the replay window or the tag
+			// check dropped is counted by the session, not by this.
+			if short := min - g; short > 0 {
+				if lost, ok := transportQueueLoss(to); ok && lost > 0 {
+					per := 1
+					if sc.storm != nil && sc.storm.Dup >= 1 {
+						per = 2
+					}
+					if uint64(short*per) <= lost {
+						r.notes = append(r.notes, fmt.Sprintf("the receiver's transport queue (%d datagrams) dropped %d datagrams: the %d missing of %d are within that", ngtcp2DgramQueue, lost, short, min))
+						min = g
+					}
+				}
+			}
 			// A client that receives only its first rounds can deliver
 			// no more than that, whatever the peer sent.
 			if sc.recv == "c" {

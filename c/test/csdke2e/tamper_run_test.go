@@ -46,6 +46,9 @@ type runResult struct {
 	report    tamperReport
 	plan      *tamperPlan
 	relayLog  string
+	// notes are facts the verdict relied on that a passing run should still
+	// show (a datagram the transport's queue dropped).
+	notes []string
 }
 
 // baseSeed is TAMPER_SEED (default 1); every random choice of a run
@@ -253,6 +256,9 @@ func runScenario(t *testing.T, sc *scenario, cc combo) (*runResult, []string) {
 	fail, known := partition(sc, cc, verdict(sc, cc, res))
 	for _, k := range known {
 		t.Log(k)
+	}
+	for _, n := range res.notes {
+		t.Log("TAMPER NOTE " + sc.name + ": " + n)
 	}
 	return res, fail
 }

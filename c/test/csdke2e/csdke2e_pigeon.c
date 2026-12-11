@@ -424,6 +424,22 @@ int csdke2e_session_set_deadline(pigeon_session *s, int ms)
     return s->transport.set_read_deadline(s->transport.userdata, (uint32_t)ms, 0);
 }
 
+// 🎯T99: the datagrams that reached s's transport and are not in its queue
+// now: the arrival count less those still queued. A datagram the transport
+// received is delivered to the session (and then to the application, or
+// dropped and counted there), or it is lost to the transport: its queue
+// holds PIGEON_NGTCP2_DGRAM_QUEUE datagrams for every channel together and
+// drops the oldest beyond that, uncounted, and the early-datagram discard
+// (section 7) drops silently too. The harness settles the difference.
+void csdke2e_session_dgram_counts(pigeon_session *s, uint64_t *arrived, uint64_t *queued)
+{
+    pigeon_ngtcp2_transport *t = csdke2e_session_transport(s);
+    pthread_mutex_lock(&t->io_mu);
+    *arrived = t->dgram_arrivals;
+    *queued = (uint64_t)t->dgram_count;
+    pthread_mutex_unlock(&t->io_mu);
+}
+
 // 1 while s's connection is up: an accept that found no stream is then
 // worth retrying (ACCEPT_IDLE_MS), unlike one that failed with it.
 int csdke2e_session_alive(pigeon_session *s)

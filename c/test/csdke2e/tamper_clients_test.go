@@ -368,6 +368,9 @@ func runProcessClient(t *testing.T, pc processClient, rsdk string, scs []*scenar
 		for _, k := range known {
 			t.Log(k)
 		}
+		for _, n := range res.notes {
+			t.Log("TAMPER NOTE " + sc.name + ": " + n)
+		}
 		if len(fail) > 0 {
 			failReport(t, sc, cc, res, fail, "TestTamperProcessClients/"+pc.name+"-"+rsdk)
 			t.Logf("logs:\n%s%s", res.cli.dump(), res.resp.dump())

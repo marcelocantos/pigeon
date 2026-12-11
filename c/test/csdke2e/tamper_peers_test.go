@@ -129,6 +129,21 @@ type cPeerImpl struct {
 	conn *connectionHandle // client side only
 	lis  *listenerHandle   // responder side only
 	buf  []byte
+	// end is the session's end as the primary stream says it (the peer's
+	// close record, or how the stream ended), once it has been read. A C
+	// session reads its primary stream only when asked (awaitClose), and
+	// the record is read once.
+	end *int
+}
+
+// awaitClose reads the primary stream for the peer's close record, once,
+// and remembers what it found.
+func (p *cPeerImpl) awaitClose() int {
+	if p.end == nil {
+		rc := p.s.awaitCloseRC()
+		p.end = &rc
+	}
+	return *p.end
 }
 
 func newCPeer(s *sessionHandle, conn *connectionHandle, lis *listenerHandle) (*cPeerImpl, error) {
@@ -207,6 +222,18 @@ func (p *cPeerImpl) accept(name string, within time.Duration) (pstream, string) 
 			if p.s.aborted() {
 				return nil, kAborted
 			}
+			// The connection ended while this accept waited. A C session
+			// reads its primary stream only when asked, so the accept alone
+			// cannot tell the peer's clean close (its record is in the
+			// transport) from a lost connection: ask, as the end of the
+			// session would, so a clean end is named as one. Without this a
+			// stream that never arrived (a reset discarded its open frame)
+			// ended "lost" whenever the relay closed the connection a moment
+			// before the accept's own deadline.
+			p.s.setDeadline(2 * time.Second)
+			if p.awaitClose() == 0 {
+				return nil, kPeerClosed
+			}
 			return nil, kLost
 		}
 	}
@@ -229,6 +256,9 @@ func (p *cPeerImpl) dgRecv(ch string, within time.Duration) ([]byte, string) {
 	return nil, cKind(n)
 }
 
+// dgAccount is the receiver's ledger of datagrams (see dgAccounter).
+func (p *cPeerImpl) dgAccount() (arrived, queued, dropped uint64) { return p.s.dgramAccount() }
+
 func (p *cPeerImpl) finish(initiator bool, within time.Duration) string {
 	defer slow("finish", time.Now())
 	p.s.setDeadline(within)
@@ -236,13 +266,13 @@ func (p *cPeerImpl) finish(initiator bool, within time.Duration) string {
 		if rc := p.s.closeRC(); rc != 0 {
 			return cSessionKind(rc, p.s)
 		}
-		rc := p.s.awaitCloseRC()
+		rc := p.awaitClose()
 		if rc == 0 {
 			return kPeerClosed
 		}
 		return cSessionKind(rc, p.s)
 	}
-	rc := p.s.awaitCloseRC()
+	rc := p.awaitClose()
 	if rc == 0 {
 		_ = p.s.closeRC()
 		return kPeerClosed

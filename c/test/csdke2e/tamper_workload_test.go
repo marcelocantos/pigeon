@@ -178,6 +178,14 @@ type peer interface {
 	free()
 }
 
+// dgAccounter is implemented by a peer that can say what became of the
+// datagrams that reached its transport (the C peer). runWorkload logs it
+// when the datagrams are done as DGACCT, and the verdict uses it to tell a
+// datagram the transport's bounded queue dropped from one the SDK lost.
+type dgAccounter interface {
+	dgAccount() (arrived, queued, dropped uint64)
+}
+
 type pstream interface {
 	send(payload []byte) string // "" or a kind
 	closeWrite() string
@@ -367,6 +375,12 @@ func runWorkload(initiator bool, p peer, lg *wlog, bud workloadBudget) {
 				_ = st
 			}
 		}
+	}
+
+	// The datagrams are done: settle the transport's count of what reached it.
+	if a, ok := p.(dgAccounter); ok {
+		arrived, queued, dropped := a.dgAccount()
+		lg.add("DGACCT", "", fmt.Sprintf("arrived=%d queued=%d dropped=%d", arrived, queued, dropped))
 	}
 
 	// The barrier: the responder is done reading; the initiator waits for
