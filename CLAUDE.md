@@ -49,8 +49,9 @@ called by a gate or CI, or listed with a reason in
 can run at once. The last step, `security-claims`
 (`scripts/check-security-claims.py`), reads those logs against
 `docs/security-claims.yaml`: every security claim in README.md, SECURITY.md,
-this file and `docs/protocol-v2.md` sections 17 and 18 carries a
-`<!-- claim: id -->` tag and names the checks that decide it, and the step
+this file and `docs/protocol-v2.md` sections 17 and 18 carries an HTML
+comment tag naming its claim id, and the entry names the checks that decide
+it; the step
 fails when a named check is missing, was skipped or did not run. Claims with
 no check and checks with no recorded red run are printed every run and
 ratcheted in `docs/security-claims-baseline.txt`; `docs/threat-model.md` is
