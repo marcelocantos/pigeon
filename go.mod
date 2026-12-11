@@ -5,7 +5,7 @@ go 1.26.0
 toolchain go1.27.4
 
 require (
-	github.com/arr-ai/frozen v1.11.0
+	github.com/arr-ai/frozen v1.14.0
 	github.com/caddyserver/certmagic v0.25.2
 	github.com/keybase/go-keychain v0.0.1
 	github.com/quic-go/quic-go v0.60.0
@@ -17,6 +17,7 @@ require (
 )
 
 require (
+	github.com/arr-ai/hash v1.2.0 // indirect
 	github.com/caddyserver/zerossl v0.1.5 // indirect
 	github.com/dunglas/httpsfv v1.1.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
