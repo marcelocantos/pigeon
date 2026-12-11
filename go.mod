@@ -8,7 +8,7 @@ require (
 	github.com/arr-ai/frozen v1.11.0
 	github.com/caddyserver/certmagic v0.25.2
 	github.com/keybase/go-keychain v0.0.1
-	github.com/quic-go/quic-go v0.60.0
+	github.com/quic-go/quic-go v0.66.0
 	github.com/quic-go/webtransport-go v0.11.1
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	go.uber.org/goleak v1.3.0
