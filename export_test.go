@@ -36,6 +36,14 @@ func ProbeRelayWebTransport(ctx context.Context, relayURL string, tlsCfg *tls.Co
 // currently parked for AcceptStream.
 func (s *Session) BufferedStreamCount() int { return s.bufferedStreamCount() }
 
+// PendingAcceptCount is the number of AcceptStream calls waiting for a
+// stream named name (🎯T99).
+func (s *Session) PendingAcceptCount(name string) int {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	return len(s.pendingOpens[name])
+}
+
 // Test hooks for 🎯T97.12: what a session holds per stream.
 
 // LiveStreams is the number of streams the session's core holds: opened or

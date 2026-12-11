@@ -30,20 +30,32 @@ func TestRelayPassesAReceiversStopToTheSender(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 
-			// The receiver's application takes every stream and holds it. (A pool
-			// of waiters: a stream that arrives while none waits is parked or
-			// reset, and a reset returns its sender a slot by another road.)
-			held := make(chan *pigeon.Stream, 1000)
-			for w := 0; w < 16; w++ {
+			// The receiver's application takes every stream and holds it. A
+			// stream that arrives while no AcceptStream waits for its name is
+			// parked (one per name) or, beyond that, reset
+			// (DefaultMaxBufferedStreams), so every stream must find a waiter
+			// the moment it arrives: one waiter for each stream the sender
+			// can open (the test fails past 150), each used once, all
+			// waiting before the first stream is opened. A pool whose waiters
+			// loop back to wait again loses the streams that arrive in the
+			// moments a waiter is not waiting, and a machine that is slow to
+			// schedule those waiters (a loaded one) loses several: "the
+			// receiver holds 99 of the 105 streams".
+			const maxStreams = 150
+			held := make(chan *pigeon.Stream, maxStreams)
+			for w := 0; w < maxStreams; w++ {
 				go func() {
-					for {
-						st, err := backend.AcceptStream(ctx, "silent")
-						if err != nil {
-							return
-						}
+					if st, err := backend.AcceptStream(ctx, "silent"); err == nil {
 						held <- st
 					}
 				}()
+			}
+			waitDeadline := time.Now().Add(30 * time.Second)
+			for backend.PendingAcceptCount("silent") < maxStreams {
+				if time.Now().After(waitDeadline) {
+					t.Fatalf("only %d of %d receiver waiters are waiting", backend.PendingAcceptCount("silent"), maxStreams)
+				}
+				time.Sleep(5 * time.Millisecond)
 			}
 
 			// The sender uses up its allowance: streams that say one thing and
@@ -63,7 +75,7 @@ func TestRelayPassesAReceiversStopToTheSender(t *testing.T) {
 					t.Fatalf("send %d: %v", len(senders), err)
 				}
 				senders = append(senders, st)
-				if len(senders) > 150 {
+				if len(senders) > maxStreams {
 					t.Fatalf("%d streams open: the allowance did not stop the sender", len(senders))
 				}
 			}
