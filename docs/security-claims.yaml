@@ -1058,8 +1058,11 @@ claims:
               No red run of this check is recorded: no commit message names a defect
               planted to make it fail, and the gate has no mutant for it.
     residue: >-
-      Go and C peers in the harness; Swift, Kotlin and TypeScript clients run the
-      m2-dup scenarios only (TestTamperProcessClients).
+      Go and C peers run every tamper class against each other. The Swift, Kotlin and
+      TypeScript clients run the session classes (TestTamperProcessClients: 50
+      scenario classes in make bullseye's tamper-clients step) but not the pairing
+      ceremony, the replayed session or the lossy LAN path, and the planted defects
+      of make tamper-mutations were applied to the Go and C peers only.
   - id: record-stream-in-order
     claim: >-
       A stream delivers an in-order prefix of what was sent: no record is skipped,
@@ -1190,8 +1193,11 @@ claims:
             commit: "8a73e34"
             quote: "All 17 went red"
     residue: >-
-      Go and C in the harness; the process clients cover Swift, Kotlin and TypeScript
-      only for the m2-dup scenarios.
+      Go and C peers run every tamper class against each other. The Swift, Kotlin and
+      TypeScript clients run the session classes (TestTamperProcessClients: 50
+      scenario classes in make bullseye's tamper-clients step) but not the pairing
+      ceremony, the replayed session or the lossy LAN path, and the planted defects
+      of make tamper-mutations were applied to the Go and C peers only.
   - id: record-no-cross-stream
     claim: >-
       No record surfaces on another stream: a record spliced from one stream into

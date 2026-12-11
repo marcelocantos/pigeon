@@ -311,7 +311,7 @@ A stream record, close record or datagram is accepted only as the peer sealed it
   - `go:c/test/csdke2e:TestTamper/flip-tag/*` (red: tamper mutation `record-tag-skip` (8a73e34))
   - `go:c/test/csdke2e:TestTamper/truncate-data/*` (red: tamper mutation `record-tag-skip` (8a73e34))
   - `go:c/test/csdke2e:TestTamper/inject-data/*` (red: none: No red run of this check is recorded: no commit message names a defect planted to make it fail, and the gate has no mutant for it.)
-- **Residue:** Go and C peers in the harness; Swift, Kotlin and TypeScript clients run the m2-dup scenarios only (TestTamperProcessClients).
+- **Residue:** Go and C peers run every tamper class against each other. The Swift, Kotlin and TypeScript clients run the session classes (TestTamperProcessClients: 50 scenario classes in make bullseye's tamper-clients step) but not the pairing ceremony, the replayed session or the lossy LAN path, and the planted defects of make tamper-mutations were applied to the Go and C peers only.
 - **Made in:** `SECURITY.md`, `CLAUDE.md`
 
 ### `record-clean-close`
@@ -329,7 +329,7 @@ A stream ends cleanly only after the sender's authenticated close record: a FIN 
   - `go:c/test/csdke2e:TestTamper/drop-tail/*` (red: tamper mutation `fin-as-clean-close` (8a73e34))
   - `go:c/test/csdke2e:TestTamper/fin-early/*` (red: tamper mutation `fin-as-clean-close` (8a73e34))
   - `go:c/test/csdke2e:TestTamper/reset-stream/*` (red: tamper mutation `reset-as-clean-close` (8a73e34))
-- **Residue:** Go and C in the harness; the process clients cover Swift, Kotlin and TypeScript only for the m2-dup scenarios.
+- **Residue:** Go and C peers run every tamper class against each other. The Swift, Kotlin and TypeScript clients run the session classes (TestTamperProcessClients: 50 scenario classes in make bullseye's tamper-clients step) but not the pairing ceremony, the replayed session or the lossy LAN path, and the planted defects of make tamper-mutations were applied to the Go and C peers only.
 - **Made in:** `README.md`, `SECURITY.md`, `docs/protocol-v2.md`
 
 ### `record-no-cross-stream`
