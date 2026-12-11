@@ -9,9 +9,9 @@ the attack, the defence, the check that decides it, and what it does not cover.
 
 ## Attackers
 
-- **network** (10): An attacker on the network path between the endpoints and the relay, or between the endpoints.
+- **network** (11): An attacker on the network path between the endpoints and the relay, or between the endpoints.
 - **relay** (30): The relay itself, or an attacker who controls it: it sees every connection and byte, and can drop, delay, reorder, replay, inject and truncate.
-- **stranger** (10): A stranger who knows an instance ID but holds no pairing record and no token.
+- **stranger** (11): A stranger who knows an instance ID but holds no pairing record and no token.
 - **token-holder** (7): A holder of a copied pairing token (a QR code seen or copied before it is used or expires).
 - **device-key** (7): A holder of a stolen device key: an endpoint's static private key, its pairing records, or both.
 - **hostile-input** (9): Anyone who can put bytes in front of a parser: a peer, the relay, the network, or a file.
@@ -115,7 +115,7 @@ Every SDK verifies the relay's certificate chain and host by default, before the
   - `swift:RelayE2ETests.testDefaultTLSRefusesUntrustedRelay` (red: none: No red run of this check is recorded: no commit message names a defect planted to make it fail, and the gate has no mutant for it.)
   - `kotlin:RelayTLSVerificationTest.defaultTLSRefusesAnUntrustedRelay` (red: none: No red run of this check is recorded: no commit message names a defect planted to make it fail, and the gate has no mutant for it.)
 - **Residue:** TypeScript has no default-TLS test (a browser verifies by itself; the node transport used in tests is plain TCP). The platform trust stores (Security framework, Android CA store) are exercised only by the device oracle, which is not in the gate. The live-relay check (TestCVerifyLiveRelay) runs after each deploy.
-- **Made in:** `README.md`, `CLAUDE.md`, `SECURITY.md`
+- **Made in:** `README.md`, `CLAUDE.md`, `SECURITY.md`, `CLAUDE.md`
 
 ### `e2e-independent-of-relay-tls`
 
@@ -139,6 +139,19 @@ Both relay listeners validate a source address with a QUIC Retry before doing an
   - `go:.:TestListenersValidateSourceAddresses` (red: commit 726eb01)
 - **Residue:** Nothing beyond the limits stated in the claim.
 - **Made in:** `docs/protocol-v2.md`
+
+### `no-hardcoded-insecure-skip-verify`
+
+No SDK opts out of relay certificate verification on its own: opting out is explicit and for development only, and the tests trust the relay's certificate rather than opting out.
+
+- **Attack:** A build or library that disables certificate verification (InsecureSkipVerify) in shipped code.
+- **Defence:** Verification is the default; the opt-out is a named argument in each SDK.
+- **Check:**
+  - `go:pairing:TestPairingGoNoHardcodedInsecureSkipVerify` (red: none: No red run of this check is recorded: no commit message names a defect planted to make it fail, and the gate has no mutant for it.)
+  - `go:pairing:TestPairingArgsTLSThreadedToRegister` (red: none: No red run of this check is recorded: no commit message names a defect planted to make it fail, and the gate has no mutant for it.)
+  - `go:pairing:TestPairingInitiateArgsTLSThreadedToConnect` (red: none: No red run of this check is recorded: no commit message names a defect planted to make it fail, and the gate has no mutant for it.)
+- **Residue:** The test scans the Go sources only. Swift, Kotlin, C and TypeScript sources are not scanned for an unconditional opt-out.
+- **Made in:** `README.md`
 
 ### `constant-time-comparisons`
 
@@ -716,6 +729,19 @@ Concession: an unknown instance ID is refused at once and a registered one gets 
 - **Residue:** Nothing beyond the limits stated in the claim.
 - **Made in:** `docs/protocol-v2.md`
 
+### `bearer-token-gates-registration`
+
+When PIGEON_TOKEN is set, the relay requires the bearer token for backend registration (and is open if unset).
+
+- **Attack:** A stranger registers a backend on a relay that asked for a token.
+- **Defence:** The default BearerTokenAuth verifier compares the token; a custom pigeon.Auth can replace it.
+- **Check:**
+  - `go:.:TestBearerTokenAuthAcceptsMatchingToken` (red: none: No red run of this check is recorded: no commit message names a defect planted to make it fail, and the gate has no mutant for it.)
+  - `go:.:TestBearerTokenAuthRejectsMismatch` (red: none: No red run of this check is recorded: no commit message names a defect planted to make it fail, and the gate has no mutant for it.)
+  - `go:.:TestBearerTokenAuthEmptyTokenIsOpen` (red: none: No red run of this check is recorded: no commit message names a defect planted to make it fail, and the gate has no mutant for it.)
+- **Residue:** These test the verifier alone. No test starts the relay binary with PIGEON_TOKEN set and shows a registration refused; the token's confidentiality depends on relay TLS (relay-tls-verified-by-default). The bearer token is not what protects an instance ID: relay-auth-key-holder is.
+- **Made in:** `README.md`
+
 ## Attacker: token-holder
 
 A holder of a copied pairing token (a QR code seen or copied before it is used or expires).
@@ -831,7 +857,7 @@ Concession: a later leak of the responder's static private key reveals the route
 - **Check:**
   - `proverif:session:C1=false` (red: none: An expected-false lemma: it is the demonstration that the property is absent; no mutant makes it true.)
   - `proverif:kci-a:KA4` (red: ProVerif mutant M20)
-- **Residue:** Transport data keeps forward secrecy; only the route does not. Section 18 states it.
+- **Residue:** Transport data keeps forward secrecy; only the route does not. Section 18 states it. 'Nothing else' rests on KA4 (the initiator's keys) and C1 (the responder's key, later): with the responder compromised before a run, kci-b.pv has no route query (it explains why), so that case is argued, not checked.
 - **Made in:** `SECURITY.md`, `docs/protocol-v2.md`
 
 ### `pairing-record-holds-no-private-key`
@@ -1119,7 +1145,7 @@ The handshake and record layer exist once, in the C core; Go (cgo), Swift, Kotli
 - **Defence:** One C implementation behind cgo, CPigeon, JNI and WebAssembly.
 - **Check:** none. No test or script asserts that no second handshake or AEAD implementation exists in Go, Swift, Kotlin or TypeScript; the journey shows only that the SDKs agree on the wire.
 - **Residue:** Interoperation (journey-every-sdk) is evidence the ports agree, not that they are ports of one source.
-- **Made in:** `README.md`, `docs/protocol-v2.md`
+- **Made in:** `README.md`, `CLAUDE.md`, `docs/protocol-v2.md`
 
 ### `typescript-runs-c-core`
 

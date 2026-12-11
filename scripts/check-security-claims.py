@@ -27,14 +27,23 @@ Entries with `check: none` do not fail the gate; they are printed every run.
     python3 -I scripts/check-security-claims.py            # the gate
     python3 -I scripts/check-security-claims.py --write    # regenerate threat-model.md
     python3 -I scripts/check-security-claims.py --update-baseline
-    python3 -I scripts/check-security-claims.py --steps proverif,tlc   # CI jobs that
-        produce only some of the logs: checks whose evidence is another step
-        are counted as "not evaluated here"; --steps none checks only the
-        source (tags, existence, red-run records, drift, ratchet).
+    python3 -I scripts/check-security-claims.py --list-red # name every check never seen red
+    python3 -I scripts/check-security-claims.py --steps proverif,tlc --no-git
+    python3 -I scripts/check-security-claims.py --steps none
+
+`--steps` names the gate steps whose logs this run holds, for a CI job that
+produces only some of them: a check whose evidence is another step is counted
+as "not evaluated in this run" (a Go test that no held log shows may be run by
+a step that is not held, so it is not blamed either); `none` checks only the
+source: the tags, the existence of every named check, the recorded red runs,
+the threat model and the ratchet. `--no-git` skips the lookup of the commits
+that record red runs, for a shallow clone; the sdlc job, which has the whole
+history, does not use it.
 
 Check kinds (the `check:` string of a check):
 
-    go:<dir>:<Test>[/<sub>]          a Go test, in <dir> (`.` for the root package)
+    go:<dir>:<Test>[/<sub>]          a Go test, in <dir> (`.` for the root package); a name ending
+                                     in /* is every subtest under it (at least one, none skipped)
     ctest:<file>:<name>              a C test in c/test/<file>, by the name it prints
     proverif:<model>:<lemma>[=false] a ProVerif lemma, with the verdict the model expects
     tlc:<Model>:<Invariant>          a TLA+ invariant or property
@@ -48,7 +57,8 @@ Check kinds (the `check:` string of a check):
 Red runs (`red:` of a check): kind proverif-mutant (id, lemma), tlc-mutant
 (model, invariant), mutation (name, commit, quote; scenario optional: a
 `make tamper-mutations` defect), commit (commit, quote: a commit message that
-records the red run) and none (reason).
+records the red run), log (step, pattern: a planted failure the step's own
+script shows on every run) and none (reason).
 
 The claims file is YAML, read by the subset reader below (block mappings and
 sequences, plain, "double" and 'single' quoted scalars, and `>` / `|` block
@@ -991,7 +1001,7 @@ def verify_red(root, check_text, r, ev, in_scope, use_git=True):
                 return [], False
             if ev.usable(step):
                 return [], False
-            pat = r"^\s*ok\s+%s \([^)]*\): %s \(%s\) false\s*$" % (re.escape(r["id"]), re.escape(lemma), re.escape(model))
+            pat = r"^\s*ok\s+%s \(.*\): %s \(%s\) false\s*$" % (re.escape(r["id"]), re.escape(lemma), re.escape(model))
             if not re.search(pat, ev.log(step), re.M):
                 return ["mutant %s did not falsify %s (%s) in proverif.log" % (r["id"], lemma, model)], True
             return [], True
@@ -1253,7 +1263,8 @@ def main(argv=None):
                     if have_n != base[key]:
                         failures.append("ratchet %s: %d now, %d in %s: %s" % (
                             key, have_n, base[key], BASELINE_FILE,
-                            "a claim lost its check; fix it or commit the new baseline deliberately" if have_n > base[key]
+                            ("a claim lost its check" if key == "check-none" else "a check lost its red run")
+                            + "; fix it or commit the new baseline deliberately" if have_n > base[key]
                             else "an improvement; lock it in with --update-baseline"))
 
     if claims_ok:

@@ -47,7 +47,7 @@ certificates on Android, and the system CA bundle elsewhere
 (`docs/protocol-v2.md` section 4.1). To use a private or self-signed
 relay, trust its certificate explicitly: <!-- claim: relay-tls-verified-by-default -->
 
-| SDK | Trust a given certificate | Opt out (development only) |
+| SDK | Trust a given certificate | Opt out (development only) | <!-- claim: no-hardcoded-insecure-skip-verify -->
 |---|---|---|
 | Go | `TLS: &tls.Config{RootCAs: pool}` | `TLS: &tls.Config{InsecureSkipVerify: true}` |
 | C | `.tls = { .ca_file = "relay.pem" }` or `.ca_pem` | `.tls = { .insecure_skip_verify = true }` |
@@ -584,7 +584,7 @@ WebTransport; the same greeting selects the role.
 | `--cert-out` | — | Write the generated self-signed certificate (PEM) to this file, for clients to trust explicitly ([Relay TLS](#relay-tls)) |
 | `--cert-san` | — | Comma-separated extra IP addresses / DNS names for the generated self-signed certificate (it always names `localhost` and the loopback addresses), e.g. the LAN address a device dials |
 | `--lan` | — | Start a LAN QUIC listener at this address (dev convenience). App backends pass `NewLANServer` via `RegisterArgs.LAN` for automatic upgrade (see [LAN Upgrade](#lan-upgrade)). |
-| `PIGEON_TOKEN` | — | Bearer token required for backend registration; open if unset. Wires through the default `BearerTokenAuth` verifier; replace with any custom `pigeon.Auth` for more complex admission policies. |
+| `PIGEON_TOKEN` | — | Bearer token required for backend registration; open if unset. Wires through the default `BearerTokenAuth` verifier; replace with any custom `pigeon.Auth` for more complex admission policies. | <!-- claim: bearer-token-gates-registration -->
 | `--greeting-timeout` | `10s` | Time a new connection has to send its greeting (at most 4 KiB) |
 | `--first-message-timeout` | `10s` | Time a client matched to a backend listen has to send its first message |
 | `--max-handshaking` | `256` | Connections allowed in the greeting or key-proof phase at once |

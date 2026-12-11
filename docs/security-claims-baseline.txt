@@ -4,4 +4,4 @@
 # `python3 -I scripts/check-security-claims.py --update-baseline` and
 # committing it with the change that moved it.
 check-none: 15
-red-none: 134
+red-none: 140

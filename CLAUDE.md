@@ -86,7 +86,7 @@ clients).
 `crypto/` holds long-term key handling only: the `Identity` interface
 (an endpoint's X25519 static key), instance IDs derived from it, the v2
 stored `PairingRecord`, and the relay-auth KDF. It has no handshake and
-no AEAD.
+no AEAD. <!-- claim: one-implementation -->
 
 End-to-end encryption is protocol v2 (`docs/protocol-v2.md`), implemented
 once in the C core and reached from Go through `cwire/` (cgo), from Swift

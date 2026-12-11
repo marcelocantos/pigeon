@@ -409,7 +409,11 @@ claims:
           - kind: proverif-mutant
             id: "M20"
             lemma: "KA4"
-    residue: "Transport data keeps forward secrecy; only the route does not. Section 18 states it."
+    residue: >-
+      Transport data keeps forward secrecy; only the route does not. Section 18 states
+      it. 'Nothing else' rests on KA4 (the initiator's keys) and C1 (the responder's
+      key, later): with the responder compromised before a run, kci-b.pv has no route
+      query (it explains why), so that case is argued, not checked.
   - id: pairing-needs-token-psk
     claim: >-
       Nobody can pair with the responder without the token's psk, even when the
@@ -1855,6 +1859,8 @@ claims:
     where:
       - file: README.md
         phrase: "the handshake and record layer exist once, in the C core"
+      - file: CLAUDE.md
+        phrase: "It has no handshake and no AEAD."
       - file: docs/protocol-v2.md
         phrase: "One implementation, in the C core (section 2)."
     check: none
@@ -1917,6 +1923,10 @@ claims:
         phrase: >-
           a default-config client refuses a self-signed relay and a trusted
           certificate for the wrong host, and sends no greeting
+      - file: CLAUDE.md
+        phrase: >-
+          Tests trust the relay's certificate explicitly (`pigeon --cert-out`) rather
+          than opting out.
     checks:
       - check: "go:.:TestGoDefaultTLSRefusesUntrustedRelay"
         red:
@@ -2596,6 +2606,77 @@ claims:
     check: none
     reason: "An absence of protection: there is nothing to check."
     residue: "Nothing beyond the limits stated in the claim."
+  - id: no-hardcoded-insecure-skip-verify
+    claim: >-
+      No SDK opts out of relay certificate verification on its own: opting out is
+      explicit and for development only, and the tests trust the relay's certificate
+      rather than opting out.
+    attacker: "network"
+    attack: >-
+      A build or library that disables certificate verification (InsecureSkipVerify)
+      in shipped code.
+    defence: "Verification is the default; the opt-out is a named argument in each SDK."
+    where:
+      - file: README.md
+        phrase: "Opt out (development only)"
+    checks:
+      - check: "go:pairing:TestPairingGoNoHardcodedInsecureSkipVerify"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:pairing:TestPairingArgsTLSThreadedToRegister"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:pairing:TestPairingInitiateArgsTLSThreadedToConnect"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      The test scans the Go sources only. Swift, Kotlin, C and TypeScript sources are
+      not scanned for an unconditional opt-out.
+  - id: bearer-token-gates-registration
+    claim: >-
+      When PIGEON_TOKEN is set, the relay requires the bearer token for backend
+      registration (and is open if unset).
+    attacker: "stranger"
+    attack: "A stranger registers a backend on a relay that asked for a token."
+    defence: >-
+      The default BearerTokenAuth verifier compares the token; a custom pigeon.Auth
+      can replace it.
+    where:
+      - file: README.md
+        phrase: "Bearer token required for backend registration; open if unset."
+    checks:
+      - check: "go:.:TestBearerTokenAuthAcceptsMatchingToken"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestBearerTokenAuthRejectsMismatch"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestBearerTokenAuthEmptyTokenIsOpen"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      These test the verifier alone. No test starts the relay binary with PIGEON_TOKEN
+      set and shows a registration refused; the token's confidentiality depends on
+      relay TLS (relay-tls-verified-by-default). The bearer token is not what protects
+      an instance ID: relay-auth-key-holder is.
   - id: lan-no-attacker-path
     claim: "A session never moves to a LAN path the attacker terminates."
     attacker: "relay"
