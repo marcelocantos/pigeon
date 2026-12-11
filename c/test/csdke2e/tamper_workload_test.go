@@ -204,6 +204,74 @@ type workloadBudget struct {
 // stretches an exchange of milliseconds by seconds.
 var defaultBudget = workloadBudget{stream: 12 * time.Second, accept: 12 * time.Second, finish: 10 * time.Second}
 
+// acceptEach accepts the streams named names, in whatever order they come,
+// within the budget: it returns the streams it got and, for each name it
+// did not, how that ended. A responder that waited for one name for the
+// whole budget before it asked for the next would let a stream that is
+// there expire at the rendezvous window (2 s, then reset) while it waits for
+// one that never comes, which is what a reset that arrives before a stream's
+// first frame is accepted makes of the first (the stream is discarded and
+// never delivered). One such run left a responder waiting 12 s for s1,
+// then s2 and the barrier were gone, 36 s in, and its Swift client, which
+// has no receive deadline, waited for the responder's datagrams until
+// it was killed.
+func acceptEach(p peer, names []string, within time.Duration) (map[string]pstream, map[string]string) {
+	got := map[string]pstream{}
+	ends := map[string]string{}
+	if _, ok := p.(*goPeer); ok {
+		// Go's AcceptStream is built for concurrent waiters, and a short
+		// accept that times out races the stream it abandons (the SDK resets
+		// a stream that arrives as its waiter is cancelled): one waiter
+		// per name, each for the whole budget.
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		for _, name := range names {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				st, kind := p.accept(name, within)
+				mu.Lock()
+				defer mu.Unlock()
+				if kind == "" {
+					got[name] = st
+				} else {
+					ends[name] = kind
+				}
+			}()
+		}
+		wg.Wait()
+		return got, ends
+	}
+	// A C session takes one call at a time: ask for each name in turn, in
+	// short slices, until every name has a stream or an end.
+	deadline := time.Now().Add(within)
+	for len(got)+len(ends) < len(names) {
+		for _, name := range names {
+			if got[name] != nil || ends[name] != "" {
+				continue
+			}
+			left := time.Until(deadline)
+			if left <= 0 {
+				ends[name] = kTimeout
+				continue
+			}
+			slice := 200 * time.Millisecond
+			if left < slice {
+				slice = left
+			}
+			st, kind := p.accept(name, slice)
+			switch kind {
+			case "":
+				got[name] = st
+			case kTimeout: // not yet
+			default:
+				ends[name] = kind
+			}
+		}
+	}
+	return got, ends
+}
+
 // runWorkload is one peer's whole run, after its session exists.
 func runWorkload(initiator bool, p peer, lg *wlog, bud workloadBudget) {
 	me := "b"
@@ -211,35 +279,37 @@ func runWorkload(initiator bool, p peer, lg *wlog, bud workloadBudget) {
 		me = "c"
 	}
 	streams := map[string]pstream{}
-	for _, name := range wlStreams {
-		var st pstream
-		var kind string
-		if initiator {
-			st, kind = p.open(name)
-		} else {
-			st, kind = p.accept(name, bud.accept)
-		}
-		if kind != "" {
-			lg.add("END", name, "open:"+kind)
-			continue
-		}
-		streams[name] = st
-	}
-
-	// A barrier stream, so the initiator does not close the session
-	// before the responder has read everything: the responder says "done"
-	// on it once it has.
 	var barrier pstream
-	{
-		var kind string
-		if initiator {
-			barrier, kind = p.open(wlBarrier)
-		} else {
-			barrier, kind = p.accept(wlBarrier, bud.accept)
+	if initiator {
+		for _, name := range wlStreams {
+			st, kind := p.open(name)
+			if kind != "" {
+				lg.add("END", name, "open:"+kind)
+				continue
+			}
+			streams[name] = st
 		}
-		if kind != "" {
+		// A barrier stream, so the initiator does not close the session
+		// before the responder has read everything: the responder says
+		// "done" on it once it has.
+		var kind string
+		if barrier, kind = p.open(wlBarrier); kind != "" {
 			lg.add("END", wlBarrier, "open:"+kind)
 			barrier = nil
+		}
+	} else {
+		got, ends := acceptEach(p, append(append([]string{}, wlStreams...), wlBarrier), bud.accept)
+		for _, name := range wlStreams {
+			if kind := ends[name]; kind != "" {
+				lg.add("END", name, "open:"+kind)
+			} else {
+				streams[name] = got[name]
+			}
+		}
+		if kind := ends[wlBarrier]; kind != "" {
+			lg.add("END", wlBarrier, "open:"+kind)
+		} else {
+			barrier = got[wlBarrier]
 		}
 	}
 
@@ -299,17 +369,30 @@ func runWorkload(initiator bool, p peer, lg *wlog, bud workloadBudget) {
 	}
 
 	// C: the datagrams, paced, receiving as it goes.
-	// recvDg drains each channel until it is quiet for within. A C peer
-	// delivers only while it is inside a call, and its datagram queue
-	// is short, so the sender paces and the receiver polls every round.
+	// recvDg drains the channels until a whole pass over them is quiet for
+	// within. A C peer delivers only while it is inside a call, and its
+	// datagram queue is short, so the sender paces and the receiver polls
+	// every round. It takes one datagram of each channel per pass rather
+	// than draining one channel before the next: a receive of one channel
+	// that reads a datagram of the other parks it in the session's hold for
+	// that channel, which keeps PIGEON_SESSION_DATAGRAM_QUEUE (16) parts
+	// and drops the oldest, counted. Draining d1 to the end of a backlog
+	// (a receiver the machine has not scheduled for a while finds many
+	// datagrams waiting) put every d2 datagram of that stretch in the hold:
+	// a run lost seven of d2's 48 that way, and under load more.
 	recvDg := func(within time.Duration) {
-		for _, ch := range wlChannels {
-			for {
+		for {
+			got := false
+			for _, ch := range wlChannels {
 				b, kind := p.dgRecv(ch, within)
 				if kind != "" {
-					break
+					continue
 				}
 				lg.add("DGRECV", ch, string(b))
+				got = true
+			}
+			if !got {
+				return
 			}
 		}
 	}

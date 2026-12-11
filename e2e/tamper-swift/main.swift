@@ -124,9 +124,32 @@ func within<T: Sendable>(_ seconds: Double, _ op: @escaping @Sendable () async t
     }
 }
 
+/// The session of the scenario being run, for stuck to close.
+nonisolated(unsafe) var liveSession: PigeonSession?
+
+/// The client gave up waiting (a receive has no deadline of its own here, so
+/// every wait is bounded by `within`). It logs that it did, so the verdict
+/// sees a client that was left waiting, and then closes its session for the
+/// peer's sake: a responder that is still waiting for streams that never
+/// came (a reset can discard a stream's first frame, and the responder then
+/// waits out its accept budget, longer than any wait here) would otherwise
+/// never see this side end, and report a session that never closed.
+/// How long this client waits for something the peer produces. The responder
+/// spends up to its own budgets before it does (the harness's workloadBudget:
+/// 12 s to accept a stream that may never come, 12 s to read the streams),
+/// so a wait for the peer must outlast that and a margin for a loaded
+/// machine: it was 8 s, shorter than the responder's accept, and a client
+/// that gave up first made the run fail for that alone.
+let peerWaitSeconds = 20.0
+
 func stuck(_ what: String) -> Never {
     log("END", what, "timeout")
     log("SESSION", "", "still-open")
+    if let s = liveSession {
+        let closed = DispatchSemaphore(value: 0)
+        Task { _ = try? await s.close(); closed.signal() }
+        _ = closed.wait(timeout: .now() + 3)
+    }
     exit(0)
 }
 
@@ -158,6 +181,7 @@ func runScenario(_ i: Int) async throws {
         return
     }
     log("CONNECT", "", "ok")
+    liveSession = session
     let me = "c"
 
     // A: the streams and the barrier.
@@ -213,7 +237,7 @@ func runScenario(_ i: Int) async throws {
         // Only the first rounds are received: a receive that never returns
         // (the peer's queue lost a datagram) would end the run.
         for ch in channels where receiving && j < 12 {
-            guard let r = await within(8, { try await dgChan[ch]!.recv() }) else { stuck(ch) }
+            guard let r = await within(peerWaitSeconds, { try await dgChan[ch]!.recv() }) else { stuck(ch) }
             switch r {
             case .success(let p):
                 if let p { log("DGRECV", ch, String(decoding: p.payload, as: UTF8.self)) }
@@ -227,7 +251,7 @@ func runScenario(_ i: Int) async throws {
     for name in streams {
         guard let st = open[name] else { continue }
         reading: while true {
-            guard let r = await within(8, { try await st.recv() }) else { stuck(name) }
+            guard let r = await within(peerWaitSeconds, { try await st.recv() }) else { stuck(name) }
             switch r {
             case .success(let b): log("RECV", name, String(decoding: b, as: UTF8.self))
             case .failure(let e):
@@ -248,7 +272,7 @@ func runScenario(_ i: Int) async throws {
 
     // The barrier: the responder says "done" once it has read everything.
     if let st = open[barrier] {
-        guard let r = await within(8, { try await st.recv() }) else { stuck(barrier) }
+        guard let r = await within(peerWaitSeconds, { try await st.recv() }) else { stuck(barrier) }
         switch r {
         case .success(let b): log("RECV", barrier, String(decoding: b, as: UTF8.self))
         case .failure(let e): log("END", barrier, kind(e))
