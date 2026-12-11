@@ -141,10 +141,16 @@ func TestE2EFinishedStreamsHoldNothing(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if got := holds(client); got != after10.client {
+			// No more than after ten, not exactly as many: the snapshot after
+			// the tenth stream can catch that stream's release still in
+			// flight on the other side (seen: {1 2} after ten, {0 1} at the
+			// end, reported as a failure by an exact comparison). A leak
+			// grows with the rounds and is far above either.
+			more := func(got, base held) bool { return got.streams > base.streams || got.handles > base.handles }
+			if got := holds(client); more(got, after10.client) {
 				t.Errorf("client holds %+v after %d streams, %+v after ten", got, rounds, after10.client)
 			}
-			if got := holds(backend); got != after10.backend {
+			if got := holds(backend); more(got, after10.backend) {
 				t.Errorf("backend holds %+v after %d streams, %+v after ten", got, rounds, after10.backend)
 			}
 			const goroutineSlack = 12 // timers and in-flight bridges of the last streams

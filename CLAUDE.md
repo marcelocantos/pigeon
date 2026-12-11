@@ -46,7 +46,15 @@ against the relay binary and the test-wiring check
 called by a gate or CI, or listed with a reason in
 `scripts/test-target-exclusions.txt`). Each run writes its logs under
 `.build/bullseye` of the checkout it runs in, so gates in separate worktrees
-can run at once. If anything goes red across SDKs, this is the first thing to
+can run at once. The last step, `security-claims`
+(`scripts/check-security-claims.py`), reads those logs against
+`docs/security-claims.yaml`: every security claim in README.md, SECURITY.md,
+this file and `docs/protocol-v2.md` sections 17 and 18 carries a
+`<!-- claim: id -->` tag and names the checks that decide it, and the step
+fails when a named check is missing, was skipped or did not run. Claims with
+no check and checks with no recorded red run are printed every run and
+ratcheted in `docs/security-claims-baseline.txt`; `docs/threat-model.md` is
+generated from the same file. If anything goes red across SDKs, this is the first thing to
 run.
 
 ## Package Structure
