@@ -257,7 +257,7 @@ func (p *cPeerImpl) dgRecv(ch string, within time.Duration) ([]byte, string) {
 }
 
 // dgAccount is the receiver's ledger of datagrams (see dgAccounter).
-func (p *cPeerImpl) dgAccount() (arrived, queued, dropped uint64) { return p.s.dgramAccount() }
+func (p *cPeerImpl) dgAccount() dgLedger { return p.s.dgramAccount() }
 
 func (p *cPeerImpl) finish(initiator bool, within time.Duration) string {
 	defer slow("finish", time.Now())

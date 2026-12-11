@@ -132,24 +132,15 @@ func dgReceiveLimit(client string) int {
 // that is not reading, for every channel together.
 const ngtcp2DgramQueue = 16
 
-// transportQueueLoss is how many of the datagrams that reached a C peer's
-// transport it dropped itself: those that arrived, less those it still
-// queues, those the application received and those the session dropped
-// and counted. ok is false when the peer gives no account (a Go or process
-// client peer).
+// transportQueueLoss is how many datagrams a C peer's transport says it
+// dropped because its queue was full. It is the transport's own count,
+// made where the drop happens. It is not worked out from what is missing:
+// arrivals less deliveries would also count a datagram the session lost
+// without counting it, and excuse the defect it is there to catch. ok is
+// false when the peer gives no account (a Go or process client peer).
 func transportQueueLoss(l *wlog) (lost uint64, ok bool) {
-	var arrived, queued, dropped uint64
-	if n, err := fmt.Sscanf(l.first("DGACCT", ""), "arrived=%d queued=%d dropped=%d", &arrived, &queued, &dropped); n != 3 || err != nil {
-		return 0, false
-	}
-	var received uint64
-	for _, ch := range wlChannels {
-		received += uint64(len(l.of("DGRECV", ch)))
-	}
-	if accounted := queued + received + dropped; arrived > accounted {
-		return arrived - accounted, true
-	}
-	return 0, true
+	led, ok := parseDgLedger(l.first("DGACCT", ""))
+	return led.overflowed, ok
 }
 
 // want is what a tamper must end in.

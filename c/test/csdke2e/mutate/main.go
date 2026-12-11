@@ -67,6 +67,14 @@ var mutants = []mutant{
 		edits: [][2]string{
 			{"h.channel_id = pigeon_record_get_le64(plain + DG_HDR_CHANNEL_OFFSET);", "h.channel_id = 1; /* mutant */"},
 		}},
+	// A C receiver's shortfall is excused by its transport's count of the
+	// datagrams its full queue dropped (🎯T99). This loss is in no count,
+	// so a C receiver must still report it.
+	{name: "dg-lost-uncounted", class: "datagram lost inside the SDK, uncounted",
+		file: "c/src/session.c", only: "baseline/c2b+c-c,baseline/b2c+c-c,baseline/c2b+go-c",
+		edits: [][2]string{
+			{"dg_queue_put(s, hdr, chunk, chunk_len);\n            pthread_cond_broadcast(&s->dg_cv);", "(void)0; /* mutant: another channel's datagram is dropped, uncounted */\n            pthread_cond_broadcast(&s->dg_cv);"},
+		}},
 	{name: "stream-binding-dropped", class: "frame spliced from another stream",
 		file: "c/src/record.c", only: "splice-copy/c2b+go-go,splice-copy/b2c+c-c,splice-streams/c2b+go-go",
 		edits: [][2]string{

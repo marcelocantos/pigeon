@@ -278,6 +278,10 @@ typedef struct pigeon_ngtcp2_transport {
     uint64_t  dgram_seq[PIGEON_NGTCP2_DGRAM_QUEUE];
     uint64_t  dgram_arrivals;
     uint64_t  read_mark;
+    // Datagrams dropped because the queue was full when another arrived
+    // (the oldest goes). A receiver that is not reading loses datagrams
+    // here and nowhere else in the transport after key confirmation.
+    uint64_t  dgram_overflows;
 
     // ---- read deadline (set_read_deadline, 🎯T73.12) ----
     uint64_t  read_deadline_ns;   // CLOCK_MONOTONIC; 0 = none

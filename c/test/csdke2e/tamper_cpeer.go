@@ -13,7 +13,7 @@ package csdke2e
 // #include "pigeon.h"
 // extern int csdke2e_session_set_deadline(pigeon_session *s, int ms);
 // extern int csdke2e_session_alive(pigeon_session *s);
-// extern void csdke2e_session_dgram_counts(pigeon_session *s, uint64_t *arrived, uint64_t *queued);
+// extern void csdke2e_session_dgram_counts(pigeon_session *s, uint64_t *arrived, uint64_t *queued, uint64_t *overflowed);
 import "C"
 
 import (
@@ -44,14 +44,39 @@ func (s *sessionHandle) acceptStreamRC(name string) (*streamHandle, int) {
 	return st, 0
 }
 
+// dgLedger is a receiver's account of the datagrams that reached its
+// transport. Every number is counted where it happens; none is worked out
+// from the others.
+type dgLedger struct {
+	arrived    uint64 // reached the transport
+	queued     uint64 // still in the transport's queue
+	overflowed uint64 // dropped by the transport: its queue was full
+	dropped    uint64 // dropped by the session, for any reason it counts
+}
+
+const dgLedgerFormat = "arrived=%d queued=%d overflowed=%d dropped=%d"
+
+func (l dgLedger) String() string {
+	return fmt.Sprintf(dgLedgerFormat, l.arrived, l.queued, l.overflowed, l.dropped)
+}
+
+// parseDgLedger reads what String wrote; ok is false for anything else.
+func parseDgLedger(s string) (l dgLedger, ok bool) {
+	n, err := fmt.Sscanf(s, dgLedgerFormat, &l.arrived, &l.queued, &l.overflowed, &l.dropped)
+	return l, n == 4 && err == nil
+}
+
 // dgramAccount is what became of the datagrams that reached the session's
-// transport: how many arrived, how many the transport still queues, and how
-// many the session dropped and counted (the replay window, the tag and
-// plaintext checks, an undeclared channel, a full per-channel hold).
-func (s *sessionHandle) dgramAccount() (arrived, queued, dropped uint64) {
-	var a, q C.uint64_t
-	C.csdke2e_session_dgram_counts(s.c, &a, &q)
-	return uint64(a), uint64(q), uint64(C.pigeon_session_datagrams_dropped(s.c))
+// transport, each number counted where it happens: how many arrived, how
+// many the transport still queues, how many the transport dropped because
+// its queue was full, and how many the session dropped (the replay window,
+// the tag and plaintext checks, an undeclared channel, a full per-channel
+// hold).
+func (s *sessionHandle) dgramAccount() dgLedger {
+	var a, q, o C.uint64_t
+	C.csdke2e_session_dgram_counts(s.c, &a, &q, &o)
+	return dgLedger{arrived: uint64(a), queued: uint64(q), overflowed: uint64(o),
+		dropped: uint64(C.pigeon_session_datagrams_dropped(s.c))}
 }
 
 func (s *sessionHandle) alive() bool { return C.csdke2e_session_alive(s.c) != 0 }

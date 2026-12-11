@@ -253,6 +253,7 @@ static void dgram_enqueue(pigeon_ngtcp2_transport *t, const uint8_t *data, size_
         t->dgram_data[t->dgram_head] = NULL;
         t->dgram_head = (t->dgram_head + 1) % PIGEON_NGTCP2_DGRAM_QUEUE;
         t->dgram_count--;
+        t->dgram_overflows++;
     }
     int tail = (t->dgram_head + t->dgram_count) % PIGEON_NGTCP2_DGRAM_QUEUE;
     t->dgram_data[tail] = copy;

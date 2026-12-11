@@ -424,19 +424,21 @@ int csdke2e_session_set_deadline(pigeon_session *s, int ms)
     return s->transport.set_read_deadline(s->transport.userdata, (uint32_t)ms, 0);
 }
 
-// 🎯T99: the datagrams that reached s's transport and are not in its queue
-// now: the arrival count less those still queued. A datagram the transport
-// received is delivered to the session (and then to the application, or
-// dropped and counted there), or it is lost to the transport: its queue
-// holds PIGEON_NGTCP2_DGRAM_QUEUE datagrams for every channel together and
-// drops the oldest beyond that, uncounted, and the early-datagram discard
-// (section 7) drops silently too. The harness settles the difference.
-void csdke2e_session_dgram_counts(pigeon_session *s, uint64_t *arrived, uint64_t *queued)
+// 🎯T99: s's transport's own account of the datagrams that reached it: how
+// many arrived, how many it still queues, and how many it dropped because
+// its queue (PIGEON_NGTCP2_DGRAM_QUEUE, every channel together) was full
+// when another arrived. Only the last excuses a datagram the application
+// did not get: it is counted where the drop happens, so a datagram lost
+// anywhere else (in the session, or to the early-datagram discard of
+// section 7) is in no count and stays a shortfall.
+void csdke2e_session_dgram_counts(pigeon_session *s, uint64_t *arrived, uint64_t *queued,
+                                  uint64_t *overflowed)
 {
     pigeon_ngtcp2_transport *t = csdke2e_session_transport(s);
     pthread_mutex_lock(&t->io_mu);
     *arrived = t->dgram_arrivals;
     *queued = (uint64_t)t->dgram_count;
+    *overflowed = t->dgram_overflows;
     pthread_mutex_unlock(&t->io_mu);
 }
 
