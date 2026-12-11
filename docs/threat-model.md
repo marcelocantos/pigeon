@@ -9,7 +9,7 @@ the attack, the defence, the check that decides it, and what it does not cover.
 
 ## Attackers
 
-- **network** (11): An attacker on the network path between the endpoints and the relay, or between the endpoints.
+- **network** (12): An attacker on the network path between the endpoints and the relay, or between the endpoints.
 - **relay** (30): The relay itself, or an attacker who controls it: it sees every connection and byte, and can drop, delay, reorder, replay, inject and truncate.
 - **stranger** (11): A stranger who knows an instance ID but holds no pairing record and no token.
 - **token-holder** (7): A holder of a copied pairing token (a QR code seen or copied before it is used or expires).
@@ -151,6 +151,19 @@ No SDK opts out of relay certificate verification on its own: opting out is expl
   - `go:pairing:TestPairingArgsTLSThreadedToRegister` (red: none: No red run of this check is recorded: no commit message names a defect planted to make it fail, and the gate has no mutant for it.)
   - `go:pairing:TestPairingInitiateArgsTLSThreadedToConnect` (red: none: No red run of this check is recorded: no commit message names a defect planted to make it fail, and the gate has no mutant for it.)
 - **Residue:** The test scans the Go sources only. Swift, Kotlin, C and TypeScript sources are not scanned for an unconditional opt-out.
+- **Made in:** `README.md`
+
+### `lan-upgrade-keeps-session`
+
+Neither side loses the session to the other side's part in a LAN upgrade, however slow the LAN path is.
+
+- **Attack:** An attacker on the LAN delays the backend's confirmation past the moment the backend leaves the relay, so the client, still on the relay, reads the end of its carrier as the loss of the session.
+- **Defence:** The backend is on the LAN connection before the client is told so, and keeps its relay carrier until the client has left the relay or 10 s have passed (🎯T97.18).
+- **Check:**
+  - `tlc:LANPath:NoSelfInflictedLoss` (red: TLC mutant of LANPath violating NoSelfInflictedLoss)
+  - `go:.:TestLANConfirmsOnlyAfterTheHandOff` (red: commit 4697726)
+  - `go:c/test/csdke2e:TestTamperSlowLANPathKeepsTheSession` (red: commit 4697726)
+- **Residue:** A LAN path that dies between the backend's move and the client's loses the session: there is no fall-back to the relay. A close record sent on the relay's primary stream more than 50 ms after the receiver moved is read as loss, not as a clean close. Only the Go SDK is the backend of an upgrade; the C client keeps its relay connection until it closes, which the backend's 10 s bound ends.
 - **Made in:** `README.md`
 
 ### `constant-time-comparisons`
@@ -539,11 +552,11 @@ The backend's LAN challenge never reaches the attacker: the client pins the LAN 
 
 A client is never left on a direct connection nobody serves.
 
-- **Attack:** A verified LAN connection handed over after the offer gave up is left open with no owner.
-- **Defence:** The hand-off never orphans a connection (found by TLC, fixed 2026-12).
+- **Attack:** A verified LAN connection the session does not take is confirmed to the client and left open with no owner.
+- **Defence:** The session takes the connection before the client is told "ok"; a refused connection is closed and never confirmed (found by TLC, fixed 2026-12).
 - **Check:**
   - `tlc:LANPath:NoSilentPath` (red: TLC mutant of LANPath violating NoSilentPath)
-  - `go:.:TestLANHandoffNeverOrphansAConnection` (red: commit 1d7c40d)
+  - `go:.:TestLANRefusedHandOffIsNotConfirmed` (red: commit 4697726)
 - **Residue:** Nothing beyond the limits stated in the claim.
 - **Made in:** `README.md`
 

@@ -2744,9 +2744,11 @@ claims:
     claim: "A client is never left on a direct connection nobody serves."
     attacker: "relay"
     attack: >-
-      A verified LAN connection handed over after the offer gave up is left open with
-      no owner.
-    defence: "The hand-off never orphans a connection (found by TLC, fixed 2026-12)."
+      A verified LAN connection the session does not take is confirmed to the client and
+      left open with no owner.
+    defence: >-
+      The session takes the connection before the client is told "ok"; a refused
+      connection is closed and never confirmed (found by TLC, fixed 2026-12).
     where:
       - file: README.md
         phrase: "that a client is never left on a direct connection nobody serves"
@@ -2756,12 +2758,49 @@ claims:
           - kind: tlc-mutant
             model: "LANPath"
             invariant: "NoSilentPath"
-      - check: "go:.:TestLANHandoffNeverOrphansAConnection"
+      - check: "go:.:TestLANRefusedHandOffIsNotConfirmed"
         red:
           - kind: commit
-            commit: "1d7c40d"
-            quote: "seen red on two mutations"
+            commit: "4697726"
+            quote: "red with the hand-off's refusal ignored"
     residue: "Nothing beyond the limits stated in the claim."
+  - id: lan-upgrade-keeps-session
+    claim: >-
+      Neither side loses the session to the other side's part in a LAN upgrade,
+      however slow the LAN path is.
+    attacker: "network"
+    attack: >-
+      An attacker on the LAN delays the backend's confirmation past the moment the
+      backend leaves the relay, so the client, still on the relay, reads the end of
+      its carrier as the loss of the session.
+    defence: >-
+      The backend is on the LAN connection before the client is told so, and keeps its
+      relay carrier until the client has left the relay or 10 s have passed (🎯T97.18).
+    where:
+      - file: README.md
+        phrase: "that neither side loses the session to the other side's part in an upgrade"
+    checks:
+      - check: "tlc:LANPath:NoSelfInflictedLoss"
+        red:
+          - kind: tlc-mutant
+            model: "LANPath"
+            invariant: "NoSelfInflictedLoss"
+      - check: "go:.:TestLANConfirmsOnlyAfterTheHandOff"
+        red:
+          - kind: commit
+            commit: "4697726"
+            quote: "red with ok written before the"
+      - check: "go:c/test/csdke2e:TestTamperSlowLANPathKeepsTheSession"
+        red:
+          - kind: commit
+            commit: "4697726"
+            quote: "red with the backend closing its relay carrier after"
+    residue: >-
+      A LAN path that dies between the backend's move and the client's loses the
+      session: there is no fall-back to the relay. A close record sent on the relay's
+      primary stream more than 50 ms after the receiver moved is read as loss, not as a
+      clean close. Only the Go SDK is the backend of an upgrade; the C client keeps its
+      relay connection until it closes, which the backend's 10 s bound ends.
   - id: peer-held-resources-bounded
     claim: >-
       What a paired peer can make a session hold is bounded: at most the QUIC

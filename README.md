@@ -786,10 +786,13 @@ Two kinds of model, with different jobs:
   the offered address, dials the backend's LAN listener itself and cuts
   any connection. TLC checks that the session never moves to a path the
   attacker terminates, that the backend's challenge never reaches the
-  attacker, and that a client is never left on a direct connection
-  nobody serves. The last one found a race in the Go backend, since
-  fixed; each property has a mutant TLC must reject. Traffic is not
-  modelled record by record there (that is `RecordLayer.tla`). <!-- claim: lan-no-attacker-path, lan-challenge-secret, lan-no-silent-path -->
+  attacker, that a client is never left on a direct connection
+  nobody serves, and that neither side loses the session to the other
+  side's part in an upgrade. The last two each found a race in the Go
+  backend, since fixed; each property has a mutant TLC must reject. A LAN
+  path that dies between the backend's move and the client's still loses
+  the session. Traffic is not modelled record by record there (that is
+  `RecordLayer.tla`). <!-- claim: lan-no-attacker-path, lan-challenge-secret, lan-no-silent-path, lan-upgrade-keeps-session -->
 
 ```bash
 bash scripts/formal-proverif.sh   # ProVerif lemmas and their mutants
