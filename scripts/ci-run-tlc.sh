@@ -64,7 +64,20 @@ check_mutant() {
             }
             print out rest
         }' "$mod.tla" >"$mutant.tla"
-    cp "$mod.cfg" "$mutant.cfg"
+    # The mutant is checked against the named invariant alone. With the
+    # model's whole list TLC stops at whichever violated invariant a worker
+    # reaches first, and a mutant that breaks two can report the other one:
+    # on 2026-12-11 the RecordLayer mutant with an unauthenticated type byte
+    # reported NoCrossChannel instead of CleanCloseOnlyAfterClose, once,
+    # on a loaded machine.
+    if ! INV="$invariant" awk '
+        /^INVARIANTS?[[:space:]]*$/ { print; listing = 1; next }
+        listing && /^[[:space:]]+[A-Za-z_]/ { if ($1 == ENVIRON["INV"]) { print; kept = 1 }; next }
+        { listing = 0; print }
+        END { if (!kept) exit 3 }' "$mod.cfg" >"$mutant.cfg"; then
+        echo "error: $mod.cfg does not list the invariant $invariant" >&2
+        exit 1
+    fi
     : >"$mutant_log"
     ./tlc "$mutant" >"$mutant_log" 2>&1 || true
     if ! grep -qF "Error: Invariant $invariant is violated." "$mutant_log"; then
