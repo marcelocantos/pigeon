@@ -323,6 +323,11 @@ afterEvaluate {
     tasks.withType<Test>().configureEach {
         dependsOn(compileNativeLibrary)
         systemProperty("java.library.path", nativeOutDir.absolutePath)
+        // 🎯T97.9: the security-claims gate decides from this output whether
+        // a named test ran, passed or was skipped ("Class > test PASSED").
+        testLogging {
+            events("passed", "skipped", "failed")
+        }
         // Forward env vars for live E2E tests.
         environment("PIGEON_TOKEN", System.getenv("PIGEON_TOKEN") ?: "")
         environment("PIGEON_RELAY_HOST", System.getenv("PIGEON_RELAY_HOST") ?: "")

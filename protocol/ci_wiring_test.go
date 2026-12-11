@@ -473,3 +473,82 @@ func slicesContains(xs []string, x string) bool {
 	}
 	return false
 }
+
+// 🎯T97.9: the security-claims gate is the last step of make bullseye (it
+// reads the other steps' logs, so it runs after all of them, with no skip
+// path), the steps whose results it reads print per-test results (go test
+// -v; Gradle's test logging), and CI runs it: statically in the sdlc job and
+// against the logs of the jobs that produce them.
+func TestBullseyeAndCIRunTheSecurityClaimsGate(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join(repoRoot(t), "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	makefile := string(b)
+	bullseye := makeTarget(t, makefile, "bullseye")
+	const run = "$(MAKE) --no-print-directory security-claims BULLSEYE_OUT=$(BULLSEYE_OUT) > $(BULLSEYE_OUT)/security-claims.log"
+	start := strings.Index(bullseye, run)
+	if start < 0 {
+		t.Fatal("bullseye does not run the security-claims gate into its own step")
+	}
+	if prev := strings.Index(bullseye, "tamper-clients > $(BULLSEYE_OUT)/tamper-clients.log"); prev < 0 || prev > start {
+		t.Fatal("bullseye's security-claims step does not come after the tamper-clients step: it reads every other step's log")
+	}
+	end := strings.Index(bullseye[start:], "security-claims.status )")
+	if end < 0 || strings.Contains(bullseye[start:start+end], "skipped") {
+		t.Fatal("bullseye's security-claims step has a skip path")
+	}
+	var steps string
+	for _, line := range strings.Split(bullseye, "\n") {
+		if _, after, ok := strings.Cut(line, "for step in "); ok {
+			steps, _, _ = strings.Cut(after, ";")
+		}
+	}
+	fields := strings.Fields(steps)
+	if len(fields) == 0 || fields[len(fields)-1] != "security-claims" {
+		t.Fatalf("bullseye's summary does not end with the security-claims step (steps: %q)", steps)
+	}
+	// The gate decides whether a test ran from these steps' logs: they must
+	// say which tests ran.
+	for _, needle := range []string{
+		"go test -v -count=1 -short -timeout=300s ./... > $(BULLSEYE_OUT)/gotest.log",
+		"go test -v -tags csdke2e -count=1 -timeout=180s ./c/test/csdke2e/",
+		":pigeon:cleanTest :pigeon:test",
+	} {
+		if !strings.Contains(bullseye, needle) {
+			t.Fatalf("bullseye no longer has %q: the security-claims gate reads its log", needle)
+		}
+	}
+	for target, needle := range map[string]string{
+		"flood":          "go test -v ",
+		"tamper-only":    "go test -v ",
+		"tamper-clients": "go test -v ",
+	} {
+		if !strings.Contains(makeTarget(t, makefile, target), needle) {
+			t.Fatalf("make %s does not run go test -v: the security-claims gate reads its log", target)
+		}
+	}
+	gradle, err := os.ReadFile(filepath.Join(repoRoot(t), "android", "pigeon", "build.gradle.kts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(gradle), "testLogging") {
+		t.Fatal("the Kotlin tests log nothing per test: the security-claims gate reads kotlin.log")
+	}
+	if !strings.Contains(makeTarget(t, makefile, "security-claims"), "check-security-claims.py") ||
+		!strings.Contains(makeTarget(t, makefile, "security-claims-static"), "--steps none") {
+		t.Fatal("the security-claims make targets do not run the script")
+	}
+
+	wf := parseCIWorkflow(t)
+	findStep(t, wf, "sdlc", "make security-claims-static")
+	findStep(t, wf, "test", "check-security-claims.py --no-git --steps gotest,flood")
+	findStep(t, wf, "tlc", "check-security-claims.py --no-git --steps tlc,proverif")
+	tamper, err := os.ReadFile(filepath.Join(repoRoot(t), "scripts", "ci-tamper.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(tamper), "check-security-claims.py --no-git --steps tamper,tamper-clients") {
+		t.Fatal("scripts/ci-tamper.sh does not run the security-claims gate on its logs")
+	}
+}

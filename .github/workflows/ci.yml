@@ -37,12 +37,30 @@ jobs:
         run: echo "PKG_CONFIG_PATH=$PWD/c/vendor/build/lib/pkgconfig" >> "$GITHUB_ENV"
       - name: Increase UDP buffer size for QUIC
         run: sudo sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032
-      - run: go test ./...
+      # 🎯T97.9: the logs go where `make bullseye` puts its own
+      # (.build/bullseye), so the claims gate below reads these tests' results.
+      - name: Go tests
+        run: |
+          mkdir -p .build/bullseye
+          rc=0
+          go test -v ./... > .build/bullseye/gotest.log 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then echo ok > .build/bullseye/gotest.status; else echo fail > .build/bullseye/gotest.status; fi
+          cat .build/bullseye/gotest.log
+          exit "$rc"
       # 🎯T97.16: the connect-admission flood against the relay binary
       # (and in process): strangers flood a backend while a paired client
       # must connect. `go test ./...` runs it too; this step names it.
       - name: Flood oracle (strangers flood a backend; the relay binary and in process)
-        run: make flood
+        run: |
+          rc=0
+          make flood > .build/bullseye/flood.log 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then echo ok > .build/bullseye/flood.status; else echo fail > .build/bullseye/flood.status; fi
+          cat .build/bullseye/flood.log
+          exit "$rc"
+      # 🎯T97.9: the security claims whose Go tests ran above ran, passed
+      # and were not skipped (the other claims' evidence is in other jobs).
+      - name: Security claims decided by these tests
+        run: python3 -I scripts/check-security-claims.py --no-git --steps gotest,flood
       - name: Test published-module shape with private Go cache
         run: |
           sudo apt-get update
@@ -309,12 +327,29 @@ jobs:
           go-version-file: go.mod
       - name: Fetch pinned tla2tools.jar
         run: bash scripts/formal-fetch-tla2tools.sh
+      # 🎯T97.9: the logs go where `make bullseye` puts its own
+      # (.build/bullseye), so the claims gate below reads these results.
       - name: TLC model checking through the vacuity gate, with mutants
-        run: bash scripts/ci-run-tlc.sh
+        run: |
+          mkdir -p .build/bullseye
+          rc=0
+          bash scripts/ci-run-tlc.sh > .build/bullseye/tlc.log 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then echo ok > .build/bullseye/tlc.status; else echo fail > .build/bullseye/tlc.status; fi
+          cat .build/bullseye/tlc.log
+          exit "$rc"
       - name: Install OCaml (builds the pinned ProVerif)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ocaml-nox
       - name: ProVerif 2.05 (sha256-pinned source) - protocol v2 lemmas and their mutants
-        run: bash scripts/formal-proverif.sh
+        run: |
+          rc=0
+          bash scripts/formal-proverif.sh > .build/bullseye/proverif.log 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then echo ok > .build/bullseye/proverif.status; else echo fail > .build/bullseye/proverif.status; fi
+          cat .build/bullseye/proverif.log
+          exit "$rc"
+      # 🎯T97.9: every security claim a lemma or an invariant decides is
+      # decided by this run (it ran, and its mutants went red).
+      - name: Security claims decided by TLC and ProVerif
+        run: python3 -I scripts/check-security-claims.py --no-git --steps tlc,proverif
 
   kotlin:
     runs-on: ubuntu-24.04
@@ -440,7 +475,11 @@ jobs:
   sdlc:
     runs-on: ubuntu-24.04
     steps:
+      # The whole history: the claims file cites the commits that record
+      # each check's red run (🎯T97.9).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.13"
@@ -451,6 +490,11 @@ jobs:
       # 🎯T99: no Makefile target that runs tests is called by no gate.
       - name: Every target that runs tests is called by a gate (and the check fails on a planted one)
         run: make test-wiring
+      # 🎯T97.9: every claim in README.md, SECURITY.md, CLAUDE.md and
+      # docs/protocol-v2.md sections 17 and 18 names checks that exist and a
+      # red run of each; docs/threat-model.md is current; the ratchet holds.
+      - name: Security claims (tags, checks in the source, recorded red runs, threat model, ratchet)
+        run: make security-claims-static
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod

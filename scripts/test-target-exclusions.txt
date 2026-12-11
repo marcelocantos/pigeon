@@ -12,6 +12,7 @@ e2e | Developer aggregate of e2e-go, e2e-swift and e2e-kotlin, none of which is 
 e2e-go | Runs no test: -run TestStreamRoundTrip/local matches nothing and go test exits 0 (🎯T82). The root package's TestE2E* run in bullseye's gotest step and in CI's test job.
 e2e-kotlin | Two classes of the Kotlin suite, GoBackendPairingTest and NativeConnectionLifecycleTest; bullseye's kotlin step and CI's kotlin job run the whole suite (:pigeon:test).
 e2e-swift | A standalone tool (swift run pigeon-e2e-swift) that dials a fixed relay port (4433) unless told otherwise. The Swift client against a relay is PigeonRelayE2ETests in swift test (bullseye's swift-test step, CI's swift-test job) and the journey.
+tamper | Developer aggregate of tamper-only and tamper-clients: make bullseye runs them as two steps and CI's tamper job (scripts/ci-tamper.sh) runs them apart, each into its own log for the security-claims gate (🎯T97.9).
 tamper-mutations | Plants one defect per tamper class in c/src and restores it, so it cannot run beside the gate's other steps in one checkout. Run by hand when the tamper harness changes.
 test | Developer aggregate of test-go, test-swift, test-kotlin and test-web (see them).
 test-c | amalgamate then test-c-only: bullseye runs amalgamate up front (bullseye-prereq) and test-c-only as part of its test-c step.

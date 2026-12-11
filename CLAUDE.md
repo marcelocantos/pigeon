@@ -8,7 +8,7 @@ Pigeon is a WebTransport relay library and server (Go + C + Swift + Kotlin +
 TypeScript) that enables
 connections between devices where the backend is on a private network
 with no ingress. It establishes a virtual WebTransport session over QUIC
-such that the relay itself cannot inspect the traffic.
+such that the relay itself cannot inspect the traffic. <!-- claim: e2e-confidentiality -->
 
 Applications import pigeon's packages rather than implementing
 relay/pairing/crypto logic themselves.
@@ -71,7 +71,7 @@ sealed by the C core's v2 record layer (no unencrypted mode).
 `Session.Done` / `Session.Err` report how a session ended (the peer's
 close record, lost, aborted, or closed locally). Bearer token, relay
 URL, and TLS live on the struct args (`Token`, `Relay`, `TLS`), not
-functional options.
+functional options. <!-- claim: no-unencrypted-mode -->
 
 Pairing runs on a `PairingPipe` (the bridged primary stream of a pairing
 connection) driven by package `pairing` (`Register` / `Accept` on the
@@ -94,18 +94,18 @@ through `CPigeon`, from Kotlin through JNI and from TypeScript as
 WebAssembly:
 - **Handshake:** `Noise_IKpsk2_25519_ChaChaPoly_SHA256` for both pairing
   (psk and responder static key from the QR token) and reconnect (psk =
-  the stored pairing secret); key confirmation before a session exists.
+  the stored pairing secret); key confirmation before a session exists. <!-- claim: handshake-noise-ikpsk2 -->
 - **Record layer:** ChaCha20-Poly1305 with per-stream keys, sealed stream
   names, authenticated close records, and datagrams under their own key
-  with a 64-entry replay window.
-- **Confirmation code:** 6 digits from the final handshake hash.
+  with a 64-entry replay window. <!-- claim: record-layer-construction -->
+- **Confirmation code:** 6 digits from the final handshake hash. <!-- claim: confirmation-code -->
 - **Relay TLS (🎯T72.2):** every SDK verifies the relay's certificate
   chain and host by default, before the greeting (bearer token) is sent
   (`docs/protocol-v2.md` section 4.1). C: `pigeon_tls_config` (zero =
   verify; platform roots in `c/src/tls_trust_{apple,android,openssl}.c`);
   Go: a nil `TLS` means system roots; Swift/Kotlin: `RelayTLS()`. Tests
   trust the relay's certificate explicitly (`pigeon --cert-out`) rather
-  than opting out.
+  than opting out. <!-- claim: relay-tls-verified-by-default -->
 
 ### Protocol Framework (`protocol/`)
 
@@ -145,7 +145,7 @@ Swift and Kotlin clients (`make tamper-clients`), and compares what each side
 sent with what its SDK delivered, per stream and datagram channel, and how
 each end ended against `docs/protocol-v2.md` section 14. A failure prints the
 seed and the command that reruns it. `make tamper-mutations` plants one defect
-per tamper class in the C core and requires the harness to go red.
+per tamper class in the C core and requires the harness to go red. <!-- claim: shipped-relay-has-no-tamper-code, misbehaving-relay-handled, tamper-mutations-red -->
 
 ### Formal Model (`formal/`)
 
@@ -156,22 +156,22 @@ falsified on a mutant, within the abstractions listed at the top of
 - `session.pv`, `pairing.pv`: handshake key and pairing-secret secrecy,
   forward secrecy, injective agreement (replay resistance), route
   secrecy, pairing only with the token's psk (also when the token was
-  copied in transit).
+  copied in transit). <!-- claim: handshake-keys-secret, forward-secrecy, token-copy-keeps-pairing-secret -->
 - `kci-a.pv`, `kci-b.pv`: one party's static key and pairing secrets
   leaked before any run. No key-compromise impersonation of the other
   party, keys secret and forward-secret, route exposed only by the
-  responder's static key; the uncompromised party plays both roles.
+  responder's static key; the uncompromised party plays both roles. <!-- claim: no-kci -->
 - `confirm.pv`: confirmation code and verdicts (8.5, 8.6). Verdicts are
   authentic; a holder of a copied token gets its key stored only if the
   users do not compare codes (up to the 10^-6 code collision ProVerif
-  cannot see).
+  cannot see). <!-- claim: pairing-verdicts-authentic -->
 - `records.pv`: stream keys, close records and datagrams. A record is
   accepted only for the stream, direction, channel and type its sender
-  sealed it for; truncation never reads as a clean close.
+  sealed it for; truncation never reads as a clean close. <!-- claim: record-only-as-sealed -->
 - `relayauth.pv`: relay authentication (section 5). Injective agreement
   with the key holder on role, ID and challenge (RA1); the proof covers
   the TLS exporter of its connection, so a relay accepts only a proof
-  made on a connection to it (RC1, 🎯T97.15).
+  made on a connection to it (RC1, 🎯T97.15). <!-- claim: relay-auth-key-holder, relay-auth-bound-to-connection -->
 - `admission.pv`: connect admission (section 5.5). The backend admits a
   session message 1 only from a holder of a paired key, for that relay
   challenge R (AD1), and a pairing message 1 carrying A's key only if A
@@ -181,7 +181,7 @@ falsified on a mutant, within the abstractions listed at the top of
   every model.
 Not modelled: counters and replay windows (TLA+'s), a static key leaked
 with the pairing secrets intact, both parties compromised at once,
-token expiry, and composition of the models with each other.
+token expiry, and composition of the models with each other. <!-- claim: connect-admission-binds-challenge -->
 
 The generated TLA+ models cover lifecycle only, with no attacker:
 honest-run invariants of the pairing flow (`PairingCeremony.tla`), the
@@ -203,7 +203,7 @@ pairing model (`formal/testdata/march2026`), which TLC passes although
 its server never leaves Idle. Each model also has a mutant made from the
 spec that must violate a named invariant (so a run that cannot go red
 fails); one model alone: `cd formal && ./tlc PairingCeremony`, or
-`GOWORK=off go run ./cmd/tlcgate formal/PathSwitch.tla` with the gate.
+`GOWORK=off go run ./cmd/tlcgate formal/PathSwitch.tla` with the gate. <!-- claim: tlc-vacuity-gate, tlc-mutants-red -->
 
 ### Swift Package (`Package.swift`, `Sources/PigeonCore/`, `Sources/Pigeon/`)
 

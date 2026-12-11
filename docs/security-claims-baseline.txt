@@ -1,0 +1,7 @@
+# Ratchet for scripts/check-security-claims.py (🎯T97.9): the number of claims
+# with `check: none`, and of checks with no recorded red run. The gate fails
+# when either differs; move a number by running
+# `python3 -I scripts/check-security-claims.py --update-baseline` and
+# committing it with the change that moved it.
+check-none: 15
+red-none: 134

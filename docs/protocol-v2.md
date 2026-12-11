@@ -1351,17 +1351,17 @@ Finding IDs refer to `docs/audit/fable-2026-11.md`.
 
 | Finding | v1 defect | v2 construction that makes it impossible |
 |---|---|---|
-| H1 | Session keys came from a client-chosen nonce alone; `auth_request`/`auth_ok` were plaintext; a recorded session replayed to the backend was accepted, and the backend re-used keys and nonces | Every session's keys come from both sides' fresh ephemerals (`ee`, `se`, section 6.6), so a replayed message 1 meets a new responder ephemeral and new keys. The responder delivers nothing until the confirm record verifies (section 7), which needs the initiator's ephemeral and static private keys. No backend reply is ever sealed under a recorded session's keys. |
-| H3 | C keyed each stream from its name alone, so a repeated name reused key and nonce sequence | Stream keys derive from opener role and a stream number that the opener never reuses and the receiver refuses to see twice (sections 11.1, 11.5, 11.6). The name is not a key input. Two streams with one name have unrelated keys. |
-| H4 | Swift's public initialiser keyed both directions with one key | No API accepts raw keys (section 2). Send and recv keys always come from the two distinct `Split()` outputs (section 6.8), and a session can only be built from a completed handshake. |
-| M1 | A 239-byte stream name made Go's key derivation fail, which returned a nil channel, which meant plaintext | The name is not a KDF input (section 11.1). Names over 64 bytes are refused with an error before anything is sent (section 11.5). There is no unencrypted session mode to fall back to (section 4). |
-| M2 | The SAS commitment was one-sided; an attacker who knew the token could finish one leg, grind codes, and pair as the middle | Pairing is authenticated by the QR psk and the responder's static key, not by the code. Impersonating the responder needs its static private key (`es`, `ss`, `se`); completing as an initiator needs the psk, which the relay never sees (sections 6, 8). The code comes from the final handshake hash after every input is fixed (section 8.5), so there is nothing to grind against. |
-| M3 | `instance_id` came from the wire and could be rewritten; `identity_pub` was discarded | Each side computes the peer instance ID from the authenticated static key (sections 3, 8.1, 9). The relay instance ID is bound into the prologue (section 6.3). The static key is the identity, and it is what both sides store. |
-| M4 | The datagram fragment header was outside the AEAD | The channel ID and fragment header are inside the sealed plaintext (section 12.3). The only cleartext is the sequence number, which is also the AAD and the nonce (section 12.2). |
-| M5 | The route in `auth_request` was plaintext and unbound | The route is inside the encrypted message 1 payload (section 6.7), and the payload's ciphertext enters the handshake hash that message 2's tag covers. |
-| M6 | No authenticated end of stream; `goaway` was acted on from a plaintext header | Records carry their type in the AAD; a close record ends a stream and a FIN without one is a truncation error (section 11.7). Reserved names, go-away included, travel only inside the sealed open record (section 11.5). Session close is a sealed record on the primary stream (section 13). |
-| M7 | Four ports advanced replay state before checking the tag; Swift trapped on `seq + 1` overflow | One implementation, in the C core (section 2). Replay and counter state change only after the tag verifies (sections 11.2, 11.6, 12.4). Sequence `2^64 − 1` is rejected before any arithmetic, so no increment can overflow (sections 11.9, 12.4). |
-| M9 | TS used one strict channel for all streams and datagrams, with plaintext unbound names; the salt/ack handshake had no acceptor | TS runs the C core as WebAssembly (decision 6, 🎯T73.9). Each stream has its own key and a sealed name (section 11); datagrams have their own key (section 12). The salt/ack handshake does not exist in v2 (section 19). |
+| H1 | Session keys came from a client-chosen nonce alone; `auth_request`/`auth_ok` were plaintext; a recorded session replayed to the backend was accepted, and the backend re-used keys and nonces | Every session's keys come from both sides' fresh ephemerals (`ee`, `se`, section 6.6), so a replayed message 1 meets a new responder ephemeral and new keys. The responder delivers nothing until the confirm record verifies (section 7), which needs the initiator's ephemeral and static private keys. No backend reply is ever sealed under a recorded session's keys. | <!-- claim: fresh-ephemerals-in-session-keys, replay-never-accepted -->
+| H3 | C keyed each stream from its name alone, so a repeated name reused key and nonce sequence | Stream keys derive from opener role and a stream number that the opener never reuses and the receiver refuses to see twice (sections 11.1, 11.5, 11.6). The name is not a key input. Two streams with one name have unrelated keys. | <!-- claim: stream-keys-distinct -->
+| H4 | Swift's public initialiser keyed both directions with one key | No API accepts raw keys (section 2). Send and recv keys always come from the two distinct `Split()` outputs (section 6.8), and a session can only be built from a completed handshake. | <!-- claim: session-only-from-handshake, no-raw-key-api -->
+| M1 | A 239-byte stream name made Go's key derivation fail, which returned a nil channel, which meant plaintext | The name is not a KDF input (section 11.1). Names over 64 bytes are refused with an error before anything is sent (section 11.5). There is no unencrypted session mode to fall back to (section 4). | <!-- claim: stream-name-limits -->
+| M2 | The SAS commitment was one-sided; an attacker who knew the token could finish one leg, grind codes, and pair as the middle | Pairing is authenticated by the QR psk and the responder's static key, not by the code. Impersonating the responder needs its static private key (`es`, `ss`, `se`); completing as an initiator needs the psk, which the relay never sees (sections 6, 8). The code comes from the final handshake hash after every input is fixed (section 8.5), so there is nothing to grind against. | <!-- claim: pairing-needs-token-psk, responder-impersonation-needs-static-key -->
+| M3 | `instance_id` came from the wire and could be rewritten; `identity_pub` was discarded | Each side computes the peer instance ID from the authenticated static key (sections 3, 8.1, 9). The relay instance ID is bound into the prologue (section 6.3). The static key is the identity, and it is what both sides store. | <!-- claim: peer-id-from-authenticated-key -->
+| M4 | The datagram fragment header was outside the AEAD | The channel ID and fragment header are inside the sealed plaintext (section 12.3). The only cleartext is the sequence number, which is also the AAD and the nonce (section 12.2). | <!-- claim: datagram-header-sealed -->
+| M5 | The route in `auth_request` was plaintext and unbound | The route is inside the encrypted message 1 payload (section 6.7), and the payload's ciphertext enters the handshake hash that message 2's tag covers. | <!-- claim: route-secret -->
+| M6 | No authenticated end of stream; `goaway` was acted on from a plaintext header | Records carry their type in the AAD; a close record ends a stream and a FIN without one is a truncation error (section 11.7). Reserved names, go-away included, travel only inside the sealed open record (section 11.5). Session close is a sealed record on the primary stream (section 13). | <!-- claim: record-clean-close, reserved-names-sealed, session-close-authenticated -->
+| M7 | Four ports advanced replay state before checking the tag; Swift trapped on `seq + 1` overflow | One implementation, in the C core (section 2). Replay and counter state change only after the tag verifies (sections 11.2, 11.6, 12.4). Sequence `2^64 − 1` is rejected before any arithmetic, so no increment can overflow (sections 11.9, 12.4). | <!-- claim: record-window-authentic-only, counters-never-overflow, one-implementation -->
+| M9 | TS used one strict channel for all streams and datagrams, with plaintext unbound names; the salt/ack handshake had no acceptor | TS runs the C core as WebAssembly (decision 6, 🎯T73.9). Each stream has its own key and a sealed name (section 11); datagrams have their own key (section 12). The salt/ack handshake does not exist in v2 (section 19). | <!-- claim: typescript-runs-c-core -->
 
 ---
 
@@ -1380,7 +1380,7 @@ against the relay and the network. It does not protect:
   129-byte-or-more message 1). The initiator's static key is
   encrypted, so the relay does not learn which paired client connects
   except through network metadata; connect admission (section 5.5)
-  shows it only whether the backend admitted a connect.
+  shows it only whether the backend admitted a connect. <!-- claim: relay-sees-metadata -->
 - **Availability.** The relay or the network can drop, delay, reset
   or truncate anything. v2 turns that into errors (truncation, reset,
   timeout, session lost); it cannot prevent it. An honest relay bounds
@@ -1398,9 +1398,9 @@ against the relay and the network. It does not protect:
   with a QUIC Retry before doing any handshake work for it. A connect
   occupies a backend's listen only after the backend has admitted its
   message 1 (section 5.5), so a stranger can no longer hold listens by
-  connecting and staying silent or sending garbage. What remains:
+  connecting and staying silent or sending garbage. What remains: <!-- claim: stranger-holds-no-listen, relay-greeting-bounded, relay-ceilings, relay-instance-id-validated, relay-per-source-limit, relay-validates-source-with-retry, availability-errors-not-silence, availability-not-protected -->
   - A relay the backend is registered with can still deny service;
-    nothing here changes that.
+    nothing here changes that. <!-- claim: relay-can-deny-service -->
   - **Admission is not bound to the relay connection (accepted).** A
     relay X that a client connects through (whether or not the backend
     uses X) can open its own connect to the backend's instance at
@@ -1417,7 +1417,7 @@ against the relay and the network. It does not protect:
     forward the client's traffic, as any relay can, or let the listen
     time out. Binding `R` to the TLS connection would remove this, but
     a browser client has no TLS exporter, so the binding could not be
-    mandatory, and an optional one would not stop X.
+    mandatory, and an optional one would not stop X. <!-- claim: admission-not-bound-to-relay-connection -->
   - Each attempt on a known instance ID costs the backend one small
     frame on its control stream and one or two DH operations (one
     when the attacker does not know the backend's static public key),
@@ -1426,34 +1426,34 @@ against the relay and the network. It does not protect:
     pending-admit ceiling and crowd out its clients. Only relay-side
     verification would stop that, and it would give the relay a
     stable per-client identifier, a group secret to redistribute, a
-    shared clock or client-held tickets, all rejected.
+    shared clock or client-held tickets, all rejected. <!-- claim: many-source-flood-crowds-out-clients -->
   - The existence oracle is unchanged: an unknown instance ID is
-    refused at once, a registered one gets a challenge.
+    refused at once, a registered one gets a challenge. <!-- claim: instance-existence-oracle -->
 - **The relay connection itself.** TLS verification of the relay
   (audit H2) protects the bearer token and relay authentication; v2's
-  end-to-end guarantees do not depend on it, but relay admission does.
+  end-to-end guarantees do not depend on it, but relay admission does. <!-- claim: e2e-independent-of-relay-tls -->
 - **The token in transit.** Whoever holds the QR token before it is
   used or expires can pair as themselves. The confirmation code lets
-  the users notice, if they compare it.
+  the users notice, if they compare it. <!-- claim: token-holder-pairs-unless-compared -->
 - **Route secrecy after a later key compromise.** Message 1's payload
   is encrypted under keys from `es` and `ss` only. Someone who records
   message 1 and later learns the responder's static private key can
   read the route. Transport data keeps forward secrecy, because it
-  also depends on `ee` and `se`.
+  also depends on `ee` and `se`. <!-- claim: route-exposed-by-responder-key -->
 - **Compromise of an endpoint.** An attacker with a device's static
   private key and its pairing records can impersonate that device to
   its peers until they delete the records. With only one of the two
-  they cannot complete a session handshake.
+  they cannot complete a session handshake. <!-- claim: endpoint-compromise-impersonation, one-of-two-secrets-cannot-handshake -->
 - **Memory safety of the C core.** Every SDK runs the same C handshake,
   record layer, decoders and ngtcp2 transport, so a memory-safety bug
   there affects all of them. Fuzzing under sanitizers (🎯T73.12) is the
-  mitigation; v2 does not remove the risk by construction.
+  mitigation; v2 does not remove the risk by construction. <!-- claim: c-core-memory-safety -->
 - **Host-side attacks.** Side channels, debuggers, malicious
   peripherals and anything with access to process memory are out of
-  scope, as in `docs/DESIGN.md` section 2.
+  scope, as in `docs/DESIGN.md` section 2. <!-- claim: host-side-and-application-out-of-scope -->
 - **Application-level authorisation.** v2 tells the application which
   paired peer it is talking to; what that peer may do is the
-  application's decision.
+  application's decision. <!-- claim: session-reports-authenticated-peer -->
 
 ---
 

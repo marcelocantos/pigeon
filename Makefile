@@ -547,7 +547,7 @@ tamper: amalgamate
 	$(MAKE) --no-print-directory tamper-only tamper-clients
 
 tamper-only: build-vendor-deps
-	TAMPER_CLIENTS=none go test -tags csdke2e,pigeon_tamper -count=1 -timeout=$(TAMPER_TIMEOUT) -parallel 8 -run 'TestTamper' ./c/test/csdke2e/
+	TAMPER_CLIENTS=none go test -v -tags csdke2e,pigeon_tamper -count=1 -timeout=$(TAMPER_TIMEOUT) -parallel 8 -run 'TestTamper' ./c/test/csdke2e/
 
 tamper-clients: build-vendor-deps
 	@mkdir -p $(TAMPER_BUILD)
@@ -557,7 +557,7 @@ tamper-clients: build-vendor-deps
 	TAMPER_WEB_FIXTURE=$(CURDIR)/$(TAMPER_BUILD)/pigeon-web-fixture \
 	TAMPER_SWIFT_CLIENT="$$(if [ "$$(uname)" = Darwin ]; then echo "$$(swift build --show-bin-path)/tamper-client-swift"; fi)" \
 	TAMPER_JDK="$(JDK21)" \
-	go test -tags csdke2e,pigeon_tamper -count=1 -timeout=$(TAMPER_TIMEOUT) -parallel 3 -run 'TestTamperProcessClients' ./c/test/csdke2e/
+	go test -v -tags csdke2e,pigeon_tamper -count=1 -timeout=$(TAMPER_TIMEOUT) -parallel 3 -run 'TestTamperProcessClients' ./c/test/csdke2e/
 
 tamper-mutations: build-vendor-deps amalgamate
 	go run ./c/test/csdke2e/mutate
@@ -619,6 +619,28 @@ check-test-targets:
 check-test-targets-tests:
 	python3 -I scripts/tests/test_check_test_targets.py
 
+# 🎯T97.9: every security claim in README.md, SECURITY.md, CLAUDE.md and
+# docs/protocol-v2.md (sections 17 and 18) is listed in
+# docs/security-claims.yaml with its checks; this fails when a check is
+# missing, was skipped, did not run in the gate run whose logs are in
+# BULLSEYE_OUT, or has never been seen red, when docs/threat-model.md is
+# stale, and when the count of unchecked claims moves. The script's own
+# tests plant each of those. A step of make bullseye (after all the others,
+# since it reads their logs) and of CI (each job that produces logs).
+.PHONY: security-claims security-claims-tests
+security-claims: security-claims-tests
+	python3 -I scripts/check-security-claims.py --logs $(BULLSEYE_OUT)
+
+security-claims-tests:
+	python3 -I scripts/tests/test_check_security_claims.py
+
+# CI's sdlc job (a clone of the whole history): the claims, the documents'
+# tags, the checks named in the source, the recorded red runs, the threat
+# model and the ratchet, without the gate's logs, and the script's own tests.
+.PHONY: security-claims-static
+security-claims-static: security-claims-tests
+	python3 -I scripts/check-security-claims.py --steps none
+
 # Line and branch coverage of c/src under the checked-in corpus, per file,
 # against c/fuzz/coverage-baseline.txt, in both directions. Needs clang
 # with libFuzzer (FUZZ_CC) and the vendored deps; run
@@ -651,7 +673,7 @@ formal-proverif:
 # loopback ports. The gotest step of bullseye runs -short, which skips both.
 .PHONY: flood
 flood:
-	go test -count=1 -timeout=180s -run 'TestAdmissionFlood' .
+	go test -v -count=1 -timeout=180s -run 'TestAdmissionFlood' .
 
 # 🎯T98: every step's log and status go under this checkout, so gates in
 # separate checkouts can run at once. Absolute, because steps change directory.
@@ -669,13 +691,13 @@ bullseye: bullseye-prereq
 	 ( go build ./... > $(BULLSEYE_OUT)/gobuild.log 2>&1 \
 	   && echo ok > $(BULLSEYE_OUT)/gobuild.status \
 	   || echo fail > $(BULLSEYE_OUT)/gobuild.status ) & \
-	 ( go test -count=1 -short -timeout=300s ./... > $(BULLSEYE_OUT)/gotest.log 2>&1 \
+	 ( go test -v -count=1 -short -timeout=300s ./... > $(BULLSEYE_OUT)/gotest.log 2>&1 \
 	   && echo ok > $(BULLSEYE_OUT)/gotest.status \
 	   || echo fail > $(BULLSEYE_OUT)/gotest.status ) & \
 	 ( swift test > $(BULLSEYE_OUT)/swift-test.log 2>&1 \
 	   && echo ok > $(BULLSEYE_OUT)/swift-test.status \
 	   || echo fail > $(BULLSEYE_OUT)/swift-test.status ) & \
-	 ( JAVA_HOME=$(JDK21) android/gradlew -p $(CURDIR)/android :pigeon:test \
+	 ( JAVA_HOME=$(JDK21) android/gradlew -p $(CURDIR)/android :pigeon:cleanTest :pigeon:test \
 	     --no-daemon --console=plain > $(BULLSEYE_OUT)/kotlin.log 2>&1 \
 	   && echo ok > $(BULLSEYE_OUT)/kotlin.status \
 	   || echo fail > $(BULLSEYE_OUT)/kotlin.status ) & \
@@ -699,8 +721,8 @@ bullseye: bullseye-prereq
 	   && echo ok > $(BULLSEYE_OUT)/c-security.status \
 	   || echo fail > $(BULLSEYE_OUT)/c-security.status ) & \
 	 ( if [ -f "$(VENDOR_SENTINEL)" ]; then \
-	     { go test -tags csdke2e -count=1 -timeout=180s ./c/test/csdke2e/ \
-	       && CGO_CFLAGS="$(CSDKE2E_OPENSSL_CGO_CFLAGS)" go test -tags csdke2e -count=1 -timeout=120s -run TestCVerify ./c/test/csdke2e/; } > $(BULLSEYE_OUT)/interop.log 2>&1 \
+	     { go test -v -tags csdke2e -count=1 -timeout=180s ./c/test/csdke2e/ \
+	       && CGO_CFLAGS="$(CSDKE2E_OPENSSL_CGO_CFLAGS)" go test -v -tags csdke2e -count=1 -timeout=120s -run TestCVerify ./c/test/csdke2e/; } > $(BULLSEYE_OUT)/interop.log 2>&1 \
 	       && echo ok > $(BULLSEYE_OUT)/interop.status \
 	       || echo fail > $(BULLSEYE_OUT)/interop.status; \
 	   else \
@@ -730,8 +752,14 @@ bullseye: bullseye-prereq
 	@( $(MAKE) --no-print-directory tamper-clients > $(BULLSEYE_OUT)/tamper-clients.log 2>&1 \
 	   && echo ok > $(BULLSEYE_OUT)/tamper-clients.status \
 	   || echo fail > $(BULLSEYE_OUT)/tamper-clients.status )
+	@# 🎯T97.9: every security claim names a check, and each check ran, was
+	@# not skipped and has been seen red (docs/security-claims.yaml). It
+	@# reads the other steps' logs, so it runs after all of them.
+	@( $(MAKE) --no-print-directory security-claims BULLSEYE_OUT=$(BULLSEYE_OUT) > $(BULLSEYE_OUT)/security-claims.log 2>&1 \
+	   && echo ok > $(BULLSEYE_OUT)/security-claims.status \
+	   || echo fail > $(BULLSEYE_OUT)/security-claims.status )
 	@fail=0; \
-	 for step in gofmt govet gobuild gotest swift-test kotlin web c-security test-wiring test-c tlc proverif interop journey tamper flood tamper-clients; do \
+	 for step in gofmt govet gobuild gotest swift-test kotlin web c-security test-wiring test-c tlc proverif interop journey tamper flood tamper-clients security-claims; do \
 	   status=$$(cat $(BULLSEYE_OUT)/$$step.status 2>/dev/null); \
 	   case "$$status" in \
 	     ok)         printf "✓ %s\n" "$$step" ;; \

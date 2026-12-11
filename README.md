@@ -4,7 +4,7 @@ Pigeon is a WebTransport relay library and server (Go + Swift + Kotlin + C + Typ
 connections between devices where the backend sits on a private network
 with no ingress. The relay forwards opaque ciphertext over QUIC — it never
 sees plaintext traffic. Applications import pigeon's packages rather than
-implementing relay, pairing, or crypto logic themselves.
+implementing relay, pairing, or crypto logic themselves. <!-- claim: e2e-confidentiality -->
 
 If you use an agentic coding tool, include [`agents-guide.md`](agents-guide.md)
 in the project context.
@@ -19,24 +19,24 @@ All application traffic is end-to-end encrypted (protocol v2,
   endpoint has one long-term X25519 static key. Pairing takes its psk and
   the responder's static key from the QR token; a reconnect uses the
   pairing secret both sides stored. Every session's keys mix fresh
-  ephemerals from both sides.
+  ephemerals from both sides. <!-- claim: handshake-noise-ikpsk2, fresh-ephemerals-in-session-keys -->
 - **Record layer:** ChaCha20-Poly1305, with per-stream keys derived from
   the handshake, a sealed stream name, authenticated close records, and
-  datagrams under their own key with a replay window.
+  datagrams under their own key with a replay window. <!-- claim: record-layer-construction -->
 - **Key confirmation:** a backend delivers a session only after the
   client's first record verifies, so a replayed handshake is never
-  accepted.
+  accepted. <!-- claim: replay-never-accepted -->
 - **Confirmation code:** a 6-digit code from the final handshake hash is
   shown on both devices during pairing, so the user can tell the device in
-  their hand is the one that paired.
+  their hand is the one that paired. <!-- claim: confirmation-code -->
 - **One implementation:** the handshake and record layer exist once, in
   the C core; Go (cgo), Swift, Kotlin (JNI) and TypeScript (WebAssembly)
-  all run it.
+  all run it. <!-- claim: one-implementation -->
 
 The relay handles only ciphertext and has no access to session keys. It
 does see metadata (instance IDs, addresses, timing and sizes) and can
 drop or delay traffic; section 18 of the protocol spec lists what v2 does
-not protect. To report a vulnerability, see [`SECURITY.md`](SECURITY.md).
+not protect. To report a vulnerability, see [`SECURITY.md`](SECURITY.md). <!-- claim: e2e-confidentiality, relay-sees-metadata -->
 
 ### Relay TLS
 
@@ -45,7 +45,7 @@ the greeting (which carries the bearer token) is sent: the system roots
 in Go, the Security framework on Apple platforms, the system CA
 certificates on Android, and the system CA bundle elsewhere
 (`docs/protocol-v2.md` section 4.1). To use a private or self-signed
-relay, trust its certificate explicitly:
+relay, trust its certificate explicitly: <!-- claim: relay-tls-verified-by-default -->
 
 | SDK | Trust a given certificate | Opt out (development only) |
 |---|---|---|
@@ -141,7 +141,7 @@ part, _ := video.Recv(ctx) // part.Payload
 
 There is no separate encryption step and no unencrypted mode: Connect and
 Register run the protocol v2 handshake (`docs/protocol-v2.md`), and every
-stream record and datagram is sealed by the C core.
+stream record and datagram is sealed by the C core. <!-- claim: no-unencrypted-mode -->
 
 ## Swift Package
 
@@ -260,14 +260,14 @@ Pairing is the v2 "pair" handshake (`docs/protocol-v2.md` section 8):
 1. The responder (the device that shows the QR code, usually the backend)
    registers at the relay and gets a relay-assigned instance ID. It mints
    a token holding its static public key, a one-time 32-byte psk, an
-   expiry, the instance ID and the relay URL, and shows it as a QR code.
+   expiry, the instance ID and the relay URL, and shows it as a QR code. <!-- claim: token-expiry-enforced -->
 2. The initiator (the device that scans it) dials that instance through
    the relay and runs `Noise_IKpsk2` with the token's psk and static key.
    Message 2 carries a fresh pairing secret from the responder.
 3. Both sides show a 6-digit code derived from the final handshake hash;
    each user accepts or rejects, and each side sends a sealed verdict.
 4. Only if both accepted does each side store a pairing record: the
-   peer's static key and the pairing secret. The token is single use.
+   peer's static key and the pairing secret. The token is single use. <!-- claim: pairing-stores-only-if-both-accept, token-single-use -->
 
 In Go the responder is `pairing.Register` / `Pairer.Accept` and the
 initiator is `pairing.Initiate`; the other SDKs have the same two roles.
@@ -298,7 +298,7 @@ defer session.Close()
 The record holds no private key (the static key stays in the
 `crypto.Identity`); it holds the peer's static key and the pairing secret,
 which is the psk of every reconnect handshake. Each reconnect derives fresh
-keys from both sides' ephemerals (`docs/protocol-v2.md` section 10).
+keys from both sides' ephemerals (`docs/protocol-v2.md` section 10). <!-- claim: pairing-record-holds-no-private-key -->
 
 For the consumer-app integration path — pairing once, persisting via a
 `CredentialStore`, reconnecting, and re-pairing on expiry — see the
@@ -327,7 +327,7 @@ Each named stream is its own QUIC stream on the session's connection (no
 head-of-line blocking between streams); its name travels only inside its
 first sealed record. Each datagram is sealed with an explicit sequence
 number (checked against a replay window), with the channel ID inside the
-ciphertext.
+ciphertext. <!-- claim: datagram-header-sealed, stream-name-sealed -->
 
 Stream lifecycle (Go Session): `CloseWrite()` sends a sealed close record
 and QUIC STREAM FIN (write half-close; the peer's `Recv` returns `io.EOF`,
@@ -350,7 +350,7 @@ the same signals on a live carrier (`RegisterArgs.WebTransport`,
 in-flight ones up; `Session.Close()` still aborts the connection.
 Unmatched incoming names park for 2s (at most one per name) then reset.
 `RegisterArgs.Streams` / `ConnectArgs.Streams`, if non-empty, allowlists
-accepted names — undeclared opens reset immediately. See `STABILITY.md`.
+accepted names — undeclared opens reset immediately. See `STABILITY.md`. <!-- claim: record-clean-close, data-after-close-aborts, peer-held-resources-bounded, stream-allowlist -->
 
 ## Multi-service nodes
 
@@ -386,7 +386,7 @@ service a client asked for (ProVerif's route-secrecy lemma;
 `TestV2NoPlaintextIdentityRouteOrNameOnTheWire`), though traffic
 metadata may still hint at it; route metadata is opaque application
 bytes. Design and deployment shapes (in-process dispatch vs
-cascading relay): [docs/multiplexing.md](docs/multiplexing.md).
+cascading relay): [docs/multiplexing.md](docs/multiplexing.md). <!-- claim: route-secret -->
 
 ## LAN Upgrade
 
@@ -442,7 +442,7 @@ to the offer's hash, answers the challenge and moves the session before
 `pigeon_connect` returns, so every stream the caller opens runs on the
 direct path. The dial and challenge together get `lan_timeout_ms`
 (default 3 s). Any failure leaves the session on the relay, and
-`pigeon_connect_lan_status` says why:
+`pigeon_connect_lan_status` says why: <!-- claim: lan-challenge-secret -->
 
 ```c
 pigeon_connect_args a = { /* relay, identity, record, ... */
@@ -486,7 +486,7 @@ throttling, blackhole periods, sequence-aware drop (`DropAfter`,
 Every GitHub release after v0.36.0 carries
 `SHA256SUMS` over its relay tarballs, and each tarball and `SHA256SUMS`
 has a GitHub build provenance attestation (Sigstore-signed, recorded with
-this repository). Earlier releases have neither.
+this repository). Earlier releases have neither. <!-- claim: release-checksums-and-provenance -->
 
 ```bash
 VERSION=X.Y.Z   # the release you are installing
@@ -545,7 +545,7 @@ are included). The image is a static binary on distroless (base images
 pinned by digest, no shell) running as uid 65532 with a read-only-capable
 root filesystem; it writes only to `XDG_DATA_HOME` (certmagic's store,
 a volume on Fly), and binds ports 443 through the binary's
-`cap_net_bind_service` file capability. Locally:
+`cap_net_bind_service` file capability. Locally: <!-- claim: relay-image-hardened -->
 
 ```bash
 docker build -t pigeon-relay .
@@ -669,7 +669,7 @@ checked-out commit and the pin all agree and no tracked file differs;
 outside a git checkout (a Docker build) it fetches each source by its
 pinned commit. `go run ./scripts/vendorosv` checks the pinned commits
 against the OSV database, as `.github/workflows/vendor-scan.yml` does
-weekly.
+weekly. <!-- claim: vendored-sources-pinned -->
 
 `make build-vendor-deps-ios` (`bash c/vendor/build-ios.sh`) cross-compiles
 the five libraries for iOS device (arm64) and the Apple-silicon simulator
@@ -760,7 +760,7 @@ Two kinds of model, with different jobs:
   the top of `formal/proverif/pigeon-v2.pvl`: perfect cryptography,
   record counters and replay windows left to TLA+, a limited set of
   compromise scenarios, and composition between the models argued rather
-  than checked.
+  than checked. <!-- claim: token-holder-pairs-unless-compared, proverif-mutants-falsify -->
 - **Lifecycle: TLA+.** TLC checks honest-run invariants of the pairing
   flow (`formal/PairingCeremony.tla`), the session transport and path
   lifecycle (`formal/SessionMachine.tla`) and path switching
@@ -769,7 +769,7 @@ Two kinds of model, with different jobs:
   passes only if the run also reaches every state of every actor and the
   premise of every checked implication (`cmd/tlcgate`), so an invariant
   cannot pass because the states it talks about never happen. These
-  models have no attacker; they make no security claim.
+  models have no attacker; they make no security claim. <!-- claim: tlc-vacuity-gate, tlc-mutants-red -->
 - **Record layer: TLA+ with an attacker.** `formal/RecordLayer.tla`
   gives the channel to an attacker that drops, duplicates, reorders,
   truncates, replays across streams, directions, sessions and between
@@ -780,7 +780,7 @@ Two kinds of model, with different jobs:
   datagram is delivered at most once, and that only authentic datagrams
   move the replay window. Each property has a mutant TLC must reject,
   and the model lists its abstractions (symbolic AEAD, one direction,
-  small bounds).
+  small bounds). <!-- claim: record-stream-in-order, record-no-cross-stream, record-no-cross-channel, record-stream-opened-once, record-datagram-once, record-window-authentic-only -->
 - **LAN upgrade: TLA+ with an attacker.** `formal/LANPath.tla` gives the
   relay and the LAN to an attacker that withholds the offer, answers for
   the offered address, dials the backend's LAN listener itself and cuts
@@ -789,7 +789,7 @@ Two kinds of model, with different jobs:
   attacker, and that a client is never left on a direct connection
   nobody serves. The last one found a race in the Go backend, since
   fixed; each property has a mutant TLC must reject. Traffic is not
-  modelled record by record there (that is `RecordLayer.tla`).
+  modelled record by record there (that is `RecordLayer.tla`). <!-- claim: lan-no-attacker-path, lan-challenge-secret, lan-no-silent-path -->
 
 ```bash
 bash scripts/formal-proverif.sh   # ProVerif lemmas and their mutants

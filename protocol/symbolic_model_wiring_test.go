@@ -70,7 +70,8 @@ func TestProVerifModelsRunInBullseyeAndCI(t *testing.T) {
 		t.Fatalf("ci.yml: %v", err)
 	}
 	for _, step := range wf.Jobs["tlc"].Steps {
-		if strings.TrimSpace(step.Run) == "bash scripts/formal-proverif.sh" {
+		// The step writes the log the security-claims gate reads (🎯T97.9).
+		if strings.Contains(step.Run, "bash scripts/formal-proverif.sh") && !strings.Contains(step.Run, "|| true") {
 			return
 		}
 	}

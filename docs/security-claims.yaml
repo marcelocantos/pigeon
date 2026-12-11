@@ -1,0 +1,3296 @@
+# Security claims (🎯T97.9): every security claim pigeon publishes, the attacker
+# it is against, the checks that decide it and the red run of each check.
+#
+# Read by scripts/check-security-claims.py (a step of `make bullseye` and of
+# CI), which also writes docs/threat-model.md from it. A claim is made in
+# README.md, SECURITY.md, CLAUDE.md or docs/protocol-v2.md (sections 17 and
+# 18); its sentence carries `<!-- claim: id -->` there, and `where` below
+# quotes it.
+#
+# Per entry: `claim` (one sentence), `attacker` (a key of ATTACKERS in the
+# script), `attack`, `defence`, `where` (file and a quotable phrase),
+# `checks` (each: `check: kind:spec`, and `red`: how the check was or is seen
+# to fail) or `check: none` with a `reason`, and `residue` (what the claim
+# does not cover). `concession: true` marks what a document concedes.
+#
+# Check kinds: go, ctest, proverif, tlc, swift, kotlin, web, journey, script,
+# fuzz. Red runs: proverif-mutant, tlc-mutant, mutation, commit, log, none.
+# The script's docstring defines each.
+#
+# A claim whose only evidence is reading the code has `check: none`. Those
+# entries, and checks with no recorded red run, are printed on every run and
+# counted in docs/security-claims-baseline.txt. Do not invent a mapping to a
+# test that does not decide the claim.
+version: 1
+claims:
+  - id: e2e-confidentiality
+    claim: >-
+      The relay carries only ciphertext: it never sees application traffic and has no
+      access to session keys.
+    attacker: "relay"
+    attack: >-
+      A relay (or anyone on the path) records or reads the bytes it bridges, hoping to
+      read application data or learn the session keys.
+    defence: >-
+      Every record is sealed by the C core under keys from a Noise_IKpsk2 handshake
+      the relay is not a party to (sections 6, 11 and 12).
+    where:
+      - file: README.md
+        phrase: "The relay forwards opaque ciphertext over QUIC — it never sees plaintext traffic."
+      - file: README.md
+        phrase: "The relay handles only ciphertext and has no access to session keys."
+      - file: CLAUDE.md
+        phrase: "such that the relay itself cannot inspect the traffic"
+      - file: SECURITY.md
+        phrase: "record contents are secret"
+    checks:
+      - check: "proverif:session:L1a"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "L1a"
+      - check: "proverif:session:L1b"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "L1b"
+      - check: "proverif:session:L1c"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "L1c"
+      - check: "proverif:records:RL4"
+        red:
+          - kind: proverif-mutant
+            id: "M17"
+            lemma: "RL4"
+      - check: "go:.:TestV2NoPlaintextIdentityRouteOrNameOnTheWire"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      Symbolic proof under perfect cryptography; the record models start from master
+      keys the session models show secret, and the composition is argued, not checked.
+      The Go test taps a Go-to-Go session only. Metadata is not covered
+      (relay-sees-metadata).
+  - id: handshake-noise-ikpsk2
+    claim: >-
+      Pairing and every reconnect run one handshake,
+      Noise_IKpsk2_25519_ChaChaPoly_SHA256, with the psk from the token (pairing) or
+      the stored pairing secret (reconnect).
+    attacker: "relay"
+    attack: >-
+      A relay or network attacker who could make a handshake weaker than the one
+      specified, or make two implementations disagree on it.
+    defence: >-
+      The handshake exists once, in the C core, and matches published Noise test
+      vectors; a wrong psk fails message 2.
+    where:
+      - file: README.md
+        phrase: >-
+          pairing and every reconnect run one handshake,
+          `Noise_IKpsk2_25519_ChaChaPoly_SHA256` (the WireGuard pattern).
+      - file: CLAUDE.md
+        phrase: >-
+          for both pairing (psk and responder static key from the QR token) and
+          reconnect (psk = the stored pairing secret)
+    checks:
+      - check: "ctest:test_noise.c:published vectors (cacophony + flynn/noise)"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_noise.c:live handshake with random keys"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_noise.c:wrong psk fails message 2"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "web:vectors.test.ts:vector 1 (cacophony) replays byte for byte"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      Known-answer and negative tests of the Noise layer; the claim that the whole
+      pairing and session flow uses it rests on the other claims' checks. Revision 34
+      of the Noise specification is not independently re-derived.
+  - id: fresh-ephemerals-in-session-keys
+    claim: >-
+      Every session's keys mix fresh ephemerals from both sides, so two sessions from
+      one pairing record have unrelated keys.
+    attacker: "relay"
+    attack: >-
+      A relay replays or splices recorded handshakes, hoping a new session reuses an
+      old session's keys.
+    defence: >-
+      Message 1 carries the initiator's fresh ephemeral and message 2 the responder's;
+      ee and se enter the key schedule (section 6).
+    where:
+      - file: README.md
+        phrase: "Every session's keys mix fresh ephemerals from both sides."
+      - file: docs/protocol-v2.md
+        phrase: "so a replayed message 1 meets a new responder ephemeral and new keys"
+    checks:
+      - check: "proverif:session:L5a"
+        red:
+          - kind: proverif-mutant
+            id: "M5"
+            lemma: "L5a"
+      - check: "proverif:session:L5b"
+        red:
+          - kind: proverif-mutant
+            id: "M5"
+            lemma: "L5b"
+      - check: "go:.:TestV2TwoSessionsFromOneRecordHaveDistinctKeys"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_pigeon.c:session handshake: two sessions from one record have distinct keys"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: "A symbolic model and two tests; no statistical test of the random source."
+  - id: handshake-keys-secret
+    claim: >-
+      The session master keys and the pairing secret are secret against an attacker
+      that controls the relay and the network.
+    attacker: "relay"
+    attack: >-
+      A Dolev-Yao attacker on the relay and the wire tries to learn a master key or
+      the pairing secret.
+    defence: >-
+      Noise_IKpsk2 mixes DH results from both parties' static and ephemeral keys and
+      the psk into every key.
+    where:
+      - file: SECURITY.md
+        phrase: "the session master keys and the pairing secret are secret"
+      - file: CLAUDE.md
+        phrase: "handshake key and pairing-secret secrecy"
+    checks:
+      - check: "proverif:session:L1a"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "L1a"
+      - check: "proverif:session:L1b"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "L1b"
+      - check: "proverif:session:L1c"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "L1c"
+      - check: "proverif:pairing:L1p"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "L1p"
+      - check: "proverif:pairing:L1q"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "L1q"
+      - check: "proverif:pairing:L1r"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "L1r"
+    residue: >-
+      Perfect cryptography; honest runs only (compromise is in forward-secrecy and
+      no-kci); composition of the models with each other is argued, not checked.
+  - id: forward-secrecy
+    claim: >-
+      The session master keys and the pairing secret stay secret after every long-term
+      key (and every token psk) leaks.
+    attacker: "device-key"
+    attack: >-
+      An attacker records a session or pairing, then later obtains both static private
+      keys and the token psk.
+    defence: "ee and se depend on ephemeral keys that are never stored (section 6.8)."
+    where:
+      - file: SECURITY.md
+        phrase: "also after every long-term key leaks (forward secrecy)"
+      - file: CLAUDE.md
+        phrase: "forward secrecy"
+    checks:
+      - check: "proverif:session:L5a"
+        red:
+          - kind: proverif-mutant
+            id: "M5"
+            lemma: "L5a"
+      - check: "proverif:session:L5b"
+        red:
+          - kind: proverif-mutant
+            id: "M5"
+            lemma: "L5b"
+      - check: "proverif:pairing:L5p"
+        red:
+          - kind: proverif-mutant
+            id: "M5"
+            lemma: "L5p"
+      - check: "proverif:kci-a:KA3c"
+        red:
+          - kind: proverif-mutant
+            id: "M5"
+            lemma: "KA3c"
+      - check: "proverif:kci-a:KA3d"
+        red:
+          - kind: proverif-mutant
+            id: "M5"
+            lemma: "KA3d"
+      - check: "proverif:kci-b:KB3c"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "KB3c"
+      - check: "proverif:kci-b:KB3d"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "KB3d"
+    residue: >-
+      The route is not forward-secret (route-exposed-by-responder-key). Compromise of
+      ephemeral keys, a static key leaked with the pairing secrets intact, and both
+      parties at once are not modelled; post-compromise security is not claimed.
+  - id: replay-never-accepted
+    claim: >-
+      A recorded handshake or session, replayed to the backend, is never accepted: the
+      responder accepts each session or pairing from a distinct run of the initiator
+      and delivers nothing before the initiator's confirm record verifies.
+    attacker: "relay"
+    attack: "A relay records a client's whole session and plays it back to the backend (audit H1)."
+    defence: >-
+      A replayed message 1 meets a fresh responder ephemeral and carries a stale
+      admission challenge; the responder delivers nothing until the initiator's
+      confirm record verifies (section 7).
+    where:
+      - file: README.md
+        phrase: >-
+          a backend delivers a session only after the client's first record verifies,
+          so a replayed handshake is never accepted
+      - file: SECURITY.md
+        phrase: >-
+          the responder accepts each session or pairing from a distinct run of the
+          initiator (replay resistance)
+      - file: docs/protocol-v2.md
+        phrase: "The responder delivers nothing until the confirm record verifies"
+    checks:
+      - check: "proverif:session:L2"
+        red:
+          - kind: proverif-mutant
+            id: "M2"
+            lemma: "L2"
+      - check: "proverif:pairing:L2p"
+        red:
+          - kind: proverif-mutant
+            id: "M2"
+            lemma: "L2p"
+      - check: "go:.:TestV2ReplayedSessionNeverAccepted"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_pigeon.c:session handshake: replayed message 1 + confirm are refused"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_record.c:session: responder needs a verified confirm record (17 bytes)"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestDatagramBeforeConfirmIsNotDelivered"
+        red:
+          - kind: commit
+            commit: "5291d55"
+            quote: "TestDatagramBeforeConfirmIsNotDelivered fails"
+      - check: "go:c/test/csdke2e:TestTamperReplaySession/*"
+        red:
+          - kind: mutation
+            name: "confirm-unchecked"
+            scenario: "replay-session/go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "journey:^PASS relay-position replay refused at admission"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      The Go test and the journey replay a Go client's session;
+      TestTamperReplaySession covers Go and C. Swift, Kotlin and TypeScript responders
+      are never replayed against (they are clients; only Go and C backends exist).
+  - id: route-secret
+    claim: >-
+      The route a client asks for travels inside the encrypted payload of handshake
+      message 1, so the relay cannot read which service a client asked for.
+    attacker: "relay"
+    attack: "A relay reads the route of a connect to learn which service a client wants (audit M5)."
+    defence: >-
+      The route is in message 1's encrypted payload (section 6.7), keyed from es and
+      ss, and the payload enters the handshake hash.
+    where:
+      - file: README.md
+        phrase: "so the relay cannot read which service a client asked for"
+      - file: SECURITY.md
+        phrase: "the route is secret"
+      - file: docs/protocol-v2.md
+        phrase: "The route is inside the encrypted message 1 payload (section 6.7)"
+    checks:
+      - check: "proverif:session:L4"
+        red:
+          - kind: proverif-mutant
+            id: "M4"
+            lemma: "L4"
+      - check: "go:.:TestV2NoPlaintextIdentityRouteOrNameOnTheWire"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_pigeon.c:session handshake: message 1 has no plaintext route or ID"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      Not secret after a later leak of the responder's static key
+      (route-exposed-by-responder-key); traffic metadata may hint at it; route
+      metadata is opaque application bytes.
+  - id: route-exposed-by-responder-key
+    claim: >-
+      Concession: a later leak of the responder's static private key reveals the route
+      of a recorded message 1; nothing else does.
+    attacker: "device-key"
+    concession: true
+    attack: >-
+      An attacker records message 1, later learns the responder's static private key,
+      and reads the route.
+    defence: >-
+      None: message 1 is keyed by es and ss only, the known property of the IK
+      pattern. The route stays secret when only the initiator's keys leak.
+    where:
+      - file: SECURITY.md
+        phrase: "The route is exposed by the responder's static key and by nothing else."
+      - file: docs/protocol-v2.md
+        phrase: "Route secrecy after a later key compromise."
+    checks:
+      - check: "proverif:session:C1=false"
+        red:
+          - kind: none
+            reason: >-
+              An expected-false lemma: it is the demonstration that the property is
+              absent; no mutant makes it true.
+      - check: "proverif:kci-a:KA4"
+        red:
+          - kind: proverif-mutant
+            id: "M20"
+            lemma: "KA4"
+    residue: "Transport data keeps forward secrecy; only the route does not. Section 18 states it."
+  - id: pairing-needs-token-psk
+    claim: >-
+      Nobody can pair with the responder without the token's psk, even when the
+      responder's static key is public.
+    attacker: "stranger"
+    attack: >-
+      A stranger who knows the responder's static public key and instance ID dials the
+      responder and tries to complete a pairing.
+    defence: >-
+      Message 1 is keyed with the token's one-time psk; without it the attacker cannot
+      read message 2 or send a valid confirm record.
+    where:
+      - file: SECURITY.md
+        phrase: "nobody pairs with the responder without the token's psk"
+      - file: docs/protocol-v2.md
+        phrase: "completing as an initiator needs the psk, which the relay never sees"
+    checks:
+      - check: "proverif:pairing:L6"
+        red:
+          - kind: proverif-mutant
+            id: "M6"
+            lemma: "L6"
+      - check: "go:cwire:TestPairingAttackerWithoutTokenCannotCompleteResponder"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_noise.c:wrong psk fails message 2"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      Expiry is not modelled symbolically; single use is over-approximated (see
+      token-single-use).
+  - id: responder-impersonation-needs-static-key
+    claim: >-
+      Impersonating the responder needs its static private key: a holder of the token
+      alone cannot make an initiator complete a pairing.
+    attacker: "token-holder"
+    attack: >-
+      An attacker with a copy of the token (so the psk) sits where the responder
+      should be and forges message 2 (audit M2).
+    defence: >-
+      Message 2 depends on es, ss and se, which need the responder's static private
+      key (sections 6 and 8).
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "Impersonating the responder needs its static private key (`es`, `ss`, `se`)"
+    checks:
+      - check: "go:cwire:TestPairingAttackerWithTokenCannotImpersonateResponder"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "proverif:kci-a:KA1"
+        red:
+          - kind: proverif-mutant
+            id: "M20"
+            lemma: "KA1"
+    residue: >-
+      For the pairing handshake the evidence is one Go test; ProVerif's KA1 is the
+      reconnect handshake with the initiator compromised. No lemma states
+      initiator-side agreement for a pairing.
+  - id: token-copy-keeps-pairing-secret
+    claim: "A token copied in transit does not reveal the pairing secret of the real pairing."
+    attacker: "token-holder"
+    attack: >-
+      An attacker copies the QR token before the initiator uses it, then watches or
+      interferes with the ceremony.
+    defence: >-
+      The pairing secret is chosen by the responder and sent in message 2, sealed
+      under keys that include the initiator's static and ephemeral keys, which the
+      copier lacks.
+    where:
+      - file: SECURITY.md
+        phrase: "a token copied in transit does not reveal the pairing secret of the real pairing"
+      - file: CLAUDE.md
+        phrase: "also when the token was copied in transit"
+    checks:
+      - check: "proverif:pairing:L1q"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "L1q"
+      - check: "proverif:pairing:L1r"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "L1r"
+    residue: >-
+      The attacker can still pair as itself if the users do not compare the
+      confirmation code (token-holder-pairs-unless-compared).
+  - id: token-holder-pairs-unless-compared
+    claim: >-
+      Concession: whoever holds the QR token before it is used or expires can pair as
+      themselves; a copier gets its key stored by the responder only if the
+      responder's user does not compare the confirmation code.
+    attacker: "token-holder"
+    concession: true
+    attack: >-
+      An attacker copies the token in transit and completes a pairing with the
+      responder as itself.
+    defence: >-
+      The confirmation code (a 6-digit function of the final handshake hash) lets the
+      users notice, if they compare it.
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "Whoever holds the QR token before it is used or expires can pair as themselves."
+      - file: SECURITY.md
+        phrase: >-
+          A holder of a token copied in transit can get the responder to store its key
+          only if the responder's user does not compare the confirmation code with the
+          initiator's screen
+      - file: README.md
+        phrase: "what a holder of a copied token can do with and without a code comparison"
+    checks:
+      - check: "proverif:confirm:PV3"
+        red:
+          - kind: proverif-mutant
+            id: "M18"
+            lemma: "PV3"
+      - check: "proverif:confirm:PC2=false"
+        red:
+          - kind: none
+            reason: >-
+              An expected-false lemma: it is the demonstration that the property is
+              absent; no mutant makes it true.
+    residue: >-
+      If the users do not compare, the attacker's key is stored. The model treats the
+      code as collision-free; the real collision probability is in
+      confirmation-code-collision-bound.
+  - id: pairing-verdicts-authentic
+    claim: >-
+      Pairing verdicts cannot be forged, moved or flipped: each side stores a pairing
+      only if its own verdict and the peer's, read and verified, are both accept.
+    attacker: "relay"
+    attack: >-
+      A relay flips, forges or replays a verdict record to make one side store a
+      pairing the other rejected.
+    defence: >-
+      Verdicts are sealed records under the handshake's keys, bound to this ceremony
+      (section 8.6).
+    where:
+      - file: SECURITY.md
+        phrase: "verdicts cannot be forged, moved or flipped"
+      - file: CLAUDE.md
+        phrase: "confirmation code and verdicts"
+    checks:
+      - check: "proverif:confirm:PV1"
+        red:
+          - kind: proverif-mutant
+            id: "M19"
+            lemma: "PV1"
+      - check: "proverif:confirm:PV2"
+        red:
+          - kind: proverif-mutant
+            id: "M19"
+            lemma: "PV2"
+      - check: "go:c/test/csdke2e:TestTamperPairing/pair-responder-verdict-flip/*"
+        red:
+          - kind: mutation
+            name: "pairing-verdict-unchecked"
+            scenario: "pair-responder-verdict-flip/go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+    residue: >-
+      The harness covers the Go and C peers; the Swift, Kotlin and TypeScript pairing
+      code is not run against a flipped verdict.
+  - id: pairing-stores-only-if-both-accept
+    claim: >-
+      Only if both users accept does each side store a pairing record; a reject on
+      either side means neither stores anything.
+    attacker: "relay"
+    attack: >-
+      A relay or a rejecting user's peer ends up with a stored pairing record after a
+      rejected ceremony.
+    defence: >-
+      Each side stores only after its own verdict and the peer's verified verdict are
+      both accept (section 8.1 step 8, 8.6).
+    where:
+      - file: README.md
+        phrase: "Only if both accepted does each side store a pairing record"
+    checks:
+      - check: "go:pairing:TestRejectVerdictStoresNothing"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:cwire:TestPairingRejectStoresNothing"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "swift:PairingTests.testRejectStoresNothing"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "proverif:confirm:PV1"
+        red:
+          - kind: proverif-mutant
+            id: "M19"
+            lemma: "PV1"
+      - check: "proverif:confirm:PV2"
+        red:
+          - kind: proverif-mutant
+            id: "M19"
+            lemma: "PV2"
+    residue: "Kotlin and TypeScript have no reject test in the gate."
+  - id: token-single-use
+    claim: >-
+      A pairing token is single use: after the first pairing whose confirm record
+      verifies, the responder aborts every further handshake with the same psk.
+    attacker: "token-holder"
+    attack: "A second party with the token tries to pair after the genuine initiator."
+    defence: "The responder discards the psk once it is consumed (section 8.4)."
+    where:
+      - file: README.md
+        phrase: "The token is single use."
+    checks:
+      - check: "go:pairing:TestCeremonyEndToEnd"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      TestCeremonyEndToEnd asserts a second initiator fails, among other things;
+      ProVerif over-approximates single use (the responder accepts any number of
+      handshakes per psk). Go responder only.
+  - id: token-expiry-enforced
+    claim: "A pairing token carries an expiry that both sides enforce."
+    attacker: "token-holder"
+    attack: "A token is used after its expiry, from a stale QR code or a leaked copy."
+    defence: >-
+      The initiator refuses an expired token before any network I/O and the responder
+      enforces its own expiry whatever the token says (section 8.3).
+    where:
+      - file: README.md
+        phrase: "a one-time 32-byte psk, an expiry"
+    checks:
+      - check: "go:pairing:TestExpiredTokenFailsOnBothSides"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "swift:PairingTests.testExpiredTokenIsRefusedBeforeAnyIO"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      Expiry is not modelled symbolically. The C core's expiry timer was fixed in
+      65acf40 and has its own C test; it is not cited here because the test's name is
+      not in the log.
+  - id: confirmation-code
+    claim: >-
+      A 6-digit code from the final handshake hash is shown on both devices during
+      pairing, so the user can tell the device in their hand is the one that paired.
+    attacker: "token-holder"
+    attack: "A man in the middle pairs with each side separately and hopes the users do not notice."
+    defence: >-
+      Both sides derive the code from the final handshake hash, which differs between
+      two separate handshakes; the responder's user accepts only if the codes match
+      (section 8.5).
+    where:
+      - file: README.md
+        phrase: >-
+          a 6-digit code from the final handshake hash is shown on both devices during
+          pairing
+      - file: CLAUDE.md
+        phrase: "**Confirmation code:** 6 digits from the final handshake hash."
+    checks:
+      - check: "proverif:confirm:PV3"
+        red:
+          - kind: proverif-mutant
+            id: "M18"
+            lemma: "PV3"
+      - check: "swift:RelayE2ETests.testCrossLanguageConfirmationCode"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      The users must compare the codes. A 6-digit code collides by chance
+      (confirmation-code-collision-bound).
+  - id: confirmation-code-collision-bound
+    claim: "A real 6-digit confirmation code matches by chance with probability 10^-6 per ceremony."
+    attacker: "token-holder"
+    attack: >-
+      An attacker whose handshake differs from the initiator's hopes its code equals
+      the initiator's.
+    defence: >-
+      The code is a function of the final handshake hash, which the attacker cannot
+      see or retry within a ceremony.
+    where:
+      - file: SECURITY.md
+        phrase: "a real 6-digit code matches by chance with probability 10^-6 per ceremony"
+    check: none
+    reason: >-
+      Arithmetic plus an assumption: no test measures that the code is uniform over
+      10^6 values, and ProVerif treats the code as collision-free.
+    residue: >-
+      The probability applies if the code is a uniform function of the hash; neither
+      is tested.
+  - id: pairing-record-holds-no-private-key
+    claim: >-
+      A stored pairing record holds no private key: it holds the peer's static key and
+      the pairing secret.
+    attacker: "device-key"
+    attack: >-
+      An attacker who copies a pairing record from storage wants the device's static
+      private key.
+    defence: >-
+      The static private key stays in the identity (section 9); the record has no
+      field for it.
+    where:
+      - file: README.md
+        phrase: "The record holds no private key"
+    checks:
+      - check: "swift:PairingTests.testRecordHoldsNoPrivateKey"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      Checked in Swift only. The record does hold the pairing secret, which with the
+      peer's key is enough to impersonate this device to that peer only together with
+      the device's static key (endpoint-compromise-impersonation).
+  - id: no-kci
+    claim: >-
+      No key-compromise impersonation: with one party's static key and all its pairing
+      secrets leaked, the attacker still cannot pose as the other party to it.
+    attacker: "device-key"
+    attack: >-
+      An attacker holds A's static key and pairing secrets and tries to pose as B to A
+      (or B's, to B).
+    defence: >-
+      Message 2 needs B's static private key (se) and message 1 needs A's ephemeral
+      (section 6).
+    where:
+      - file: SECURITY.md
+        phrase: "no key-compromise impersonation"
+      - file: CLAUDE.md
+        phrase: "No key-compromise impersonation of the other party"
+    checks:
+      - check: "proverif:kci-a:KA1"
+        red:
+          - kind: proverif-mutant
+            id: "M20"
+            lemma: "KA1"
+      - check: "proverif:kci-b:KB1"
+        red:
+          - kind: proverif-mutant
+            id: "M21"
+            lemma: "KB1"
+    residue: >-
+      kci-a leaves out B's sessions with attacker devices (ProVerif does not finish);
+      the KAC1 mirror for B is not in kci-b. Only the scenarios in pigeon-v2.pvl's
+      list are modelled.
+  - id: kci-session-keys-secret
+    claim: >-
+      With one party compromised before a run, its session keys stay secret, and stay
+      secret when the other party's key leaks later.
+    attacker: "device-key"
+    attack: >-
+      An attacker holds one party's static key and pairing secrets, then the other
+      party's key later.
+    defence: "ee and se enter every session key (section 6.8)."
+    where:
+      - file: SECURITY.md
+        phrase: >-
+          its session keys stay secret, and stay secret when the other party's key
+          leaks later
+    checks:
+      - check: "proverif:kci-a:KA3a"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "KA3a"
+      - check: "proverif:kci-a:KA3b"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "KA3b"
+      - check: "proverif:kci-a:KA3c"
+        red:
+          - kind: proverif-mutant
+            id: "M5"
+            lemma: "KA3c"
+      - check: "proverif:kci-a:KA3d"
+        red:
+          - kind: proverif-mutant
+            id: "M5"
+            lemma: "KA3d"
+      - check: "proverif:kci-b:KB3a"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "KB3a"
+      - check: "proverif:kci-b:KB3b"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "KB3b"
+      - check: "proverif:kci-b:KB3c"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "KB3c"
+      - check: "proverif:kci-b:KB3d"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "KB3d"
+    residue: "Same limits as no-kci."
+  - id: endpoint-compromise-impersonation
+    claim: >-
+      Concession: an attacker with a device's static private key and its pairing
+      records can impersonate that device to its peers until they delete the records.
+    attacker: "device-key"
+    concession: true
+    attack: "A stolen device, or a copy of its key store."
+    defence: "None: deleting the record on the peer is the remedy (section 9)."
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "**Compromise of an endpoint.**"
+    checks:
+      - check: "proverif:kci-a:KAC1=false"
+        red:
+          - kind: none
+            reason: >-
+              An expected-false lemma: it is the demonstration that the property is
+              absent; no mutant makes it true.
+    residue: >-
+      KAC1 shows impersonation of A to B after A's key and pairing secrets leak; the
+      mirror for B is not modelled.
+  - id: one-of-two-secrets-cannot-handshake
+    claim: >-
+      With only a device's static private key, or only its pairing records, an
+      attacker cannot complete a session handshake.
+    attacker: "device-key"
+    attack: >-
+      A stolen static key without the pairing secrets, or stolen pairing records
+      without the static key.
+    defence: >-
+      A session handshake needs both: the static key for es/ss/se and the pairing
+      secret as the psk.
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "With only one of the two they cannot complete a session handshake."
+    checks:
+      - check: "ctest:test_noise.c:wrong psk fails message 2"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:cwire:TestWrongPairingSecretFails"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      Only the half 'static key without the pairing secret' (wrong psk) is tested.
+      'Pairing records without the static private key' has no test; ProVerif does not
+      model a static key leaked with the pairing secrets intact, or the reverse.
+  - id: record-layer-construction
+    claim: >-
+      Records are sealed with ChaCha20-Poly1305 under per-stream keys derived from the
+      handshake, with a sealed stream name, authenticated close records, and datagrams
+      under their own key with a replay window.
+    attacker: "network"
+    attack: >-
+      A network or relay attacker who could read or alter records because the
+      construction used one key, an unauthenticated type, or a plaintext name.
+    defence: "Section 11 and 12's key derivation and record format."
+    where:
+      - file: README.md
+        phrase: >-
+          with per-stream keys derived from the handshake, a sealed stream name,
+          authenticated close records, and datagrams under their own key with a replay
+          window
+      - file: CLAUDE.md
+        phrase: >-
+          **Record layer:** ChaCha20-Poly1305 with per-stream keys, sealed stream
+          names, authenticated close records, and datagrams under their own key with a
+          64-entry replay window.
+    checks:
+      - check: "ctest:test_record.c:KDF is HKDF-SHA256 with empty salt (independent libsodium oracle)"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_record.c:record = type || ChaChaPoly(key, 0^4||LE64(n), ad = type, p)"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_record.c:streams: first frame is LE64(N)||0x01||ct||tag; no name on the wire"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "proverif:records:RL1"
+        red:
+          - kind: proverif-mutant
+            id: "M11"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M12"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M13"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M14"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M15"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M17"
+            lemma: "RL1"
+      - check: "proverif:records:RL3"
+        red:
+          - kind: proverif-mutant
+            id: "M14"
+            lemma: "RL3"
+          - kind: proverif-mutant
+            id: "M16"
+            lemma: "RL3"
+    residue: >-
+      The record models have no counters or replay windows (the TLA+ models cover
+      them). The 64-entry window is checked by the window tests
+      (record-datagram-once).
+  - id: record-only-as-sealed
+    claim: >-
+      A stream record, close record or datagram is accepted only as the peer sealed
+      it, for that stream, direction, datagram channel and record type.
+    attacker: "relay"
+    attack: "A relay forges, flips, truncates, re-targets or injects records."
+    defence: >-
+      AEAD with the stream, direction and type bound into the key or the AAD (sections
+      11 and 12).
+    where:
+      - file: SECURITY.md
+        phrase: "a stream record, close record or datagram is accepted only as the peer sealed it"
+      - file: CLAUDE.md
+        phrase: >-
+          A record is accepted only for the stream, direction, channel and type its
+          sender sealed it for
+    checks:
+      - check: "proverif:records:RL1"
+        red:
+          - kind: proverif-mutant
+            id: "M11"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M12"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M13"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M14"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M15"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M17"
+            lemma: "RL1"
+      - check: "proverif:records:RL2"
+        red:
+          - kind: proverif-mutant
+            id: "M11"
+            lemma: "RL2"
+          - kind: proverif-mutant
+            id: "M12"
+            lemma: "RL2"
+          - kind: proverif-mutant
+            id: "M14"
+            lemma: "RL2"
+          - kind: proverif-mutant
+            id: "M15"
+            lemma: "RL2"
+      - check: "proverif:records:RL3"
+        red:
+          - kind: proverif-mutant
+            id: "M14"
+            lemma: "RL3"
+          - kind: proverif-mutant
+            id: "M16"
+            lemma: "RL3"
+      - check: "ctest:test_record.c:streams: a record whose tag fails aborts the whole session"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:c/test/csdke2e:TestTamper/flip-data/*"
+        red:
+          - kind: mutation
+            name: "record-tag-skip"
+            scenario: "flip-data/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamper/flip-tag/*"
+        red:
+          - kind: mutation
+            name: "record-tag-skip"
+            scenario: "flip-tag/b2c+c-c"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamper/truncate-data/*"
+        red:
+          - kind: mutation
+            name: "record-tag-skip"
+            scenario: "truncate-data/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamper/inject-data/*"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      Go and C peers in the harness; Swift, Kotlin and TypeScript clients run the
+      m2-dup scenarios only (TestTamperProcessClients).
+  - id: record-stream-in-order
+    claim: >-
+      A stream delivers an in-order prefix of what was sent: no record is skipped,
+      duplicated, reordered or replayed within a stream.
+    attacker: "network"
+    attack: "A network attacker drops, duplicates, reorders or replays a record within a stream."
+    defence: >-
+      A per-stream record counter in the nonce: the receiver accepts only the next
+      counter (section 11.2).
+    where:
+      - file: README.md
+        phrase: "a stream delivers an in-order prefix of what was sent"
+      - file: SECURITY.md
+        phrase: "streams deliver an in-order prefix"
+    checks:
+      - check: "tlc:RecordLayer:StreamInOrder"
+        red:
+          - kind: tlc-mutant
+            model: "RecordLayer"
+            invariant: "StreamInOrder"
+      - check: "ctest:test_record.c:record: a forged record at the expected counter leaves state alone"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:c/test/csdke2e:TestTamper/drop-data/*"
+        red:
+          - kind: mutation
+            name: "nonce-fixed"
+            scenario: "drop-data/b2c+c-c"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamper/dup-data/*"
+        red:
+          - kind: mutation
+            name: "nonce-fixed"
+            scenario: "dup-data/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamper/reorder-data/*"
+        red:
+          - kind: mutation
+            name: "nonce-fixed"
+            scenario: "reorder-data/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamper/replay-in-stream/*"
+        red:
+          - kind: mutation
+            name: "nonce-fixed"
+            scenario: "replay-in-stream/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+    residue: >-
+      TLA+ bounds are small (2 streams, 2 messages, 3 datagrams); abstractions
+      (symbolic AEAD, one direction) are listed at the top of RecordLayer.tla.
+  - id: record-clean-close
+    claim: >-
+      A stream ends cleanly only after the sender's authenticated close record: a FIN
+      without a close record is a truncation error, and a reset is a reset.
+    attacker: "relay"
+    attack: >-
+      A relay cuts a stream short with a FIN, a reset or a dropped close record so
+      that the receiver sees a complete stream.
+    defence: >-
+      The close record's type is in the AAD; the receiver reports EOF only after
+      verifying it (section 11.7).
+    where:
+      - file: README.md
+        phrase: "a FIN without a close record is `ErrStreamTruncated`"
+      - file: SECURITY.md
+        phrase: "so a truncated stream never reads as a clean close"
+      - file: docs/protocol-v2.md
+        phrase: >-
+          a close record ends a stream and a FIN without one is a truncation error
+          (section 11.7)
+    checks:
+      - check: "tlc:RecordLayer:CleanCloseOnlyAfterClose"
+        red:
+          - kind: tlc-mutant
+            model: "RecordLayer"
+            invariant: "CleanCloseOnlyAfterClose"
+      - check: "ctest:test_record.c:streams: close record = EOF; bare FIN = truncation; RESET = reset"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestStreamCloseIsEOFAndTruncationIsDistinct"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:cwire:TestStreamCloseIsEOFResetIsNot"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:c/test/csdke2e:TestTamper/drop-close/*"
+        red:
+          - kind: mutation
+            name: "fin-as-clean-close"
+            scenario: "drop-close/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamper/drop-tail/*"
+        red:
+          - kind: mutation
+            name: "fin-as-clean-close"
+            scenario: "drop-tail/b2c+c-c"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamper/fin-early/*"
+        red:
+          - kind: mutation
+            name: "fin-as-clean-close"
+            scenario: "fin-early/c2b+c-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamper/reset-stream/*"
+        red:
+          - kind: mutation
+            name: "reset-as-clean-close"
+            scenario: "reset-stream/b2c+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+    residue: >-
+      Go and C in the harness; the process clients cover Swift, Kotlin and TypeScript
+      only for the m2-dup scenarios.
+  - id: record-no-cross-stream
+    claim: >-
+      No record surfaces on another stream: a record spliced from one stream into
+      another is rejected.
+    attacker: "relay"
+    attack: "A relay copies or moves a frame from one stream to another."
+    defence: "The stream number is in every stream key (section 11.1)."
+    where:
+      - file: README.md
+        phrase: "that no record surfaces on another stream or channel"
+      - file: SECURITY.md
+        phrase: "no record on another stream or channel"
+    checks:
+      - check: "tlc:RecordLayer:NoCrossStream"
+        red:
+          - kind: tlc-mutant
+            model: "RecordLayer"
+            invariant: "NoCrossStream"
+      - check: "proverif:records:RL1"
+        red:
+          - kind: proverif-mutant
+            id: "M11"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M12"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M13"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M14"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M15"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M17"
+            lemma: "RL1"
+      - check: "ctest:test_record.c:streams: two streams with one name have unrelated keystreams"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:c/test/csdke2e:TestTamper/splice-copy/*"
+        red:
+          - kind: mutation
+            name: "stream-binding-dropped"
+            scenario: "splice-copy/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamper/splice-streams/*"
+        red:
+          - kind: mutation
+            name: "stream-binding-dropped"
+            scenario: "splice-streams/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: record-no-cross-channel
+    claim: >-
+      No datagram surfaces on another channel, and a datagram is not delivered as
+      another direction's.
+    attacker: "relay"
+    attack: "A relay moves a datagram between channels or reflects a peer's datagram back."
+    defence: >-
+      The channel ID is inside the sealed plaintext and the datagram key is
+      directional (section 12).
+    where:
+      - file: README.md
+        phrase: "that no record surfaces on another stream or channel"
+      - file: SECURITY.md
+        phrase: "no record on another stream or channel"
+    checks:
+      - check: "tlc:RecordLayer:NoCrossChannel"
+        red:
+          - kind: tlc-mutant
+            model: "RecordLayer"
+            invariant: "NoCrossChannel"
+      - check: "proverif:records:RL3"
+        red:
+          - kind: proverif-mutant
+            id: "M14"
+            lemma: "RL3"
+          - kind: proverif-mutant
+            id: "M16"
+            lemma: "RL3"
+      - check: "ctest:test_record.c:datagrams: invalid header or undeclared channel dropped after tag"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:c/test/csdke2e:TestTamper/baseline/*"
+        red:
+          - kind: mutation
+            name: "dg-channel-ignored"
+            scenario: "baseline/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+    residue: >-
+      The harness has no scenario that moves a datagram between channels; the mutation
+      shows the clean baseline workload notices a wrong channel.
+  - id: record-stream-opened-once
+    claim: >-
+      Each stream is opened once: a replayed first frame (a seen stream number) aborts
+      the session.
+    attacker: "relay"
+    attack: >-
+      A relay replays or clones a stream's open frame to make the receiver open a
+      second stream with old keys (audit H3).
+    defence: "The receiver refuses a stream number it has seen (section 11.6)."
+    where:
+      - file: README.md
+        phrase: "that a stream opens once and a datagram is delivered at most once"
+      - file: SECURITY.md
+        phrase: "each stream opened once"
+    checks:
+      - check: "tlc:RecordLayer:StreamOpenedOnce"
+        red:
+          - kind: tlc-mutant
+            model: "RecordLayer"
+            invariant: "StreamOpenedOnce"
+      - check: "ctest:test_record.c:streams: a replayed first frame (seen number) aborts the session"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:c/test/csdke2e:TestTamper/clone-open/*"
+        red:
+          - kind: mutation
+            name: "stale-stream-number"
+            scenario: "clone-open/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: record-datagram-once
+    claim: >-
+      Each datagram is delivered at most once: a duplicate, a replay within the
+      64-entry window and a replay older than the window are all dropped.
+    attacker: "network"
+    attack: "A network attacker duplicates or replays datagrams."
+    defence: "A 64-entry replay window over an explicit 64-bit sequence number (section 12.4)."
+    where:
+      - file: README.md
+        phrase: "a datagram is delivered at most once"
+      - file: SECURITY.md
+        phrase: "each datagram at most once"
+    checks:
+      - check: "tlc:RecordLayer:DatagramAtMostOnce"
+        red:
+          - kind: tlc-mutant
+            model: "RecordLayer"
+            invariant: "DatagramAtMostOnce"
+      - check: "ctest:test_record.c:datagrams: duplicates dropped; a forgery at the next seq is harmless"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_record.c:window: in-order, reordered, duplicate, too-old, 2^64-1"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_record.c:datagrams: reordered within 64 accepted; 64 behind dropped"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:c/test/csdke2e:TestTamper/dg-dup-all/*"
+        red:
+          - kind: mutation
+            name: "dg-window-skip"
+            scenario: "dg-dup-all/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamper/dg-replay-window/*"
+        red:
+          - kind: mutation
+            name: "dg-window-skip"
+            scenario: "dg-replay-window/b2c+c-c"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamper/dg-replay-old/*"
+        red:
+          - kind: mutation
+            name: "dg-window-too-old"
+            scenario: "dg-replay-old/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: record-window-authentic-only
+    claim: >-
+      Only an authentic datagram moves the replay window, and replay and counter state
+      change only after the tag verifies.
+    attacker: "network"
+    attack: >-
+      An attacker injects forged datagrams or records with high sequence numbers to
+      push the window past genuine traffic (audit M7).
+    defence: >-
+      Replay and counter state are committed only after the AEAD tag verifies
+      (sections 11.2, 11.6, 12.4).
+    where:
+      - file: README.md
+        phrase: "and that only authentic datagrams move the replay window"
+      - file: SECURITY.md
+        phrase: "only authentic datagrams move the replay window"
+      - file: docs/protocol-v2.md
+        phrase: "Replay and counter state change only after the tag verifies"
+    checks:
+      - check: "tlc:RecordLayer:WindowFollowsAccepted"
+        red:
+          - kind: tlc-mutant
+            model: "RecordLayer"
+            invariant: "WindowFollowsAccepted"
+      - check: "ctest:test_record.c:record: a forged record at the expected counter leaves state alone"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_record.c:datagrams: duplicates dropped; a forgery at the next seq is harmless"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:c/test/csdke2e:TestTamper/dg-inject/*"
+        red:
+          - kind: mutation
+            name: "dg-tag-skip"
+            scenario: "dg-inject/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamper/dg-flip-all/*"
+        red:
+          - kind: mutation
+            name: "dg-tag-skip"
+            scenario: "dg-flip-all/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+    residue: >-
+      The audit named four ports; the claim 'one implementation' (one-implementation)
+      is what makes the C tests cover them all.
+  - id: counters-never-overflow
+    claim: >-
+      A stream number, record counter or datagram sequence of 2^64-1 is rejected
+      before any arithmetic, so no increment overflows.
+    attacker: "hostile-input"
+    attack: >-
+      A peer sends the maximum counter to overflow an increment (audit M7: Swift
+      trapped on seq + 1).
+    defence: "Section 11.9 and 12.4: the maximum value is refused before use."
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "Sequence `2^64 − 1` is rejected before any arithmetic"
+    checks:
+      - check: "ctest:test_record.c:record: counter 2^64-1 is never used to seal or open"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_record.c:exhaustion: stream number and record counter 2^64-1 refused"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_record.c:exhaustion: datagram sequence 2^64-1 is never sent"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_record.c:window: in-order, reordered, duplicate, too-old, 2^64-1"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      C core only; the other SDKs run it, so the claim holds for them if 'one
+      implementation' does.
+  - id: datagram-header-sealed
+    claim: >-
+      The datagram channel ID and fragment header are inside the sealed plaintext; the
+      only cleartext is the sequence number.
+    attacker: "relay"
+    attack: "A relay rewrites a datagram's channel or fragment header (audit M4)."
+    defence: "Section 12.3: the header is part of the AEAD plaintext."
+    where:
+      - file: README.md
+        phrase: "with the channel ID inside the ciphertext"
+      - file: docs/protocol-v2.md
+        phrase: "The channel ID and fragment header are inside the sealed plaintext (section 12.3)"
+    checks:
+      - check: "proverif:records:RL3"
+        red:
+          - kind: proverif-mutant
+            id: "M14"
+            lemma: "RL3"
+          - kind: proverif-mutant
+            id: "M16"
+            lemma: "RL3"
+      - check: "ctest:test_record.c:datagrams: whole and split messages; header inside the plaintext"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: stream-name-sealed
+    claim: "A stream's name travels only inside its first sealed record."
+    attacker: "relay"
+    attack: "A relay reads or alters a stream's name on the wire."
+    defence: >-
+      The open record seals the name; the open frame carries only a stream number
+      (section 11.5).
+    where:
+      - file: README.md
+        phrase: "its name travels only inside its first sealed record"
+    checks:
+      - check: "go:.:TestV2NoPlaintextIdentityRouteOrNameOnTheWire"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_record.c:streams: first frame is LE64(N)||0x01||ct||tag; no name on the wire"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: "The stream number, record types and sizes stay visible (relay-sees-metadata)."
+  - id: stream-keys-distinct
+    claim: >-
+      Stream keys derive from the opener role and a stream number the opener never
+      reuses; the name is not a key input, so two streams with one name have unrelated
+      keys.
+    attacker: "relay"
+    attack: >-
+      A relay (or a buggy sender) causes a key and nonce to be reused across streams
+      (audit H3).
+    defence: "Section 11.1: KDF over role and number; the receiver refuses a number it has seen."
+    where:
+      - file: docs/protocol-v2.md
+        phrase: >-
+          Stream keys derive from opener role and a stream number that the opener
+          never reuses
+    checks:
+      - check: "proverif:records:RL1"
+        red:
+          - kind: proverif-mutant
+            id: "M11"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M12"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M13"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M14"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M15"
+            lemma: "RL1"
+          - kind: proverif-mutant
+            id: "M17"
+            lemma: "RL1"
+      - check: "proverif:records:RL2"
+        red:
+          - kind: proverif-mutant
+            id: "M11"
+            lemma: "RL2"
+          - kind: proverif-mutant
+            id: "M12"
+            lemma: "RL2"
+          - kind: proverif-mutant
+            id: "M14"
+            lemma: "RL2"
+          - kind: proverif-mutant
+            id: "M15"
+            lemma: "RL2"
+      - check: "ctest:test_record.c:streams: two streams with one name have unrelated keystreams"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:c/test/csdke2e:TestInteropSameNameStreams"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: stream-name-limits
+    claim: >-
+      Stream names over 64 bytes (or invalid) are refused with an error before
+      anything is sent; there is no unencrypted fallback.
+    attacker: "hostile-input"
+    attack: "A name that makes key derivation fail and falls back to plaintext (audit M1)."
+    defence: >-
+      The name is not a KDF input; the open path refuses an invalid name first
+      (section 11.5).
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "Names over 64 bytes are refused with an error before anything is sent"
+    checks:
+      - check: "ctest:test_record.c:streams: invalid names return PIGEON_ERR_NAME and send nothing"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_record.c:names: 1..64 bytes of UTF-8; reserved names need the 0x00 prefix"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestOpenStreamRefusesInvalidNames"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: reserved-names-sealed
+    claim: >-
+      Reserved names, go-away included, travel only inside the sealed open record, so
+      a plaintext header cannot trigger them.
+    attacker: "relay"
+    attack: >-
+      A relay injects a go-away or other reserved control by forging a plaintext
+      header (audit M6).
+    defence: "Section 11.5: reserved names are accepted only from a verified open record."
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "Reserved names, go-away included, travel only inside the sealed open record"
+    checks:
+      - check: "ctest:test_record.c:streams: a reserved name with no handler is reset, not delivered"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_record.c:names: 1..64 bytes of UTF-8; reserved names need the 0x00 prefix"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: data-after-close-aborts
+    claim: "Bytes after a stream's close record abort the session."
+    attacker: "relay"
+    attack: "A relay replays data after a close record."
+    defence: >-
+      The receiver reads on to the FIN after the close record and aborts if anything
+      follows (section 11.7).
+    where:
+      - file: README.md
+        phrase: "bytes after it abort the session"
+    checks:
+      - check: "go:cwire:TestBytesAfterCloseRecordAbortTheSession"
+        red:
+          - kind: commit
+            commit: "b8ddf6d"
+            quote: "cwire: no read after the close record: TestBytesAfterCloseRecordAbortTheSession"
+      - check: "ctest:test_record.c:streams: data after close, non-empty close, unknown type all abort"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:c/test/csdke2e:TestTamper/data-after-close/*"
+        red:
+          - kind: mutation
+            name: "data-after-close-ignored"
+            scenario: "data-after-close/c2b+c-c"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: session-close-authenticated
+    claim: >-
+      A session closes with a sealed record on the primary stream; a forged close
+      record or a missing one is not mistaken for a clean end.
+    attacker: "relay"
+    attack: "A relay forges a close record, or drops it so the session looks cleanly ended."
+    defence: "Section 13: the close record is sealed and authenticated; a lost one is an error."
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "Session close is a sealed record on the primary stream (section 13)."
+    checks:
+      - check: "go:.:TestSessionCloseIsCleanThroughTheRelay"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:c/test/csdke2e:TestTamper/close-flip/*"
+        red:
+          - kind: mutation
+            name: "close-unchecked"
+            scenario: "close-flip/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamper/close-drop/*"
+        red:
+          - kind: mutation
+            name: "lost-as-clean-close"
+            scenario: "close-drop/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: session-only-from-handshake
+    claim: >-
+      A session can only be built from a completed handshake, and send and receive
+      keys always come from the two distinct directional outputs of the handshake
+      split.
+    attacker: "hostile-input"
+    attack: >-
+      An integration passes the same key for both directions (audit H4: Swift keyed
+      both directions with one key).
+    defence: >-
+      The C core builds a session only from a finished handshake result (sections 2
+      and 6.8).
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "a session can only be built from a completed handshake"
+    checks:
+      - check: "ctest:test_record.c:session: built only from a finished handshake, once per result"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "proverif:records:RL1"
+        red:
+          - kind: proverif-mutant
+            id: "M14"
+            lemma: "RL1"
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: no-raw-key-api
+    claim: "No public API of any SDK takes raw keys, and there is no plaintext session mode."
+    attacker: "hostile-input"
+    attack: >-
+      An application (or a future change) builds a session from raw keys, or sends
+      application data unencrypted.
+    defence: "The public APIs take identities and pairing records only (sections 2, 4, 11.4)."
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "No API accepts raw keys (section 2)."
+    check: none
+    reason: >-
+      An absence of an API is not decided by any test or script: only reading the
+      public API surfaces of the five SDKs shows it.
+    residue: >-
+      The C core's session constructor is tested (session-only-from-handshake); the
+      Go, Swift, Kotlin and TypeScript surfaces are not.
+  - id: no-unencrypted-mode
+    claim: >-
+      There is no unencrypted mode: Connect and Register run the protocol v2
+      handshake, and every stream record and datagram is sealed by the C core.
+    attacker: "network"
+    attack: "A configuration, fallback or bug sends application data in the clear."
+    defence: "The only session constructor runs the handshake (section 4, 11.4)."
+    where:
+      - file: README.md
+        phrase: "There is no separate encryption step and no unencrypted mode"
+      - file: CLAUDE.md
+        phrase: "every record sealed by the C core's v2 record layer (no unencrypted mode)"
+    checks:
+      - check: "go:.:TestV2NoPlaintextIdentityRouteOrNameOnTheWire"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      The test shows no application payload appears in the clear in one Go-to-Go
+      session; it cannot show that no code path offers an unencrypted mode. The Swift
+      PigeonConn pipe is out of scope (pigeonconn-no-application-data).
+  - id: peer-id-from-authenticated-key
+    claim: >-
+      Each side computes the peer's instance ID from the authenticated static key, and
+      the relay instance ID is bound into the handshake prologue.
+    attacker: "relay"
+    attack: >-
+      A relay rewrites the instance ID on the wire to make a peer believe it talks to
+      someone else (audit M3).
+    defence: >-
+      The static key is the identity; the prologue includes the relay instance ID
+      (sections 3 and 6.3).
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "Each side computes the peer instance ID from the authenticated static key"
+    checks:
+      - check: "ctest:test_pigeon.c:session handshake: route, peer IDs and a stream (v2)"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "ctest:test_noise.c:wrong prologue fails message 1"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:cwire:TestAcceptRefusesMismatchedRecord"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "web:wasm.test.ts:derives the instance ID from the public key (protocol-v2 section 3)"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: session-reports-authenticated-peer
+    claim: >-
+      v2 tells the application which paired peer it is talking to; what that peer may
+      do is the application's decision.
+    attacker: "hostile-input"
+    attack: "An application trusts a peer identity the protocol did not authenticate."
+    defence: >-
+      The session exposes the peer's instance ID computed from its authenticated
+      static key.
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "v2 tells the application which paired peer it is talking to"
+    checks:
+      - check: "ctest:test_pigeon.c:session handshake: route, peer IDs and a stream (v2)"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:cwire:TestAcceptUnknownPeer"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: "Authorisation is out of scope (host-side-and-application-out-of-scope)."
+  - id: one-implementation
+    claim: >-
+      The handshake and record layer exist once, in the C core; Go (cgo), Swift,
+      Kotlin (JNI) and TypeScript (WebAssembly) all run it.
+    attacker: "assurance"
+    attack: "Four ports of the crypto that disagree or each carry their own bugs (audit M7, M9)."
+    defence: "One C implementation behind cgo, CPigeon, JNI and WebAssembly."
+    where:
+      - file: README.md
+        phrase: "the handshake and record layer exist once, in the C core"
+      - file: docs/protocol-v2.md
+        phrase: "One implementation, in the C core (section 2)."
+    check: none
+    reason: >-
+      No test or script asserts that no second handshake or AEAD implementation exists
+      in Go, Swift, Kotlin or TypeScript; the journey shows only that the SDKs agree
+      on the wire.
+    residue: >-
+      Interoperation (journey-every-sdk) is evidence the ports agree, not that they
+      are ports of one source.
+  - id: typescript-runs-c-core
+    claim: >-
+      TypeScript runs the C core as WebAssembly, so each stream has its own key and a
+      sealed name and datagrams have their own key.
+    attacker: "assurance"
+    attack: >-
+      A separate TypeScript crypto implementation (audit M9) with plaintext names and
+      shared keys.
+    defence: "The web SDK loads the committed WASM build of the C core (🎯T73.9)."
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "TS runs the C core as WebAssembly (decision 6, 🎯T73.9)."
+    checks:
+      - check: "web:wasm.test.ts:were built from the current C core and shim (else run `make wasm`)"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "web:vectors.test.ts:vector 2 (flynn) replays byte for byte"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "journey:^PASS sdk=typescript "
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: "That the TypeScript source contains no other crypto is not checked."
+  - id: relay-tls-verified-by-default
+    claim: >-
+      Every SDK verifies the relay's certificate chain and host by default, before the
+      greeting (which carries the bearer token) is sent.
+    attacker: "network"
+    attack: >-
+      A network attacker presents a self-signed or wrong-host certificate for the
+      relay to steal the bearer token or terminate the connection (audit H2).
+    defence: >-
+      Default TLS config verifies the chain and host; a client that cannot verify
+      sends no greeting (section 4.1).
+    where:
+      - file: README.md
+        phrase: "Every SDK verifies the relay's certificate and host by default"
+      - file: CLAUDE.md
+        phrase: "every SDK verifies the relay's certificate chain and host by default"
+      - file: SECURITY.md
+        phrase: >-
+          a default-config client refuses a self-signed relay and a trusted
+          certificate for the wrong host, and sends no greeting
+    checks:
+      - check: "go:.:TestGoDefaultTLSRefusesUntrustedRelay"
+        red:
+          - kind: commit
+            commit: "407de6d"
+            quote: "it fails under that plant"
+      - check: "go:.:TestGoDefaultTLSRefusesUntrustedRelayWebTransport"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestGoRefusesWrongHost"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestGoTrustsGivenCA"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:pairing:TestPairingDefaultTLSRefusesUntrustedRelay"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:c/test/csdke2e:TestCVerifyRefusesUntrustedRelay"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:c/test/csdke2e:TestCVerifyRefusesWrongHost"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:c/test/csdke2e:TestCVerifyRefusesWrongHostName"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "swift:RelayE2ETests.testDefaultTLSRefusesUntrustedRelay"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "kotlin:RelayTLSVerificationTest.defaultTLSRefusesAnUntrustedRelay"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      TypeScript has no default-TLS test (a browser verifies by itself; the node
+      transport used in tests is plain TCP). The platform trust stores (Security
+      framework, Android CA store) are exercised only by the device oracle, which is
+      not in the gate. The live-relay check (TestCVerifyLiveRelay) runs after each
+      deploy.
+  - id: e2e-independent-of-relay-tls
+    claim: >-
+      The end-to-end guarantees do not depend on TLS to the relay (relay TLS protects
+      the bearer token and relay authentication).
+    attacker: "network"
+    attack: "An attacker defeats or strips TLS to the relay."
+    defence: >-
+      The handshake and records authenticate and encrypt end to end; the symbolic
+      attacker controls the whole network.
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "v2's end-to-end guarantees do not depend on it, but relay admission does"
+    checks:
+      - check: "proverif:session:L1a"
+        red:
+          - kind: proverif-mutant
+            id: "M1"
+            lemma: "L1a"
+      - check: "proverif:session:L2"
+        red:
+          - kind: proverif-mutant
+            id: "M2"
+            lemma: "L2"
+    residue: >-
+      The models give the attacker the whole network, so they do not model TLS at all;
+      they show the guarantees hold without it. Relay admission and the bearer token
+      do depend on TLS.
+  - id: relay-auth-key-holder
+    claim: >-
+      Each register or listen the relay accepts for a key-derived instance ID matches
+      a distinct proof by the key's holder for that challenge and role: a stranger
+      cannot register or listen as someone else's instance.
+    attacker: "stranger"
+    attack: >-
+      A stranger who knows a victim's instance ID registers or parks a listen to squat
+      or hijack it.
+    defence: >-
+      A relay-auth proof (an HMAC tag keyed from the endpoint's private key over the
+      challenge and role) is required (section 5).
+    where:
+      - file: SECURITY.md
+        phrase: >-
+          each register or listen the relay accepts for a key-derived instance ID
+          matches a distinct proof by the key's holder for that challenge and role
+      - file: CLAUDE.md
+        phrase: "Injective agreement with the key holder on role, ID and challenge (RA1)"
+    checks:
+      - check: "proverif:relayauth:RA1"
+        red:
+          - kind: proverif-mutant
+            id: "M7"
+            lemma: "RA1"
+          - kind: proverif-mutant
+            id: "M8"
+            lemma: "RA1"
+          - kind: proverif-mutant
+            id: "M9"
+            lemma: "RA1"
+          - kind: proverif-mutant
+            id: "M10"
+            lemma: "RA1"
+      - check: "go:.:TestRelayAuthRegisterWithoutKeyRefused"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestRelayAuthListenWithoutKeyRefused"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestRelayAuthProofBinding"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestRelayAuthVector"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:c/test/csdke2e:TestCSDKRegisterRefusesWrongKey"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestHubRegisterRejectsLiveIDHijack"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      Bearer tokens, deadlines and the relay-assigned listen capability are absent
+      from the model.
+  - id: relay-auth-bound-to-connection
+    claim: >-
+      The relay-auth proof covers the TLS exporter of its connection, so a relay the
+      endpoint also uses cannot forward another relay's challenge and register or
+      listen as the endpoint there.
+    attacker: "other-relay"
+    attack: >-
+      Relay X, which an endpoint also uses, opens its own connection to relay Y and
+      forwards Y's challenge to the endpoint to obtain a proof.
+    defence: >-
+      The tag covers the TLS exporter of the connection it is sent on, so a proof made
+      on a connection to X fails at Y (🎯T97.15, section 5.3).
+    where:
+      - file: SECURITY.md
+        phrase: "the proof covers the TLS exporter of its connection"
+      - file: CLAUDE.md
+        phrase: "the proof covers the TLS exporter of its connection"
+    checks:
+      - check: "proverif:relayauth:RC1"
+        red:
+          - kind: proverif-mutant
+            id: "M22"
+            lemma: "RC1"
+      - check: "go:.:TestRelayAuthProofBoundToConnection"
+        red:
+          - kind: commit
+            commit: "90f4b8f"
+            quote: "G1 relayAuthTag skips E"
+      - check: "go:c/test/csdke2e:TestCSDKRelayAuthProofBoundToConnection"
+        red:
+          - kind: commit
+            commit: "90f4b8f"
+            quote: "G1 relayAuthTag skips E"
+    residue: >-
+      The model assumes TLS 1.3 gives every handshake its own exporter. Browser
+      clients cannot read an exporter, so the binding is not available to them.
+  - id: connect-admission-binds-challenge
+    claim: >-
+      The backend admits a session message 1 only if a holder of a key it is paired
+      with made it, for that very relay challenge; a captured message 1 is never
+      admitted under another challenge.
+    attacker: "stranger"
+    attack: "A stranger, or a relay replaying a captured message 1, tries to be admitted."
+    defence: >-
+      Message 1's payload starts with the relay's fresh challenge R; the backend
+      decrypts it, checks R and looks up a pairing record before the relay matches a
+      listen (section 5.5).
+    where:
+      - file: SECURITY.md
+        phrase: >-
+          the backend admits a session message 1 only if a holder of a key it is
+          paired with made it, for that very relay challenge
+      - file: CLAUDE.md
+        phrase: >-
+          The backend admits a session message 1 only from a holder of a paired key,
+          for that relay challenge R (AD1)
+    checks:
+      - check: "proverif:admission:AD1"
+        red:
+          - kind: proverif-mutant
+            id: "M23"
+            lemma: "AD1"
+          - kind: proverif-mutant
+            id: "M24"
+            lemma: "AD1"
+      - check: "proverif:admission:AD2"
+        red:
+          - kind: proverif-mutant
+            id: "M23"
+            lemma: "AD2"
+      - check: "go:.:TestAdmissionRefusals"
+        red:
+          - kind: commit
+            commit: "666c9e9"
+            quote: "M1 backend check disabled"
+      - check: "go:.:TestAdmissionBackendVerdicts"
+        red:
+          - kind: commit
+            commit: "666c9e9"
+            quote: "M3 verdict delivered to any pending seq"
+      - check: "go:.:TestV2UnknownClientRefused"
+        red:
+          - kind: commit
+            commit: "666c9e9"
+            quote: "TestV2UnknownClientRefused\n  red"
+      - check: "ctest:test_pigeon.c:admission: session check admits only a paired message 1 under its own R"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      Only the backend's check is modelled; the relay's own matching is in
+      stranger-holds-no-listen.
+  - id: stranger-holds-no-listen
+    claim: >-
+      A connect occupies a backend's listen only after the backend has admitted its
+      message 1, so a stranger cannot hold listens by connecting and staying silent or
+      sending garbage.
+    attacker: "stranger"
+    attack: >-
+      A stranger (or 24 of them) connects and stays silent or sends garbage, to
+      exhaust the backend's parked listens.
+    defence: >-
+      The relay matches a listen only after the backend admits message 1 (section
+      5.5); silent connects time out.
+    where:
+      - file: docs/protocol-v2.md
+        phrase: >-
+          A connect occupies a backend's listen only after the backend has admitted
+          its message 1
+    checks:
+      - check: "go:.:TestRelaySilentConnectHoldsNoListen"
+        red:
+          - kind: commit
+            commit: "666c9e9"
+            quote: "M1 backend check disabled"
+      - check: "go:.:TestAdmissionFlood"
+        red:
+          - kind: commit
+            commit: "666c9e9"
+            quote: "TestAdmissionFlood (24 strangers on both transports"
+      - check: "go:.:TestAdmissionFloodRelayBinary"
+        red:
+          - kind: commit
+            commit: "b255258"
+            quote: "Listener.admit returning true -> TestAdmissionFloodRelayBinary red"
+      - check: "go:.:TestAdmissionRelayChecksLength"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      A flood from many validated addresses can still crowd out clients
+      (many-source-flood-crowds-out-clients).
+  - id: admission-not-bound-to-relay-connection
+    claim: >-
+      Concession: admission is not bound to the relay connection; a relay X a client
+      connects through can spend relay Y's challenge and gains one admitted connect at
+      Y per genuine connect, and nothing else.
+    attacker: "other-relay"
+    concession: true
+    attack: >-
+      Relay X opens its own connect to the backend's instance at Y, gives the client
+      Y's challenge as its own, and forwards the client's message 1 to Y.
+    defence: >-
+      None for the admitted connect. X gains no data, no pairing and no session:
+      message 2 and everything after are keyed by keys X never has.
+    where:
+      - file: SECURITY.md
+        phrase: >-
+          Admission is not bound to the relay connection, and section 18 concedes what
+          follows
+      - file: docs/protocol-v2.md
+        phrase: "**Admission is not bound to the relay connection (accepted).**"
+    checks:
+      - check: "proverif:admission:AX1=false"
+        red:
+          - kind: none
+            reason: >-
+              An expected-false lemma: it is the demonstration that the property is
+              absent; no mutant makes it true.
+      - check: "proverif:admission:AX2"
+        red:
+          - kind: proverif-mutant
+            id: "M25"
+            lemma: "AX2"
+    residue: >-
+      Binding R to the TLS connection would remove it, but a browser client has no TLS
+      exporter, so the binding could not be mandatory.
+  - id: relay-greeting-bounded
+    claim: >-
+      A new connection has GreetingTimeout (10 s) to send a greeting of at most
+      MaxGreetingSize (4 KiB), and at most MaxHandshaking connections may be in the
+      greeting or key-proof phase at once.
+    attacker: "stranger"
+    attack: >-
+      A stranger opens connections and stays silent, or sends a huge greeting, to
+      exhaust the relay.
+    defence: "Relay limits (pigeon.RelayLimits)."
+    where:
+      - file: docs/protocol-v2.md
+        phrase: >-
+          a new connection has `GreetingTimeout` (10 s) to send a greeting of at most
+          `MaxGreetingSize` (4 KiB)
+    checks:
+      - check: "go:.:TestRelayGreetingDeadline"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestRelayGreetingSizeCap"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestRelayHandshakingCeiling"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      Defaults are not tested against the documented numbers (10 s, 4 KiB) except by
+      reading the limits' defaults.
+  - id: relay-ceilings
+    claim: >-
+      Instances, parked listens (per instance and in total), connects waiting for a
+      listen (per instance and in total) and admitted connects each have a ceiling,
+      beyond which requests are refused rather than queued.
+    attacker: "stranger"
+    attack: "A stranger registers, parks or connects without end."
+    defence: "Hub and relay ceilings (pigeon.RelayLimits)."
+    where:
+      - file: docs/protocol-v2.md
+        phrase: >-
+          instances, parked listens (per instance and in total), connects waiting for
+          a listen (per instance and in total) and admitted connects each have a
+          ceiling
+    checks:
+      - check: "go:.:TestHubInstanceCeiling"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestHubListenCeilings"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestHubWaiterCeilings"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestRelayInstanceCeiling"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestRelayBridgeCeiling"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: relay-instance-id-validated
+    claim: "Every role on both transports checks the instance ID (1 to 64 base64url characters)."
+    attacker: "stranger"
+    attack: "A stranger sends an oversized or malformed instance ID."
+    defence: "The relay refuses an invalid ID in every role."
+    where:
+      - file: docs/protocol-v2.md
+        phrase: >-
+          every role on both transports checks the instance ID (1 to 64 base64url
+          characters)
+    checks:
+      - check: "go:.:TestValidInstanceID"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestHubRefusesInvalidInstanceID"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestRelayRefusesInvalidInstanceID"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: relay-per-source-limit
+    claim: >-
+      Each source (an IPv4 address or an IPv6 /64) may hold at most MaxPerSource
+      connections that have not yet passed their key proof or admission.
+    attacker: "stranger"
+    attack: "One host opens many unauthenticated connections."
+    defence: "A per-source limit; for a tunnelled connection the real TCP peer is counted."
+    where:
+      - file: docs/protocol-v2.md
+        phrase: >-
+          Each source (an IPv4 address or an IPv6 /64) may hold at most `MaxPerSource`
+          connections
+    checks:
+      - check: "go:.:TestAdmissionPerSourceLimit"
+        red:
+          - kind: commit
+            commit: "666c9e9"
+            quote: "TestAdmissionPerSourceLimit"
+      - check: "go:.:TestSourceLimitCountsTunnelPeers"
+        red:
+          - kind: commit
+            commit: "825ab02"
+            quote: "QUIC server no longer resolves -> TestSourceLimitCountsTunnelPeers\nred"
+    residue: "IPv6 /64 grouping and IPv4 are not distinguished by a test of their own."
+  - id: relay-validates-source-with-retry
+    claim: >-
+      Both relay listeners validate a source address with a QUIC Retry before doing
+      any handshake work for it.
+    attacker: "network"
+    attack: "A spoofed-source flood or an amplification attack."
+    defence: "Retry on the first Initial from an unvalidated source (🎯T97.7)."
+    where:
+      - file: docs/protocol-v2.md
+        phrase: >-
+          both listeners validate a source address with a QUIC Retry before doing any
+          handshake work for it
+    checks:
+      - check: "go:.:TestListenersValidateSourceAddresses"
+        red:
+          - kind: commit
+            commit: "726eb01"
+            quote: "Mutation M15 (validateEverySource returns false)"
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: availability-errors-not-silence
+    claim: >-
+      A relay or network that drops, delays, resets or truncates traffic turns that
+      into errors (truncation, reset, timeout, session lost), never into data the
+      application mistakes for complete.
+    attacker: "relay"
+    attack: "A relay drops, truncates, resets or delays frames."
+    defence: "Authenticated close records, counters and deadlines (sections 11.7, 13, 14)."
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "v2 turns that into errors (truncation, reset, timeout, session lost)"
+    checks:
+      - check: "go:c/test/csdke2e:TestTamper/drop-tail/*"
+        red:
+          - kind: mutation
+            name: "fin-as-clean-close"
+            scenario: "drop-tail/b2c+c-c"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamper/drop-close/*"
+        red:
+          - kind: mutation
+            name: "fin-as-clean-close"
+            scenario: "drop-close/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamper/reset-stream/*"
+        red:
+          - kind: mutation
+            name: "reset-as-clean-close"
+            scenario: "reset-stream/b2c+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamper/delay-long/*"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:c/test/csdke2e:TestTamper/close-drop/*"
+        red:
+          - kind: mutation
+            name: "lost-as-clean-close"
+            scenario: "close-drop/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestCTransportIdleTimeoutDropsSilentPeer"
+        red:
+          - kind: commit
+            commit: "bd8540c"
+            quote: "Mutation seen red with the fix removed: no max_idle_timeout"
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: availability-not-protected
+    claim: >-
+      Concession: the relay or the network can drop, delay, reset or truncate
+      anything; v2 cannot prevent it.
+    attacker: "relay"
+    concession: true
+    attack: "Any relay or network denial of service."
+    defence: "None."
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "**Availability.** The relay or the network can drop, delay, reset"
+    check: none
+    reason: "An absence of protection: there is nothing to check."
+    residue: "See availability-errors-not-silence for what v2 does promise."
+  - id: relay-can-deny-service
+    claim: "Concession: a relay the backend is registered with can still deny service."
+    attacker: "relay"
+    concession: true
+    attack: "The relay refuses or stalls connects."
+    defence: "None."
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "A relay the backend is registered with can still deny service"
+    check: none
+    reason: "An absence of protection: there is nothing to check."
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: many-source-flood-crowds-out-clients
+    claim: >-
+      Concession: a flood from many validated addresses can exceed an instance's
+      pending-admit ceiling and crowd out its clients; each attempt costs the backend
+      one small frame and one or two DH operations.
+    attacker: "stranger"
+    concession: true
+    attack: "A botnet of validated addresses sends admission attempts for a known instance ID."
+    defence: >-
+      Per-source limits bound one address only; only relay-side verification would
+      stop it, and was rejected.
+    where:
+      - file: docs/protocol-v2.md
+        phrase: >-
+          a flood from many validated addresses can still exceed an instance's
+          pending-admit ceiling
+    check: none
+    reason: >-
+      An absence of protection. TestAdmissionFlood shows a paired client served under
+      24 strangers on a loopback host, which says nothing about many addresses.
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: instance-existence-oracle
+    claim: >-
+      Concession: an unknown instance ID is refused at once and a registered one gets
+      a challenge, so a stranger can test whether an instance exists.
+    attacker: "stranger"
+    concession: true
+    attack: "A stranger probes instance IDs."
+    defence: "None."
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "The existence oracle is unchanged"
+    check: none
+    reason: "An absence of protection: there is nothing to check."
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: relay-sees-metadata
+    claim: >-
+      Concession: the relay sees instance IDs, addresses and their changes, connection
+      times, the size, timing and direction of every frame and datagram, stream
+      numbers, record types, datagram sequence numbers and which connections are
+      pairing ceremonies.
+    attacker: "relay"
+    concession: true
+    attack: "The relay observes and records traffic metadata."
+    defence: >-
+      None; the initiator's static key is encrypted, so the relay does not learn which
+      paired client connects except through network metadata.
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "**Metadata the relay sees.**"
+      - file: README.md
+        phrase: >-
+          It does see metadata (instance IDs, addresses, timing and sizes) and can
+          drop or delay traffic
+    check: none
+    reason: >-
+      An absence of protection: there is nothing to check.
+      TestV2NoPlaintextIdentityRouteOrNameOnTheWire shows the route, names, IDs and
+      payloads are not visible, which is the complement.
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: c-core-memory-safety
+    claim: >-
+      Concession: a memory-safety bug in the C core affects every SDK; fuzzing under
+      sanitizers is the mitigation, not a removal of the risk.
+    attacker: "hostile-input"
+    concession: true
+    attack: "A peer or relay sends bytes that corrupt the C core's memory."
+    defence: >-
+      Fuzzing (fuzz-c-core), the surface check (fuzz-surface-covered) and sanitizer
+      test runs.
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "**Memory safety of the C core.**"
+    checks:
+      - check: "fuzz:record"
+        red:
+          - kind: none
+            reason: >-
+              A fuzz harness has no planted defect: it goes red only on a crash it
+              finds, and none is recorded for it.
+      - check: "fuzz:session_handshake"
+        red:
+          - kind: none
+            reason: >-
+              A fuzz harness has no planted defect: it goes red only on a crash it
+              finds, and none is recorded for it.
+      - check: "fuzz:stateful"
+        red:
+          - kind: commit
+            commit: "c7c3c15"
+            quote: "Mutations (shown red, then restored"
+    residue: >-
+      The parsers inside the vendored ngtcp2 and OpenSSL are not fuzzed here, nor
+      Apple's Security.framework evaluation.
+  - id: host-side-and-application-out-of-scope
+    claim: >-
+      Concession: host-side attacks (side channels, debuggers, malicious peripherals,
+      process memory) and application-level authorisation are out of scope.
+    attacker: "assurance"
+    concession: true
+    attack: "An attacker on the device, or an application that trusts the wrong peer."
+    defence: "None."
+    where:
+      - file: docs/protocol-v2.md
+        phrase: "**Host-side attacks.**"
+    check: none
+    reason: "An absence of protection: there is nothing to check."
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: lan-no-attacker-path
+    claim: "A session never moves to a LAN path the attacker terminates."
+    attacker: "relay"
+    attack: >-
+      An attacker on the relay or the LAN answers for the offered address, or dials
+      the backend's LAN listener, to become the session's path.
+    defence: >-
+      The backend accepts a LAN connection only after the offered challenge, sealed on
+      the session, is proven (🎯T48, 🎯T97.2).
+    where:
+      - file: README.md
+        phrase: "that the session never moves to a path the attacker terminates"
+    checks:
+      - check: "tlc:LANPath:NoAttackerPath"
+        red:
+          - kind: tlc-mutant
+            model: "LANPath"
+            invariant: "NoAttackerPath"
+      - check: "go:.:TestLANWrongChallengeKeepsPendingEntry"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: "The model is small (2 attacker dials); the Go and C code are not model-checked."
+  - id: lan-challenge-secret
+    claim: >-
+      The backend's LAN challenge never reaches the attacker: the client pins the LAN
+      server's certificate to the hash in the sealed offer and sends the challenge
+      only to it.
+    attacker: "relay"
+    attack: "An attacker stands up its own LAN server at the offered address."
+    defence: "Certificate pinning to the offer's hash (README LAN Upgrade)."
+    where:
+      - file: README.md
+        phrase: "that the backend's challenge never reaches the attacker"
+      - file: README.md
+        phrase: "dials the LAN server with its certificate pinned to the offer's hash"
+    checks:
+      - check: "tlc:LANPath:ChallengeSecret"
+        red:
+          - kind: tlc-mutant
+            model: "LANPath"
+            invariant: "ChallengeSecret"
+      - check: "go:.:TestLANDialChecksOfferedCertHash"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:c/test/csdke2e:TestCClientLANRefusesUnpinnedServer"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: lan-no-silent-path
+    claim: "A client is never left on a direct connection nobody serves."
+    attacker: "relay"
+    attack: >-
+      A verified LAN connection handed over after the offer gave up is left open with
+      no owner.
+    defence: "The hand-off never orphans a connection (found by TLC, fixed 2026-12)."
+    where:
+      - file: README.md
+        phrase: "that a client is never left on a direct connection nobody serves"
+    checks:
+      - check: "tlc:LANPath:NoSilentPath"
+        red:
+          - kind: tlc-mutant
+            model: "LANPath"
+            invariant: "NoSilentPath"
+      - check: "go:.:TestLANHandoffNeverOrphansAConnection"
+        red:
+          - kind: commit
+            commit: "1d7c40d"
+            quote: "seen red on two mutations"
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: peer-held-resources-bounded
+    claim: >-
+      What a paired peer can make a session hold is bounded: at most the QUIC
+      allowance of 100 incoming streams open at once and, of the streams no
+      AcceptStream has asked for, at most one per name parked for two seconds, the
+      rest reset at once.
+    attacker: "hostile-input"
+    attack: "A paired peer opens streams and never finishes them, or opens streams nobody accepts."
+    defence: "Per-name parking cap and rendezvous timeout in the Go session."
+    where:
+      - file: README.md
+        phrase: "What a paired peer can make a session hold is bounded"
+    checks:
+      - check: "go:.:TestE2EWhatAPeerCanMakeASessionHold"
+        red:
+          - kind: commit
+            commit: "25c4c76"
+            quote: "Mutation: no per-name cap in\ndeliverIncomingStream fails it"
+      - check: "go:.:TestDeliverIncomingStreamCapsPerName"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestDeliverIncomingStreamExpiresUnmatched"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      The bound is checked for the Go session; Swift, Kotlin and C have their own
+      stream-release tests but not this bound.
+  - id: stream-allowlist
+    claim: >-
+      RegisterArgs.Streams and ConnectArgs.Streams, if non-empty, allowlist accepted
+      stream names; undeclared opens are reset immediately.
+    attacker: "hostile-input"
+    attack: "A peer opens a stream named something the application did not declare."
+    defence: "The session resets undeclared opens."
+    where:
+      - file: README.md
+        phrase: "allowlists accepted names — undeclared opens reset immediately"
+    checks:
+      - check: "go:.:TestE2EStreamAdmissionAllowlist"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:.:TestDeliverIncomingStreamRespectsAllowlist"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: journey-every-sdk
+    claim: >-
+      Every SDK runs the full journey against a Go backend through the relay binary,
+      and a replayed session and a one-byte handshake tamper at the relay position are
+      rejected; every client verifies the relay's certificate and host.
+    attacker: "relay"
+    attack: "A relay position that replays a session or flips one byte of a handshake message."
+    defence: "Admission and the handshake's authentication (see replay-never-accepted)."
+    where:
+      - file: SECURITY.md
+        phrase: "`make journey` runs every SDK against a Go backend through the relay binary"
+    checks:
+      - check: "journey:^PASS sdk=go "
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "journey:^PASS sdk=c "
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "journey:^PASS sdk=swift "
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "journey:^PASS sdk=kotlin "
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "journey:^PASS sdk=typescript "
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "journey:^PASS relay-position replay refused at admission"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "journey:^PASS relay-position tamper message 1 "
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "journey:^PASS relay-position tamper message 2 "
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:cmd/pigeon-journey:TestSkipIsAFailure"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: >-
+      A byte flip is tried at one position per message; the tamper harness
+      (misbehaving-relay-handled) covers more.
+  - id: shipped-relay-has-no-tamper-code
+    claim: >-
+      The shipped relay has no tamper-relay code: the misbehaving bridge exists only
+      in a build with the pigeon_tamper tag.
+    attacker: "build"
+    attack: "A hostile bridge compiled into the relay that users run."
+    defence: "The tamper relay is tag-gated; a test builds the shipped relay and rejects the seam."
+    where:
+      - file: CLAUDE.md
+        phrase: "The shipped relay has no such code (`cmd/pigeon/seams_test.go` proves it)."
+    checks:
+      - check: "go:cmd/pigeon:TestShippedRelayHasNoTamperSeam"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:cmd/pigeon:TestNoUntaggedCodeSetsTheBridgeTap"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: misbehaving-relay-handled
+    claim: >-
+      Against a relay that drops, duplicates, reorders, delays, truncates, flips,
+      injects, splices, replays, ends and resets frames, every SDK delivers what was
+      sent or ends as section 14 says.
+    attacker: "relay"
+    attack: >-
+      A relay (the tag-gated tamper relay stands for it) misbehaves in every way the
+      harness knows.
+    defence: "The record layer, the handshake and the lifecycle rules (sections 11-14)."
+    where:
+      - file: CLAUDE.md
+        phrase: "A relay built with `-tags pigeon_tamper`"
+    checks:
+      - check: "go:c/test/csdke2e:TestTamper/*"
+        red:
+          - kind: mutation
+            name: "dg-window-skip"
+            scenario: "dg-dup-all/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+          - kind: mutation
+            name: "record-tag-skip"
+            scenario: "flip-data/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+          - kind: mutation
+            name: "nonce-fixed"
+            scenario: "dup-data/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+          - kind: mutation
+            name: "fin-as-clean-close"
+            scenario: "fin-early/c2b+c-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamperPairing/*"
+        red:
+          - kind: mutation
+            name: "pairing-verdict-unchecked"
+            scenario: "pair-responder-verdict-flip/go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+          - kind: mutation
+            name: "noise-tag-skip"
+            scenario: "m1-flip/c2b+go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamperReplaySession/*"
+        red:
+          - kind: mutation
+            name: "confirm-unchecked"
+            scenario: "replay-session/go-go"
+            commit: "8a73e34"
+            quote: "All 17 went red"
+      - check: "go:c/test/csdke2e:TestTamperLANDatagrams/*"
+        red:
+          - kind: none
+            reason: >-
+              No red run of this check is recorded: no commit message names a defect
+              planted to make it fail, and the gate has no mutant for it.
+      - check: "go:c/test/csdke2e:TestTamperProcessClients/*"
+        red:
+          - kind: commit
+            commit: "a0846b5"
+            quote: "tamper-clients m2-dup/b2c: no startWatcher (Kotlin) or no watcher\n  (Swift) turns every Swift and Kotlin run red"
+    residue: >-
+      The Go and C peers get every class; the TypeScript, Swift and Kotlin clients get
+      the m2-dup session classes. The harness's oracle is the harness author's reading
+      of section 14.
+  - id: tamper-mutations-red
+    claim: >-
+      `make tamper-mutations` plants one defect per tamper class in the C core and
+      requires the harness to go red.
+    attacker: "assurance"
+    attack: "A tamper harness that cannot fail."
+    defence: "A mutation runner (c/test/csdke2e/mutate) with a green control run."
+    where:
+      - file: CLAUDE.md
+        phrase: >-
+          `make tamper-mutations` plants one defect per tamper class in the C core and
+          requires the harness to go red.
+    check: none
+    reason: >-
+      make tamper-mutations is excluded from the gate
+      (scripts/test-target-exclusions.txt: it edits c/src) and from CI; its red run is
+      recorded only in the message of commit 8a73e34 ('All 17 went red').
+    residue: >-
+      The 17 mutations are cited as red runs of the tamper checks above; whether they
+      still go red is never re-checked.
+  - id: tlc-vacuity-gate
+    claim: >-
+      No TLC model passes unless the run also reaches every state of every honest
+      actor and the premise of every checked implication, and the gate rejects the
+      March 2026 model that TLC passed vacuously.
+    attacker: "assurance"
+    attack: "An invariant that passes because the states it talks about never happen."
+    defence: >-
+      cmd/tlcgate runs the model and its witnesses in one TLC run; the March 2026
+      fixture must be rejected.
+    where:
+      - file: CLAUDE.md
+        phrase: "The gate must reject the March 2026 pairing model"
+      - file: README.md
+        phrase: >-
+          passes only if the run also reaches every state of every actor and the
+          premise of every checked implication
+    checks:
+      - check: "script:scripts/ci-run-tlc.sh:tlc:^tlcgate: \\w+: passed, not vacuous$"
+        red:
+          - kind: log
+            step: "tlc"
+            pattern: "rejected as vacuous, as it must"
+      - check: "script:scripts/ci-run-tlc.sh:tlc:^tlc: 5 models passed the vacuity gate; the March 2026 model was rejected"
+        red:
+          - kind: log
+            step: "tlc"
+            pattern: "rejected as vacuous, as it must"
+    residue: "The gate's own unit tests (cmd/tlcgate) skip under -short and are not cited."
+  - id: tlc-mutants-red
+    claim: >-
+      Each TLC model has a mutant, made fresh from the spec, that TLC must reject, so
+      a run that cannot go red fails.
+    attacker: "assurance"
+    attack: "A model checker run that cannot fail."
+    defence: "scripts/ci-run-tlc.sh check_mutant for each invariant."
+    where:
+      - file: CLAUDE.md
+        phrase: >-
+          Each model also has a mutant made from the spec that must violate a named
+          invariant
+      - file: README.md
+        phrase: >-
+          Each run is paired with a mutant of its model, made fresh from the generated
+          spec, that TLC must reject
+    checks:
+      - check: "script:scripts/ci-run-tlc.sh:tlc:^tlc: \\d+ models passed the vacuity gate; the March 2026 model was rejected; \\d+ mutants failed as they must$"
+        red:
+          - kind: log
+            step: "tlc"
+            pattern: "^tlc: \\d+ models passed the vacuity gate"
+    residue: >-
+      The generated lifecycle models have only three mutants
+      (HonestPairingMatchesCodes, BackoffResetsOnSuccess twice); the invariants of
+      those models that are not named in check_mutant have no mutant. They make no
+      security claim.
+  - id: proverif-mutants-falsify
+    claim: >-
+      Every ProVerif lemma expected true is the target of at least one mutant of the
+      model that must falsify it, and every mutant does.
+    attacker: "assurance"
+    attack: "A symbolic proof that holds because the lemma is vacuous."
+    defence: >-
+      scripts/formal-proverif.sh builds each mutant by sed and requires false on every
+      target lemma.
+    where:
+      - file: SECURITY.md
+        phrase: "every lemma is also run against a mutant of the model that must falsify it"
+      - file: README.md
+        phrase: "Each lemma is also run against a mutant of the model that must falsify it."
+    checks:
+      - check: "script:scripts/formal-proverif.sh:proverif:^formal-proverif: all lemmas proved; every mutant falsifies its target$"
+        red:
+          - kind: log
+            step: "proverif"
+            pattern: "^  ok   M\\d+ "
+    residue: >-
+      A mutant is a one-line edit made by the same author; whether it is the right
+      defect is judged by reading.
+  - id: fuzz-c-core
+    claim: >-
+      The C core is fuzzed under AddressSanitizer and UndefinedBehaviorSanitizer with
+      libFuzzer, one harness per attack-surface group, and pull-request CI replays the
+      checked-in corpus.
+    attacker: "hostile-input"
+    attack: >-
+      Hostile bytes from a peer, the relay or the network reaching a decoder, a record
+      open, a handshake read, the greeting readers, the LAN offer parser, the ngtcp2
+      callbacks or the TLS trust inputs.
+    defence: >-
+      Harnesses in c/fuzz/ replay a corpus on every gate run (make
+      check-fuzz-coverage) and run nightly for 30 minutes each.
+    where:
+      - file: SECURITY.md
+        phrase: >-
+          The C core is fuzzed under AddressSanitizer and UndefinedBehaviorSanitizer
+          with libFuzzer
+    checks:
+      - check: "fuzz:noise"
+        red:
+          - kind: none
+            reason: >-
+              A fuzz harness has no planted defect: it goes red only on a crash it
+              finds, and none is recorded for it.
+      - check: "fuzz:pairing_codec"
+        red:
+          - kind: none
+            reason: >-
+              A fuzz harness has no planted defect: it goes red only on a crash it
+              finds, and none is recorded for it.
+      - check: "fuzz:session_handshake"
+        red:
+          - kind: none
+            reason: >-
+              A fuzz harness has no planted defect: it goes red only on a crash it
+              finds, and none is recorded for it.
+      - check: "fuzz:pairing_ceremony"
+        red:
+          - kind: none
+            reason: >-
+              A fuzz harness has no planted defect: it goes red only on a crash it
+              finds, and none is recorded for it.
+      - check: "fuzz:admission"
+        red:
+          - kind: none
+            reason: >-
+              A fuzz harness has no planted defect: it goes red only on a crash it
+              finds, and none is recorded for it.
+      - check: "fuzz:record"
+        red:
+          - kind: none
+            reason: >-
+              A fuzz harness has no planted defect: it goes red only on a crash it
+              finds, and none is recorded for it.
+      - check: "fuzz:wire"
+        red:
+          - kind: none
+            reason: >-
+              A fuzz harness has no planted defect: it goes red only on a crash it
+              finds, and none is recorded for it.
+      - check: "fuzz:ngtcp2_recv"
+        red:
+          - kind: none
+            reason: >-
+              A fuzz harness has no planted defect: it goes red only on a crash it
+              finds, and none is recorded for it.
+      - check: "fuzz:trust"
+        red:
+          - kind: none
+            reason: >-
+              A fuzz harness has no planted defect: it goes red only on a crash it
+              finds, and none is recorded for it.
+      - check: "fuzz:lan_offer"
+        red:
+          - kind: none
+            reason: >-
+              A fuzz harness has no planted defect: it goes red only on a crash it
+              finds, and none is recorded for it.
+      - check: "fuzz:stateful"
+        red:
+          - kind: commit
+            commit: "c7c3c15"
+            quote: "Mutations (shown red, then restored"
+    residue: >-
+      The gate replays the corpus; it does not fuzz. The nightly deep run
+      (fuzz-deep.yml) is not part of the gate. Parsers inside the vendored ngtcp2 and
+      OpenSSL, and Apple's Security.framework trust evaluation, are not fuzzed here.
+  - id: fuzz-surface-covered
+    claim: >-
+      Every C entry point that parses or acts on bytes from a peer or the relay has a
+      fuzz harness, or an exception with a reason.
+    attacker: "assurance"
+    attack: "A new decoder or callback that no harness reaches."
+    defence: >-
+      scripts/check-fuzz-surface.py derives the entry points from the source and fails
+      when one has no harness.
+    where:
+      - file: SECURITY.md
+        phrase: "`scripts/check-fuzz-surface.py` derives every C entry point that"
+    checks:
+      - check: "script:scripts/check-fuzz-surface.py:c-security:^check-fuzz-surface: \\d+ entry points, \\d+ fuzzed, \\d+ excluded with a reason$"
+        red:
+          - kind: commit
+            commit: "1f5b72a"
+            quote: "Mutations (each shown red, then restored)"
+    residue: >-
+      The 26 excluded entry points are listed with reasons in
+      c/fuzz/surface-exclusions.txt; whether each reason is sound is a judgement.
+  - id: fuzz-stateful-real-cipher
+    claim: >-
+      c/fuzz/fuzz_stateful.c builds two sessions with the real handshake and ciphers,
+      puts the fuzzer between them (drop, duplicate, reorder, truncate, flip, splice)
+      and asserts what each side delivers against sections 11 and 12.
+    attacker: "relay"
+    attack: "A fuzzer-driven relay between two real sessions."
+    defence: "The harness's oracle checks delivery against the record-layer rules."
+    where:
+      - file: SECURITY.md
+        phrase: >-
+          `c/fuzz/fuzz_stateful.c` does not: it builds two sessions with the real
+          handshake and ciphers
+    checks:
+      - check: "fuzz:stateful"
+        red:
+          - kind: commit
+            commit: "c7c3c15"
+            quote: "Mutations (shown red, then restored"
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: fuzz-coverage-ratchet
+    claim: >-
+      Line and branch coverage of c/src under the fuzz corpus is measured per file and
+      ratcheted in both directions.
+    attacker: "assurance"
+    attack: "Corpus or harness decay that silently stops reaching code."
+    defence: "scripts/fuzz-coverage.py check against c/fuzz/coverage-baseline.txt."
+    where:
+      - file: SECURITY.md
+        phrase: "`scripts/fuzz-coverage.py` measures line and branch coverage of"
+    checks:
+      - check: "script:scripts/fuzz-coverage.py:c-security:^fuzz-coverage: real: lines .* at the baseline$"
+        red:
+          - kind: commit
+            commit: "8a1c7c5"
+            quote: "Mutations (each shown red; the baseline run itself is green)"
+      - check: "script:scripts/fuzz-coverage.py:c-security:^fuzz-coverage: identity: lines .* at the baseline$"
+        red:
+          - kind: commit
+            commit: "8a1c7c5"
+            quote: "Mutations (each shown red; the baseline run itself is green)"
+    residue: >-
+      The baseline is tied to a toolchain and host; it runs in make bullseye on the
+      maintainer's machine, not in CI.
+  - id: constant-time-comparisons
+    claim: "The C sources contain no variable-time comparison of secret data."
+    attacker: "network"
+    attack: "A timing attack on a tag, key or MAC comparison."
+    defence: "scripts/check-secrets.py fails on a variable-time comparison."
+    where:
+      - file: SECURITY.md
+        phrase: "`scripts/check-secrets.py` fails on a variable-time comparison in the C sources"
+    checks:
+      - check: "script:scripts/check-secrets.py:c-security:^check-secrets: \\d+ key-holding structs wiped, no variable-time comparison"
+        red:
+          - kind: commit
+            commit: "7e3ed56"
+            quote: "Mutations (each shown red, then restored)"
+    residue: >-
+      A source scan of the C sources; the vendored libsodium and OpenSSL are not
+      scanned; compiler-introduced variable time is not detected.
+  - id: key-material-wiped
+    claim: >-
+      A struct holding key material is wiped by its free or close path, and a local
+      key buffer is wiped on every exit path.
+    attacker: "assurance"
+    attack: "Key material left in freed or stack memory."
+    defence: "scripts/check-secrets.py checks structs and exit paths."
+    where:
+      - file: SECURITY.md
+        phrase: >-
+          on a struct holding key material that its free or close path does not wipe,
+          and on a local key buffer that some exit path does not wipe
+    checks:
+      - check: "script:scripts/check-secrets.py:c-security:every key-holding local wiped on every exit path$"
+        red:
+          - kind: commit
+            commit: "7e3ed56"
+            quote: "Mutations (each shown red, then restored)"
+    residue: >-
+      Wiping the C core's memory does not wipe copies the SDKs make (Go, Swift, Kotlin
+      and TypeScript hold identities; see IdentityWipeTest and the Swift identity
+      tests). Host-side memory attacks are out of scope.
+  - id: hardening-inspector-fails-on-missing-flag
+    claim: >-
+      scripts/check-hardening.py fails on each missing hardening property: its own
+      tests build files with each flag removed.
+    attacker: "assurance"
+    attack: "A hardening inspector that cannot fail."
+    defence: "scripts/tests/test_check_hardening.py."
+    where:
+      - file: SECURITY.md
+        phrase: "its own tests build files with each flag removed"
+    checks:
+      - check: "script:scripts/tests/test_check_hardening.py:c-security:^Ran \\d+ tests in [\\d.]+s$"
+        red:
+          - kind: log
+            step: "c-security"
+            pattern: "^Ran \\d+ tests in [\\d.]+s$"
+    residue: >-
+      This shows the inspector can fail, not that the shipped binaries pass
+      (shipped-builds-hardened).
+  - id: shipped-builds-hardened
+    claim: >-
+      The built relay binaries, the core's object code, libpigeon.a and the Android
+      .so files have stack protection, fortified libc calls, full RELRO, PIE and a
+      non-executable stack where the platform has them.
+    attacker: "build"
+    attack: "A binary built without the hardening flags."
+    defence: >-
+      scripts/check-hardening.py inspects the built artifacts (make check-hardening,
+      CI's hardening job).
+    where:
+      - file: SECURITY.md
+        phrase: "`scripts/check-hardening.py` inspects the built relay binaries"
+    check: none
+    reason: >-
+      The inspection of the built artifacts runs in CI's hardening job and in `make
+      check-hardening`; neither is a step of make bullseye, so the gate holds no log
+      that shows it ran.
+    residue: "Its own tests (hardening-inspector-fails-on-missing-flag) run in the gate."
+  - id: pigeonconn-no-application-data
+    claim: >-
+      The deprecated, unencrypted Swift PigeonConn relay pipe (backend side only:
+      register and listen) carries no application data.
+    attacker: "network"
+    attack: "An application that uses the unencrypted pipe for data."
+    defence: "It is deprecated and documented as carrying none; it cannot produce a message 1."
+    where:
+      - file: SECURITY.md
+        phrase: "the deprecated, unencrypted Swift `PigeonConn` relay pipe"
+    check: none
+    reason: >-
+      Only a documentation lint (TestENT008PigeonConnExplicitlyDeprecated) touches it;
+      nothing tests that no application data flows through the pipe.
+    residue: "Out of scope in SECURITY.md."
+  - id: release-checksums-and-provenance
+    claim: >-
+      Every GitHub release after v0.36.0 carries SHA256SUMS over its relay tarballs,
+      and each tarball and SHA256SUMS has a GitHub build provenance attestation.
+    attacker: "build"
+    attack: "A tampered release artifact, or one built outside the release workflow."
+    defence: >-
+      The release workflow publishes SHA256SUMS and Sigstore-signed attestations
+      (README, Verifying a release).
+    where:
+      - file: README.md
+        phrase: "Every GitHub release after v0.36.0 carries `SHA256SUMS` over its relay tarballs"
+    check: none
+    reason: >-
+      Only an actual release run decides it; no test or script in the gate reads the
+      release workflow's output.
+    residue: >-
+      The Homebrew formula and the Android AAR are not covered by an attestation, as
+      the README says.
+  - id: relay-image-hardened
+    claim: >-
+      The relay image is a static binary on distroless (base images pinned by digest,
+      no shell) running as uid 65532 with a read-only-capable root filesystem.
+    attacker: "build"
+    attack: "A relay image with a shell, a root user or unpinned base images."
+    defence: "The Dockerfile and the CI image checks (hardening job, image-scan)."
+    where:
+      - file: README.md
+        phrase: "The image is a static binary on distroless"
+    check: none
+    reason: >-
+      The image is built and inspected only in CI (the hardening and image-scan jobs);
+      make bullseye holds no log of either.
+    residue: "Nothing beyond the limits stated in the claim."
+  - id: vendored-sources-pinned
+    claim: >-
+      Every vendor build script refuses to build unless the submodule gitlink, the
+      checked-out commit and the pin all agree and no tracked file differs.
+    attacker: "build"
+    attack: "A vendored library (libsodium, OpenSSL, ngtcp2) swapped for a modified one."
+    defence: >-
+      c/vendor/pins.txt and the build scripts' checks; go run ./scripts/vendorosv
+      checks the pins against OSV weekly.
+    where:
+      - file: README.md
+        phrase: >-
+          Every vendor build script (`c/vendor/build.sh`, `build-android.sh`,
+          `build-ios.sh`) refuses to build unless the submodule gitlink, the
+          checked-out commit and the pin all agree
+    check: none
+    reason: >-
+      No test plants a mismatch to show a build script refuses;
+      scripts/check-pinned-refs.sh checks CI and release references, not the vendor
+      scripts.
+    residue: "Nothing beyond the limits stated in the claim."
