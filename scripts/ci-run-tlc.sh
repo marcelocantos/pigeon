@@ -123,9 +123,18 @@ check_mutant LANPath NoAttackerPath \
 # C does not check the certificate against the offer's hash: it sends the
 # challenge to the attacker's server.
 check_mutant LANPath ChallengeSecret 'CertMatches(server) == server = "B"' 'CertMatches(server) == TRUE'
-# A connection handed over after offerLAN gave up is left open with no
-# owner (the Go backend before 2026-12).
+# A connection the session refuses is confirmed to the client and left
+# open with no owner (the Go backend before 2026-12 did this to one handed
+# over after offerLAN gave up).
 check_mutant LANPath NoSilentPath \
-    '![i].send = "closed"] \* late hand-off' '![i].send = "orphaned"] \* late hand-off'
+    '![i].send = "closed"] \* late hand-off' '![i].send = "orphaned", ![i].ok = TRUE] \* late hand-off'
+# 🎯T97.18. B closes its relay carrier a grace period after its own swap,
+# with C still on the relay (the Go backend before 2026-12-11).
+check_mutant LANPath NoSelfInflictedLoss \
+    "/\\ faulted' = (faulted \\/ c_carrier = Relay) \\* B's bound" "/\\ UNCHANGED faulted \\* B's bound"
+# "ok" is written when the challenge matches, before the session has
+# swapped: C swaps and closes its relay carrier under a backend still on it.
+check_mutant LANPath NoSelfInflictedLoss \
+    '![i].send = "verified"]' '![i].send = "verified", ![i].ok = TRUE]'
 
 echo "tlc: ${#models[@]} models passed the vacuity gate; the March 2026 model was rejected; ${#mutants[@]} mutants failed as they must"

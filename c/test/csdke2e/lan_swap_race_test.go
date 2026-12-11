@@ -5,31 +5,26 @@
 
 package csdke2e
 
-// 🎯T99: a KNOWN PRODUCT DEFECT, pinned so it cannot go unnoticed or be
-// mistaken for a harness flake.
+// 🎯T97.18: a session survives a LAN upgrade over a slow LAN path.
 //
-// lan_upgrade.go: the backend swaps its session onto the LAN connection the
-// moment the client's challenge verifies, and closes its relay carrier
-// lanSwapGrace (50 ms) later, whatever the client has done. The client swaps
-// when the backend's "ok" reaches it over the LAN path. If that takes longer
-// than the grace (a lossy or slow LAN path: any one-way delay over 50 ms),
-// the relay ends the client's relay connection first, the client's session
-// reads the end of its primary stream before it has swapped, and declares
-// itself lost, although the LAN connection is verified and the swap
-// completes a moment later. The backend is lost with it when the client
-// closes. TestTamperLANDatagrams/extreme/go-go meets this about one run in
-// ten on a busy machine (30% loss and reordering on the LAN path delay the
-// "ok" past 50 ms); on a quiet one it passes.
+// Until 2026-12-11 the backend swapped onto the LAN connection when the
+// client's challenge verified and closed its relay carrier 50 ms later,
+// whatever the client had done; the client swaps when "ok" reaches it over
+// the LAN path. With any one-way delay over 50 ms the relay ended the
+// client's relay connection first, the client read the end of its primary
+// stream before it had swapped and reported the session lost, and the
+// backend was lost with it. TestTamperLANDatagrams/extreme met that about
+// one run in ten on a busy machine. This test's first form pinned the
+// defect (commit e60fb9f): with a 100 ms path the session was lost every
+// time.
 //
-// This test makes the delay deterministic: a LAN path with 100 ms one way and
-// no loss. It asserts that the session is lost, which is the defect. When the
-// defect is fixed (the relay carrier outlives a swap that is still under way,
-// or the session survives the end of a carrier it is about to leave) this
-// test fails: delete it, and the lossy-LAN scenario then passes reliably.
+// Now the backend is on the LAN connection before "ok" is written, and
+// keeps its relay carrier until the client has left the relay (or
+// lanUpgradeTimeout). The client leaves the relay 50 ms after its own
+// swap, which the backend, already swapped, must not read as loss.
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -39,7 +34,7 @@ import (
 	"github.com/marcelocantos/pigeon/faultproxy"
 )
 
-func TestTamperKnownDefectSlowLANPath(t *testing.T) {
+func TestTamperSlowLANPathKeepsTheSession(t *testing.T) {
 	relay := startTamperRelay(t)
 	bond := mintInteropBond(t, t.TempDir(), relay.url, "lanslow")
 
@@ -48,6 +43,8 @@ func TestTamperKnownDefectSlowLANPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lan.Close()
+	// 100 ms each way and no loss: "ok" reaches the client 100 ms after
+	// the backend wrote it, twice the old grace.
 	proxy, err := faultproxy.New(lan.Addr(), &faultproxy.Profile{Latency: 100 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
@@ -55,7 +52,7 @@ func TestTamperKnownDefectSlowLANPath(t *testing.T) {
 	defer proxy.Close()
 	lan.SetAdvertisedAddr(proxy.Addr())
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	l, _, err := pigeon.Register(ctx, &pigeon.RegisterArgs{
 		Identity: bond.backendID,
@@ -65,7 +62,7 @@ func TestTamperKnownDefectSlowLANPath(t *testing.T) {
 			}
 			return nil, fmt.Errorf("unknown client %s", peer)
 		},
-		Relay: relay.url, TLS: clientTLS(t), LAN: lan,
+		Relay: relay.url, TLS: clientTLS(t), Datagrams: wlDgIDs, Streams: wlAllStreams, LAN: lan,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -81,26 +78,66 @@ func TestTamperKnownDefectSlowLANPath(t *testing.T) {
 		}
 	}()
 
-	sess, err := pigeon.Connect(ctx, &pigeon.ConnectArgs{Record: bond.clientGo, Identity: bond.clientID, TLS: clientTLS(t), PreferLAN: true})
+	sess, err := pigeon.Connect(ctx, &pigeon.ConnectArgs{Record: bond.clientGo, Identity: bond.clientID, TLS: clientTLS(t), Datagrams: wlDgIDs, PreferLAN: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sess.Close()
+	var back *pigeon.Session
+	select {
+	case back = <-accepted:
+	case <-ctx.Done():
+		t.Fatal("the backend never accepted the session")
+	}
+	defer back.Close()
 
-	// The client moves to the LAN path or its session ends, whichever comes
-	// first; wait for the session's fate after the move.
 	select {
 	case <-sess.LANReady():
 	case <-sess.Done():
+		t.Fatalf("the client's session ended before it moved to the LAN path: %v", sess.Err())
 	case <-time.After(15 * time.Second):
-		t.Fatal("the session neither moved to the LAN path nor ended")
+		t.Fatal("the client neither moved to the LAN path nor ended")
 	}
+	// Past both sides' grace, the client's close of its relay carrier and
+	// the relay's teardown of the backend's.
 	select {
 	case <-sess.Done():
-		if err := sess.Err(); !errors.Is(err, pigeon.ErrSessionLost) {
-			t.Fatalf("the session ended %v, want lost (the known defect)", err)
-		}
+		t.Fatalf("the client's session ended after the move (UsingLAN=%v): %v", sess.UsingLAN(), sess.Err())
+	case <-back.Done():
+		t.Fatalf("the backend's session ended after the move (UsingLAN=%v): %v", back.UsingLAN(), back.Err())
 	case <-time.After(3 * time.Second):
-		t.Fatalf("the session survived a LAN path with 100 ms one-way delay (UsingLAN=%v): the defect in lan_upgrade.go is fixed; delete this test", sess.UsingLAN())
+	}
+	if !sess.UsingLAN() || !back.UsingLAN() {
+		t.Fatalf("not both on the LAN path: client %v, backend %v", sess.UsingLAN(), back.UsingLAN())
+	}
+
+	// The session works on the LAN path, and ends cleanly on it.
+	cli, resp := &wlog{side: "client"}, &wlog{side: "responder"}
+	respDone := make(chan struct{})
+	go func() {
+		defer close(respDone)
+		runWorkload(false, &goPeer{back}, resp, defaultBudget)
+	}()
+	runWorkload(true, &goPeer{sess}, cli, defaultBudget)
+	select {
+	case <-respDone:
+	case <-ctx.Done():
+		t.Fatal("the backend's workload never finished")
+	}
+	for _, d := range []struct {
+		name     string
+		from, to *wlog
+	}{{"client to backend", cli, resp}, {"backend to client", resp, cli}} {
+		if g, s := deliveredStreams(d.from, d.to); g != s || s == 0 {
+			t.Errorf("%s: delivered %d of %d stream messages on the LAN path", d.name, g, s)
+		}
+	}
+	for _, who := range []*wlog{cli, resp} {
+		if k := who.first("SESSION", ""); !cleanSession(k) {
+			t.Errorf("%s session ended %q, want a clean close", who.side, k)
+		}
+	}
+	if t.Failed() {
+		t.Logf("logs:\n%s%s", cli.dump(), resp.dump())
 	}
 }

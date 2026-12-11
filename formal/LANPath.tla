@@ -17,10 +17,19 @@
 \* address, refuses a server whose certificate does not hash to the
 \* offer's, sends {challenge, instance ID} on the direct connection and
 \* waits for "ok". B's LAN server consumes the pending entry only on a
-\* matching challenge, writes "ok", then hands the connection to the
-\* session, which swaps its carrier to it. C swaps when "ok" arrives.
-\* Each side then closes its relay carrier. Each side gives up after a
-\* timeout and stays on the relay; there is one offer per session.
+\* matching challenge, hands the connection to the session, which swaps
+\* its carrier to it, and only then writes "ok". C swaps when "ok"
+\* arrives and then closes its relay carrier: "ok" says B is already off
+\* the relay. B keeps its relay carrier until the relay connection has
+\* ended or lanUpgradeTimeout has passed since its swap: until "ok"
+\* reaches C, C is on the relay. Each side gives up after a timeout and
+\* stays on the relay; there is one offer per session.
+\*
+\* Until 2026-12-11 (🎯T97.18) "ok" was written before the hand-off and
+\* each side closed its relay carrier 50 ms after its own swap, so a side
+\* that swapped first could end the relay connection under the other,
+\* which reported the session lost. NoSelfInflictedLoss is that property;
+\* both old behaviours are its mutants in scripts/ci-run-tlc.sh.
 \*
 \* The attacker. It carries the relay (it can withhold the offer, or cut
 \* the relay connection) and it is on the LAN: it can make C's dial land
@@ -43,6 +52,13 @@
 \* - Timeouts, the swap grace period and QUIC idle timeouts are
 \*   nondeterministic steps. Closing a carrier is noticed by the side
 \*   that holds the other end, which then reports the session lost.
+\* - faulted records that something outside the two SDKs went wrong: the
+\*   attacker cut a connection, C gave up waiting for "ok", or B's bound
+\*   ran out with C still on the relay. It is history, read only by
+\*   NoSelfInflictedLoss.
+\* - A close record sent on the relay's primary stream between the two
+\*   swaps is not modelled (the receiver reads the old primary stream for
+\*   50 ms after its swap, then the new one).
 \* - Traffic is not modelled record by record: once a side's carrier is a
 \*   connection, its streams and datagrams travel on it. Replays of
 \*   records across carriers meet the per-session windows that
@@ -70,10 +86,12 @@ ConnIDs == 1..(1 + MaxAttackerDials)  \* 1 is C's dial; the rest the attacker's
 Relay == 0                               \* the relay connection, as a carrier
 
 \* Server end of a connection to B's LAN server: "accepted" (awaiting the
-\* verify), "verified" ("ok" written, the hand-off to the session still to
-\* run), "owned" (the session's carrier), "closed". "orphaned" (open,
-\* held by no one) is the state the hand-off must never produce; only
-\* the NoSilentPath mutant in scripts/ci-run-tlc.sh reaches it.
+\* verify), "verified" (the challenge matched and is consumed; the
+\* hand-off to the session is still to run and "ok" is not written),
+\* "owned" (the session's carrier, "ok" written), "closed". "orphaned"
+\* (open, held by no one, "ok" written) is the state the hand-off must
+\* never produce; only the NoSilentPath mutant in scripts/ci-run-tlc.sh
+\* reaches it.
 NoConn == [dialer |-> "none", server |-> "none", verify |-> "none",
            cend |-> "none", send |-> "none", ok |-> FALSE]
 
@@ -84,9 +102,10 @@ VARIABLES
     pending,                \* B's LAN server: the challenge pending for C, or "none"
     offer,                  \* "none", "sent" (with the attacker), "delivered"
     conns,                  \* [ConnIDs -> connection]
-    attKnows                \* challenges the attacker knows
+    attKnows,               \* challenges the attacker knows
+    faulted                 \* a connection was cut or a bound ran out (history)
 
-vars == <<backend_state, client_state, b_carrier, c_carrier, relayUp, pending, offer, conns, attKnows>>
+vars == <<backend_state, client_state, b_carrier, c_carrier, relayUp, pending, offer, conns, attKnows, faulted>>
 
 Init ==
     /\ backend_state = backend_Relay
@@ -98,6 +117,7 @@ Init ==
     /\ offer = "none"
     /\ conns = [i \in ConnIDs |-> NoConn]
     /\ attKnows = {"chA"}
+    /\ faulted = FALSE
 
 Alive(s) == s \notin {backend_Lost, client_Lost}
 CertMatches(server) == server = "B"
@@ -111,7 +131,7 @@ BOffer ==
     /\ backend_state' = backend_Offered
     /\ pending' = "chB"
     /\ offer' = "sent"
-    /\ UNCHANGED <<client_state, b_carrier, c_carrier, relayUp, conns, attKnows>>
+    /\ UNCHANGED <<client_state, b_carrier, c_carrier, relayUp, conns, attKnows, faulted>>
 
 \* offerLAN's context expires: it returns and its deferred
 \* UnregisterPending drops the challenge.
@@ -119,44 +139,48 @@ BTimeout ==
     /\ backend_state = backend_Offered
     /\ backend_state' = backend_Expired
     /\ pending' = "none"
-    /\ UNCHANGED <<client_state, b_carrier, c_carrier, relayUp, offer, conns, attKnows>>
+    /\ UNCHANGED <<client_state, b_carrier, c_carrier, relayUp, offer, conns, attKnows, faulted>>
 
 \* LANServer.handleConn reads the verify on connection i. A matching
-\* challenge is consumed under the lock and "ok" is written; anything else
-\* closes the connection and leaves the pending entry alone.
+\* challenge is consumed under the lock; anything else closes the
+\* connection and leaves the pending entry alone.
 BServerVerify(i) ==
     /\ conns[i].server = "B"
     /\ conns[i].send = "accepted"
     /\ conns[i].verify /= "none"
     /\ IF ChallengeMatches(conns[i].verify)
        THEN /\ pending' = "none"
-            /\ conns' = [conns EXCEPT ![i].send = "verified", ![i].ok = TRUE]
+            /\ conns' = [conns EXCEPT ![i].send = "verified"]
        ELSE /\ conns' = [conns EXCEPT ![i].send = "closed"]
             /\ UNCHANGED pending
-    /\ UNCHANGED <<backend_state, client_state, b_carrier, c_carrier, relayUp, offer, attKnows>>
+    /\ UNCHANGED <<backend_state, client_state, b_carrier, c_carrier, relayUp, offer, attKnows, faulted>>
 
-\* handleConn then calls the pending entry's onVerify, which offers the
-\* connection to offerLAN (lan_upgrade.go, lanHandoff). If offerLAN is
-\* still waiting, or takes it as it gives up, it swaps the carrier. Once
-\* offerLAN has given up the offer is refused and the connection is
-\* closed, which C notices. Until 2026-12 the offer went into a buffer
-\* nobody read and the connection stayed open with no owner; TLC found
-\* that as a violation of NoSilentPath.
+\* handleConn then calls the pending entry's onVerify (lan_upgrade.go,
+\* offerLAN), which swaps the session's carrier to the connection in
+\* that goroutine, whether or not offerLAN is still waiting, and only
+\* then is "ok" written. A session that has ended refuses: the connection
+\* is closed and no "ok" is written. Until 2026-12 a connection handed
+\* over after offerLAN had given up stayed open with no owner, "ok"
+\* already written; TLC found that as a violation of NoSilentPath.
 BOnVerify(i) ==
     /\ conns[i].send = "verified"
-    /\ IF backend_state = backend_Offered
+    /\ IF Alive(backend_state) /\ backend_state /= backend_LAN
        THEN /\ backend_state' = backend_LAN
             /\ b_carrier' = i
-            /\ conns' = [conns EXCEPT ![i].send = "owned"]
+            /\ conns' = [conns EXCEPT ![i].send = "owned", ![i].ok = TRUE]
        ELSE /\ conns' = [conns EXCEPT ![i].send = "closed"] \* late hand-off
             /\ UNCHANGED <<backend_state, b_carrier>>
-    /\ UNCHANGED <<client_state, c_carrier, relayUp, pending, offer, attKnows>>
+    /\ UNCHANGED <<client_state, c_carrier, relayUp, pending, offer, attKnows, faulted>>
 
-\* After the swap grace period B closes its relay carrier.
+\* B closes its relay carrier lanUpgradeTimeout after its swap (sooner
+\* only when the relay connection has already ended, which is no step
+\* here). If C is still on the relay then, "ok" did not reach it within
+\* the bound: the path failed, and C's loss is not B's doing.
 BCloseRelay ==
     /\ backend_state = backend_LAN
     /\ relayUp
     /\ relayUp' = FALSE
+    /\ faulted' = (faulted \/ c_carrier = Relay) \* B's bound
     /\ UNCHANGED <<backend_state, client_state, b_carrier, c_carrier, pending, offer, conns, attKnows>>
 
 BCarrierClosed ==
@@ -167,7 +191,7 @@ BLost ==
     /\ Alive(backend_state)
     /\ BCarrierClosed
     /\ backend_state' = backend_Lost
-    /\ UNCHANGED <<client_state, b_carrier, c_carrier, relayUp, pending, offer, conns, attKnows>>
+    /\ UNCHANGED <<client_state, b_carrier, c_carrier, relayUp, pending, offer, conns, attKnows, faulted>>
 
 \* ---------------------------------------------------------------- C ----
 
@@ -177,7 +201,7 @@ CRecvOffer ==
     /\ offer = "sent"
     /\ offer' = "delivered"
     /\ client_state' = client_Dialing
-    /\ UNCHANGED <<backend_state, b_carrier, c_carrier, relayUp, pending, conns, attKnows>>
+    /\ UNCHANGED <<backend_state, b_carrier, c_carrier, relayUp, pending, conns, attKnows, faulted>>
 
 \* dialLAN: the attacker decides whether the dial reaches B's LAN server
 \* or its own. C checks the certificate against the offer's hash; on a
@@ -193,7 +217,7 @@ CDial(server) ==
             /\ attKnows' = IF server = "A" THEN attKnows \cup {"chB"} ELSE attKnows
        ELSE /\ client_state' = client_Declined
             /\ UNCHANGED <<conns, attKnows>>
-    /\ UNCHANGED <<backend_state, b_carrier, c_carrier, relayUp, pending, offer>>
+    /\ UNCHANGED <<backend_state, b_carrier, c_carrier, relayUp, pending, offer, faulted>>
 
 \* "ok" arrives on connection 1: from B's server once it wrote it, or from
 \* an attacker's server whenever it likes. C swaps its carrier.
@@ -203,21 +227,26 @@ CRecvOK ==
     /\ (conns[1].server = "A" \/ conns[1].ok)
     /\ client_state' = client_LAN
     /\ c_carrier' = 1
-    /\ UNCHANGED <<backend_state, b_carrier, relayUp, pending, offer, conns, attKnows>>
+    /\ UNCHANGED <<backend_state, b_carrier, relayUp, pending, offer, conns, attKnows, faulted>>
 
 \* dialLAN's read of "ok" fails or times out: C closes the connection and
-\* stays on the relay.
+\* stays on the relay. B may already be on that connection (it swaps
+\* before "ok" is written) and then loses the session: a LAN path that
+\* dies between B's swap and C's is not survived.
 CTimeout ==
     /\ client_state = client_AwaitOK
     /\ client_state' = client_Declined
     /\ conns' = [conns EXCEPT ![1].cend = "closed"]
+    /\ faulted' = TRUE
     /\ UNCHANGED <<backend_state, b_carrier, c_carrier, relayUp, pending, offer, attKnows>>
 
+\* C closes its relay carrier after the swap grace period: "ok" came
+\* after B's swap, so B no longer depends on the relay.
 CCloseRelay ==
     /\ client_state = client_LAN
     /\ relayUp
     /\ relayUp' = FALSE
-    /\ UNCHANGED <<backend_state, client_state, b_carrier, c_carrier, pending, offer, conns, attKnows>>
+    /\ UNCHANGED <<backend_state, client_state, b_carrier, c_carrier, pending, offer, conns, attKnows, faulted>>
 
 CCarrierClosed ==
     \/ c_carrier = Relay /\ ~relayUp
@@ -227,7 +256,7 @@ CLost ==
     /\ Alive(client_state)
     /\ CCarrierClosed
     /\ client_state' = client_Lost
-    /\ UNCHANGED <<backend_state, b_carrier, c_carrier, relayUp, pending, offer, conns, attKnows>>
+    /\ UNCHANGED <<backend_state, b_carrier, c_carrier, relayUp, pending, offer, conns, attKnows, faulted>>
 
 \* --------------------------------------------------------- attacker ----
 
@@ -238,7 +267,7 @@ ADial(i, ch) ==
     /\ ch \in attKnows
     /\ conns' = [conns EXCEPT ![i] = [dialer |-> "A", server |-> "B", verify |-> ch,
                                      cend |-> "open", send |-> "accepted", ok |-> FALSE]]
-    /\ UNCHANGED <<backend_state, client_state, b_carrier, c_carrier, relayUp, pending, offer, attKnows>>
+    /\ UNCHANGED <<backend_state, client_state, b_carrier, c_carrier, relayUp, pending, offer, attKnows, faulted>>
 
 \* Cut a connection (or let it idle out): both ends close.
 ACut(i) ==
@@ -246,11 +275,13 @@ ACut(i) ==
     /\ conns[i].cend /= "closed" \/ conns[i].send \notin {"closed", "none"}
     /\ conns' = [conns EXCEPT ![i].cend = "closed",
                               ![i].send = IF @ = "none" THEN "none" ELSE "closed"]
+    /\ faulted' = TRUE
     /\ UNCHANGED <<backend_state, client_state, b_carrier, c_carrier, relayUp, pending, offer, attKnows>>
 
 ACutRelay ==
     /\ relayUp
     /\ relayUp' = FALSE
+    /\ faulted' = TRUE
     /\ UNCHANGED <<backend_state, client_state, b_carrier, c_carrier, pending, offer, conns, attKnows>>
 
 Next ==
@@ -280,6 +311,14 @@ ChallengeSecret == "chB" \notin attKnows
 \* end that nobody owns would swallow C's traffic and never close.
 NoSilentPath ==
     client_state = client_LAN => conns[c_carrier].send /= "orphaned"
+
+\* Neither side loses the session to the other side's part in an upgrade
+\* (🎯T97.18): a session is reported lost only after the attacker cut a
+\* connection, C gave up waiting for "ok", or B's bound ran out with C
+\* still on the relay. Closing the relay carrier after a swap, on either
+\* side and in either order, never does it.
+NoSelfInflictedLoss ==
+    (backend_state = backend_Lost \/ client_state = client_Lost) => faulted
 
 \* ------------------------------------------- witnesses (cmd/tlcgate) ----
 Reach_BothOnLAN == backend_state = backend_LAN /\ client_state = client_LAN /\ b_carrier = c_carrier

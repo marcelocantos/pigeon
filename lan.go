@@ -80,7 +80,7 @@ type LANServer struct {
 // pendingLAN tracks a client that should connect via LAN.
 type pendingLAN struct {
 	challenge []byte
-	onVerify  func(stream io.ReadWriteCloser, conn *quic.Conn)
+	onVerify  func(stream io.ReadWriteCloser, conn *quic.Conn) bool
 }
 
 // NewLANServer creates a LAN QUIC listener. The addr parameter
@@ -190,8 +190,12 @@ func (s *LANServer) Close() error {
 // RegisterPending records a challenge for a pending LAN upgrade keyed by
 // id (typically the client's stable InstanceID). When a dialer presents a
 // matching lanVerify, onVerify runs with the handshake stream and the
-// established QUIC connection.
-func (s *LANServer) RegisterPending(id string, challenge []byte, onVerify func(stream io.ReadWriteCloser, conn *quic.Conn)) {
+// established QUIC connection, before the dialer is told "ok". It
+// returns whether it took the connection: the server writes "ok" only
+// if it did, and closes the connection if it did not. The dialer
+// therefore learns of success only once the session is on the
+// connection, and may leave its relay carrier at once.
+func (s *LANServer) RegisterPending(id string, challenge []byte, onVerify func(stream io.ReadWriteCloser, conn *quic.Conn) bool) {
 	if s == nil || id == "" {
 		return
 	}
@@ -275,7 +279,17 @@ func (s *LANServer) handleConn(conn *quic.Conn) {
 		return
 	}
 
-	// Send confirmation, inside the same budget.
+	// The session takes the connection first, and "ok" is written second
+	// (🎯T97.18). In the other order the client could act on "ok" (swap,
+	// then close its relay carrier) while the session was still on the
+	// relay, and the session would read the end of its carrier as loss.
+	if pending.onVerify != nil && !pending.onVerify(stream, conn) {
+		conn.CloseWithError(1, "")
+		return
+	}
+
+	// Send confirmation, inside the same budget. If it cannot be written
+	// the connection is dead, and the session that took it reports that.
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = stream.SetWriteDeadline(deadline)
 	}
@@ -287,11 +301,6 @@ func (s *LANServer) handleConn(conn *quic.Conn) {
 
 	slog.Info("LAN connection verified", "peer", verify.InstanceID)
 	release()
-
-	if pending.onVerify != nil {
-		pending.onVerify(stream, conn)
-	}
-	slog.Info("upgraded to LAN", "peer", verify.InstanceID)
 }
 
 // --- lanOffer / lanVerify wire types ---

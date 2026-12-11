@@ -185,7 +185,7 @@ func (t *sessionTransport) adopt(rwc io.ReadWriteCloser) unsafe.Pointer { return
 // swapCarrier makes next the carrier for new streams and datagrams and
 // moves the primary stream's handle onto control, next's verified
 // control stream. It returns the previous carrier, which the caller
-// closes once in-flight writes have had a moment to finish.
+// closes when the peer no longer depends on it (Session.swapTransport).
 func (t *sessionTransport) swapCarrier(next *transport, primary unsafe.Pointer, control io.ReadWriteCloser) *transport {
 	t.mu.Lock()
 	old := t.carrier

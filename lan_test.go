@@ -27,7 +27,7 @@ func TestLANDialChecksOfferedCertHash(t *testing.T) {
 	defer lan.Close()
 	challenge := []byte("0123456789abcdef0123456789abcdef")
 	verified := make(chan struct{}, 1)
-	lan.RegisterPending("client-1", challenge, func(io.ReadWriteCloser, *quic.Conn) { verified <- struct{}{} })
+	lan.RegisterPending("client-1", challenge, func(io.ReadWriteCloser, *quic.Conn) bool { verified <- struct{}{}; return true })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -61,7 +61,7 @@ func TestLANWrongChallengeKeepsPendingEntry(t *testing.T) {
 	defer lan.Close()
 	challenge := []byte("0123456789abcdef0123456789abcdef")
 	verified := make(chan struct{}, 1)
-	lan.RegisterPending("client-1", challenge, func(io.ReadWriteCloser, *quic.Conn) { verified <- struct{}{} })
+	lan.RegisterPending("client-1", challenge, func(io.ReadWriteCloser, *quic.Conn) bool { verified <- struct{}{}; return true })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -197,7 +197,7 @@ func TestLANUnverifiedConnectionCap(t *testing.T) {
 	defer lan.Close()
 	challenge := []byte("0123456789abcdef0123456789abcdef")
 	verified := make(chan struct{}, 1)
-	lan.RegisterPending("client-1", challenge, func(io.ReadWriteCloser, *quic.Conn) { verified <- struct{}{} })
+	lan.RegisterPending("client-1", challenge, func(io.ReadWriteCloser, *quic.Conn) bool { verified <- struct{}{}; return true })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -246,32 +246,75 @@ func TestLANUnverifiedConnectionCap(t *testing.T) {
 	}
 }
 
-// The LAN server tells the client "ok" before it hands the verified
-// connection to offerLAN, so a hand-off that arrives after offerLAN has
-// given up must be refused (and the connection closed), and one that
-// arrived just before must come back from giveUp. Otherwise the client
-// sits on a connection that keep-alives hold open and nobody serves
-// (formal/LANPath.tla, NoSilentPath; found by TLC, 2026-12).
-func TestLANHandoffNeverOrphansAConnection(t *testing.T) {
-	late := newLANHandoff()
-	if _, ok := late.giveUp(); ok {
-		t.Fatal("giveUp returned a connection nobody delivered")
+// A verified connection the session does not take (it has ended, or is
+// already on a LAN path) is closed and the dialer is never told "ok": the
+// client cannot move to a connection nobody serves (formal/LANPath.tla,
+// NoSilentPath).
+func TestLANRefusedHandOffIsNotConfirmed(t *testing.T) {
+	lan, err := NewLANServer("127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if late.deliver(verifiedLAN{}) {
-		t.Fatal("a hand-off after giveUp was accepted: its connection would stay open with no owner")
-	}
+	defer lan.Close()
+	challenge := []byte("0123456789abcdef0123456789abcdef")
+	lan.RegisterPending("client-1", challenge, func(io.ReadWriteCloser, *quic.Conn) bool { return false })
 
-	early := newLANHandoff()
-	if !early.deliver(verifiedLAN{}) {
-		t.Fatal("the first hand-off was refused")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tr, _, err := dialLAN(ctx, lanOffer{Addr: lan.Addr(), Challenge: challenge, CertHash: lan.CertHash()}, "client-1", nil)
+	if err == nil {
+		tr.Close()
+		t.Fatal("the dialer was told ok for a connection the session refused")
 	}
-	if early.deliver(verifiedLAN{}) {
-		t.Fatal("a second hand-off was accepted")
+}
+
+// "ok" is written only after the session has taken the connection
+// (🎯T97.18): a client that acts on "ok" by leaving its relay carrier
+// must find the backend already off it. With "ok" written first, a
+// backend that had not swapped yet read the end of its relay carrier as
+// the loss of the session.
+func TestLANConfirmsOnlyAfterTheHandOff(t *testing.T) {
+	lan, err := NewLANServer("127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := early.giveUp(); !ok {
-		t.Fatal("giveUp lost a connection delivered before it: it would stay open with no owner")
+	defer lan.Close()
+	challenge := []byte("0123456789abcdef0123456789abcdef")
+	taken := make(chan struct{})
+	entered := make(chan struct{})
+	lan.RegisterPending("client-1", challenge, func(io.ReadWriteCloser, *quic.Conn) bool {
+		close(entered)
+		<-taken
+		return true
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dialed := make(chan error, 1)
+	go func() {
+		tr, _, err := dialLAN(ctx, lanOffer{Addr: lan.Addr(), Challenge: challenge, CertHash: lan.CertHash()}, "client-1", nil)
+		if err == nil {
+			defer tr.Close()
+		}
+		dialed <- err
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("the LAN server never handed the connection over")
 	}
-	if _, ok := early.giveUp(); ok {
-		t.Fatal("giveUp returned the same connection twice")
+	select {
+	case err := <-dialed:
+		t.Fatalf("the dialer had its answer (%v) while the hand-off was still under way", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(taken)
+	select {
+	case err := <-dialed:
+		if err != nil {
+			t.Fatalf("dial after the hand-off: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the dialer never got ok after the hand-off")
 	}
 }

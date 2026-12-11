@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -27,15 +26,17 @@ import (
 // challenge/response after an offer is sent or received.
 const lanUpgradeTimeout = 10 * time.Second
 
-// lanSwapGrace lets in-flight writes on the old carrier finish before it
-// is closed.
+// lanSwapGrace is how long a side that has swapped keeps reading its old
+// primary stream, and how long the client keeps its relay carrier, so
+// writes in flight on the old carrier can finish.
 const lanSwapGrace = 50 * time.Millisecond
 
 // offerLAN runs on the backend after the handshake when RegisterArgs.LAN
 // is set. It registers a challenge with the LANServer, opens the LAN
 // library stream (its name and the offer are sealed by the record
-// layer), sends the offer, and on successful client verification swaps
-// the Session's carrier to the direct QUIC connection.
+// layer) and sends the offer. When the LAN server has verified the
+// client's connection it hands it to the session, which swaps its carrier
+// to it before the client is told "ok" (LANServer.RegisterPending).
 func (s *Session) offerLAN() {
 	if s.lanServer == nil || s.peerID == "" {
 		return
@@ -46,21 +47,21 @@ func (s *Session) offerLAN() {
 		return
 	}
 
-	handoff := newLANHandoff()
-	s.lanServer.RegisterPending(s.peerID, challenge, func(stream io.ReadWriteCloser, conn *quic.Conn) {
-		if !handoff.deliver(verifiedLAN{tr: lanTransport(conn, stream, s.peerID), control: stream}) {
-			conn.CloseWithError(abortErrorCode, "")
+	// The connection is the session's carrier or it is closed, in the LAN
+	// server's own goroutine, before the client can be on it: it is never
+	// open with no owner (formal/LANPath.tla, NoSilentPath). The backend
+	// keeps its relay carrier for lanUpgradeTimeout, or until the relay
+	// ends it: the client is still on the relay until "ok" reaches it,
+	// however slow the LAN path is, and would read the end of the relay
+	// connection as the loss of the session (🎯T97.18).
+	s.lanServer.RegisterPending(s.peerID, challenge, func(stream io.ReadWriteCloser, conn *quic.Conn) bool {
+		if !s.swapTransport(lanTransport(conn, stream, s.peerID), stream, lanUpgradeTimeout) {
+			return false
 		}
+		slog.Info("session: backend upgraded to LAN", "peer", s.peerID, "addr", s.lanServer.Addr())
+		return true
 	})
 	defer s.lanServer.UnregisterPending(s.peerID)
-	// However this function ends, a connection the LAN server verified is
-	// either swapped in or closed. The server writes "ok" before it hands
-	// the connection over, so the client may already be on it.
-	defer func() {
-		if v, ok := handoff.giveUp(); ok {
-			s.swapTransport(v.tr, v.control)
-		}
-	}()
 
 	ctx, cancel := context.WithTimeout(s.ctx, lanUpgradeTimeout)
 	defer cancel()
@@ -89,62 +90,9 @@ func (s *Session) offerLAN() {
 	}
 
 	select {
-	case v := <-handoff.verified:
-		s.swapTransport(v.tr, v.control)
-		slog.Info("session: backend upgraded to LAN", "peer", s.peerID, "addr", s.lanServer.Addr())
+	case <-s.lanReady:
 	case <-ctx.Done():
 		slog.Debug("session: LAN upgrade timed out (backend)", "peer", s.peerID)
-	}
-}
-
-// verifiedLAN is a direct connection the LAN server has verified.
-type verifiedLAN struct {
-	tr      *transport
-	control io.ReadWriteCloser
-}
-
-// lanHandoff passes one verified connection from the LAN server's
-// goroutine to offerLAN. The server has already told the client "ok"
-// when it delivers, so the client may be using the connection: it must
-// end up as the session's carrier or closed, never open with no owner
-// (formal/LANPath.tla, NoSilentPath). After giveUp, deliver refuses.
-type lanHandoff struct {
-	verified chan verifiedLAN // capacity 1
-	mu       sync.Mutex
-	gaveUp   bool
-}
-
-func newLANHandoff() *lanHandoff {
-	return &lanHandoff{verified: make(chan verifiedLAN, 1)}
-}
-
-// deliver offers v to offerLAN. It returns false if offerLAN has given
-// up or already has a connection; the caller then closes v's connection.
-func (h *lanHandoff) deliver(v verifiedLAN) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.gaveUp {
-		return false
-	}
-	select {
-	case h.verified <- v:
-		return true
-	default:
-		return false
-	}
-}
-
-// giveUp ends the hand-off. It returns a connection that was delivered
-// and not yet taken, which the caller now owns.
-func (h *lanHandoff) giveUp() (verifiedLAN, bool) {
-	h.mu.Lock()
-	h.gaveUp = true
-	h.mu.Unlock()
-	select {
-	case v := <-h.verified:
-		return v, true
-	default:
-		return verifiedLAN{}, false
 	}
 }
 
@@ -177,8 +125,11 @@ func (s *Session) handleLANOffer(st *Stream) {
 		slog.Debug("session: LAN dial", "addr", offer.Addr, "err", err)
 		return
 	}
-	s.swapTransport(tr, control)
-	slog.Info("session: client upgraded to LAN", "addr", offer.Addr)
+	// "ok" says the backend is already on this connection, so the relay
+	// carrier can go once writes in flight on it have had their moment.
+	if s.swapTransport(tr, control, lanSwapGrace) {
+		slog.Info("session: client upgraded to LAN", "addr", offer.Addr)
+	}
 }
 
 // lanTLSConfig returns the TLS config for the direct dial. The server's
@@ -287,20 +238,27 @@ func lanTransport(conn *quic.Conn, primary io.ReadWriteCloser, id string) *trans
 	}
 }
 
-// swapTransport makes the direct LAN connection the Session's carrier.
-// The C session's keys, stream numbers and datagram sequence carry on
-// unchanged (they are per session, not per carrier); new streams and
-// datagrams use the LAN path, and the primary stream's handle moves to
-// control. Streams already open on the relay carrier end when it closes.
-func (s *Session) swapTransport(tr *transport, control io.ReadWriteCloser) {
+// swapTransport makes the direct LAN connection the Session's carrier and
+// reports whether it did (false, with tr closed, if the session is already
+// on a LAN path or has ended). The C session's keys, stream numbers and
+// datagram sequence carry on unchanged (they are per session, not per
+// carrier); new streams and datagrams use the LAN path, and the primary
+// stream's handle moves to control. Streams already open on the old
+// carrier end when it closes.
+//
+// The old carrier is closed keepOld after the swap, or as soon as its
+// connection has ended. The close watcher reads the old primary stream
+// for lanSwapGrace more (a close record the peer sent before its own
+// swap arrives there) and then the new one.
+func (s *Session) swapTransport(tr *transport, control io.ReadWriteCloser, keepOld time.Duration) bool {
 	if tr == nil {
-		return
+		return false
 	}
 	s.onLANMu.Lock()
 	if s.onLAN || s.ctx.Err() != nil {
 		s.onLANMu.Unlock()
 		_ = tr.Close()
-		return
+		return false
 	}
 	s.onLAN = true
 	old := s.tr.swapCarrier(tr, s.primaryHandle, control)
@@ -310,10 +268,24 @@ func (s *Session) swapTransport(tr *transport, control io.ReadWriteCloser) {
 
 	if old != nil {
 		go func() {
-			time.Sleep(lanSwapGrace)
+			closeOld := time.NewTimer(keepOld)
+			defer closeOld.Stop()
+			select {
+			case <-time.After(lanSwapGrace):
+				// The watcher's read of the old primary stream ends and it
+				// reads the stream its handle names now (RecvOnStream).
+				old.unblockPrimaryReads()
+				select {
+				case <-closeOld.C:
+				case <-old.connDone: // nil for a carrier that cannot say: the timer decides
+				case <-s.ctx.Done():
+				}
+			case <-s.ctx.Done():
+			}
 			_ = old.Close()
 		}()
 	}
+	return true
 }
 
 func (s *Session) signalLANReady() {
