@@ -350,8 +350,9 @@ func (r *relayProc) stop() {
 	select {
 	case <-r.exited:
 	case <-time.After(3 * time.Second):
-		r.proc.Kill()
 	}
+	// Reaps it; its group is signalled only if it is still running.
+	r.proc.Kill()
 }
 
 // --- The Go backend ---------------------------------------------------

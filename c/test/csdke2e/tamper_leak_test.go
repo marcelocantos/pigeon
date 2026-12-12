@@ -6,27 +6,50 @@
 package csdke2e
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/marcelocantos/pigeon/internal/proctree"
+	"github.com/marcelocantos/pigeon/internal/proctree/pstest"
 )
 
 // leakInnerEnv marks the inner run of TestTamperProcessClientsLeaveNothing,
 // which is this test binary again.
 const leakInnerEnv = "TAMPER_LEAK_INNER"
 
+// psEvery is how often the independent count samples ps.
+const psEvery = 100 * time.Millisecond
+
+// buildStall is how long the build case's -toolexec wrapper sleeps before
+// each tool.
+const buildStall = 2 * time.Minute
+
+// toolexecMark names the build case's wrapper, so ps shows it.
+const toolexecMark = "pigeon-leak-toolexec"
+
 // TestTamperProcessClientsLeaveNothing runs one chunk of
-// TestTamperProcessClients for each process client in a second copy of
-// this test binary, kills that binary with SIGKILL once its client is
-// running, and requires every process it started (the relay, the bridge,
-// the wrapper and the client under it) to be gone ten seconds later
-// (🎯T100). A killed test binary runs no teardown: what ends the tree is
-// the harness's watchdog and each client's own check for its harness.
+// TestTamperProcessClients in a second copy of this test binary, kills
+// that binary with SIGKILL at a chosen moment, and requires every process
+// it started to be gone ten seconds later (🎯T100). A killed test binary
+// runs no teardown: what ends the tree is the watchdog and each process's
+// own check for its harness.
+//
+// The count is pstest's, not proctree's: ps, parent pids and the groups
+// the tree's members lead, sampled from the moment the binary starts.
+//
+//   - typescript, swift, kotlin: killed once the client itself has written
+//     "pub", so the process that polls for its next scenario exists (not
+//     only its npx or gradlew wrapper).
+//   - build: killed while the tamper relay is being built, so the go
+//     command and the tools it runs must end too. Every tool runs under
+//     a -toolexec wrapper that first sleeps for buildStall, longer than
+//     survivorGrace, so a build nothing ends is still there to count.
 func TestTamperProcessClientsLeaveNothing(t *testing.T) {
 	if os.Getenv(leakInnerEnv) != "" {
 		t.Skip("the inner run does not run itself")
@@ -37,24 +60,45 @@ func TestTamperProcessClientsLeaveNothing(t *testing.T) {
 			want[n] = true
 		}
 	}
-	// What a client's own process looks like in ps, under its wrapper.
-	clients := []struct{ name, needs, process string }{
-		{"typescript", "TAMPER_WEB_FIXTURE", "tamper_client.ts"},
-		{"swift", "TAMPER_SWIFT_CLIENT", "tamper-client-swift"},
-		{"kotlin", "TAMPER_JDK", "Gradle Test Executor"},
+	cases := []struct {
+		name, client, needs string
+		build               bool
+		ready               func(tmp string, w *pstest.Watch) bool
+	}{
+		{name: "typescript", client: "typescript", needs: "TAMPER_WEB_FIXTURE", ready: clientWrotePub},
+		{name: "swift", client: "swift", needs: "TAMPER_SWIFT_CLIENT", ready: clientWrotePub},
+		{name: "kotlin", client: "kotlin", needs: "TAMPER_JDK", ready: clientWrotePub},
+		{name: "build", client: "typescript", build: true, ready: func(_ string, w *pstest.Watch) bool {
+			for _, e := range w.Seen() {
+				if strings.Contains(e.Command, toolexecMark) {
+					return true // a tool, under the go command
+				}
+			}
+			return false
+		}},
 	}
-	for _, c := range clients {
-		if len(want) > 0 && !want[c.name] {
+	for _, c := range cases {
+		if len(want) > 0 && !want[c.client] {
 			continue
 		}
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			if os.Getenv(c.needs) == "" {
-				t.Skipf("%s client not run: %s is not set", c.name, c.needs)
+			if c.needs != "" && os.Getenv(c.needs) == "" {
+				t.Skipf("%s client not run: %s is not set", c.client, c.needs)
 			}
-			inner := exec.Command(os.Args[0], "-test.run", "^TestTamperProcessClients$/^"+c.name+"-go$/^chunk00$", "-test.timeout", "20m", "-test.v")
-			inner.Env = append(os.Environ(), leakInnerEnv+"=1", "TAMPER_CLIENTS="+c.name)
-			logf, err := os.Create(t.TempDir() + "/inner.log")
+			tmp := t.TempDir() // the inner run's TMPDIR, so its run directory is found
+			inner := exec.Command(os.Args[0], "-test.run", "^TestTamperProcessClients$/^"+c.client+"-go$/^chunk00$", "-test.timeout", "20m", "-test.v")
+			inner.Env = append(os.Environ(), leakInnerEnv+"=1", "TAMPER_CLIENTS="+c.client, "TMPDIR="+tmp, "TAMPER_RELAY_BIN=")
+			if c.build {
+				wrapper := filepath.Join(t.TempDir(), toolexecMark)
+				script := fmt.Sprintf("#!/bin/sh\nsleep %d\nexec \"$@\"\n", int(buildStall.Seconds()))
+				if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				inner.Env = append(inner.Env, "GOFLAGS=-toolexec="+wrapper)
+			}
+			logPath := filepath.Join(t.TempDir(), "inner.log")
+			logf, err := os.Create(logPath)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -64,57 +108,50 @@ func TestTamperProcessClientsLeaveNothing(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			w := pstest.Follow(inner.Process.Pid, psEvery)
+			defer w.Stop()
 			defer p.KillTree()
 			innerLog := func() string {
-				b, _ := os.ReadFile(logf.Name())
+				b, _ := os.ReadFile(logPath)
 				return string(b)
 			}
 
-			// The client itself is up, not only its wrapper.
 			deadline := time.Now().Add(10 * time.Minute)
-			for {
-				tree, err := p.Tree()
-				if err != nil {
-					t.Fatal(err)
-				}
-				up := false
-				for _, proc := range tree {
-					up = up || strings.Contains(proc.Command, c.process)
-				}
-				if up {
-					break
-				}
+			for !c.ready(tmp, w) {
 				select {
 				case <-p.Exited():
-					t.Fatalf("the inner run ended before its %s client was seen:\n%s", c.name, innerLog())
+					t.Fatalf("the inner run ended before the moment to kill it:\n%s", innerLog())
 				default:
 				}
 				if time.Now().After(deadline) {
-					t.Fatalf("no %s client process within 10 minutes; the tree is %v\n%s", c.name, tree, innerLog())
+					t.Fatalf("not ready to kill within 10 minutes; ps saw %v\n%s", w.Seen(), innerLog())
 				}
-				time.Sleep(100 * time.Millisecond)
+				time.Sleep(psEvery)
 			}
+			time.Sleep(2 * psEvery) // the count has seen what was just started
 
 			// The test binary alone, not its group: nothing here may be
 			// what ends the tree.
 			if err := syscall.Kill(inner.Process.Pid, syscall.SIGKILL); err != nil {
 				t.Fatal(err)
 			}
-			<-p.Exited()
-			deadline = time.Now().Add(survivorGrace)
-			for {
-				tree, err := p.Tree()
-				if err != nil {
-					t.Fatal(err)
-				}
-				if len(tree) == 0 {
-					return
-				}
-				if time.Now().After(deadline) {
-					t.Fatalf("%v after the test binary was killed, %d of its processes are alive:\n%v", survivorGrace, len(tree), tree)
-				}
-				time.Sleep(100 * time.Millisecond)
+			_ = p.Wait()
+			left, err := w.GoneWithin(survivorGrace)
+			if err != nil {
+				t.Fatal(err)
 			}
+			if len(left) > 0 {
+				t.Fatalf("%v after the test binary was killed, ps shows %d of the %d processes it had alive:\n%v", survivorGrace, len(left), len(w.Seen()), left)
+			}
+			t.Logf("killed with %d processes in its tree; none left after %v", len(w.Seen()), survivorGrace)
 		})
 	}
+}
+
+// clientWrotePub reports whether the client of the inner run has written
+// its public key: TestTamperProcessClients's run directory is
+// <TMPDIR>/TestTamperProcessClients…/001.
+func clientWrotePub(tmp string, _ *pstest.Watch) bool {
+	found, _ := filepath.Glob(filepath.Join(tmp, "TestTamperProcessClients*", "*", "pub"))
+	return len(found) > 0
 }

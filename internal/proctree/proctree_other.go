@@ -1,10 +1,10 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build !unix
+//go:build !darwin && !linux
 
-// Package proctree: on a system without process groups a harness only
-// starts and kills the process itself. No gate runs there.
+// Package proctree: elsewhere a harness only starts and kills the process
+// itself. No gate runs there.
 package proctree
 
 import (
@@ -13,9 +13,11 @@ import (
 )
 
 const (
-	HarnessPIDEnv = "PIGEON_HARNESS_PID"
-	TreeEnv       = "PIGEON_PROCTREE"
-	NoWatchdogEnv = "PIGEON_PROCTREE_NO_WATCHDOG"
+	HarnessPIDEnv   = "PIGEON_HARNESS_PID"
+	HarnessStartEnv = "PIGEON_HARNESS_START"
+	TreeEnv         = "PIGEON_PROCTREE"
+	NoWatchdogEnv   = "PIGEON_PROCTREE_NO_WATCHDOG"
+	HarnessGoneExit = 3
 )
 
 type Proc struct {
@@ -49,8 +51,12 @@ func (p *Proc) Wait() error {
 }
 
 func (p *Proc) Kill() {
-	_ = p.Cmd.Process.Kill()
-	<-p.exited
+	select {
+	case <-p.exited:
+	default:
+		_ = p.Cmd.Process.Kill()
+		<-p.exited
+	}
 }
 
 func (p *Proc) KillTree() { p.Kill() }
@@ -60,7 +66,5 @@ func (p *Proc) Tree() ([]Process, error) { return nil, nil }
 func Survivors(time.Duration) []Process { return nil }
 
 func KillSurvivors() {}
-
-const HarnessGoneExit = 3
 
 func EndWithHarness() {}

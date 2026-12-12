@@ -125,8 +125,17 @@ func tamperRelayBinary(t *testing.T) string {
 		cmd := exec.Command("go", "build", "-tags", "pigeon_tamper", "-o", tamperBinPath, "./cmd/pigeon")
 		cmd.Dir = filepath.Join("..", "..", "..")
 		cmd.Env = append(os.Environ(), "GOWORK=off")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			tamperBinErr = fmt.Errorf("go build -tags pigeon_tamper ./cmd/pigeon: %v\n%s", err, out)
+		var out bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &out
+		// In the tree like every other process (🎯T100): a test binary
+		// killed mid-build takes the go command and its compilers with it.
+		build, err := proctree.Start(cmd)
+		if err == nil {
+			err = build.Wait()
+			build.KillTree()
+		}
+		if err != nil {
+			tamperBinErr = fmt.Errorf("go build -tags pigeon_tamper ./cmd/pigeon: %v\n%s", err, out.String())
 		}
 	})
 	if tamperBinErr != nil {
@@ -196,6 +205,7 @@ func startTamperRelay(t *testing.T) *tamperRelay {
 		alive := "still running"
 		select {
 		case <-exited:
+			_ = proc.Wait()
 			alive = "already exited: " + cmd.ProcessState.String()
 		default:
 		}

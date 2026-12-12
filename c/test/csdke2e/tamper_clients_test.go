@@ -352,9 +352,10 @@ func runProcessClient(t *testing.T, pc processClient, rsdk string, scs []*scenar
 			select {
 			case <-run.Exited():
 			case <-time.After(75 * time.Second):
-				run.KillTree()
 				t.Logf("scenario %s: the %s client was killed at its deadline; its log is what it had written", sc.name, pc.name)
 			}
+			// Reaps it, and ends anything it left in its tree.
+			run.KillTree()
 			b, _ := os.ReadFile(filepath.Join(dir, fmt.Sprintf("log.%d", i)))
 			text = string(b)
 		} else {
