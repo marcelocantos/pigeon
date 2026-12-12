@@ -66,6 +66,7 @@ import (
 
 	"github.com/marcelocantos/pigeon"
 	"github.com/marcelocantos/pigeon/crypto"
+	"github.com/marcelocantos/pigeon/internal/proctree"
 	"github.com/marcelocantos/pigeon/internal/quicdial"
 	"github.com/marcelocantos/pigeon/pairing"
 )
@@ -99,6 +100,7 @@ type config struct {
 
 func main() {
 	if len(os.Args) >= 3 && os.Args[1] == "client-go" {
+		proctree.EndWithHarness()
 		if err := runGoClient(os.Args[2]); err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR %v\n", err)
 			os.Exit(1)
@@ -130,6 +132,15 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 	ok := run(ctx, &cfg)
+	// 🎯T100: nothing the journey started outlives it.
+	if left := proctree.Survivors(survivorGrace); len(left) > 0 {
+		fmt.Printf("LEAK: %d process(es) started by this run outlived it:\n", len(left))
+		for _, p := range left {
+			fmt.Printf("  %s\n", p)
+		}
+		proctree.KillSurvivors()
+		ok = false
+	}
 	if ok {
 		fmt.Println("JOURNEY PASS")
 		return
@@ -137,6 +148,10 @@ func main() {
 	fmt.Println("JOURNEY FAIL")
 	os.Exit(1)
 }
+
+// survivorGrace is how long a process the journey started may take to end
+// after the run did.
+const survivorGrace = 10 * time.Second
 
 // verdicts collects the run's checked outcomes in order.
 type verdicts struct {
@@ -237,7 +252,8 @@ func run(ctx context.Context, cfg *config) bool {
 type relayProc struct {
 	pki     *journeyPKI
 	cmd     *exec.Cmd
-	exited  chan struct{}
+	proc    *proctree.Proc
+	exited  <-chan struct{}
 	quicURL string
 	wtURL   string
 	quicAdr string
@@ -266,15 +282,15 @@ func startRelay(ctx context.Context, bin, runDir string, pki *journeyPKI) (*rela
 	cmd := exec.Command(bin, "-udp-host", "127.0.0.1", "-port", "0", "-quic-port", "0", "-cert", certPath, "-key", keyPath)
 	cmd.Env = append(os.Environ(), "PIGEON_TOKEN=", "PORT=", "QUIC_PORT=")
 	cmd.Stdout, cmd.Stderr = logf, logf
-	if err := cmd.Start(); err != nil {
+	proc, err := proctree.Start(cmd)
+	if err != nil {
 		logf.Close()
 		return nil, err
 	}
-	r := &relayProc{pki: pki, cmd: cmd, exited: make(chan struct{})}
+	r := &relayProc{pki: pki, cmd: cmd, proc: proc, exited: proc.Exited()}
 	go func() {
-		_ = cmd.Wait()
+		<-r.exited
 		logf.Close()
-		close(r.exited)
 	}()
 	// The log is in the run directory, which is removed on exit: a
 	// failure quotes it.
@@ -334,8 +350,7 @@ func (r *relayProc) stop() {
 	select {
 	case <-r.exited:
 	case <-time.After(3 * time.Second):
-		_ = r.cmd.Process.Kill()
-		<-r.exited
+		r.proc.Kill()
 	}
 }
 
@@ -586,13 +601,11 @@ func startBridge(bin, wtURL, dir string) (string, func(), error) {
 	if err != nil {
 		return "", nil, err
 	}
-	if err := cmd.Start(); err != nil {
+	bridge, err := proctree.Start(cmd)
+	if err != nil {
 		return "", nil, err
 	}
-	stop := func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	}
+	stop := bridge.Kill
 	lines := make(chan string, 1)
 	go func() {
 		sc := bufio.NewScanner(out)
@@ -692,23 +705,15 @@ func runLeg(parent context.Context, cfg *config, relay *relayProc, be *backend, 
 	}
 	defer logf.Close()
 	cmd.Stdout, cmd.Stderr = logf, logf
-	if err := cmd.Start(); err != nil {
+	client, err := proctree.Start(cmd)
+	if err != nil {
 		return fmt.Errorf("start client: %w", err)
 	}
-	exited := make(chan struct{})
-	var waitErr error
-	go func() {
-		waitErr = cmd.Wait()
-		close(exited)
-	}()
-	defer func() {
-		select {
-		case <-exited:
-		default:
-			_ = cmd.Process.Kill()
-			<-exited
-		}
-	}()
+	// The TypeScript and Kotlin clients run under a wrapper (npx,
+	// gradlew): the whole tree ends with the leg, not the wrapper alone
+	// (🎯T100).
+	defer client.KillTree()
+	exited := client.Exited()
 
 	// Pairing: accept only if both sides show the same code.
 	clientCode, err := waitFile(ctx, filepath.Join(dir, "code"), exited, cfg.legTimeout)
@@ -756,7 +761,7 @@ func runLeg(parent context.Context, cfg *config, relay *relayProc, be *backend, 
 	case <-ctx.Done():
 		return errors.New("the client did not exit")
 	}
-	if waitErr != nil {
+	if waitErr := client.Wait(); waitErr != nil {
 		return fmt.Errorf("client exit: %v", waitErr)
 	}
 	line, err := waitFile(ctx, filepath.Join(dir, "result"), exited, time.Second)

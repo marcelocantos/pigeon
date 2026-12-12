@@ -28,6 +28,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/marcelocantos/pigeon/internal/proctree"
 )
 
 // tamperRule, tamperStorm and tamperPlan mirror the JSON types of
@@ -170,16 +172,14 @@ func startTamperRelay(t *testing.T) *tamperRelay {
 	cmd := exec.Command(bin, "-udp-host", loopbackHost, "-port", "0", "-quic-port", "0", "-cert", certPath, "-key", keyPath, "-tamper-control", "127.0.0.1:0")
 	cmd.Env = append(os.Environ(), "PIGEON_TOKEN=", "PORT=", "QUIC_PORT=")
 	cmd.Stdout, cmd.Stderr = logf, logf
-	if err := cmd.Start(); err != nil {
+	proc, err := proctree.Start(cmd)
+	if err != nil {
 		t.Fatal(err)
 	}
-	exited := make(chan struct{})
-	go func() { _ = cmd.Wait(); logf.Close(); close(exited) }()
+	exited := proc.Exited()
+	go func() { <-exited; logf.Close() }()
 	r := &tamperRelay{cmd: cmd, log: logPath}
-	stop := func() {
-		_ = cmd.Process.Kill() // nothing in it needs a graceful end
-		<-exited
-	}
+	stop := proc.Kill // nothing in it needs a graceful end
 	t.Cleanup(stop)
 	// A failed scenario shows what its relay said: a registration or a
 	// connect that times out says nothing itself about why. Registered

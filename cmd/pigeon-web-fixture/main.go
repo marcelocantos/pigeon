@@ -60,6 +60,7 @@ import (
 
 	"github.com/marcelocantos/pigeon"
 	"github.com/marcelocantos/pigeon/crypto"
+	"github.com/marcelocantos/pigeon/internal/proctree"
 	"github.com/marcelocantos/pigeon/internal/quicdial"
 	"github.com/marcelocantos/pigeon/pairing"
 )
@@ -77,6 +78,8 @@ func main() {
 	bridgeTo := flag.String("bridge-to", "", "run only the bridge, toward this WebTransport relay URL")
 	relayCA := flag.String("relay-ca", "", "with -bridge-to: PEM file of the relay's CA; empty = the system roots")
 	flag.Parse()
+	// 🎯T100: the fixture ends when the harness that started it is gone.
+	proctree.EndWithHarness()
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 	if *bridgeTo != "" {

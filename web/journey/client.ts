@@ -17,6 +17,7 @@ import path from "node:path";
 
 import { Identity, connect, pair } from "../src/index.js";
 import { tcpBridgeDialer } from "../src/test-helpers/tcpTransport.js";
+import { endWithHarness } from "./harness.js";
 
 const SDK = "typescript";
 const enc = new TextEncoder();
@@ -29,6 +30,7 @@ function env(name: string): string {
 }
 
 const dir = env("PIGEON_JOURNEY_DIR");
+endWithHarness(dir);
 const dial = tcpBridgeDialer(env("PIGEON_JOURNEY_BRIDGE"));
 
 function writeSecret(name: string, data: string | Uint8Array): void {

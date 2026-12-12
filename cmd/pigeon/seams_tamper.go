@@ -13,6 +13,7 @@ import (
 	"os"
 
 	"github.com/marcelocantos/pigeon"
+	"github.com/marcelocantos/pigeon/internal/proctree"
 )
 
 // 🎯T97.4: the tamper relay. This file is compiled only with
@@ -23,6 +24,9 @@ func installTestSeams(srv *pigeon.WebTransportServer) {
 	if *tamperControl == "" {
 		return
 	}
+	// 🎯T100: a tamper relay ends when the test binary that started it
+	// is gone, also when that binary was killed and ran no teardown.
+	proctree.EndWithHarness()
 	t := pigeon.NewTamper()
 	t.Install(srv)
 	ln, err := net.Listen("tcp", *tamperControl)

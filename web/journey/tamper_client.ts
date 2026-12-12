@@ -23,6 +23,7 @@ import path from "node:path";
 import { PigeonError, Status } from "../src/core.js";
 import { Identity, connect, pair } from "../src/index.js";
 import { tcpBridgeDialer } from "../src/test-helpers/tcpTransport.js";
+import { endWithHarness } from "./harness.js";
 
 const MSGS = 8; // messages per stream per direction
 const DGS = 48; // datagrams per channel per direction
@@ -30,6 +31,9 @@ const STREAMS = ["s1", "s2"];
 const CHANNELS = ["d1", "d2"];
 const DG_IDS = new Map<string, bigint>([["d1", 1n], ["d2", 2n]]);
 const BARRIER = "sync";
+// How long the client waits for the harness to start the next scenario or
+// say "quit". The harness spends under three minutes between two.
+const NEXT_SCENARIO_MS = 10 * 60_000;
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -41,6 +45,7 @@ function env(name: string): string {
 }
 
 const dir = env("PIGEON_JOURNEY_DIR");
+endWithHarness(dir);
 const dial = tcpBridgeDialer(env("PIGEON_JOURNEY_BRIDGE"));
 
 function writeSecret(name: string, data: string | Uint8Array): void {
@@ -273,12 +278,14 @@ async function main(): Promise<void> {
 
   // The tampered sessions, one per "go.<i>".
   for (let i = 0; ; i++) {
+    const end = Date.now() + NEXT_SCENARIO_MS;
     for (;;) {
       if (existsSync(path.join(dir, "quit"))) {
         identity.dispose();
         return;
       }
       if (existsSync(path.join(dir, `go.${i}`))) break;
+      if (Date.now() > end) throw new Error(`no go.${i} or quit within ${NEXT_SCENARIO_MS} ms`);
       await sleep(50);
     }
     await runScenario(i, record, identity);

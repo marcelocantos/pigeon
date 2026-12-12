@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/marcelocantos/pigeon/crypto"
+	"github.com/marcelocantos/pigeon/internal/proctree"
 )
 
 // pubIdentity is a client whose key lives in another process: only its
@@ -77,10 +78,11 @@ func startBridgeProc(t *testing.T, relay *tamperRelay, dir string) (addr string,
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Start(); err != nil {
+	bridge, err := proctree.Start(cmd)
+	if err != nil {
 		t.Fatal(err)
 	}
-	stop = func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }
+	stop = bridge.Kill
 	lines := make(chan string, 1)
 	go func() {
 		sc := bufio.NewScanner(out)
@@ -171,6 +173,30 @@ func waitFileT(dir, name string, within time.Duration) (string, error) {
 	}
 }
 
+// waitFileOrExit is waitFileT that gives up when the process that should
+// write the file has exited without it.
+func waitFileOrExit(dir, name string, exited <-chan struct{}, within time.Duration) (string, error) {
+	deadline := time.Now().Add(within)
+	for {
+		if b, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
+			return string(b), nil
+		}
+		select {
+		case <-exited:
+			// It may have written the file as it ended.
+			if b, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
+				return string(b), nil
+			}
+			return "", fmt.Errorf("the client exited without writing %s", name)
+		default:
+		}
+		if time.Now().After(deadline) {
+			return "", fmt.Errorf("no %s within %v", name, within)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 // parseLog turns a process client's log file into a wlog.
 func parseLog(side, text string) *wlog {
 	lg := &wlog{side: side}
@@ -249,19 +275,14 @@ func runProcessClient(t *testing.T, pc processClient, rsdk string, scs []*scenar
 	defer stop()
 	logf, _ := os.Create(filepath.Join(dir, "client.log"))
 	cmd.Stdout, cmd.Stderr = logf, logf
-	if err := cmd.Start(); err != nil {
+	client, err := proctree.Start(cmd)
+	if err != nil {
 		t.Fatalf("start %s client: %v", pc.name, err)
 	}
-	exited := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(exited) }()
-	defer func() {
-		select {
-		case <-exited:
-		default:
-			_ = cmd.Process.Kill()
-			<-exited
-		}
-	}()
+	// The client is a wrapper (npx, gradlew) around the processes that do
+	// the work: the whole tree ends here, not the wrapper alone (🎯T100).
+	defer client.KillTree()
+	exited := client.Exited()
 	clientLog := func() string {
 		b, _ := os.ReadFile(filepath.Join(dir, "client.log"))
 		if len(b) > 3000 {
@@ -271,7 +292,7 @@ func runProcessClient(t *testing.T, pc processClient, rsdk string, scs []*scenar
 	}
 
 	// The client's key, the responder's, and the records between them.
-	pubHex, err := waitFileT(dir, "pub", 10*time.Minute)
+	pubHex, err := waitFileOrExit(dir, "pub", exited, 10*time.Minute)
 	if err != nil {
 		t.Fatalf("%v\nclient log:\n%s", err, clientLog())
 	}
@@ -324,16 +345,14 @@ func runProcessClient(t *testing.T, pc processClient, rsdk string, scs []*scenar
 			writeFile(t, dir, fmt.Sprintf("dgrecv.%d", i), recvs+"\n")
 			scmd, _, _ := pc.start(t, relay, dir, "run", fmt.Sprint(i))
 			scmd.Stdout, scmd.Stderr = logf, logf
-			if err := scmd.Start(); err != nil {
+			run, err := proctree.Start(scmd)
+			if err != nil {
 				t.Fatalf("scenario %s: start: %v", sc.name, err)
 			}
-			wait := make(chan struct{})
-			go func() { _ = scmd.Wait(); close(wait) }()
 			select {
-			case <-wait:
+			case <-run.Exited():
 			case <-time.After(75 * time.Second):
-				_ = scmd.Process.Kill()
-				<-wait
+				run.KillTree()
 				t.Logf("scenario %s: the %s client was killed at its deadline; its log is what it had written", sc.name, pc.name)
 			}
 			b, _ := os.ReadFile(filepath.Join(dir, fmt.Sprintf("log.%d", i)))

@@ -39,6 +39,29 @@ func fail(_ message: String) -> Never {
 
 guard CommandLine.arguments.count >= 3 else { fail("usage: tamper-client-swift <dir> init | run <i>") }
 let dir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+
+// The client ends when the harness that started it is gone or its run
+// directory has been removed (🎯T100). The harness kills its clients when
+// it ends, and its watchdog does when the harness itself is killed; this
+// is what is left when neither ran. internal/proctree sets
+// PIGEON_HARNESS_PID.
+let harnessGoneExit: Int32 = 3
+let harnessPID = pid_t(ProcessInfo.processInfo.environment["PIGEON_HARNESS_PID"] ?? "") ?? 0
+Thread.detachNewThread {
+    while true {
+        var why = ""
+        if harnessPID > 1 && kill(harnessPID, 0) != 0 && errno == ESRCH {
+            why = "the harness (pid \(harnessPID)) is gone"
+        } else if !FileManager.default.fileExists(atPath: dir.path) {
+            why = "the run directory \(dir.path) is gone"
+        }
+        if !why.isEmpty {
+            FileHandle.standardError.write(Data("ERROR \(why)\n".utf8))
+            exit(harnessGoneExit)
+        }
+        Thread.sleep(forTimeInterval: 1)
+    }
+}
 let mode = CommandLine.arguments[2]
 
 func filler(_ n: Int, _ seed: Int) -> String {

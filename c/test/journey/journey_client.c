@@ -17,6 +17,8 @@
 #include "pigeon/connect.h"
 
 #include <errno.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -81,6 +83,34 @@ static int write_secret(const char *name, const void *data, size_t len)
         return -1;
     }
     return 0;
+}
+
+// The client ends when the harness that started it is gone or its run
+// directory has been removed (🎯T100). The harness kills its clients when
+// it ends, and its watchdog does when the harness itself is killed; this
+// is what is left when neither ran. internal/proctree sets
+// PIGEON_HARNESS_PID.
+#define HARNESS_POLL_MS 1000
+#define HARNESS_GONE_EXIT 3
+
+static void *harness_watch(void *arg)
+{
+    (void)arg;
+    const char *text = getenv("PIGEON_HARNESS_PID");
+    long pid = text ? strtol(text, NULL, 10) : 0;
+    struct stat st;
+    for (;;) {
+        if (pid > 1 && kill((pid_t)pid, 0) != 0 && errno == ESRCH) {
+            fprintf(stderr, "ERROR the harness (pid %ld) is gone\n", pid);
+            _exit(HARNESS_GONE_EXIT);
+        }
+        if (stat(dir, &st) != 0) {
+            fprintf(stderr, "ERROR the run directory %s is gone\n", dir);
+            _exit(HARNESS_GONE_EXIT);
+        }
+        usleep(HARNESS_POLL_MS * 1000);
+    }
+    return NULL;
 }
 
 static int wait_file(const char *name, int ms)
@@ -301,6 +331,9 @@ int main(int argc, char **argv)
 {
     if (argc != 2) return fail("usage: journey_client <dir>");
     dir = argv[1];
+    pthread_t watch;
+    if (pthread_create(&watch, NULL, harness_watch, NULL) != 0) return fail("harness watch thread");
+    pthread_detach(watch);
     path_of(relay_ca, sizeof(relay_ca), "relay-ca.pem");
     char code[PIGEON_PAIRING_CODE_LEN + 1];
     if (pair_and_store(code) != 0) return 1;

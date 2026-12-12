@@ -40,6 +40,10 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
  * closing the session ends it.
  */
 class TamperClientTest {
+    private companion object {
+        const val HARNESS_WAIT_MS = 10 * 60_000L
+    }
+
 
     private val msgs = 8
     private val dgs = 48
@@ -99,20 +103,21 @@ class TamperClientTest {
         val env = System.getenv("PIGEON_JOURNEY_DIR") ?: ""
         assumeTrue(env.isNotEmpty(), "runs only under the tamper harness (c/test/csdke2e)")
         val dir = Path.of(env)
+        HarnessWatch.start(dir)
         val tls = RelayTLS(caCertFile = dir.resolve("relay-ca.pem").toString())
         val chans = listOf(DatagramChannelDef("d1", 1), DatagramChannelDef("d2", 2))
 
         val identity = Identity.generate()
         writeSecret(dir, "pub", (identity.publicKey.joinToString("") { "%02x".format(it) } + "\n").toByteArray())
-        while (!Files.exists(dir.resolve("ready"))) delay(50)
+        awaitHarness("ready") { Files.exists(dir.resolve("ready")) }
         val record = PairingRecord.fromBytes(Files.readAllBytes(dir.resolve("record")))
 
         var i = 0
         while (true) {
-            while (!Files.exists(dir.resolve("go.$i"))) {
-                if (Files.exists(dir.resolve("quit"))) return@runBlocking
-                delay(50)
+            awaitHarness("go.$i or quit") {
+                Files.exists(dir.resolve("go.$i")) || Files.exists(dir.resolve("quit"))
             }
+            if (!Files.exists(dir.resolve("go.$i"))) return@runBlocking
             val lg = Log()
             try {
                 runScenario(lg, record, identity, tls, chans)
@@ -122,6 +127,16 @@ class TamperClientTest {
             }
             i++
         }
+    }
+
+    /**
+     * Waits for the harness's next file. The harness spends under three
+     * minutes between two; a client it has abandoned fails here.
+     */
+    private suspend fun awaitHarness(what: String, there: () -> Boolean) {
+        withTimeoutOrNull(HARNESS_WAIT_MS) {
+            while (!there()) delay(50)
+        } ?: error("no $what within $HARNESS_WAIT_MS ms")
     }
 
     private suspend fun runScenario(

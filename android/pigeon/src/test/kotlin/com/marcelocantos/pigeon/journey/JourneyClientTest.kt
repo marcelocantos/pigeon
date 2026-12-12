@@ -47,6 +47,7 @@ class JourneyClientTest {
         val env = System.getenv("PIGEON_JOURNEY_DIR") ?: ""
         assumeTrue(env.isNotEmpty(), "runs only under cmd/pigeon-journey")
         val dir = Path.of(env)
+        HarnessWatch.start(dir)
         // The run's CA: the client verifies the relay's chain and host.
         val tls = RelayTLS(caCertFile = dir.resolve("relay-ca.pem").toString())
         val channels = listOf(DatagramChannelDef("dg", 1))
