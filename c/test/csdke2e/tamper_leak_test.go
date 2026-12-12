@@ -11,10 +11,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/marcelocantos/pigeon/internal/proctree"
 	"github.com/marcelocantos/pigeon/internal/proctree/pstest"
 )
 
@@ -110,9 +112,17 @@ func TestTamperProcessClientsLeaveNothing(t *testing.T) {
 			if err := inner.Start(); err != nil {
 				t.Fatal(err)
 			}
-			exited := make(chan struct{})
-			go func() { _ = inner.Wait(); close(exited) }()
-			defer func() { _ = inner.Process.Kill(); <-exited }()
+			// Its exit is seen without reaping it, and it is reaped once,
+			// after the last signal: until then its pid is its own.
+			exited := proctree.WatchExit(inner.Process.Pid)
+			var reap sync.Once
+			end := func() {
+				reap.Do(func() {
+					_ = inner.Process.Signal(syscall.SIGKILL)
+					_ = inner.Wait()
+				})
+			}
+			defer end()
 			w := pstest.Follow(inner.Process.Pid, psEvery)
 			defer w.Stop()
 			innerLog := func() string {
@@ -132,14 +142,10 @@ func TestTamperProcessClientsLeaveNothing(t *testing.T) {
 				}
 				time.Sleep(psEvery)
 			}
-			time.Sleep(2 * psEvery) // the count has seen what was just started
-
+			// No pause: the process the condition saw is alive now.
 			// The test binary alone, not its group: nothing here may be
 			// what ends the tree.
-			if err := inner.Process.Signal(syscall.SIGKILL); err != nil {
-				t.Fatal(err)
-			}
-			<-exited
+			end()
 			left, err := w.GoneWithin(survivorGrace)
 			if err != nil {
 				t.Fatal(err)

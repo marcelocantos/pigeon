@@ -64,3 +64,6 @@ func (p *Proc) KillTree() { p.Kill() }
 func Survivors(time.Duration) []Process { return nil }
 
 func EndWithHarness() {}
+
+// WatchExit is not available here; the channel never closes.
+func WatchExit(pid int) <-chan struct{} { return make(chan struct{}) }

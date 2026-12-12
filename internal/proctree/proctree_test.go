@@ -393,3 +393,103 @@ func TestAProcessKnowsItsHarness(t *testing.T) {
 		t.Errorf("the command's own environment was lost: %v", env)
 	}
 }
+
+// Fix 1: a shepherd that is not the leader of its own session (reached by
+// an inherited variable, not by Start) starts nothing and signals nothing.
+func TestAShepherdOutsideItsOwnSessionDoesNothing(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "started")
+	cmd := exec.Command(os.Args[0], "/usr/bin/touch", "touch", marker)
+	cmd.Env = append(os.Environ(), shepherdEnv+"=guard")
+	// Its own group, in this session: were it to signal its group, only
+	// it would go.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 126 {
+		t.Errorf("the shepherd outside its session ended with %v, want status 126", err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("a shepherd outside its own session started its command")
+	}
+}
+
+// Fix 1: only end of file on the harness pipe is the harness gone; a read
+// error on it leaves the group alone.
+func TestAGuardReadErrorIsNotTheHarnessGone(t *testing.T) {
+	dir, err := os.Open(t.TempDir()) // reading a directory fails (EISDIR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	cmd := part("sleeper")
+	cmd.Args = append([]string{os.Args[0], os.Args[0]}, cmd.Args...)
+	cmd.Env = append(cmd.Env, shepherdEnv+"=guard")
+	cmd.ExtraFiles = []*os.File{dir}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// This test's own child, unreaped until the end: its group is its.
+	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); _ = cmd.Wait() })
+	w := follow(t, cmd.Process.Pid, 2) // the shepherd and the sleeper
+	time.Sleep(500 * time.Millisecond)
+	if alive, err := w.Alive(); err != nil || len(alive) != 2 {
+		t.Fatalf("after a read error on the guard, ps shows %v (%v), want the shepherd and the sleeper", alive, err)
+	}
+}
+
+// Fix 2: the shepherd forwards a signal only while its child is unreaped:
+// with signals arriving the whole time, no forward follows the reap.
+func TestTheShepherdStopsForwardingBeforeTheReap(t *testing.T) {
+	traceFile := filepath.Join(t.TempDir(), "trace")
+	g := part("graceful")
+	g.Env = append(g.Env, shepherdTraceEnv+"="+traceFile)
+	out, err := g.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := Start(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Kill)
+	if sc := bufio.NewScanner(out); !sc.Scan() || sc.Text() != "READY" {
+		t.Fatal("the graceful part did not start")
+	}
+	// Interrupts until the shepherd has exited: the first ends the child,
+	// the rest arrive while the shepherd reaps it. The shepherd is this
+	// process's unreaped child, so its pid is its own.
+	for {
+		select {
+		case <-p.Exited():
+		default:
+			_ = p.Cmd.Process.Signal(os.Interrupt)
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		break
+	}
+	_ = p.Wait()
+	b, err := os.ReadFile(traceFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps := strings.Fields(string(b))
+	stopped, reaped := -1, -1
+	for i, s := range steps {
+		switch s {
+		case "stopped":
+			stopped = i
+		case "reaped":
+			reaped = i
+		}
+	}
+	if stopped < 0 || reaped < stopped {
+		t.Fatalf("forwarding was not stopped before the reap: %v", steps)
+	}
+	for _, s := range steps[stopped:] {
+		if s == "forward" {
+			t.Fatalf("a signal was forwarded after forwarding stopped: %v", steps)
+		}
+	}
+}

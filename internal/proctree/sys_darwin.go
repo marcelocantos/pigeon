@@ -112,3 +112,5 @@ func waitExit(pid int) {
 		}
 	}
 }
+
+func unixGetsid(pid int) (int, error) { return unix.Getsid(pid) }

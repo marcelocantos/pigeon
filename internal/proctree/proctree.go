@@ -154,7 +154,10 @@ var guardWrite *os.File
 
 // Proc is a started process (its shepherd) and everything in its group.
 type Proc struct {
-	Cmd     *exec.Cmd // runs the shepherd; Cmd.Process is the shepherd
+	// Cmd runs the shepherd; Cmd.Process is the shepherd. Reap it only
+	// through Wait, Kill or KillTree: a Cmd.Wait called directly would
+	// reap it outside the lock that keeps the group signal before the reap.
+	Cmd     *exec.Cmd
 	node    string
 	exited  chan struct{} // the shepherd has exited; it may not be reaped yet
 	life    sync.Mutex    // held across the group signal and the reap
@@ -249,16 +252,35 @@ func (p *Proc) finish() {
 	p.waitErr = p.Cmd.Wait()
 }
 
+// shepherdTraceEnv names a file the shepherd appends its steps to. Only
+// the test of the forwarding order sets it.
+const shepherdTraceEnv = "PIGEON_PROCTREE_SHEPHERD_TRACE"
+
 // runShepherd is the shepherd process: os.Args is [this binary, command
 // path, command argv...].
 func runShepherd(mode string) int {
+	trace := func(string) {}
+	if path := os.Getenv(shepherdTraceEnv); path != "" {
+		if f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); err == nil {
+			trace = func(step string) { _, _ = f.WriteString(step + "\n") }
+		}
+	}
+	// Only a shepherd Start made is one: the leader of its own session.
+	// Anything else that reached here (an inherited variable) starts and
+	// signals nothing.
+	pid := os.Getpid()
+	sid, errSid := unixGetsid(0)
+	if errSid != nil || pid <= 1 || sid != pid || syscall.Getpgrp() != pid {
+		fmt.Fprintln(os.Stderr, "proctree shepherd: not the leader of its own session; doing nothing")
+		return 126
+	}
 	if len(os.Args) < 3 {
 		fmt.Fprintln(os.Stderr, "proctree shepherd: no command")
 		return 127
 	}
 	child := &exec.Cmd{Path: os.Args[1], Args: os.Args[2:], Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr}
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, shepherdEnv+"=") {
+		if !strings.HasPrefix(kv, shepherdEnv+"=") && !strings.HasPrefix(kv, shepherdTraceEnv+"=") {
 			child.Env = append(child.Env, kv)
 		}
 	}
@@ -270,17 +292,43 @@ func runShepherd(mode string) int {
 		return 127
 	}
 	go func() {
-		_, _ = io.Copy(io.Discard, guard) // returns when the harness is gone
-		if mode != "noguard" {
-			_ = syscall.Kill(0, syscall.SIGKILL) // this process's own group
+		// Only end of file is the harness gone: its write end closed. A
+		// read error is not, and leaves the group alone.
+		buf := make([]byte, 64)
+		for {
+			_, err := guard.Read(buf)
+			if err == nil {
+				continue
+			}
+			if errors.Is(err, io.EOF) && mode != "noguard" {
+				_ = syscall.Kill(0, syscall.SIGKILL) // this process's own group
+			}
+			return
 		}
 	}()
+	// Signals go to the child only while it is unreaped: forwarding stops,
+	// and has stopped, before the reap.
+	var fwd sync.Mutex
+	forwarding := true
 	go func() {
 		for s := range sigs {
-			_ = child.Process.Signal(s) // its own child, not yet reaped
+			fwd.Lock()
+			if forwarding {
+				trace("forward")
+				_ = child.Process.Signal(s)
+			}
+			fwd.Unlock()
 		}
 	}()
+	waitExit(child.Process.Pid)
+	trace("exited")
+	signal.Stop(sigs)
+	fwd.Lock()
+	forwarding = false
+	fwd.Unlock()
+	trace("stopped")
 	err := child.Wait()
+	trace("reaped")
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) {
 		if err != nil {
@@ -292,10 +340,22 @@ func runShepherd(mode string) int {
 	ws, ok := exit.Sys().(syscall.WaitStatus)
 	if ok && ws.Signaled() {
 		signal.Reset(ws.Signal())
-		_ = syscall.Kill(os.Getpid(), ws.Signal())
+		_ = syscall.Kill(pid, ws.Signal())
 		return 128 + int(ws.Signal())
 	}
 	return exit.ExitCode()
+}
+
+// WatchExit returns a channel closed when the child pid of this process
+// has exited. It does not reap the child, so until the caller reaps it
+// the pid stays the child's and may be signalled.
+func WatchExit(pid int) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		waitExit(pid)
+		close(done)
+	}()
+	return done
 }
 
 // Process is one live process of a tree.
