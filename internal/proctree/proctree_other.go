@@ -16,7 +16,7 @@ const (
 	HarnessPIDEnv   = "PIGEON_HARNESS_PID"
 	HarnessStartEnv = "PIGEON_HARNESS_START"
 	TreeEnv         = "PIGEON_PROCTREE"
-	NoWatchdogEnv   = "PIGEON_PROCTREE_NO_WATCHDOG"
+	NoGuardEnv      = "PIGEON_PROCTREE_NO_GUARD"
 	HarnessGoneExit = 3
 )
 
@@ -61,10 +61,6 @@ func (p *Proc) Kill() {
 
 func (p *Proc) KillTree() { p.Kill() }
 
-func (p *Proc) Tree() ([]Process, error) { return nil, nil }
-
 func Survivors(time.Duration) []Process { return nil }
-
-func KillSurvivors() {}
 
 func EndWithHarness() {}

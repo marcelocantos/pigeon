@@ -21,7 +21,7 @@ const survivorGrace = 10 * time.Second
 // TestMain fails the run when a process a test started (a relay, an SDK
 // client, the wrapper that launched it or anything those started) is
 // still alive after every test has ended (🎯T100). The survivors are
-// named and then killed, so a failing run leaves nothing behind either.
+// named, not signalled: proctree never signals a process found by a scan.
 func TestMain(m *testing.M) {
 	code := m.Run()
 	if left := proctree.Survivors(survivorGrace); len(left) > 0 {
@@ -29,7 +29,6 @@ func TestMain(m *testing.M) {
 		for _, p := range left {
 			fmt.Fprintf(os.Stderr, "  %s\n", p)
 		}
-		proctree.KillSurvivors()
 		if code == 0 {
 			code = 1
 		}

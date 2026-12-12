@@ -9,7 +9,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -88,19 +87,6 @@ func readProcArgs(pid int) (argv, env []string, ok bool) {
 		env = append(env, s)
 	}
 	return argv, env, true
-}
-
-// signalSame signals the process id names only if its pid still belongs
-// to it, read immediately before the signal. macOS has no handle that
-// pins a process, so a pid that is freed and taken again between that
-// read and the signal (microseconds, against a pid space it walks through
-// in order) is the one window left.
-func signalSame(id ident, sig syscall.Signal) bool {
-	info, ok := infoOf(id.pid)
-	if !ok || info.zombie || info.start != id.start {
-		return false
-	}
-	return syscall.Kill(id.pid, sig) == nil
 }
 
 // waitExit returns when the child pid has exited, without reaping it: a

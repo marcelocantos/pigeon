@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/marcelocantos/pigeon/internal/proctree"
 	"github.com/marcelocantos/pigeon/internal/proctree/pstest"
 )
 
@@ -43,9 +42,11 @@ const toolexecMark = "pigeon-leak-toolexec"
 // The count is pstest's, not proctree's: ps, parent pids and the groups
 // the tree's members lead, sampled from the moment the binary starts.
 //
-//   - typescript, swift, kotlin: killed once the client itself has written
-//     "pub", so the process that polls for its next scenario exists (not
-//     only its npx or gradlew wrapper).
+//   - typescript, kotlin: killed once the client itself has written "pub",
+//     so the process that polls for its next scenario exists (not only its
+//     npx or gradlew wrapper).
+//   - swift: killed while a "run" client (one scenario's process) is
+//     alive; the "init" client that writes "pub" exits at once.
 //   - build: killed while the tamper relay is being built, so the go
 //     command and the tools it runs must end too. Every tool runs under
 //     a -toolexec wrapper that first sleeps for buildStall, longer than
@@ -66,7 +67,7 @@ func TestTamperProcessClientsLeaveNothing(t *testing.T) {
 		ready               func(tmp string, w *pstest.Watch) bool
 	}{
 		{name: "typescript", client: "typescript", needs: "TAMPER_WEB_FIXTURE", ready: clientWrotePub},
-		{name: "swift", client: "swift", needs: "TAMPER_SWIFT_CLIENT", ready: clientWrotePub},
+		{name: "swift", client: "swift", needs: "TAMPER_SWIFT_CLIENT", ready: swiftRunAlive},
 		{name: "kotlin", client: "kotlin", needs: "TAMPER_JDK", ready: clientWrotePub},
 		{name: "build", client: "typescript", build: true, ready: func(_ string, w *pstest.Watch) bool {
 			for _, e := range w.Seen() {
@@ -104,13 +105,16 @@ func TestTamperProcessClientsLeaveNothing(t *testing.T) {
 			}
 			defer logf.Close()
 			inner.Stdout, inner.Stderr = logf, logf
-			p, err := proctree.Start(inner)
-			if err != nil {
+			// A plain child, not proctree.Start: what is killed must be the
+			// test binary itself, not a shepherd above it.
+			if err := inner.Start(); err != nil {
 				t.Fatal(err)
 			}
+			exited := make(chan struct{})
+			go func() { _ = inner.Wait(); close(exited) }()
+			defer func() { _ = inner.Process.Kill(); <-exited }()
 			w := pstest.Follow(inner.Process.Pid, psEvery)
 			defer w.Stop()
-			defer p.KillTree()
 			innerLog := func() string {
 				b, _ := os.ReadFile(logPath)
 				return string(b)
@@ -119,7 +123,7 @@ func TestTamperProcessClientsLeaveNothing(t *testing.T) {
 			deadline := time.Now().Add(10 * time.Minute)
 			for !c.ready(tmp, w) {
 				select {
-				case <-p.Exited():
+				case <-exited:
 					t.Fatalf("the inner run ended before the moment to kill it:\n%s", innerLog())
 				default:
 				}
@@ -132,10 +136,10 @@ func TestTamperProcessClientsLeaveNothing(t *testing.T) {
 
 			// The test binary alone, not its group: nothing here may be
 			// what ends the tree.
-			if err := syscall.Kill(inner.Process.Pid, syscall.SIGKILL); err != nil {
+			if err := inner.Process.Signal(syscall.SIGKILL); err != nil {
 				t.Fatal(err)
 			}
-			_ = p.Wait()
+			<-exited
 			left, err := w.GoneWithin(survivorGrace)
 			if err != nil {
 				t.Fatal(err)
@@ -146,6 +150,22 @@ func TestTamperProcessClientsLeaveNothing(t *testing.T) {
 			t.Logf("killed with %d processes in its tree; none left after %v", len(w.Seen()), survivorGrace)
 		})
 	}
+}
+
+// swiftRunAlive reports whether a Swift "run" client is alive in the
+// inner run's tree (the binary itself, not the shepherd above it).
+func swiftRunAlive(_ string, w *pstest.Watch) bool {
+	bin := os.Getenv("TAMPER_SWIFT_CLIENT")
+	alive, err := w.Alive()
+	if err != nil {
+		return false
+	}
+	for _, e := range alive {
+		if strings.HasPrefix(e.Command, bin+" ") && strings.Contains(e.Command, " run ") {
+			return true
+		}
+	}
+	return false
 }
 
 // clientWrotePub reports whether the client of the inner run has written

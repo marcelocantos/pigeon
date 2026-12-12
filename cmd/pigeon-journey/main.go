@@ -138,7 +138,6 @@ func main() {
 		for _, p := range left {
 			fmt.Printf("  %s\n", p)
 		}
-		proctree.KillSurvivors()
 		ok = false
 	}
 	if ok {

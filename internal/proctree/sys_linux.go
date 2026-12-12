@@ -85,22 +85,6 @@ func readProcArgs(pid int) (argv, env []string, ok bool) {
 	return splitNul(cmdline), splitNul(environ), true
 }
 
-// signalSame signals the process id names through a pidfd: the pidfd
-// pins one process, its start time is checked after it is opened, and a
-// process that has ended since cannot be signalled through it.
-func signalSame(id ident, sig syscall.Signal) bool {
-	fd, err := unix.PidfdOpen(id.pid, 0)
-	if err != nil {
-		return false
-	}
-	defer unix.Close(fd)
-	info, ok := statOf(id.pid)
-	if !ok || info.zombie || info.start != id.start {
-		return false
-	}
-	return unix.PidfdSendSignal(fd, unix.Signal(sig), nil, 0) == nil
-}
-
 // waitExit returns when the child pid has exited, without reaping it.
 func waitExit(pid int) {
 	for {

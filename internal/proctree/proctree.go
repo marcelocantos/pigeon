@@ -5,53 +5,46 @@
 
 // Package proctree starts the processes a test harness runs (relays, SDK
 // clients and the wrappers that launch them) so that none outlives the
-// harness, however the harness ends, and so that ending them never
-// signals a process that is not the harness's own (🎯T100).
+// harness, and so that ending them never signals a process the harness did
+// not start (🎯T100).
 //
-// What is the harness's own. A process belongs to a tree when, at the
-// moment it is seen, one of these holds:
+// Each Start runs the command under a shepherd: this binary run again (see
+// init), as the leader of a new session, with the command as its child.
+// Nothing outside the session can join its process group (setpgid joins
+// only a group in the caller's own session), so the group holds the
+// shepherd, the command and whatever of the command's descendants stayed.
+// Two group signals end it, and no other signal is sent:
 //
-//   - it is a leader this package started, or a member of that leader's
-//     process group while the leader is not yet reaped (an unreaped
-//     leader, live or zombie, keeps its pid and so its group id from
-//     being reused);
-//   - its parent belongs to the tree and it started no earlier than that
-//     parent (ancestry; this reaches a descendant that left the group and
-//     cleared its environment);
-//   - its environment carries this harness's random token under TreeEnv
-//     (this reaches a descendant that left the group and whose parent
-//     has since gone). macOS hides the environment of its own platform
-//     binaries, which ancestry and the group still reach.
+//   - The harness signals the group only while the shepherd is its
+//     unreaped child, live or zombie, which keeps the shepherd's pid, and
+//     so the group's id, from being reused. Wait, Kill and KillTree kill
+//     the group and then reap.
+//   - The shepherd holds the read end of a pipe whose only write end is
+//     the harness. When the harness ends (exit, panic, test timeout,
+//     SIGKILL) the pipe reads EOF and the shepherd kills its own group,
+//     itself included: a member signalling its own group cannot reach a
+//     reused id.
 //
-// A process is identified by its pid together with its start time, and
-// every signal but a group signal is sent only after that pair is read
-// again (on Linux through a pidfd, which pins the process). A group is
-// signalled only while its leader is unreaped. A Gradle daemon or any
-// other process this harness did not start meets none of the conditions
-// above, so it is never signalled, whoever else is using it.
+// The shepherd also forwards SIGINT, SIGTERM, SIGHUP and SIGQUIT to the
+// command (its own unreaped child) and exits with the command's status.
 //
-// Three things end a tree, each on its own:
-//
-//   - Kill and KillTree, for the harness that is still running. KillTree
-//     stops every process of the tree (SIGSTOP), looks again until no new
-//     one appears, and only then kills them, so a dying process cannot
-//     leave a child behind.
-//   - A watchdog, for the harness that was killed: this binary run again
-//     (see init), holding the read end of a pipe whose only write end is
-//     the harness. The harness tells it each leader it starts and reaps;
-//     the watchdog follows each tree the same way, and when the pipe
-//     closes (the harness ended by exit, panic, test timeout or SIGKILL)
-//     it ends every tree.
-//   - The clients themselves, for the watchdog that was killed too: every
-//     process is told the harness's pid and start time (HarnessPIDEnv,
-//     HarnessStartEnv) and exits when that process is gone (EndWithHarness
-//     here; the TypeScript, Kotlin, Swift and C clients check the pid and
-//     their run directory).
+// A descendant that leaves the session (a double fork with setsid) is out
+// of reach: nothing here signals a process found by a scan. It is a leak,
+// and the run fails on it: every process carries this harness's random
+// token in TreeEnv, and Survivors finds and names the ones still alive
+// when the harness is done (the mark is read from the kernel's copy of
+// each process's environment, never its arguments; macOS hides the
+// environment of its own platform binaries, so those are not found). What
+// ends such a process is its own check: every process is told the
+// harness's pid and start time (HarnessPIDEnv, HarnessStartEnv) and the
+// clients exit when that harness is gone (EndWithHarness here; the
+// TypeScript, Kotlin, Swift and C clients check the pid and their run
+// directory).
 package proctree
 
 import (
-	"bufio"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -76,25 +69,19 @@ const (
 	// TreeEnv marks every process of a tree: one "<harness token>.<n>."
 	// per harness between the outermost one and the process.
 	TreeEnv = "PIGEON_PROCTREE"
-	// NoWatchdogEnv set to 1 starts no watchdog. Only the tests that show
-	// the processes end on their own set it.
-	NoWatchdogEnv = "PIGEON_PROCTREE_NO_WATCHDOG"
+	// NoGuardEnv set to 1 makes a shepherd leave its group alone when the
+	// harness ends. Only the tests that show the clients end on their own
+	// set it.
+	NoGuardEnv = "PIGEON_PROCTREE_NO_GUARD"
 	// HarnessGoneExit is the exit status of a client that ended because
 	// its harness was gone.
 	HarnessGoneExit = 3
 
-	watchdogEnv      = "PIGEON_PROCTREE_WATCHDOG"
-	watchdogStartEnv = "PIGEON_PROCTREE_WATCHDOG_START"
-)
-
-const (
-	// trackEvery is how often the harness and the watchdog look for new
-	// members of their trees.
-	trackEvery = 250 * time.Millisecond
+	shepherdEnv = "PIGEON_PROCTREE_SHEPHERD"
+	// guardFD is the shepherd's end of the harness pipe (ExtraFiles[0]).
+	guardFD = 3
 	// harnessPoll is how often a client looks for its harness.
 	harnessPoll = time.Second
-	// freezeRounds bounds the look-again loop of a freeze.
-	freezeRounds = 20
 )
 
 // ident is one process: a pid is reused, a pid with its start time is not.
@@ -117,29 +104,27 @@ var (
 	setup    sync.Once
 	setupErr error
 
-	self         ident  // this process
-	myUID        int    // only this user's processes are read for the marker
-	token        string // this harness's; empty until the first Start
-	watchdogPID  int
-	nodes        atomic.Uint64
-	watchdogPipe *os.File // nil without a watchdog
+	self      ident  // this process
+	myUID     int    // Survivors reads only this user's processes
+	token     string // this harness's; empty until the first Start
+	shepherd  string // this binary
+	guardRead *os.File
+	nodes     atomic.Uint64
 
-	mu       sync.Mutex // guards procs, envCache and every Proc's known
-	procs    []*Proc
+	envMu    sync.Mutex
 	envCache = map[ident]string{} // TreeEnv of a process, "" for none or unreadable
 )
 
 func init() {
-	if tok := os.Getenv(watchdogEnv); tok != "" {
-		runWatchdog(tok)
-		os.Exit(0)
+	if mode := os.Getenv(shepherdEnv); mode != "" {
+		os.Exit(runShepherd(mode))
 	}
 }
 
 func setUp() {
 	info, ok := infoOf(os.Getpid())
 	if !ok {
-		setupErr = fmt.Errorf("proctree: cannot read this process")
+		setupErr = errors.New("proctree: cannot read this process")
 		return
 	}
 	self, myUID = info.ident, os.Getuid()
@@ -148,260 +133,185 @@ func setUp() {
 		setupErr = err
 		return
 	}
-	tok := fmt.Sprintf("pt%x", raw)
-	if os.Getenv(NoWatchdogEnv) != "1" {
-		exe, err := os.Executable()
-		if err != nil {
-			setupErr = fmt.Errorf("proctree: find this binary for the watchdog: %w", err)
-			return
-		}
-		r, w, err := os.Pipe()
-		if err != nil {
-			setupErr = err
-			return
-		}
-		wd := exec.Command(exe)
-		wd.Env = append(withoutTreeVars(os.Environ()), watchdogEnv+"="+tok, watchdogStartEnv+"="+strconv.FormatInt(self.start, 10))
-		wd.Stdin = r
-		// Its own session: a signal to the harness's process group or
-		// terminal does not reach it.
-		wd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		if err := wd.Start(); err != nil {
-			setupErr = fmt.Errorf("proctree: start the watchdog: %w", err)
-			return
-		}
-		_ = r.Close()
-		watchdogPipe, watchdogPID = w, wd.Process.Pid
-		go func() { _ = wd.Wait() }()
+	exe, err := os.Executable()
+	if err != nil {
+		setupErr = fmt.Errorf("proctree: find this binary for the shepherd: %w", err)
+		return
 	}
-	token = tok
-	go track()
+	// The write end stays open, in this process alone (close-on-exec), for
+	// as long as this process lives.
+	r, w, err := os.Pipe()
+	if err != nil {
+		setupErr = err
+		return
+	}
+	guardWrite = w
+	guardRead, shepherd, token = r, exe, fmt.Sprintf("pt%x", raw)
 }
 
-// withoutTreeVars drops this package's variables from an environment
-// (TreeEnv is kept: a tree started inside a tree carries both marks).
-func withoutTreeVars(env []string) []string {
-	out := make([]string, 0, len(env))
-	for _, kv := range env {
-		if strings.HasPrefix(kv, HarnessPIDEnv+"=") || strings.HasPrefix(kv, HarnessStartEnv+"=") ||
-			strings.HasPrefix(kv, watchdogEnv+"=") || strings.HasPrefix(kv, watchdogStartEnv+"=") {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return out
-}
+// guardWrite is kept reachable so the pipe's write end is never closed.
+var guardWrite *os.File
 
-func tellWatchdog(kind string, id ident) {
-	mu.Lock()
-	defer mu.Unlock()
-	if watchdogPipe != nil {
-		_, _ = fmt.Fprintf(watchdogPipe, "%s %d %d\n", kind, id.pid, id.start)
-	}
-}
-
-// Proc is a started process and everything it starts.
+// Proc is a started process (its shepherd) and everything in its group.
 type Proc struct {
-	Cmd     *exec.Cmd
+	Cmd     *exec.Cmd // runs the shepherd; Cmd.Process is the shepherd
 	node    string
-	leader  ident
-	exited  chan struct{} // the leader has exited; it may not be reaped yet
-	life    sync.Mutex    // held across every group signal and the reap
+	exited  chan struct{} // the shepherd has exited; it may not be reaped yet
+	life    sync.Mutex    // held across the group signal and the reap
 	reaped  atomic.Bool   // set before the reap; no group signal after it
 	waitErr error
-	known   map[ident]bool // members seen so far, under mu
 }
 
-// Start starts cmd as the leader of a new process group, marked as part of
-// this harness's tree. cmd.Env, or this process's environment when it is
-// nil, gains HarnessPIDEnv, HarnessStartEnv and TreeEnv.
+// Start starts cmd under a shepherd that leads a new session, marked as
+// part of this harness's tree. cmd.Env, or this process's environment when
+// it is nil, gains HarnessPIDEnv, HarnessStartEnv and TreeEnv. cmd must not
+// set ExtraFiles or SysProcAttr.
 func Start(cmd *exec.Cmd) (*Proc, error) {
 	setup.Do(setUp)
 	if setupErr != nil {
 		return nil, setupErr
 	}
-	p := &Proc{Cmd: cmd, node: fmt.Sprintf("%s.%d.", token, nodes.Add(1)), exited: make(chan struct{}), known: map[ident]bool{}}
+	if len(cmd.ExtraFiles) > 0 || cmd.SysProcAttr != nil {
+		return nil, errors.New("proctree: Start takes no ExtraFiles or SysProcAttr")
+	}
+	if cmd.Err != nil {
+		return nil, cmd.Err
+	}
+	p := &Proc{Cmd: cmd, node: fmt.Sprintf("%s.%d.", token, nodes.Add(1)), exited: make(chan struct{})}
 	env := cmd.Env
 	if env == nil {
 		env = os.Environ()
 	}
 	outer := ""
-	marked := make([]string, 0, len(env)+3)
-	for _, kv := range withoutTreeVars(env) {
-		if v, ok := strings.CutPrefix(kv, TreeEnv+"="); ok {
-			outer = v
-			continue
+	marked := make([]string, 0, len(env)+4)
+	for _, kv := range env {
+		switch {
+		case strings.HasPrefix(kv, TreeEnv+"="):
+			outer = strings.TrimPrefix(kv, TreeEnv+"=")
+		case strings.HasPrefix(kv, HarnessPIDEnv+"="), strings.HasPrefix(kv, HarnessStartEnv+"="), strings.HasPrefix(kv, shepherdEnv+"="):
+		default:
+			marked = append(marked, kv)
 		}
-		marked = append(marked, kv)
+	}
+	mode := "guard"
+	if os.Getenv(NoGuardEnv) == "1" {
+		mode = "noguard"
 	}
 	cmd.Env = append(marked,
 		HarnessPIDEnv+"="+strconv.Itoa(self.pid),
 		HarnessStartEnv+"="+strconv.FormatInt(self.start, 10),
-		TreeEnv+"="+outer+p.node)
-	if cmd.SysProcAttr == nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{}
-	}
-	cmd.SysProcAttr.Setpgid = true
+		TreeEnv+"="+outer+p.node,
+		shepherdEnv+"="+mode)
+	cmd.Args = append([]string{shepherd, cmd.Path}, cmd.Args...)
+	cmd.Path = shepherd
+	cmd.ExtraFiles = []*os.File{guardRead}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	// Not reaped, so the pid is still this child's, live or zombie.
 	pid := cmd.Process.Pid
-	info, _ := infoOf(pid)
-	p.leader = ident{pid: pid, start: info.start}
 	go func() {
 		waitExit(pid)
 		close(p.exited)
 	}()
-	tellWatchdog("L", p.leader)
-	mu.Lock()
-	procs = append(procs, p)
-	mu.Unlock()
 	return p, nil
 }
 
-// Exited is closed when the process itself (not its descendants) has
-// ended. It is not reaped until Wait, Kill or KillTree.
+// Exited is closed when the command (its shepherd) has ended. It is not
+// reaped until Wait, Kill or KillTree.
 func (p *Proc) Exited() <-chan struct{} { return p.exited }
 
-// Wait waits for the process itself, reaps it, and returns what
-// exec.Cmd.Wait did. Its descendants are left to Kill or KillTree.
+// Wait waits for the command, then kills whatever is left in its group,
+// reaps it, and returns what exec.Cmd.Wait did (the shepherd exits with
+// the command's status).
 func (p *Proc) Wait() error {
 	<-p.exited
-	p.reap()
+	p.finish()
 	return p.waitErr
 }
 
-// Kill kills the process's group, if the process is not yet reaped, and
-// reaps it. It is enough for a binary that starts nothing, or nothing that
-// leaves its group.
-func (p *Proc) Kill() {
-	p.life.Lock()
-	if !p.reaped.Load() {
-		_ = killGroup(p.leader.pid, syscall.SIGKILL)
-	}
-	p.life.Unlock()
-	<-p.exited
-	p.reap()
-}
+// Kill kills the command's group, if it is not yet reaped, and reaps it.
+func (p *Proc) Kill() { p.finish() }
 
-// KillTree stops and then kills the process's group, if the process is
-// not yet reaped, and every other process of its tree, and reaps it. Use
-// it for wrappers (npx, gradlew).
-func (p *Proc) KillTree() {
-	gather := func(snap map[int]procInfo) map[int]procInfo { return p.gather(snap, true) }
-	p.life.Lock()
-	if !p.reaped.Load() {
-		_ = killGroup(p.leader.pid, syscall.SIGSTOP)
-	}
-	tree := freeze(gather)
-	if !p.reaped.Load() {
-		_ = killGroup(p.leader.pid, syscall.SIGKILL)
-	}
-	for _, id := range tree {
-		signalSame(id, syscall.SIGKILL)
-	}
-	p.life.Unlock()
-	<-p.exited
-	p.reap()
-	killUntilGone(gather, 2*time.Second)
-}
+// KillTree is Kill: the tree is the group. A descendant that left the
+// session is a leak, which Survivors names.
+func (p *Proc) KillTree() { p.finish() }
 
-// reap reaps the exited leader, once. Its group's members are recorded
-// first, while the group id is still the leader's.
-func (p *Proc) reap() {
+func (p *Proc) finish() {
 	p.life.Lock()
 	defer p.life.Unlock()
 	if p.reaped.Load() {
 		return
 	}
-	if snap, err := snapshot(); err == nil {
-		p.gather(snap, false)
-	}
+	_ = killGroup(p.Cmd.Process.Pid, syscall.SIGKILL)
+	<-p.exited
 	p.reaped.Store(true)
 	p.waitErr = p.Cmd.Wait()
-	tellWatchdog("R", p.leader)
 }
 
-// gather returns the live members of p's tree in snap, a snapshot taken
-// just before the call, and records them. With marker, it also reads the
-// environment of this user's processes started since the harness.
-func (p *Proc) gather(snap map[int]procInfo, marker bool) map[int]procInfo {
-	usePgid := !p.reaped.Load() // after the snapshot: see the package comment
-	mu.Lock()
-	defer mu.Unlock()
-	needle := ""
-	if marker {
-		needle = p.node
+// runShepherd is the shepherd process: os.Args is [this binary, command
+// path, command argv...].
+func runShepherd(mode string) int {
+	if len(os.Args) < 3 {
+		fmt.Fprintln(os.Stderr, "proctree shepherd: no command")
+		return 127
 	}
-	tree := gatherTree(snap, []leaderRef{{p.leader, usePgid}}, p.known, needle, self.start, excluded())
-	for _, info := range tree {
-		p.known[info.ident] = true
+	child := &exec.Cmd{Path: os.Args[1], Args: os.Args[2:], Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr}
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, shepherdEnv+"=") {
+			child.Env = append(child.Env, kv)
+		}
 	}
-	return tree
+	guard := os.NewFile(guardFD, "proctree-guard")
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	if err := child.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "proctree shepherd: %v\n", err)
+		return 127
+	}
+	go func() {
+		_, _ = io.Copy(io.Discard, guard) // returns when the harness is gone
+		if mode != "noguard" {
+			_ = syscall.Kill(0, syscall.SIGKILL) // this process's own group
+		}
+	}()
+	go func() {
+		for s := range sigs {
+			_ = child.Process.Signal(s) // its own child, not yet reaped
+		}
+	}()
+	err := child.Wait()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "proctree shepherd: %v\n", err)
+			return 127
+		}
+		return 0
+	}
+	ws, ok := exit.Sys().(syscall.WaitStatus)
+	if ok && ws.Signaled() {
+		signal.Reset(ws.Signal())
+		_ = syscall.Kill(os.Getpid(), ws.Signal())
+		return 128 + int(ws.Signal())
+	}
+	return exit.ExitCode()
 }
 
-func excluded() map[int]bool { return map[int]bool{self.pid: true, watchdogPID: true} }
-
-type leaderRef struct {
-	id      ident
-	usePgid bool // its group id is still its own
+// Process is one live process of a tree.
+type Process struct {
+	PID     int
+	Command string // arguments only, never the environment
 }
 
-// gatherTree is the tree rule of the package comment, applied to snap.
-// envCache is read and written: the caller holds mu (the watchdog has no
-// other goroutine using it).
-func gatherTree(snap map[int]procInfo, leaders []leaderRef, known map[ident]bool, needle string, since int64, skip map[int]bool) map[int]procInfo {
-	tree := map[int]procInfo{}
-	add := func(info procInfo) {
-		if !info.zombie && !skip[info.pid] {
-			tree[info.pid] = info
-		}
-	}
-	same := func(id ident) (procInfo, bool) {
-		info, ok := snap[id.pid]
-		return info, ok && info.start == id.start
-	}
-	groups := map[int]bool{}
-	for _, l := range leaders {
-		if info, ok := same(l.id); ok {
-			add(info)
-			if l.usePgid {
-				groups[l.id.pid] = true
-			}
-		}
-	}
-	for id := range known {
-		if info, ok := same(id); ok {
-			add(info)
-		}
-	}
-	for _, info := range snap {
-		if groups[info.pgid] {
-			add(info)
-		} else if needle != "" && info.uid == myUID && info.start >= since && !info.zombie && strings.Contains(markOf(info.ident), needle) {
-			add(info)
-		}
-	}
-	for grew := true; grew; {
-		grew = false
-		for _, info := range snap {
-			if _, in := tree[info.pid]; in || info.zombie || skip[info.pid] {
-				continue
-			}
-			if parent, ok := tree[info.ppid]; ok && info.ppid > 1 && info.start >= parent.start {
-				tree[info.pid] = info
-				grew = true
-			}
-		}
-	}
-	return tree
-}
+func (p Process) String() string { return fmt.Sprintf("%d %s", p.PID, p.Command) }
 
 // markOf returns the TreeEnv value of a process, "" if it has none or its
-// environment cannot be read. A process's own TreeEnv is fixed from its
-// start (it inherits it), so the answer is kept.
+// environment cannot be read. It is fixed from the process's start (it
+// inherits it), so the answer is kept for that process.
 func markOf(id ident) string {
+	envMu.Lock()
+	defer envMu.Unlock()
 	if v, ok := envCache[id]; ok {
 		return v
 	}
@@ -414,243 +324,63 @@ func markOf(id ident) string {
 			}
 		}
 	}
-	// The read may have reached a process that took the pid since the
-	// snapshot: keep the answer only for the process that still has it.
 	if info, ok := infoOf(id.pid); ok && info.start == id.start {
 		envCache[id] = v
 		return v
 	}
-	return ""
+	return "" // the pid changed hands during the read
 }
 
-// freeze stops every process gather finds, looking again until no new one
-// appears, and returns them. A stopped process cannot start another.
-func freeze(gather func(map[int]procInfo) map[int]procInfo) []ident {
-	seen := map[ident]bool{}
-	for range freezeRounds {
-		snap, err := snapshot()
-		if err != nil {
-			break
-		}
-		fresh := 0
-		for _, info := range gather(snap) {
-			if !seen[info.ident] {
-				seen[info.ident] = true
-				signalSame(info.ident, syscall.SIGSTOP)
-				fresh++
-			}
-		}
-		if fresh == 0 {
-			break
-		}
-	}
-	out := make([]ident, 0, len(seen))
-	for id := range seen {
-		out = append(out, id)
-	}
-	return out
-}
-
-// killUntilGone kills what gather finds until it finds nothing or within
-// has passed, and returns what is left.
-func killUntilGone(gather func(map[int]procInfo) map[int]procInfo, within time.Duration) map[int]procInfo {
-	deadline := time.Now().Add(within)
-	for {
-		snap, err := snapshot()
-		if err != nil {
-			return nil
-		}
-		left := gather(snap)
-		if len(left) == 0 || time.Now().After(deadline) {
-			return left
-		}
-		for _, info := range left {
-			signalSame(info.ident, syscall.SIGSTOP)
-		}
-		for _, info := range left {
-			signalSame(info.ident, syscall.SIGKILL)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-}
-
-// track records new members of every tree while the harness runs, so a
-// descendant whose parent ends is still known by its own identity.
-func track() {
-	for {
-		time.Sleep(trackEvery)
-		snap, err := snapshot()
-		if err != nil {
-			continue
-		}
-		mu.Lock()
-		all := append([]*Proc(nil), procs...)
-		mu.Unlock()
-		for _, p := range all {
-			p.gather(snap, false)
-		}
-	}
-}
-
-// gatherAll is every tree of this harness, and every process carrying its
-// token.
-func gatherAll(snap map[int]procInfo) map[int]procInfo {
-	mu.Lock()
-	all := append([]*Proc(nil), procs...)
-	mu.Unlock()
-	out := map[int]procInfo{}
-	for _, p := range all {
-		for pid, info := range p.gather(snap, false) {
-			out[pid] = info
-		}
-	}
-	mu.Lock()
-	for pid, info := range gatherTree(snap, nil, nil, token+".", self.start, excluded()) {
-		out[pid] = info
-	}
-	mu.Unlock()
-	return out
-}
-
-// Tree lists the live processes of this tree, the process itself
-// included.
-func (p *Proc) Tree() ([]Process, error) {
+// marked lists this user's live processes, started since this harness,
+// whose TreeEnv contains needle.
+func marked(needle string) ([]Process, error) {
 	snap, err := snapshot()
 	if err != nil {
 		return nil, err
 	}
-	return describe(p.gather(snap, true)), nil
-}
-
-// Process is one live process of a tree.
-type Process struct {
-	PID     int
-	Command string // arguments only, never the environment
-}
-
-func (p Process) String() string { return fmt.Sprintf("%d %s", p.PID, p.Command) }
-
-func describe(tree map[int]procInfo) []Process {
-	out := make([]Process, 0, len(tree))
-	for pid := range tree {
+	var out []Process
+	for _, info := range snap {
+		if info.pid == self.pid || info.zombie || info.uid != myUID || info.start < self.start {
+			continue
+		}
+		if !strings.Contains(markOf(info.ident), needle) {
+			continue
+		}
 		cmd := "?"
-		if argv, _, ok := readProcArgs(pid); ok && len(argv) > 0 {
+		if argv, _, ok := readProcArgs(info.pid); ok && len(argv) > 0 {
 			cmd = strings.Join(argv, " ")
 		}
-		out = append(out, Process{PID: pid, Command: cmd})
+		out = append(out, Process{PID: info.pid, Command: cmd})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].PID < out[j].PID })
-	return out
+	return out, nil
 }
 
-// Survivors waits up to within for every process this harness started,
-// and every member of their trees, to be gone, and returns the ones that
-// are not. A harness calls it when its work is done: a process still
-// alive then would have outlived it.
+// Survivors waits up to within for every process carrying this harness's
+// mark to be gone, and returns the ones that are not. A harness calls it
+// when its work is done and fails if it returns any: each would have
+// outlived it. It finds and names them; it signals nothing.
 func Survivors(within time.Duration) []Process {
 	if token == "" {
 		return nil
 	}
 	deadline := time.Now().Add(within)
 	for {
-		snap, err := snapshot()
+		left, err := marked(token + ".")
 		if err != nil {
 			return []Process{{Command: "proctree: cannot list processes: " + err.Error()}}
 		}
-		left := gatherAll(snap)
 		if len(left) == 0 || time.Now().After(deadline) {
-			return describe(left)
+			return left
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
 }
 
-// KillSurvivors stops and kills every member of this harness's trees.
-func KillSurvivors() {
-	if token == "" {
-		return
-	}
-	for _, id := range freeze(gatherAll) {
-		signalSame(id, syscall.SIGKILL)
-	}
-	killUntilGone(gatherAll, 2*time.Second)
-}
-
-// runWatchdog is the watchdog process: it follows the trees of the
-// leaders the harness names on stdin and ends them when stdin ends.
-func runWatchdog(tok string) {
-	signal.Ignore(syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	myUID = os.Getuid()
-	since, _ := strconv.ParseInt(os.Getenv(watchdogStartEnv), 10, 64)
-	skip := map[int]bool{os.Getpid(): true, os.Getppid(): true}
-	type leaderState struct{ reaped bool }
-	var lmu sync.Mutex
-	leaders := map[ident]*leaderState{}
-	known := map[ident]bool{}
-	done := make(chan struct{})
-	go func() {
-		sc := bufio.NewScanner(os.Stdin)
-		for sc.Scan() {
-			var kind string
-			var id ident
-			if _, err := fmt.Sscanf(sc.Text(), "%s %d %d", &kind, &id.pid, &id.start); err != nil {
-				continue
-			}
-			lmu.Lock()
-			switch kind {
-			case "L":
-				leaders[id] = &leaderState{}
-			case "R":
-				if l := leaders[id]; l != nil {
-					l.reaped = true
-				}
-			}
-			lmu.Unlock()
-		}
-		close(done)
-	}()
-	gather := func(needle string) func(map[int]procInfo) map[int]procInfo {
-		return func(snap map[int]procInfo) map[int]procInfo {
-			lmu.Lock()
-			refs := make([]leaderRef, 0, len(leaders))
-			for id, l := range leaders {
-				// Its group id is its own while it holds its pid: the
-				// snapshot shows it with its own start time.
-				info, ok := snap[id.pid]
-				refs = append(refs, leaderRef{id, !l.reaped && ok && info.start == id.start})
-			}
-			lmu.Unlock()
-			tree := gatherTree(snap, refs, known, needle, since, skip)
-			for _, info := range tree {
-				known[info.ident] = true
-			}
-			return tree
-		}
-	}
-	tick := time.NewTicker(trackEvery)
-	defer tick.Stop()
-	for {
-		select {
-		case <-tick.C:
-			if snap, err := snapshot(); err == nil {
-				gather("")(snap)
-			}
-			continue
-		case <-done:
-		}
-		break
-	}
-	all := gather(tok + ".")
-	for _, id := range freeze(all) {
-		signalSame(id, syscall.SIGKILL)
-	}
-	killUntilGone(all, 5*time.Second)
-}
-
 // EndWithHarness makes this process, a client some harness started, exit
 // when that harness is gone: its pid has no process, a zombie, or a
-// process with another start time. It does nothing in a process no
-// harness started.
+// process with another start time. It does nothing in a process no harness
+// started.
 func EndWithHarness() {
 	pid, err := strconv.Atoi(os.Getenv(HarnessPIDEnv))
 	if err != nil || pid <= 1 {

@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -20,46 +22,77 @@ import (
 	"github.com/marcelocantos/pigeon/internal/proctree/pstest"
 )
 
-// The test binary plays every part of a tree itself, chosen by roleEnv:
+// The test binary plays every part itself, chosen by roleEnv:
 //
-//	harness: starts a wrapper with Start, prints its token, and waits
-//	wrapper: starts a sleeper, an escapee and a clean escapee, and waits
-//	sleeper: waits, in the wrapper's process group
-//	escapee: starts its own session, as the Gradle daemon does, and waits
-//	clean:   an escapee started with an empty environment (no mark)
-//	decoy:   waits; started by a test outside any tree
-const roleEnv = "PROCTREE_TEST_ROLE"
+//	harness:  starts a wrapper with Start, prints its token, and waits
+//	wrapper:  starts a sleeper and a clean child (empty environment, so no
+//	          mark), both in its group, and waits
+//	sleeper:  waits
+//	escapee:  started by a wrapper with ESCAPE set: leaves the session
+//	          (setsid), as a daemon would, and waits until releaseEnv's
+//	          file exists
+//	joiner:   tries to join the process group in argv[1]; prints the error
+//	exit7:    exits with status 7
+//	graceful: exits 0 on SIGINT
+//	decoy:    waits; started by a test, outside any tree
+const (
+	roleEnv    = "PROCTREE_TEST_ROLE"
+	escapeEnv  = "PROCTREE_TEST_ESCAPE"
+	releaseEnv = "PROCTREE_TEST_RELEASE"
+)
 
 // partLife ends a part that nothing killed, so a failing test leaves
 // nothing behind for longer than this.
 const partLife = 2 * time.Minute
-
-// treeSize is a wrapper and the three processes it starts.
-const treeSize = 4
 
 func TestMain(m *testing.M) {
 	switch os.Getenv(roleEnv) {
 	case "":
 		os.Exit(m.Run())
 	case "harness":
-		p, err := Start(part("wrapper"))
-		if err != nil {
+		if _, err := Start(part("wrapper")); err != nil {
 			fmt.Println("ERROR", err)
 			os.Exit(1)
 		}
-		fmt.Println("TOKEN", token, p.leader.pid)
+		fmt.Println("TOKEN", token)
 	case "wrapper":
-		for _, role := range []string{"sleeper", "escapee", "clean"} {
+		roles := []string{"sleeper", "clean"}
+		if os.Getenv(escapeEnv) != "" {
+			roles = append(roles, "escapee")
+		}
+		for _, role := range roles {
 			cmd := part(role)
 			if role == "clean" {
-				cmd.Env = []string{roleEnv + "=clean"}
+				cmd.Env = []string{roleEnv + "=sleeper"}
 			}
 			if err := cmd.Start(); err != nil {
 				os.Exit(1)
 			}
 		}
-	case "escapee", "clean":
+	case "escapee":
 		if _, err := syscall.Setsid(); err != nil {
+			os.Exit(1)
+		}
+		for end := time.Now().Add(partLife); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			if _, err := os.Stat(os.Getenv(releaseEnv)); err == nil {
+				os.Exit(0)
+			}
+		}
+		os.Exit(1)
+	case "joiner":
+		pgid, _ := strconv.Atoi(os.Args[1])
+		fmt.Println("JOIN", syscall.Setpgid(0, pgid))
+		os.Exit(0)
+	case "exit7":
+		os.Exit(7)
+	case "graceful":
+		sigs := make(chan os.Signal, 1)
+		signalNotifyInterrupt(sigs)
+		fmt.Println("READY")
+		select {
+		case <-sigs:
+			os.Exit(0)
+		case <-time.After(partLife):
 			os.Exit(1)
 		}
 	}
@@ -72,8 +105,7 @@ func part(role string) *exec.Cmd {
 	return cmd
 }
 
-// follow watches root's tree by ps until it has want processes, then long
-// enough for the tracker to have seen them too.
+// follow watches root's tree by ps until it has want processes.
 func follow(t *testing.T, root, want int) *pstest.Watch {
 	t.Helper()
 	w := pstest.Follow(root, 50*time.Millisecond)
@@ -85,18 +117,17 @@ func follow(t *testing.T, root, want int) *pstest.Watch {
 			t.Fatal(err)
 		}
 		if len(alive) == want {
-			break
+			return w
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("the tree has %d processes, want %d: %v", len(alive), want, alive)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	time.Sleep(3 * trackEvery)
-	return w
 }
 
-// countGroupSignals counts every group signal for the rest of the test.
+// countGroupSignals counts every group signal the harness sends for the
+// rest of the test.
 func countGroupSignals(t *testing.T) *atomic.Int32 {
 	var n atomic.Int32
 	orig := killGroup
@@ -108,9 +139,9 @@ func countGroupSignals(t *testing.T) *atomic.Int32 {
 	return &n
 }
 
-// Finding 1: a group is signalled only while its leader is unreaped. An
-// exited leader keeps its pid (a zombie) until Wait, Kill or KillTree
-// reaps it, and after the reap no call signals its group.
+// Rule 2, held unreaped: the harness signals a group only while its leader
+// is unreaped (a zombie keeps the pid and so the group id), and never
+// after.
 func TestAnExitedLeaderIsNotReapedUntilItsGroupIsDealtWith(t *testing.T) {
 	signals := countGroupSignals(t)
 	p, err := Start(exec.Command("/usr/bin/true"))
@@ -137,33 +168,64 @@ func TestAnExitedLeaderIsNotReapedUntilItsGroupIsDealtWith(t *testing.T) {
 	}
 }
 
-// Finding 2: a signal goes to a process only if its pid still has the
-// start time it had when it was found.
-func TestAPidTakenSinceTheScanIsNotSignalled(t *testing.T) {
-	other := exec.Command("/bin/sleep", "30")
-	if err := other.Start(); err != nil {
+// Rule 2, own session: a started process leads a new session, so a
+// process in the harness's session cannot join its group (and receive its
+// signals).
+func TestNoOutsiderCanJoinTheGroup(t *testing.T) {
+	p, err := Start(part("sleeper"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = other.Process.Kill(); _ = other.Wait() })
-	info, ok := infoOf(other.Process.Pid)
-	if !ok {
-		t.Fatal("cannot read the other process")
+	t.Cleanup(p.Kill)
+	pid := p.Cmd.Process.Pid
+	joiner := part("joiner")
+	joiner.Args = append(joiner.Args, strconv.Itoa(pid))
+	out, err := joiner.Output()
+	if err != nil {
+		t.Fatal(err)
 	}
-	earlier := ident{pid: info.pid, start: info.start - 1} // the pid's previous owner
-	if signalSame(earlier, syscall.SIGKILL) {
-		t.Fatal("signalSame reported a signal to a pid whose start time has changed")
+	if got := strings.TrimSpace(string(out)); got == "JOIN <nil>" {
+		t.Fatalf("a process in the harness's session joined the group of %d", pid)
 	}
-	time.Sleep(100 * time.Millisecond)
-	if err := syscall.Kill(info.pid, 0); err != nil {
-		t.Fatalf("the pid's new owner was killed: %v", err)
+	sid, err := getsid(pid)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !signalSame(info.ident, syscall.SIGKILL) {
-		t.Fatal("signalSame did not signal the process it names")
+	if sid != pid {
+		t.Fatalf("the started process %d is in session %d, not its own", pid, sid)
 	}
 }
 
-// Finding 2: the mark is read from a process's environment, never from
-// its arguments.
+// Rules 1 and 3: nothing the harness did not start is signalled, even
+// when it carries the harness's mark in its real environment. Survivors
+// names it; no call ends it.
+func TestAMarkedStrangerIsNamedNotSignalled(t *testing.T) {
+	p, err := Start(part("sleeper"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stranger := part("decoy")
+	stranger.Env = append(stranger.Env, TreeEnv+"="+p.node)
+	if err := stranger.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stranger.Process.Kill(); _ = stranger.Wait() })
+	time.Sleep(300 * time.Millisecond)
+	p.KillTree()
+	named := false
+	for _, s := range Survivors(time.Second) {
+		named = named || s.PID == stranger.Process.Pid
+	}
+	if !named {
+		t.Error("Survivors does not name a live process carrying the mark")
+	}
+	if err := syscall.Kill(stranger.Process.Pid, 0); err != nil {
+		t.Fatalf("the stranger was signalled: %v", err)
+	}
+}
+
+// Rule 4: the mark is read from a process's environment, never from its
+// arguments.
 func TestAMarkInTheArgumentsIsNotAMark(t *testing.T) {
 	first, err := Start(exec.Command("/usr/bin/true"))
 	if err != nil {
@@ -171,52 +233,37 @@ func TestAMarkInTheArgumentsIsNotAMark(t *testing.T) {
 	}
 	_ = first.Wait()
 	decoy := exec.Command(os.Args[0], TreeEnv+"="+first.node)
-	decoy.Env = append(withoutTreeVars(os.Environ()), roleEnv+"=decoy")
+	decoy.Env = append(os.Environ(), roleEnv+"=decoy")
 	if err := decoy.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = decoy.Process.Kill(); _ = decoy.Wait() })
 	time.Sleep(300 * time.Millisecond)
-	for _, p := range Survivors(time.Second) {
-		if p.PID == decoy.Process.Pid {
-			t.Fatalf("Survivors counts a process whose arguments carry the mark: %v", p)
+	for _, s := range Survivors(time.Second) {
+		if s.PID == decoy.Process.Pid {
+			t.Fatalf("Survivors names a process whose arguments carry the mark: %v", s)
 		}
-	}
-	KillSurvivors()
-	if err := syscall.Kill(decoy.Process.Pid, 0); err != nil {
-		t.Fatalf("KillSurvivors killed a process whose arguments carry the mark: %v", err)
 	}
 }
 
-// Finding 3: Kill ends the group; the escapee and the clean escapee are
-// left, Survivors names both, and KillTree ends both, counted by ps.
-func TestKillTreeReachesEveryDescendant(t *testing.T) {
+// Rule 2: Kill ends the group, the clean child (no mark) included,
+// counted by ps.
+func TestKillEndsTheGroup(t *testing.T) {
 	p, err := Start(part("wrapper"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(p.KillTree)
-	w := follow(t, p.Cmd.Process.Pid, treeSize)
+	t.Cleanup(p.Kill)
+	w := follow(t, p.Cmd.Process.Pid, 4) // shepherd, wrapper, sleeper, clean child
 	p.Kill()
-	time.Sleep(200 * time.Millisecond)
-	alive, err := w.Alive()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(alive) != 2 {
-		t.Fatalf("after Kill, ps shows %v, want the escapee and the clean escapee", alive)
-	}
-	if left := Survivors(time.Second); len(left) != 2 {
-		t.Fatalf("after Kill, Survivors found %v, want the escapee and the clean escapee", left)
-	}
-	p.KillTree()
 	if left, err := w.GoneWithin(5 * time.Second); err != nil || len(left) != 0 {
-		t.Fatalf("after KillTree, ps shows alive: %v (%v)", left, err)
+		t.Fatalf("after Kill, ps shows alive: %v (%v)", left, err)
 	}
 }
 
-// Finding 3: a harness killed with SIGKILL runs no teardown; its watchdog
-// ends the tree, the clean escapee included, counted by ps.
+// Rules 2 and 5: a harness killed with SIGKILL runs no teardown; each
+// shepherd sees the harness pipe close and ends its own group, the clean
+// child included, counted by ps.
 func TestAKilledHarnessLeavesNoProcess(t *testing.T) {
 	harness := part("harness")
 	out, err := harness.StdoutPipe()
@@ -231,14 +278,79 @@ func TestAKilledHarnessLeavesNoProcess(t *testing.T) {
 	if !sc.Scan() || !strings.HasPrefix(sc.Text(), "TOKEN ") {
 		t.Fatalf("the harness said %q", sc.Text())
 	}
-	// The harness, its watchdog and its tree.
-	w := follow(t, harness.Process.Pid, 2+treeSize)
+	w := follow(t, harness.Process.Pid, 5) // harness, shepherd, wrapper, sleeper, clean child
 	if err := harness.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
 	_ = harness.Wait()
 	if left, err := w.GoneWithin(10 * time.Second); err != nil || len(left) != 0 {
 		t.Fatalf("10 s after the harness was killed, ps shows alive: %v (%v)", left, err)
+	}
+}
+
+// Rules 4, 5 and 7: a descendant that left the session is not signalled;
+// it is a leak, and Survivors names it.
+func TestAnEscapeeIsNamedNotKilled(t *testing.T) {
+	release := filepath.Join(t.TempDir(), "release")
+	t.Cleanup(func() { _ = os.WriteFile(release, nil, 0o600) })
+	wrapper := part("wrapper")
+	wrapper.Env = append(wrapper.Env, escapeEnv+"=1", releaseEnv+"="+release)
+	p, err := Start(wrapper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := follow(t, p.Cmd.Process.Pid, 5)
+	p.KillTree()
+	time.Sleep(500 * time.Millisecond)
+	alive, err := w.Alive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(alive) != 1 || !strings.Contains(alive[0].Command, os.Args[0]) {
+		t.Fatalf("after KillTree, ps shows %v, want the escapee alone", alive)
+	}
+	named := false
+	for _, s := range Survivors(time.Second) {
+		named = named || s.PID == alive[0].PID
+	}
+	if !named {
+		t.Fatalf("Survivors does not name the escapee %v", alive[0])
+	}
+	_ = os.WriteFile(release, nil, 0o600)
+	if left, err := w.GoneWithin(5 * time.Second); err != nil || len(left) != 0 {
+		t.Fatalf("the released escapee is still alive: %v (%v)", left, err)
+	}
+}
+
+// The shepherd is transparent: the command's exit status comes back, and
+// an interrupt sent to the started process reaches the command.
+func TestTheShepherdPassesStatusAndSignals(t *testing.T) {
+	p, err := Start(part("exit7"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var exit *exec.ExitError
+	if err := p.Wait(); !errors.As(err, &exit) || exit.ExitCode() != 7 {
+		t.Fatalf("Wait = %v, want exit status 7", err)
+	}
+	g := part("graceful")
+	out, err := g.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := Start(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(q.Kill)
+	if sc := bufio.NewScanner(out); !sc.Scan() || sc.Text() != "READY" {
+		t.Fatal("the graceful part did not start")
+	}
+	if err := q.Cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Wait(); err != nil {
+		t.Fatalf("after an interrupt, Wait = %v, want a clean exit", err)
 	}
 }
 
@@ -273,6 +385,9 @@ func TestAProcessKnowsItsHarness(t *testing.T) {
 	}
 	if got, want := env[TreeEnv], "ptouter.7."+p.node; got != want {
 		t.Errorf("%s = %q, want %q", TreeEnv, got, want)
+	}
+	if _, leaked := env[shepherdEnv]; leaked {
+		t.Errorf("the command sees %s", shepherdEnv)
 	}
 	if env["KEPT"] != "yes" {
 		t.Errorf("the command's own environment was lost: %v", env)
