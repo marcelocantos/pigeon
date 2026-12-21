@@ -322,7 +322,11 @@ func runShepherd(mode string) int {
 	}()
 	waitExit(child.Process.Pid)
 	trace("exited")
-	signal.Stop(sigs)
+	// Do not signal.Stop(sigs): that gives the signals back to their
+	// default action, and a signal arriving from here to the end would kill
+	// the shepherd before it reaps the child and before it exits with the
+	// child's status. The goroutine above keeps draining the channel and
+	// drops what arrives once forwarding is off.
 	fwd.Lock()
 	forwarding = false
 	fwd.Unlock()

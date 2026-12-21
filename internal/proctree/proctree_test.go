@@ -469,7 +469,11 @@ func TestTheShepherdStopsForwardingBeforeTheReap(t *testing.T) {
 		}
 		break
 	}
-	_ = p.Wait()
+	// Signals that arrive after the child has exited do not change what the
+	// shepherd reports: it still reaps and exits with the child's status.
+	if err := p.Wait(); err != nil {
+		t.Errorf("signals after the child exited changed the shepherd's exit: %v", err)
+	}
 	b, err := os.ReadFile(traceFile)
 	if err != nil {
 		t.Fatal(err)
