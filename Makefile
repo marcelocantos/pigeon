@@ -580,9 +580,12 @@ bullseye-strict: bullseye test-c-asan test-go-race
 # happen before the parallel checks fan out, otherwise `make generate`
 # / `make amalgamate` (transitively required by test-c) races against
 # the gofmt and go vet/build/test branches scanning the same files.
-# Also build libsodium up front so the test-c branch doesn't race
-# against itself if multiple bullseye-style targets reach it.
-bullseye-prereq: $(SODIUM_SENTINEL)
+# Also build every vendored C dependency (libsodium, OpenSSL, ngtcp2) up
+# front, so the parallel steps neither race one another to build them nor
+# find them missing: a fresh checkout or worktree failed the Swift, Kotlin,
+# C and Go steps for want of the headers and libraries while another step
+# was still building them.
+bullseye-prereq: build-vendor-deps
 	@bash scripts/formal-fetch-tla2tools.sh
 	@bash scripts/formal-fetch-proverif.sh >/dev/null
 	@$(MAKE) -s amalgamate >/dev/null
