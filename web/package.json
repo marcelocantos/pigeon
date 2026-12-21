@@ -10,7 +10,7 @@
     "test:e2e": "npx playwright test"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.2",
+    "@playwright/test": "^1.66.1",
     "tsx": "^4.23.15",
     "typescript": "~5.9.3"
   },
