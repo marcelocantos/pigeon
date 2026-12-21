@@ -130,7 +130,7 @@ android {
 }
 
 dependencies {
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     testImplementation(kotlin("test"))
     testImplementation("tech.kwik:kwik:0.10.8")
     androidTestImplementation("androidx.test:runner:1.6.2")
