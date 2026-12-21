@@ -4,7 +4,7 @@
 plugins {
     kotlin("jvm") version "2.1.20" apply false
     id("com.android.library") version "8.7.3" apply false
-    kotlin("android") version "2.1.20" apply false
+    kotlin("android") version "2.5.0" apply false
 }
 
 // Repositories declared in settings.gradle.kts via
