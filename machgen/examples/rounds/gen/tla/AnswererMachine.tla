@@ -1,0 +1,45 @@
+---- MODULE AnswererMachine ----
+\* The Answerer session machine as a pure step operator.
+\* Generated from machines/answerer.yaml by tools/machgen. Do not edit:
+\* change the definition and regenerate. The shipped C++ step function
+\* is generated from the same definition.
+
+EXTENDS Integers, Sequences
+
+AnswererStates == {"Serving"}
+AnswererInitialState == "Serving"
+
+AnswererInitialVars == [version |-> 1, max_proto |-> 10]
+
+\* Every input field at its zero value. The model fills in the ones an
+\* event defines with EXCEPT.
+AnswererNoInput == [proto |-> 0, round |-> 0, version |-> 0]
+
+AnswererEvents == {"schema_changed", "recv_round_request"}
+
+AnswererTransitions == {"schema_moved", "request_too_new", "request_at_another_version", "request_answered"}
+
+
+\* One step. `fx` gives each effect's outcome and each extern's value.
+\* The result says where the machine goes (next, vars), which commands it
+\* emits in order (cmds), which transition was taken, and which effects
+\* were consulted (ran).
+AnswererStep(state, v, event, msg, fx) ==
+  CASE event = "schema_changed" ->
+        [next |-> state, vars |-> [v EXCEPT !.version = (v.version + 1)], cmds |-> <<>>, transition |-> "schema_moved", ran |-> <<>>, sends |-> <<>>]
+    [] event = "recv_round_request" ->
+        IF (msg.proto > v.max_proto) THEN
+          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "request_too_new", ran |-> <<>>, sends |-> <<[type |-> "unsupported", proto |-> v.max_proto, round |-> 0, version |-> 0, refused |-> msg.proto]>>]
+        ELSE
+        IF ((msg.proto >= 10) /\ (msg.version /= v.version)) THEN
+          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "request_at_another_version", ran |-> <<>>, sends |-> <<[type |-> "version_refusal", proto |-> msg.proto, round |-> msg.round, version |-> v.version, refused |-> 0]>>]
+        ELSE
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "request_answered", ran |-> <<>>, sends |-> <<[type |-> "round_answer", proto |-> msg.proto, round |-> msg.round, version |-> (IF (msg.proto >= 10) THEN v.version ELSE 0), refused |-> 0]>>]
+
+\* The machine's own properties (machines/answerer.yaml, `properties:`).
+\* Checked in AnswererAny.tla against an environment that does anything.
+\* A schema version is never reused.
+AnswererStepProp_version_never_goes_back(state, v, event, msg, next, nv) ==
+    (nv.version >= v.version)
+
+====

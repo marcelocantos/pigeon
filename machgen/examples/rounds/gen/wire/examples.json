@@ -1,0 +1,9 @@
+[
+  {"message": "round_request", "version": 9, "hex": "01090807060504030201", "fields": {"proto": 9, "round": 72623859790382856, "version": 0, "refused": 0}},
+  {"message": "round_request", "version": 10, "hex": "010a080706050403020105030201", "fields": {"proto": 10, "round": 72623859790382856, "version": 16909061, "refused": 0}},
+  {"message": "round_answer", "version": 9, "hex": "02090807060504030201", "fields": {"proto": 9, "round": 72623859790382856, "version": 0, "refused": 0}},
+  {"message": "round_answer", "version": 10, "hex": "020a080706050403020105030201", "fields": {"proto": 10, "round": 72623859790382856, "version": 16909061, "refused": 0}},
+  {"message": "version_refusal", "version": 10, "hex": "030a080706050403020105030201", "fields": {"proto": 10, "round": 72623859790382856, "version": 16909061, "refused": 0}},
+  {"message": "unsupported", "version": 9, "hex": "0409a0", "fields": {"proto": 9, "round": 0, "version": 0, "refused": 160}},
+  {"message": "unsupported", "version": 10, "hex": "040aa0", "fields": {"proto": 10, "round": 0, "version": 0, "refused": 160}}
+]

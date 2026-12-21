@@ -1,0 +1,132 @@
+as written: AnswererAny holds over 6 states
+as written: AskerAny holds over 128 states
+as written: RoundsSettles holds over 41602 states
+as written: RoundsSystem holds over 242871 states
+validator Asker link_started: transition removed
+          -> validator: event link_up in state Idle can fall through every transition: add one with no guard
+model     Asker link_started: update of round dropped
+          -> AskerAny: open_round_has_an_id
+model     Asker link_started: update of round_open dropped
+          -> AskerAny: a_round_is_open_exactly_while_asking
+model     Asker link_started: update of retry_armed dropped
+          -> AskerAny: the_timer_runs_exactly_while_asking
+model     Asker link_started: send of round_request dropped
+          -> RoundsSettles: it never comes to rest (a counter passes what it settles within)
+model     Asker link_started: stays instead of going to Asking
+          -> AskerAny: a_round_is_open_exactly_while_asking
+validator Asker definition_adopted: transition removed
+          -> validator: event definition_arrived in state Idle can fall through every transition: add one with no guard
+model     Asker definition_adopted: update of have dropped
+          -> RoundsSettles: it never comes to rest (a counter passes what it settles within)
+model     Asker definition_adopted: update of round dropped
+          -> AskerAny: open_round_has_an_id
+model     Asker definition_adopted: update of round_open dropped
+          -> AskerAny: a_round_is_open_exactly_while_asking
+model     Asker definition_adopted: update of retry_armed dropped
+          -> AskerAny: the_timer_runs_exactly_while_asking
+model     Asker definition_adopted: send of round_request dropped
+          -> RoundsSettles: it never comes to rest (a counter passes what it settles within)
+model     Asker definition_adopted: stays instead of going to Asking
+          -> AskerAny: a_round_is_open_exactly_while_asking
+model     Asker answer_stale: guard dropped (stale())
+          -> RoundsSettles: it never comes to rest (a counter passes what it settles within)
+model     Asker answer_stale: guard negated (stale())
+          -> RoundsSettles: it never comes to rest (a counter passes what it settles within)
+model     Asker answer_stale: transition removed
+          -> RoundsSystem: live_rows_fit_the_tables
+model     Asker answer_applied: transition removed
+          -> RoundsSettles: it never comes to rest (a counter passes what it settles within)
+model     Asker answer_applied: update of rows dropped
+          -> RoundsSystem: live_rows_fit_the_tables
+model     Asker answer_applied: update of round_open dropped
+          -> AskerAny: a_round_is_open_exactly_while_asking
+model     Asker answer_applied: update of retry_armed dropped
+          -> AskerAny: the_timer_runs_exactly_while_asking
+model     Asker answer_applied: stays instead of going to Live
+          -> AskerAny: a_round_is_open_exactly_while_asking
+model     Asker refusal_stale: guard dropped (stale())
+          -> RoundsSettles: it never comes to rest (a counter passes what it settles within)
+model     Asker refusal_stale: guard negated (stale())
+          -> RoundsSettles: it never comes to rest (a counter passes what it settles within)
+model     Asker refusal_stale: transition removed
+          -> RoundsSettles: it does not settle
+model     Asker refusal_wait: transition removed
+          -> RoundsSettles: it never comes to rest (a counter passes what it settles within)
+model     Asker refusal_wait: update of round_open dropped
+          -> AskerAny: a_round_is_open_exactly_while_asking
+model     Asker refusal_wait: update of retry_armed dropped
+          -> AskerAny: the_timer_runs_exactly_while_asking
+model     Asker refusal_wait: stays instead of going to Waiting
+          -> AskerAny: a_round_is_open_exactly_while_asking
+model     Asker unsupported_stale: guard dropped (msg.refused != wire_version)
+          -> RoundsSettles: it never comes to rest (a counter passes what it settles within)
+model     Asker unsupported_stale: guard negated (msg.refused != wire_version)
+          -> RoundsSettles: it never comes to rest (a counter passes what it settles within)
+model     Asker unsupported_stale: transition removed
+          -> RoundsSettles: it does not settle
+survived  Asker unsupported_fall_back: guard dropped (wire_version > base_version)
+          -> SURVIVED
+model     Asker unsupported_fall_back: guard negated (wire_version > base_version)
+          -> RoundsSettles: it does not settle
+model     Asker unsupported_fall_back: transition removed
+          -> RoundsSettles: it does not settle
+model     Asker unsupported_fall_back: update of wire_version dropped
+          -> RoundsSettles: it never comes to rest (a counter passes what it settles within)
+survived  Asker unsupported_fall_back: update of round dropped
+          -> SURVIVED
+survived  Asker unsupported_fall_back: update of round_open dropped
+          -> SURVIVED
+survived  Asker unsupported_fall_back: update of retry_armed dropped
+          -> SURVIVED
+model     Asker unsupported_fall_back: send of round_request dropped
+          -> RoundsSettles: it never comes to rest (a counter passes what it settles within)
+survived  Asker unsupported_fall_back: stays instead of going to Asking
+          -> SURVIVED
+model     Asker retry_round: transition removed
+          -> AskerAny: the_timer_runs_exactly_while_asking
+survived  Asker retry_round: update of round dropped
+          -> SURVIVED
+survived  Asker retry_round: update of round_open dropped
+          -> SURVIVED
+survived  Asker retry_round: update of retry_armed dropped
+          -> SURVIVED
+model     Asker retry_round: send of round_request dropped
+          -> RoundsSettles: it never comes to rest (a counter passes what it settles within)
+survived  Asker retry_round: stays instead of going to Asking
+          -> SURVIVED
+validator Answerer schema_moved: transition removed
+          -> validator: event schema_changed in state Serving can fall through every transition: add one with no guard
+survived  Answerer schema_moved: update of version dropped
+          -> SURVIVED
+model     Answerer request_too_new: guard dropped (msg.proto > max_proto)
+          -> RoundsSettles: it does not settle
+model     Answerer request_too_new: guard negated (msg.proto > max_proto)
+          -> RoundsSettles: it does not settle
+model     Answerer request_too_new: transition removed
+          -> RoundsSystem: no run of the system takes Asker unsupported_stale, Asker unsupported_fall_back
+model     Answerer request_too_new: send of unsupported dropped
+          -> RoundsSettles: it never comes to rest (a counter passes what it settles within)
+model     Answerer request_at_another_version: guard dropped (msg.proto >= current_version && msg.version != version)
+          -> RoundsSettles: a message sent at a version it does not exist at
+model     Answerer request_at_another_version: guard negated (msg.proto >= current_version && msg.version != version)
+          -> RoundsSettles: a message sent at a version it does not exist at
+model     Answerer request_at_another_version: transition removed
+          -> RoundsSystem: live_rows_fit_the_tables
+model     Answerer request_at_another_version: send of version_refusal dropped
+          -> RoundsSettles: it never comes to rest (a counter passes what it settles within)
+validator Answerer request_answered: transition removed
+          -> validator: event recv_round_request in state Serving can fall through every transition: add one with no guard
+model     Answerer request_answered: send of round_answer dropped
+          -> RoundsSettles: it never comes to rest (a counter passes what it settles within)
+
+58 seeded faults in rounds.yaml: 4 refused by the validator, 44 by a model, 10 survived, 0 could not be checked (232s)
+  survived: Asker unsupported_fall_back: guard dropped (wire_version > base_version)
+  survived: Asker unsupported_fall_back: update of round dropped
+  survived: Asker unsupported_fall_back: update of round_open dropped
+  survived: Asker unsupported_fall_back: update of retry_armed dropped
+  survived: Asker unsupported_fall_back: stays instead of going to Asking
+  survived: Asker retry_round: update of round dropped
+  survived: Asker retry_round: update of round_open dropped
+  survived: Asker retry_round: update of retry_armed dropped
+  survived: Asker retry_round: stays instead of going to Asking
+  survived: Answerer schema_moved: update of version dropped

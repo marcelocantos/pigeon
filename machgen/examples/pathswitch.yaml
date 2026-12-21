@@ -1,0 +1,298 @@
+# Converted from pigeon's protocol/pathswitch.yaml by machgen/pigeonconv.
+# The notes of the conversion are in the file beside this one.
+name: PathSwitch
+symbols: [lan, ready, relay, none, pending, active, idle]
+
+messages:
+  lan_offer: {from: Backend, to: Client, desc: 'LAN address + challenge + cert hash (sent via relay)'}
+  lan_verify: {from: Client, to: Backend, desc: 'challenge response + instance ID (sent via LAN)'}
+  lan_confirm: {from: Backend, to: Client, desc: 'LAN verified, path is live (sent via LAN)'}
+  path_ping: {from: Backend, to: Client, desc: 'health check on active direct path'}
+  path_pong: {from: Client, to: Backend, desc: 'health check response'}
+  relay_resume: {from: Client, to: Relay, desc: 'client reconnects relay stream after direct path failure'}
+  relay_resumed: {from: Relay, to: Client, desc: 'relay confirms stream is re-bridged'}
+
+machines:
+  Backend:
+    states: [RelayConnected, LANOffered, LANActive, RelayBackoff, LANDegraded]
+    initial: RelayConnected
+    reject_unhandled: true
+    constants:
+      max_backoff_level: {cpp: '5', tla: '5', desc: 'cap on backoff level (2^5 * base = 32x base interval)'}
+      max_ping_failures: {cpp: '3', tla: '3', desc: 'threshold before fallback'}
+    vars:
+      ping_failures: {type: int, initial: '0', desc: 'consecutive failed pings on the direct path'}
+      backoff_level: {type: int, initial: '0', desc: 'current exponential backoff level (0 = no backoff)'}
+      b_active_path: {type: sym, initial: 'relay', desc: 'backend: "relay" or "lan", which path carries application traffic'}
+      b_dispatcher_path: {type: sym, initial: 'relay', desc: 'backend: which path the datagram dispatcher reads from ("relay", "lan")'}
+      monitor_target: {type: sym, initial: 'none', desc: 'which path the backend health monitor pings ("lan", "none")'}
+      b_lan_signal: {type: sym, initial: 'pending', desc: 'backend LANReady notification state ("pending" = not yet, "ready" = closed/signalled)'}
+    input:
+      challenge_valid: {type: bool, desc: 'guard challenge_valid: offer_challenge = challenge_bytes'}
+      challenge_invalid: {type: bool, desc: 'guard challenge_invalid: offer_challenge /= challenge_bytes'}
+      lan_server_available: {type: bool, desc: 'guard lan_server_available: lan_server_addr /= "none"'}
+    commands:
+      activate_lan: {desc: 'activate_lan'}
+      reset_failures: {desc: 'reset_failures'}
+      fallback_to_relay: {desc: 'fallback_to_relay'}
+    events:
+      lan_server_ready: {desc: 'lan_server_ready'}
+      offer_timeout: {desc: 'offer_timeout'}
+      ping_tick: {desc: 'ping_tick'}
+      ping_timeout: {desc: 'ping_timeout'}
+      backoff_expired: {desc: 'backoff_expired'}
+      lan_server_changed: {desc: 'lan_server_changed'}
+      readvertise_tick: {desc: 'readvertise_tick'}
+    transitions:
+      - name: relay_connected_lan_server_ready
+        on: lan_server_ready
+        from: [RelayConnected]
+        to: LANOffered
+        sends: [lan_offer]
+      - name: lanoffered_recv_lan_verify_challenge_valid
+        on: recv_lan_verify
+        from: [LANOffered]
+        guard: 'msg.challenge_valid'
+        to: LANActive
+        updates: {ping_failures: '0', backoff_level: '0', b_active_path: 'lan', monitor_target: 'lan', b_dispatcher_path: 'lan', b_lan_signal: 'ready'}
+        emits: [activate_lan]
+        sends: [lan_confirm]
+      - name: lanoffered_recv_lan_verify_challenge_invalid
+        on: recv_lan_verify
+        from: [LANOffered]
+        guard: 'msg.challenge_invalid'
+        to: RelayConnected
+      - name: lanoffered_offer_timeout
+        on: offer_timeout
+        from: [LANOffered]
+        to: RelayBackoff
+        updates: {backoff_level: '(((backoff_level + 1) < max_backoff_level) ? (backoff_level + 1) : max_backoff_level)'}
+      - name: lanactive_ping_tick
+        on: ping_tick
+        from: [LANActive]
+        to: LANActive
+        sends: [path_ping]
+      - name: lanactive_ping_timeout
+        on: ping_timeout
+        from: [LANActive]
+        to: LANDegraded
+        updates: {ping_failures: '1'}
+      - name: landegraded_ping_tick
+        on: ping_tick
+        from: [LANDegraded]
+        to: LANDegraded
+        sends: [path_ping]
+      - name: landegraded_recv_path_pong
+        on: recv_path_pong
+        from: [LANDegraded]
+        to: LANActive
+        updates: {ping_failures: '0'}
+        emits: [reset_failures]
+      - name: landegraded_ping_timeout_under_max_failures
+        on: ping_timeout
+        from: [LANDegraded]
+        guard: '((ping_failures + 1) < max_ping_failures)'
+        to: LANDegraded
+        updates: {ping_failures: '(ping_failures + 1)'}
+      - name: landegraded_ping_timeout_at_max_failures
+        on: ping_timeout
+        from: [LANDegraded]
+        guard: '((ping_failures + 1) >= max_ping_failures)'
+        to: RelayBackoff
+        updates: {backoff_level: '(((backoff_level + 1) < max_backoff_level) ? (backoff_level + 1) : max_backoff_level)', b_active_path: 'relay', monitor_target: 'none', b_dispatcher_path: 'relay', b_lan_signal: 'pending', ping_failures: '0'}
+        emits: [fallback_to_relay]
+      - name: relay_backoff_backoff_expired
+        on: backoff_expired
+        from: [RelayBackoff]
+        to: LANOffered
+        sends: [lan_offer]
+      - name: relay_backoff_lan_server_changed
+        on: lan_server_changed
+        from: [RelayBackoff]
+        to: LANOffered
+        updates: {backoff_level: '0'}
+        sends: [lan_offer]
+      - name: relay_connected_readvertise_tick_lan_server_available
+        on: readvertise_tick
+        from: [RelayConnected]
+        guard: 'msg.lan_server_available'
+        to: LANOffered
+        sends: [lan_offer]
+  Client:
+    states: [RelayConnected, LANConnecting, LANVerifying, LANActive, RelayFallback]
+    initial: RelayConnected
+    reject_unhandled: true
+    vars:
+      c_active_path: {type: sym, initial: 'relay', desc: 'client: "relay" or "lan", which path carries application traffic'}
+      c_dispatcher_path: {type: sym, initial: 'relay', desc: 'client: which path the datagram dispatcher reads from ("relay", "lan")'}
+      c_lan_signal: {type: sym, initial: 'pending', desc: 'client LANReady notification state ("pending" = not yet, "ready" = closed/signalled)'}
+    input:
+      lan_enabled: {type: bool, desc: 'guard lan_enabled: TRUE'}
+      lan_disabled: {type: bool, desc: 'guard lan_disabled: FALSE'}
+    commands:
+      dial_lan: {desc: 'dial_lan'}
+      activate_lan: {desc: 'activate_lan'}
+      fallback_to_relay: {desc: 'fallback_to_relay'}
+    events:
+      lan_dial_ok: {desc: 'lan_dial_ok'}
+      lan_dial_failed: {desc: 'lan_dial_failed'}
+      verify_timeout: {desc: 'verify_timeout'}
+      lan_error: {desc: 'lan_error'}
+      relay_ok: {desc: 'relay_ok'}
+    transitions:
+      - name: relay_connected_recv_lan_offer_lan_enabled
+        on: recv_lan_offer
+        from: [RelayConnected]
+        guard: 'msg.lan_enabled'
+        to: LANConnecting
+        emits: [dial_lan]
+      - name: relay_connected_recv_lan_offer_lan_disabled
+        on: recv_lan_offer
+        from: [RelayConnected]
+        guard: 'msg.lan_disabled'
+        to: RelayConnected
+      - name: lanconnecting_lan_dial_ok
+        on: lan_dial_ok
+        from: [LANConnecting]
+        to: LANVerifying
+        sends: [lan_verify]
+      - name: lanconnecting_lan_dial_failed
+        on: lan_dial_failed
+        from: [LANConnecting]
+        to: RelayConnected
+      - name: lanverifying_recv_lan_confirm
+        on: recv_lan_confirm
+        from: [LANVerifying]
+        to: LANActive
+        updates: {c_active_path: 'lan', c_dispatcher_path: 'lan', c_lan_signal: 'ready'}
+        emits: [activate_lan]
+      - name: lanverifying_verify_timeout
+        on: verify_timeout
+        from: [LANVerifying]
+        to: RelayConnected
+        updates: {c_dispatcher_path: 'relay'}
+      - name: lanactive_recv_path_ping
+        on: recv_path_ping
+        from: [LANActive]
+        to: LANActive
+        sends: [path_pong]
+      - name: lanactive_lan_error
+        on: lan_error
+        from: [LANActive]
+        to: RelayFallback
+        updates: {c_active_path: 'relay', c_dispatcher_path: 'relay', c_lan_signal: 'pending'}
+        emits: [fallback_to_relay]
+      - name: relay_fallback_relay_ok
+        on: relay_ok
+        from: [RelayFallback]
+        to: RelayConnected
+      - name: lanactive_recv_lan_offer_lan_enabled
+        on: recv_lan_offer
+        from: [LANActive]
+        guard: 'msg.lan_enabled'
+        to: LANConnecting
+        emits: [dial_lan]
+  Relay:
+    states: [Idle, BackendRegistered, Bridged]
+    initial: Idle
+    reject_unhandled: true
+    vars:
+      relay_bridge: {type: sym, initial: 'idle', desc: 'relay bridge state ("active" = bridging, "idle" = backend registered but no client)'}
+    commands:
+      bridge_streams: {desc: 'bridge_streams'}
+      unbridge: {desc: 'unbridge'}
+      rebridge_streams: {desc: 'rebridge_streams'}
+    events:
+      backend_register: {desc: 'backend_register'}
+      client_connect: {desc: 'client_connect'}
+      client_disconnect: {desc: 'client_disconnect'}
+      backend_disconnect: {desc: 'backend_disconnect'}
+    transitions:
+      - name: idle_backend_register
+        on: backend_register
+        from: [Idle]
+        to: BackendRegistered
+      - name: backend_registered_client_connect
+        on: client_connect
+        from: [BackendRegistered]
+        to: Bridged
+        updates: {relay_bridge: 'active'}
+        emits: [bridge_streams]
+      - name: bridged_client_disconnect
+        on: client_disconnect
+        from: [Bridged]
+        to: BackendRegistered
+        updates: {relay_bridge: 'idle'}
+        emits: [unbridge]
+      - name: bridged_recv_relay_resume
+        on: recv_relay_resume
+        from: [Bridged]
+        unreachable: true
+        to: Bridged
+        emits: [rebridge_streams]
+        sends: [relay_resumed]
+      - name: backend_registered_backend_disconnect
+        on: backend_disconnect
+        from: [BackendRegistered]
+        to: Idle
+
+system:
+  network: {capacity: 3}
+  environment:
+    backend_lan_server_ready: {to: Backend, event: lan_server_ready, free: true}
+    backend_offer_timeout: {to: Backend, event: offer_timeout, free: true}
+    backend_ping_tick: {to: Backend, event: ping_tick, free: true}
+    backend_ping_timeout: {to: Backend, event: ping_timeout, free: true}
+    backend_backoff_expired: {to: Backend, event: backoff_expired, free: true}
+    backend_lan_server_changed: {to: Backend, event: lan_server_changed, free: true}
+    backend_readvertise_tick: {to: Backend, event: readvertise_tick, free: true}
+    client_lan_dial_ok: {to: Client, event: lan_dial_ok, free: true}
+    client_lan_dial_failed: {to: Client, event: lan_dial_failed, free: true}
+    client_verify_timeout: {to: Client, event: verify_timeout, free: true}
+    client_lan_error: {to: Client, event: lan_error, free: true}
+    client_relay_ok: {to: Client, event: relay_ok, free: true}
+    relay_backend_register: {to: Relay, event: backend_register, free: true}
+    relay_client_connect: {to: Relay, event: client_connect, free: true}
+    relay_client_disconnect: {to: Relay, event: client_disconnect, free: true}
+    relay_backend_disconnect: {to: Relay, event: backend_disconnect, free: true}
+  properties:
+    - name: PathConsistency
+      kind: invariant
+      expr: '((Backend.b_active_path == relay || Backend.b_active_path == lan) && (Client.c_active_path == relay || Client.c_active_path == lan))'
+      desc: 'Each endpoint''s traffic flows through exactly one valid path'
+    - name: BackoffBounded
+      kind: invariant
+      expr: '(Backend.backoff_level <= 5)'
+      desc: 'Backoff level never exceeds the cap'
+    - name: BackoffResetsOnSuccess
+      kind: invariant
+      expr: '(!((Backend.state == LANActive)) || (Backend.backoff_level == 0))'
+      desc: 'Successful LAN establishment resets the backoff level'
+    - name: DispatcherAlwaysBound
+      kind: invariant
+      expr: '((Backend.b_dispatcher_path == relay || Backend.b_dispatcher_path == lan) && (Client.c_dispatcher_path == relay || Client.c_dispatcher_path == lan))'
+      desc: 'Each endpoint''s datagram dispatcher is always reading from a valid path'
+    - name: DispatcherMatchesActivePath
+      kind: invariant
+      expr: '((!((Backend.state == LANActive)) || (Backend.b_dispatcher_path == lan)) && (!((Client.state == LANActive)) || (Client.c_dispatcher_path == lan)))'
+      desc: 'When an endpoint''s LAN path is active, its dispatcher reads from LAN'
+    - name: DispatcherRelayOnFallback
+      kind: invariant
+      expr: '((!((Backend.state == RelayBackoff)) || (Backend.b_dispatcher_path == relay)) && (!((Client.state == RelayFallback)) || (Client.c_dispatcher_path == relay)))'
+      desc: 'After an endpoint falls back, its dispatcher reads from relay'
+    - name: MonitorOnlyWhenLANActive
+      kind: invariant
+      expr: '(!((Backend.monitor_target == lan)) || (Backend.state == LANActive || Backend.state == LANDegraded))'
+      desc: 'Health monitor only pings when LAN is active or degraded'
+    - name: MonitorOffOnFallback
+      kind: invariant
+      expr: '(!((Backend.state == RelayBackoff)) || (Backend.monitor_target == none))'
+      desc: 'Health monitor stops on fallback'
+    - name: LANSignalReady
+      kind: invariant
+      expr: '(!(((Backend.state == LANActive) && (Backend.b_lan_signal == ready))) || (Backend.b_active_path == lan))'
+      desc: 'The backend''s LANReady signal is only "ready" when LAN is its active path'
+    - name: LANSignalPendingOnFallback
+      kind: invariant
+      expr: '((!((Backend.state == RelayBackoff)) || (Backend.b_lan_signal == pending)) && (!((Client.state == RelayFallback)) || (Client.c_lan_signal == pending)))'
+      desc: 'An endpoint''s LANReady signal resets to pending when it falls back'

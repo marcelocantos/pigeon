@@ -1,0 +1,365 @@
+# Copyright 2026 Marcelo Cantos
+# SPDX-License-Identifier: Apache-2.0
+#
+# A round bound to the schema version its rows need: the ordering rule of
+# sqlpipe's next protocol (sqlpipe docs/schema-as-rows.md, section 3,
+# T155), as one description.
+#
+# A definition travels on the system channel and its rows on another, in
+# any order. So a round names the version its rows need, and until the two
+# sides have the same version the rows' channel does not run:
+#
+#   - the Asker (a replica's side of one schema's channel) starts a round
+#     naming the version its tables are at;
+#   - the Answerer (the master's side) answers with the rows, or, at another
+#     version, with a refusal that names its own;
+#   - on a refusal the Asker waits for the definition, and when one arrives
+#     it always starts a round.
+#
+# This file is the source of the C++ and Go step functions, the message
+# codec, the TLA+ models, the tests and the page in gen/docs. Nothing here
+# is sqlpipe's shipped protocol: T155 was still being revised when this
+# was written, and the slice shows the method, not the final messages.
+name: Rounds
+desc: >-
+  A round bound to the schema version its rows need (sqlpipe T155,
+  section 3), with a reconnect, a retry timer and the fall back to the
+  protocol version before versions were named.
+
+versions: {current: 10, base: 9}
+
+messages:
+  round_request:
+    tag: 1
+    from: Asker
+    to: Answerer
+    desc: start a round; at version 10 it names the schema version the rows need
+    fields:
+      round: {type: round, wire: u64, desc: the round this starts}
+      version: {type: int, wire: u32, since: 10, desc: 'the schema version the asker''s tables are at'}
+  round_answer:
+    tag: 2
+    from: Answerer
+    to: Asker
+    desc: the rows that bring the asker to the answerer's state
+    fields:
+      round: {type: round, wire: u64, desc: the round this answers}
+      version: {type: int, wire: u32, since: 10, desc: the schema version the rows were read under}
+  version_refusal:
+    tag: 3
+    since: 10
+    from: Answerer
+    to: Asker
+    desc: 'the answerer has another schema version, and names it'
+    fields:
+      round: {type: round, wire: u64, desc: the round this refuses}
+      version: {type: int, wire: u32, desc: 'the answerer''s schema version'}
+  unsupported:
+    tag: 4
+    from: Answerer
+    to: Asker
+    desc: the answerer does not speak the protocol version the request was written at
+    fields:
+      refused: {type: u32, wire: u8, desc: the protocol version it refuses}
+
+machines:
+  Asker:
+    desc: >-
+      One schema's channel on the side that receives its rows. It never
+      touches the database: apply_rows and ask_system_channel are commands
+      the executor carries out.
+    states: [Idle, Asking, Waiting, Live, Held]
+    initial: Idle
+
+    vars:
+      have: {type: int, initial: '0', desc: 'the schema version this side''s tables are at (0: no definition yet)'}
+      rows: {type: int, initial: '0', desc: the schema version the rows held were read under}
+      round: {type: round, initial: '0', desc: 'the round in progress, or the last one'}
+      round_open: {type: bool, initial: 'false', desc: an answer to `round` is still wanted}
+      wire_version:
+        type: u32
+        initial: current_version
+        configured: [current_version, base_version]
+        desc: the protocol version this side is offering
+
+    input:
+      version: {type: int, desc: 'the schema version a definition brings, or a message names'}
+
+    operators:
+      stale:
+        expr: 'msg.round != round || !round_open'
+        desc: the message answers a round this side has moved on from or finished
+
+    externs:
+      fresh_round: {type: round, nonzero: true, model: 'round + 1', desc: a round id this side has not used before}
+
+    timers:
+      retry: {desc: 'An answer is wanted and has not come.'}
+
+    commands:
+      apply_rows: {desc: apply the rows the answer carries}
+      ask_system_channel: {desc: 'start a round on the system channel, to fetch the definition'}
+
+    events:
+      link_up: {desc: 'the link is up: first contact, or a reconnect'}
+      definition_arrived: {desc: 'the system channel brought a definition and the tables are now at msg.version'}
+
+    transitions:
+      - name: link_started
+        on: link_up
+        from: '*'
+        to: Asking
+        updates: {round: fresh_round(), round_open: 'true'}
+        sends: [{round_request: {proto: wire_version, round: next.round, version: have}}]
+        start: [retry]
+        desc: >-
+          On a reconnect every channel starts a round. The round answers for
+          everything sent before it, and answers to the old link's round are
+          stale by their id.
+
+      - name: definition_old
+        unreachable: true
+        on: definition_arrived
+        from: '*'
+        guard: 'msg.version <= have'
+        to: same
+        desc: The tables are already there or past it.
+
+      - name: definition_adopted
+        on: definition_arrived
+        from: '*'
+        to: Asking
+        updates: {have: msg.version, round: fresh_round(), round_open: 'true'}
+        sends: [{round_request: {proto: wire_version, round: next.round, version: next.have}}]
+        start: [retry]
+        desc: >-
+          When a definition arrives this side always starts a round on the
+          schema's channel, whatever it was doing. Without it a side that
+          was waiting waits for ever (7 of 150 runs wrong in T155's
+          prototype).
+
+      - name: answer_stale
+        on: recv_round_answer
+        from: '*'
+        guard: stale()
+        to: same
+
+      - name: answer_applied
+        on: recv_round_answer
+        from: [Asking]
+        to: Live
+        updates: {rows: msg.version, round_open: 'false'}
+        emits: [apply_rows]
+        cancel: [retry]
+
+      - name: answer_unexpected
+        unreachable: true
+        on: recv_round_answer
+        from: '*'
+        to: same
+
+      - name: refusal_stale
+        on: recv_version_refusal
+        from: '*'
+        guard: stale()
+        to: same
+
+      - name: refusal_wait
+        on: recv_version_refusal
+        from: [Asking]
+        to: Waiting
+        updates: {round_open: 'false'}
+        emits: [ask_system_channel]
+        cancel: [retry]
+        desc: >-
+          The channel stops until the definition comes. Nothing is buffered:
+          the round that follows the definition answers for it all.
+
+      - name: refusal_unexpected
+        unreachable: true
+        on: recv_version_refusal
+        from: '*'
+        to: same
+
+      - name: unsupported_stale
+        on: recv_unsupported
+        from: '*'
+        guard: 'msg.refused != wire_version'
+        to: same
+        desc: >-
+          A copy of the refusal this side has already fallen back from. The
+          refusal carries no round, since the peer that sends it could not
+          read the request, so it names the version it refuses instead.
+          Without that a repeated refusal arrives after the fall back,
+          looks like a refusal of the base version, and stops this side
+          for good (found by TLC in the first draft of this file, in five
+          steps).
+
+      - name: unsupported_fall_back
+        on: recv_unsupported
+        from: [Asking]
+        guard: 'wire_version > base_version'
+        to: Asking
+        updates: {wire_version: base_version, round: fresh_round(), round_open: 'true'}
+        sends: [{round_request: {proto: next.wire_version, round: next.round, version: have}}]
+        start: [retry]
+        desc: A peer from before version 10. Offer the base version.
+
+      - name: unsupported_at_base
+        unreachable: true
+        on: recv_unsupported
+        from: [Asking]
+        to: Held
+        updates: {round_open: 'false'}
+        cancel: [retry]
+        desc: The peer speaks nothing this side does.
+
+      - name: unsupported_unexpected
+        unreachable: true
+        on: recv_unsupported
+        from: '*'
+        to: same
+
+      - name: retry_round
+        on: retry_fired
+        from: [Asking]
+        to: Asking
+        updates: {round: fresh_round(), round_open: 'true'}
+        sends: [{round_request: {proto: wire_version, round: next.round, version: have}}]
+        start: [retry]
+        desc: The request or its answer was lost. A new round, so a late answer to the old one is stale.
+
+      - name: retry_not_asking
+        unreachable: true
+        on: retry_fired
+        from: '*'
+        to: same
+
+    properties:
+      - name: have_never_goes_back
+        kind: step
+        expr: 'next.have >= have'
+        desc: No message, call or timer takes the tables to an older definition.
+      - name: open_round_has_an_id
+        kind: invariant
+        expr: '!round_open || round != 0'
+        desc: A round in progress has an id, so answers to an earlier one can be told from its own.
+      - name: a_round_is_open_exactly_while_asking
+        kind: invariant
+        expr: 'round_open == (state == Asking)'
+        desc: An answer is wanted while Asking and at no other time.
+      - name: the_timer_runs_exactly_while_asking
+        kind: invariant
+        expr: 'retry_armed == (state == Asking)'
+        desc: 'The retry timer runs while an answer is wanted and at no other time: no state waits on the peer without it.'
+      - name: rows_change_only_by_an_answer
+        kind: step
+        expr: 'next.rows == rows || event == recv_round_answer'
+        desc: Only an answer to this side's round changes the rows.
+
+  Answerer:
+    desc: >-
+      The side that has the rows. max_proto set to 9 is a peer from before
+      version 10 (v0.42.0): it refuses a request written at 10, and at 9
+      it answers without looking at versions, as that release does.
+    states: [Serving]
+    initial: Serving
+
+    vars:
+      version: {type: int, initial: '1', desc: the schema version of its tables}
+      max_proto:
+        type: u32
+        initial: current_version
+        configured: [current_version, base_version]
+        desc: the newest protocol version this peer speaks
+
+    events:
+      schema_changed: {desc: the application changed the schema}
+
+    transitions:
+      - name: schema_moved
+        on: schema_changed
+        from: '*'
+        to: same
+        updates: {version: version + 1}
+
+      - name: request_too_new
+        on: recv_round_request
+        from: '*'
+        guard: 'msg.proto > max_proto'
+        to: same
+        sends: [{unsupported: {proto: max_proto, refused: msg.proto}}]
+
+      - name: request_at_another_version
+        on: recv_round_request
+        from: '*'
+        guard: 'msg.proto >= current_version && msg.version != version'
+        to: same
+        sends: [{version_refusal: {proto: msg.proto, round: msg.round, version: version}}]
+        desc: >-
+          Without this the asker goes Live, at this side's sequence, on
+          rows its tables cannot hold (11 of 50 runs wrong in T155's
+          prototype).
+
+      - name: request_answered
+        on: recv_round_request
+        from: '*'
+        to: same
+        sends: [{round_answer: {proto: msg.proto, round: msg.round, version: version}}]
+
+    properties:
+      - name: version_never_goes_back
+        kind: step
+        expr: 'next.version >= version'
+        desc: A schema version is never reused.
+
+system:
+  network: {lose: 1, duplicate: 1, capacity: 3}
+  environment:
+    connect:
+      to: Asker
+      event: link_up
+      when: 'Asker.state == Idle'
+      owed: true
+      desc: first contact
+    link_cut:
+      to: Asker
+      event: link_up
+      when: 'Asker.state != Idle'
+      budget: 1
+      clears: true
+      desc: the link is cut and comes back
+    schema_change:
+      to: Answerer
+      event: schema_changed
+      budget: 2
+    definition:
+      to: Asker
+      event: definition_arrived
+      when: 'Asker.have != Answerer.version'
+      owed: true
+      fields: {version: Answerer.version}
+      desc: the system channel brings the answerer's definition
+  bounds: {Asker.round: 5}
+  properties:
+    - name: live_rows_fit_the_tables
+      kind: invariant
+      expr: 'Asker.state != Live || Asker.wire_version < current_version || Asker.rows == Asker.have'
+      desc: >-
+        Between two version-10 sides, a Live asker holds rows read under
+        the version its tables are at.
+    - name: quiet_means_converged
+      kind: invariant
+      expr: '!quiet || (Asker.state == Live && Asker.have == Answerer.version)'
+      desc: >-
+        When nothing is in flight, no timer runs and no definition is
+        owed, the asker is Live at the answerer's version: no loss,
+        repetition, reordering, cut or schema change leaves it stopped.
+    - name: converges
+      kind: settles
+      expr: 'Asker.state == Live && Asker.have == Answerer.version'
+      within: {Asker.round: 7}
+      desc: >-
+        Once the losses, repeats, cuts and schema changes stop, the asker
+        comes to Live at the answerer's version and stays there, having
+        started no more than seven rounds.

@@ -1,0 +1,210 @@
+# Converted from pigeon's protocol/pairingceremony.yaml by machgen/pigeonconv.
+# The notes of the conversion are in the file beside this one.
+name: PairingCeremony
+symbols: [psk, pairing_secret, is_true, accept, reject, responder_static, none, is_false]
+
+messages:
+  message1: {from: Initiator, to: Responder, desc: 'Noise message 1 "-> e, es, s, ss" whose payload is the relay''s admission challenge R: initiator ephemeral (cleartext), encrypted initiator static key and encrypted R; exactly 128 bytes'}
+  message2: {from: Responder, to: Initiator, desc: 'Noise message 2 "<- e, ee, se, psk": responder ephemeral (cleartext) and the encrypted 32-byte pairing secret; exactly 80 bytes'}
+  confirm: {from: Initiator, to: Responder, desc: 'confirm record: the first primary-stream record from the initiator, data type, empty plaintext; exactly 17 bytes (section 7)'}
+  accept_to_initiator: {from: Responder, to: Initiator, desc: 'verdict record 0x01 (accept): the responder''s first primary-stream record (counter 0)'}
+  reject_to_initiator: {from: Responder, to: Initiator, desc: 'verdict record 0x00 (reject): the responder''s first primary-stream record (counter 0)'}
+  accept_to_responder: {from: Initiator, to: Responder, desc: 'verdict record 0x01 (accept): the initiator''s second primary-stream record (counter 1)'}
+  reject_to_responder: {from: Initiator, to: Responder, desc: 'verdict record 0x00 (reject): the initiator''s second primary-stream record (counter 1)'}
+
+machines:
+  Responder:
+    states: [Idle, RegisteringRelay, WaitingForMessage1, AwaitingConfirm, AwaitingUserVerdict, AwaitingPeerVerdict, Rejected, Paired, Aborted]
+    initial: Idle
+    reject_unhandled: true
+    vars:
+      responder_token_psk: {type: sym, initial: 'none', desc: 'one-time psk the responder minted into the token'}
+      responder_psk_consumed: {type: sym, initial: 'is_false', desc: 'has a confirm record verified (consuming the psk)?'}
+      responder_secret: {type: sym, initial: 'none', desc: 'pairing secret the responder sent in message 2'}
+      responder_verdict: {type: sym, initial: 'none', desc: 'the responder user''s verdict'}
+      responder_peer_verdict: {type: sym, initial: 'none', desc: 'the initiator''s verdict as the responder received it'}
+    commands:
+      register_relay: {desc: 'register_relay'}
+      mint_token: {desc: 'mint_token'}
+      write_message2: {desc: 'write_message2'}
+      verify_confirm: {desc: 'verify_confirm'}
+      store_record: {desc: 'store_record'}
+    events:
+      pair_begin: {desc: 'pair_begin'}
+      relay_registered: {desc: 'relay_registered'}
+      user_accept: {desc: 'user_accept'}
+      user_reject: {desc: 'user_reject'}
+      abort: {desc: 'abort'}
+    transitions:
+      - name: idle_pair_begin
+        on: pair_begin
+        from: [Idle]
+        to: RegisteringRelay
+        emits: [register_relay]
+      - name: registering_relay_relay_registered
+        on: relay_registered
+        from: [RegisteringRelay]
+        to: WaitingForMessage1
+        updates: {responder_token_psk: 'psk'}
+        emits: [mint_token]
+      - name: waiting_for_message1_recv_message1
+        on: recv_message1
+        from: [WaitingForMessage1]
+        to: AwaitingConfirm
+        updates: {responder_secret: 'pairing_secret'}
+        emits: [write_message2]
+        sends: [message2]
+      - name: awaiting_confirm_recv_confirm
+        on: recv_confirm
+        from: [AwaitingConfirm]
+        to: AwaitingUserVerdict
+        updates: {responder_psk_consumed: 'is_true'}
+        emits: [verify_confirm]
+      - name: awaiting_user_verdict_user_accept
+        on: user_accept
+        from: [AwaitingUserVerdict]
+        to: AwaitingPeerVerdict
+        updates: {responder_verdict: 'accept'}
+        sends: [accept_to_initiator]
+      - name: awaiting_user_verdict_user_reject
+        on: user_reject
+        from: [AwaitingUserVerdict]
+        to: Rejected
+        updates: {responder_verdict: 'reject'}
+        sends: [reject_to_initiator]
+      - name: awaiting_peer_verdict_recv_accept_to_responder
+        on: recv_accept_to_responder
+        from: [AwaitingPeerVerdict]
+        to: Paired
+        updates: {responder_peer_verdict: 'accept'}
+        emits: [store_record]
+      - name: awaiting_peer_verdict_recv_reject_to_responder
+        on: recv_reject_to_responder
+        from: [AwaitingPeerVerdict]
+        to: Rejected
+        updates: {responder_peer_verdict: 'reject'}
+      - name: registering_relay_abort
+        on: abort
+        from: [RegisteringRelay]
+        to: Aborted
+      - name: waiting_for_message1_abort
+        on: abort
+        from: [WaitingForMessage1]
+        to: Aborted
+      - name: awaiting_confirm_abort
+        on: abort
+        from: [AwaitingConfirm]
+        to: Aborted
+      - name: awaiting_user_verdict_abort
+        on: abort
+        from: [AwaitingUserVerdict]
+        to: Aborted
+      - name: awaiting_peer_verdict_abort
+        on: abort
+        from: [AwaitingPeerVerdict]
+        to: Aborted
+  Initiator:
+    states: [Idle, ConnectingRelay, Aborted, AwaitingMessage2, AwaitingUserVerdict, AwaitingPeerVerdict, Rejected, Paired]
+    initial: Idle
+    reject_unhandled: true
+    vars:
+      initiator_token_static: {type: sym, initial: 'none', desc: 'responder static key from the token'}
+      initiator_token_psk: {type: sym, initial: 'none', desc: 'psk from the token'}
+      initiator_verdict: {type: sym, initial: 'none', desc: 'the initiator user''s verdict'}
+      initiator_peer_verdict: {type: sym, initial: 'none', desc: 'the responder''s verdict as the initiator received it'}
+    commands:
+      decode_token: {desc: 'decode_token'}
+      write_message1: {desc: 'write_message1'}
+      read_message2: {desc: 'read_message2'}
+      store_record: {desc: 'store_record'}
+    events:
+      token_accepted: {desc: 'token_accepted'}
+      abort: {desc: 'abort'}
+      relay_connected: {desc: 'relay_connected'}
+      user_accept: {desc: 'user_accept'}
+      user_reject: {desc: 'user_reject'}
+    transitions:
+      - name: idle_token_accepted
+        on: token_accepted
+        from: [Idle]
+        to: ConnectingRelay
+        updates: {initiator_token_static: 'responder_static', initiator_token_psk: 'psk'}
+        emits: [decode_token]
+      - name: idle_abort
+        on: abort
+        from: [Idle]
+        to: Aborted
+      - name: connecting_relay_relay_connected
+        on: relay_connected
+        from: [ConnectingRelay]
+        to: AwaitingMessage2
+        emits: [write_message1]
+        sends: [message1]
+      - name: awaiting_message2_recv_message2
+        on: recv_message2
+        from: [AwaitingMessage2]
+        to: AwaitingUserVerdict
+        emits: [read_message2]
+        sends: [confirm]
+      - name: awaiting_user_verdict_user_accept
+        on: user_accept
+        from: [AwaitingUserVerdict]
+        to: AwaitingPeerVerdict
+        updates: {initiator_verdict: 'accept'}
+        sends: [accept_to_responder]
+      - name: awaiting_user_verdict_user_reject
+        on: user_reject
+        from: [AwaitingUserVerdict]
+        to: Rejected
+        updates: {initiator_verdict: 'reject'}
+        sends: [reject_to_responder]
+      - name: awaiting_peer_verdict_recv_accept_to_initiator
+        on: recv_accept_to_initiator
+        from: [AwaitingPeerVerdict]
+        to: Paired
+        updates: {initiator_peer_verdict: 'accept'}
+        emits: [store_record]
+      - name: awaiting_peer_verdict_recv_reject_to_initiator
+        on: recv_reject_to_initiator
+        from: [AwaitingPeerVerdict]
+        to: Rejected
+        updates: {initiator_peer_verdict: 'reject'}
+      - name: connecting_relay_abort
+        on: abort
+        from: [ConnectingRelay]
+        to: Aborted
+      - name: awaiting_message2_abort
+        on: abort
+        from: [AwaitingMessage2]
+        to: Aborted
+      - name: awaiting_user_verdict_abort
+        on: abort
+        from: [AwaitingUserVerdict]
+        to: Aborted
+      - name: awaiting_peer_verdict_abort
+        on: abort
+        from: [AwaitingPeerVerdict]
+        to: Aborted
+
+system:
+  network: {capacity: 3}
+  environment:
+    responder_pair_begin: {to: Responder, event: pair_begin, free: true}
+    responder_relay_registered: {to: Responder, event: relay_registered, free: true}
+    responder_user_accept: {to: Responder, event: user_accept, free: true}
+    responder_user_reject: {to: Responder, event: user_reject, free: true}
+    responder_abort: {to: Responder, event: abort, free: true}
+    initiator_token_accepted: {to: Initiator, event: token_accepted, free: true}
+    initiator_abort: {to: Initiator, event: abort, free: true}
+    initiator_relay_connected: {to: Initiator, event: relay_connected, free: true}
+    initiator_user_accept: {to: Initiator, event: user_accept, free: true}
+    initiator_user_reject: {to: Initiator, event: user_reject, free: true}
+  properties:
+    - name: PairedRequiresBothAccepts
+      kind: invariant
+      expr: '((!((Responder.state == Paired)) || ((Responder.responder_verdict == accept) && (Initiator.initiator_verdict == accept))) && (!((Initiator.state == Paired)) || ((Initiator.initiator_verdict == accept) && (Responder.responder_verdict == accept))))'
+      desc: 'A side stores a record only if its own user and the peer''s user both accepted.'
+    - name: RejectStoresNothing
+      kind: invariant
+      expr: '(!(((Responder.responder_verdict == reject) || (Initiator.initiator_verdict == reject))) || ((Responder.state != Paired) && (Initiator.state != Paired)))'
+      desc: 'A reject verdict on either side means neither side stores a record.'
