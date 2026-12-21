@@ -6,10 +6,11 @@ package machgen
 import (
 	"bytes"
 	"fmt"
-	"gopkg.in/yaml.v3"
 	"io"
 	"reflect"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 // KnownFields does not survive Node.Decode inside a custom unmarshaler.
@@ -19,6 +20,9 @@ func schema(n *yaml.Node, t reflect.Type, where string) error {
 	fail := func(msg string) error { return fmt.Errorf("line %d: %s: %s", n.Line, where, msg) }
 	if n.Tag == "!!null" || n.Kind == yaml.AliasNode {
 		return fail("supply a value, not null or an alias")
+	}
+	if n.Kind == yaml.ScalarNode && n.Tag == "!!binary" {
+		return fail("use text, not binary data")
 	}
 	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
@@ -86,6 +90,9 @@ func schema(n *yaml.Node, t reflect.Type, where string) error {
 			if typ == nil {
 				return fmt.Errorf("line %d: %s: unknown key %q, remove or correct it", k.Line, where, k.Value)
 			}
+			if t.Kind() == reflect.Struct && k.Value == "guard" && strings.TrimSpace(v.Value) == "" && v.Kind == yaml.ScalarNode {
+				return fmt.Errorf("line %d: %s: supply a guard expression or remove the guard", v.Line, where)
+			}
 			if k.Value == "desc" && t.Kind() == reflect.Struct {
 				v.Value = strings.ReplaceAll(strings.Join(strings.Fields(v.Value), " "), "\\", "/")
 			}
@@ -96,6 +103,15 @@ func schema(n *yaml.Node, t reflect.Type, where string) error {
 	default:
 		if n.Kind != yaml.ScalarNode {
 			return fail("use a scalar value")
+		}
+		if t.Kind() == reflect.Bool && n.Tag != "!!bool" {
+			return fail("use true or false")
+		}
+		if t.Kind() == reflect.Int {
+			var value int
+			if n.Tag != "!!int" || n.Decode(&value) != nil {
+				return fail("use an integer")
+			}
 		}
 	}
 	return nil
@@ -157,10 +173,13 @@ func ParseProtocol(path string, data []byte) (p *Protocol, err error) {
 	d := yaml.NewDecoder(bytes.NewReader(data))
 	var doc, extra yaml.Node
 	if err = d.Decode(&doc); err != nil {
+		if strings.HasPrefix(err.Error(), "yaml: line ") {
+			return nil, fmt.Errorf("%s", strings.TrimPrefix(err.Error(), "yaml: "))
+		}
 		return nil, fmt.Errorf("line 1: supply one YAML description (%w)", err)
 	}
 	if err = d.Decode(&extra); err != io.EOF {
-		return nil, fmt.Errorf("line %d: use one YAML document", extra.Line)
+		return nil, fmt.Errorf("line %d: use one YAML document", max(1, extra.Line))
 	}
 	root := doc.Content[0]
 	if child(root, "machines") == nil {

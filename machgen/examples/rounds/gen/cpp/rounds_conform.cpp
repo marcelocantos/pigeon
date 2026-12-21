@@ -16,6 +16,11 @@ using namespace rounds::machine;
 
 namespace {
 
+[[noreturn]] void wire_failure(const char* reason) {
+    std::fprintf(stderr, "wire: %s\n", reason);
+    std::exit(1);
+}
+
 // The same generator, and the same draws in the same order, as the Go
 // program: the two must write the same file.
 struct Rng {
@@ -63,46 +68,61 @@ void asker_records(Rng& rng, int steps, std::set<std::string>& out) {
 
         for (auto& sent : step.sends) {
             std::vector<std::uint8_t> bytes;
-            if (!encode(sent, bytes)) throw "cannot encode send";
+            if (!encode(sent, bytes)) wire_failure("cannot encode send");
             auto d = decode(bytes.data(), bytes.size());
-            if (!d || *d != sent) throw "wire mismatch";
+            if (!d || *d != sent) wire_failure("wire mismatch");
             switch (d->type) {
             case MsgType::round_request: {
                 AnswererEvent ev;
                 AnswererInput in;
-                if (!answerer_from_message(*d, ev, in) || ev != AnswererEvent::recv_round_request) throw "wrong event";
-                if (in.proto != sent.proto) throw "wrong field";
-                if (in.round != sent.round) throw "wrong field";
-                if (in.version != sent.version) throw "wrong field";
+                if (!answerer_from_message(*d, ev, in) || ev != AnswererEvent::recv_round_request) wire_failure("wrong event");
+                if (in.proto != sent.proto) wire_failure("wrong field");
+                if (in.has_round != true) wire_failure("wrong presence: round");
+                if (in.round != sent.round) wire_failure("wrong field");
+                if (in.has_version != (sent.proto >= 10)) wire_failure("wrong presence: version");
+                if (in.version != sent.version) wire_failure("wrong field");
                 break;
             }
             case MsgType::round_answer: {
                 AskerEvent ev;
                 AskerInput in;
-                if (!asker_from_message(*d, ev, in) || ev != AskerEvent::recv_round_answer) throw "wrong event";
-                if (in.proto != sent.proto) throw "wrong field";
-                if (in.round != sent.round) throw "wrong field";
-                if (in.version != sent.version) throw "wrong field";
+                if (!asker_from_message(*d, ev, in) || ev != AskerEvent::recv_round_answer) wire_failure("wrong event");
+                if (in.proto != sent.proto) wire_failure("wrong field");
+                if (in.has_round != true) wire_failure("wrong presence: round");
+                if (in.round != sent.round) wire_failure("wrong field");
+                if (in.has_version != (sent.proto >= 10)) wire_failure("wrong presence: version");
+                if (in.version != sent.version) wire_failure("wrong field");
+                if (in.has_refused != false) wire_failure("wrong presence: refused");
+                if (in.refused != sent.refused) wire_failure("wrong field");
                 break;
             }
             case MsgType::version_refusal: {
                 AskerEvent ev;
                 AskerInput in;
-                if (!asker_from_message(*d, ev, in) || ev != AskerEvent::recv_version_refusal) throw "wrong event";
-                if (in.proto != sent.proto) throw "wrong field";
-                if (in.round != sent.round) throw "wrong field";
-                if (in.version != sent.version) throw "wrong field";
+                if (!asker_from_message(*d, ev, in) || ev != AskerEvent::recv_version_refusal) wire_failure("wrong event");
+                if (in.proto != sent.proto) wire_failure("wrong field");
+                if (in.has_round != true) wire_failure("wrong presence: round");
+                if (in.round != sent.round) wire_failure("wrong field");
+                if (in.has_version != true) wire_failure("wrong presence: version");
+                if (in.version != sent.version) wire_failure("wrong field");
+                if (in.has_refused != false) wire_failure("wrong presence: refused");
+                if (in.refused != sent.refused) wire_failure("wrong field");
                 break;
             }
             case MsgType::unsupported: {
                 AskerEvent ev;
                 AskerInput in;
-                if (!asker_from_message(*d, ev, in) || ev != AskerEvent::recv_unsupported) throw "wrong event";
-                if (in.proto != sent.proto) throw "wrong field";
-                if (in.refused != sent.refused) throw "wrong field";
+                if (!asker_from_message(*d, ev, in) || ev != AskerEvent::recv_unsupported) wire_failure("wrong event");
+                if (in.proto != sent.proto) wire_failure("wrong field");
+                if (in.has_round != false) wire_failure("wrong presence: round");
+                if (in.round != sent.round) wire_failure("wrong field");
+                if (in.has_version != false) wire_failure("wrong presence: version");
+                if (in.version != sent.version) wire_failure("wrong field");
+                if (in.has_refused != true) wire_failure("wrong presence: refused");
+                if (in.refused != sent.refused) wire_failure("wrong field");
                 break;
             }
-            default: throw "wrong type";
+            default: wire_failure("wrong type");
             }
         }
         out.insert(asker_trace_record(state, v, event, msg, traced, step));
@@ -132,46 +152,61 @@ void answerer_records(Rng& rng, int steps, std::set<std::string>& out) {
 
         for (auto& sent : step.sends) {
             std::vector<std::uint8_t> bytes;
-            if (!encode(sent, bytes)) throw "cannot encode send";
+            if (!encode(sent, bytes)) wire_failure("cannot encode send");
             auto d = decode(bytes.data(), bytes.size());
-            if (!d || *d != sent) throw "wire mismatch";
+            if (!d || *d != sent) wire_failure("wire mismatch");
             switch (d->type) {
             case MsgType::round_request: {
                 AnswererEvent ev;
                 AnswererInput in;
-                if (!answerer_from_message(*d, ev, in) || ev != AnswererEvent::recv_round_request) throw "wrong event";
-                if (in.proto != sent.proto) throw "wrong field";
-                if (in.round != sent.round) throw "wrong field";
-                if (in.version != sent.version) throw "wrong field";
+                if (!answerer_from_message(*d, ev, in) || ev != AnswererEvent::recv_round_request) wire_failure("wrong event");
+                if (in.proto != sent.proto) wire_failure("wrong field");
+                if (in.has_round != true) wire_failure("wrong presence: round");
+                if (in.round != sent.round) wire_failure("wrong field");
+                if (in.has_version != (sent.proto >= 10)) wire_failure("wrong presence: version");
+                if (in.version != sent.version) wire_failure("wrong field");
                 break;
             }
             case MsgType::round_answer: {
                 AskerEvent ev;
                 AskerInput in;
-                if (!asker_from_message(*d, ev, in) || ev != AskerEvent::recv_round_answer) throw "wrong event";
-                if (in.proto != sent.proto) throw "wrong field";
-                if (in.round != sent.round) throw "wrong field";
-                if (in.version != sent.version) throw "wrong field";
+                if (!asker_from_message(*d, ev, in) || ev != AskerEvent::recv_round_answer) wire_failure("wrong event");
+                if (in.proto != sent.proto) wire_failure("wrong field");
+                if (in.has_round != true) wire_failure("wrong presence: round");
+                if (in.round != sent.round) wire_failure("wrong field");
+                if (in.has_version != (sent.proto >= 10)) wire_failure("wrong presence: version");
+                if (in.version != sent.version) wire_failure("wrong field");
+                if (in.has_refused != false) wire_failure("wrong presence: refused");
+                if (in.refused != sent.refused) wire_failure("wrong field");
                 break;
             }
             case MsgType::version_refusal: {
                 AskerEvent ev;
                 AskerInput in;
-                if (!asker_from_message(*d, ev, in) || ev != AskerEvent::recv_version_refusal) throw "wrong event";
-                if (in.proto != sent.proto) throw "wrong field";
-                if (in.round != sent.round) throw "wrong field";
-                if (in.version != sent.version) throw "wrong field";
+                if (!asker_from_message(*d, ev, in) || ev != AskerEvent::recv_version_refusal) wire_failure("wrong event");
+                if (in.proto != sent.proto) wire_failure("wrong field");
+                if (in.has_round != true) wire_failure("wrong presence: round");
+                if (in.round != sent.round) wire_failure("wrong field");
+                if (in.has_version != true) wire_failure("wrong presence: version");
+                if (in.version != sent.version) wire_failure("wrong field");
+                if (in.has_refused != false) wire_failure("wrong presence: refused");
+                if (in.refused != sent.refused) wire_failure("wrong field");
                 break;
             }
             case MsgType::unsupported: {
                 AskerEvent ev;
                 AskerInput in;
-                if (!asker_from_message(*d, ev, in) || ev != AskerEvent::recv_unsupported) throw "wrong event";
-                if (in.proto != sent.proto) throw "wrong field";
-                if (in.refused != sent.refused) throw "wrong field";
+                if (!asker_from_message(*d, ev, in) || ev != AskerEvent::recv_unsupported) wire_failure("wrong event");
+                if (in.proto != sent.proto) wire_failure("wrong field");
+                if (in.has_round != false) wire_failure("wrong presence: round");
+                if (in.round != sent.round) wire_failure("wrong field");
+                if (in.has_version != false) wire_failure("wrong presence: version");
+                if (in.version != sent.version) wire_failure("wrong field");
+                if (in.has_refused != true) wire_failure("wrong presence: refused");
+                if (in.refused != sent.refused) wire_failure("wrong field");
                 break;
             }
-            default: throw "wrong type";
+            default: wire_failure("wrong type");
             }
         }
         out.insert(answerer_trace_record(state, v, event, msg, traced, step));

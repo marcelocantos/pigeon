@@ -47,7 +47,7 @@ func (m *Machine) prepare() error {
 		} else if m.proto != nil || c.Number != "" || !(c.Cpp == "kProtocolVersion" || c.Cpp == "kBaseProtocolVersion") {
 			return fmt.Errorf("constant %s: use one numeric value", k)
 		}
-		if _, err := strconv.ParseUint(c.TLA, 10, 32); err != nil {
+		if _, err := strconv.ParseUint(c.TLA, 10, 32); err != nil || len(c.TLA) > 1 && c.TLA[0] == '0' {
 			return fmt.Errorf("constant %s: use an unsigned 32-bit number", k)
 		}
 		m.Constants.Set(k, c)
@@ -358,6 +358,7 @@ func (m *Machine) resolve() error {
 			return err
 		}
 	}
+	var fields []string
 	for _, k := range m.Commands.Keys {
 		args := m.Commands.Values[k].Args
 		if err := checkNames("arguments", args.Keys, 0, false); err != nil {
@@ -368,8 +369,14 @@ func (m *Machine) resolve() error {
 			if a == "code" && typ != "code" || camel(a) == "Kind" || typ != "text" && typ != "code" && typ != "bool" && typ != "u32" || typ == "code" && a != "code" || m.arguments[a] != "" && m.arguments[a] != typ {
 				return fmt.Errorf("command %s: use a consistent text, code, bool or u32 argument for %s", k, a)
 			}
+			if _, seen := m.arguments[a]; !seen {
+				fields = append(fields, a)
+			}
 			m.arguments[a] = typ
 		}
+	}
+	if err := checkNames("command fields", fields, 0, false); err != nil {
+		return err
 	}
 	r := resolver{reads: new(int), m: m, active: map[string]bool{}}
 	for _, k := range m.Operators.Keys {
@@ -606,7 +613,7 @@ func (p *Protocol) namespace() error {
 			seen[k] = true
 		}
 		for _, k := range m.Externs.Keys {
-			if m.Operators.Has(k) || k == "fx" || k == "ran" || k == "calls" {
+			if m.Operators.Has(k) || camel(k) == "Fx" || camel(k) == "Ran" || camel(k) == "Calls" {
 				return fmt.Errorf("machine %s: rename ambiguous extern %s", n, k)
 			}
 		}

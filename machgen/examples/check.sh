@@ -2,7 +2,8 @@
 # Copyright 2026 Marcelo Cantos
 # SPDX-License-Identifier: Apache-2.0
 #
-# Show that what machgen generates can be trusted without being read.
+# Compare generated code, models and the sqlpipe consumer.
+#   machgen/examples/check.sh consumer   sqlpipe tool-module check only
 #
 #   machgen/examples/check.sh            everything below
 #   machgen/examples/check.sh quick      steps 1 to 3 only (about a minute)
@@ -17,12 +18,10 @@
 #    what the system settles to, and that every transition is taken by some
 #    run of the system (machgen models).
 # 4. Seeded faults in the generators: each must turn step 2 red.
-# 5. Seeded faults in the description: each must be refused by the
-#    validator or by a model in step 3 (machgen mutants).
+# 5. Description mutants must match the reviewed survivor list.
 # 6. sqlpipe's machines: byte-identical outputs, and step 2 for the four of
 #    them in standalone C++ and in Go.
-# 7. pigeon's PathSwitch and pairing machines converted: same behaviour as
-#    pigeon's own generated Go, state by state (go test ./machgen/...).
+# 7. Compare retained successful steps with missing updates supplied.
 #
 # Needs go, c++, java and a tla2tools.jar (TLA2TOOLS, or pigeon's or
 # sqlpipe's formal/). TLC runs with one or two workers.
@@ -30,6 +29,10 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 mode="${1:-all}"
+case "$mode" in
+    all|quick|consumer|sqlpipe) ;;
+    *) echo "usage: $0 [all|quick|consumer|sqlpipe]" >&2; exit 2 ;;
+esac
 export GOWORK=off GOMAXPROCS=2
 steps="${MACHGEN_STEPS:-20000}"
 sqlpipe="${SQLPIPE_ROOT:-$root/../sqlpipe}"
@@ -38,7 +41,7 @@ for candidate in "$root/formal/tla2tools.jar" "$sqlpipe/formal/tla2tools.jar" \
         "$HOME/work/github.com/marcelocantos/pigeon/formal/tla2tools.jar"; do
     [[ -z "$jar" && -f "$candidate" ]] && jar="$candidate"
 done
-[[ -f "$jar" ]] || { echo "error: no tla2tools.jar; set TLA2TOOLS" >&2; exit 1; }
+[[ "$mode" == consumer || -f "$jar" ]] || { echo "error: no tla2tools.jar; set TLA2TOOLS" >&2; exit 1; }
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/machgen.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -74,6 +77,9 @@ if [[ "$mode" != quick ]]; then
     [[ "$mode" != consumer ]] || exit 0
 fi
 
+jar="$(cd "$(dirname "$jar")" && pwd)/$(basename "$jar")"
+# StepRecords contains up to 60,000 full records. SANY builds the whole
+# syntax tree at once. 1.5 GB exhausted the heap on 39,177 pairing records.
 # tlc DIR MODULE: run TLC; print its verdict line. Non-zero unless clean.
 tlc() {
     (cd "$1" && java -Xmx5g -XX:+UseParallelGC -XX:ActiveProcessorCount=2 -cp "$jar" tlc2.TLC -workers 2 \
@@ -171,3 +177,4 @@ if [[ "$mode" == all ]]; then
     grep -E "^as written|seeded faults|survived:" "$work/mutants.txt"
     say "rounds: survivor baseline agrees"
 fi
+exit 0

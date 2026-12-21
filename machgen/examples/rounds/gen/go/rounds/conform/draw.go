@@ -3,6 +3,7 @@
 package main
 
 import . "github.com/marcelocantos/pigeon/machgen/examples/rounds/gen/go/rounds"
+import "os"
 import (
 	"bytes"
 	"encoding/hex"
@@ -13,6 +14,11 @@ import (
 
 var _ = bytes.Equal
 var _ = hex.DecodeString
+
+func wireFailure(reason string) {
+	fmt.Fprintln(os.Stderr, "wire:", reason)
+	os.Exit(1)
+}
 
 // conformRng is the generator the C++ program uses, drawn in the same
 // order: the two must write the same file.
@@ -63,72 +69,117 @@ func askerRecords(rng *conformRng, steps int) []string {
 		for _, sent := range step.Sends {
 			data, ok := Encode(sent)
 			if !ok {
-				panic("cannot encode send")
+				wireFailure("cannot encode send")
 			}
 			d, ok := Decode(data)
 			if !ok || d != sent {
-				panic("wire mismatch")
+				wireFailure("wire mismatch")
 			}
 			switch d.Type {
 			case MsgRoundRequest:
 				ev, in, ok := AnswererFromMessage(d)
 				_ = in
 				if !ok || ev != AnswererEvRecvRoundRequest {
-					panic("wrong event")
+					wireFailure("wrong event")
 				}
 				if in.Proto != sent.Proto {
-					panic("wrong field")
+					wireFailure("wrong field")
+				}
+				if in.HasRound != true {
+					wireFailure("wrong presence: round")
 				}
 				if in.Round != sent.Round {
-					panic("wrong field")
+					wireFailure("wrong field")
+				}
+				if in.HasVersion != (sent.Proto >= 10) {
+					wireFailure("wrong presence: version")
 				}
 				if in.Version != sent.Version {
-					panic("wrong field")
+					wireFailure("wrong field")
 				}
 			case MsgRoundAnswer:
 				ev, in, ok := AskerFromMessage(d)
 				_ = in
 				if !ok || ev != AskerEvRecvRoundAnswer {
-					panic("wrong event")
+					wireFailure("wrong event")
 				}
 				if in.Proto != sent.Proto {
-					panic("wrong field")
+					wireFailure("wrong field")
+				}
+				if in.HasRound != true {
+					wireFailure("wrong presence: round")
 				}
 				if in.Round != sent.Round {
-					panic("wrong field")
+					wireFailure("wrong field")
+				}
+				if in.HasVersion != (sent.Proto >= 10) {
+					wireFailure("wrong presence: version")
 				}
 				if in.Version != sent.Version {
-					panic("wrong field")
+					wireFailure("wrong field")
+				}
+				if in.HasRefused != false {
+					wireFailure("wrong presence: refused")
+				}
+				if in.Refused != sent.Refused {
+					wireFailure("wrong field")
 				}
 			case MsgVersionRefusal:
 				ev, in, ok := AskerFromMessage(d)
 				_ = in
 				if !ok || ev != AskerEvRecvVersionRefusal {
-					panic("wrong event")
+					wireFailure("wrong event")
 				}
 				if in.Proto != sent.Proto {
-					panic("wrong field")
+					wireFailure("wrong field")
+				}
+				if in.HasRound != true {
+					wireFailure("wrong presence: round")
 				}
 				if in.Round != sent.Round {
-					panic("wrong field")
+					wireFailure("wrong field")
+				}
+				if in.HasVersion != true {
+					wireFailure("wrong presence: version")
 				}
 				if in.Version != sent.Version {
-					panic("wrong field")
+					wireFailure("wrong field")
+				}
+				if in.HasRefused != false {
+					wireFailure("wrong presence: refused")
+				}
+				if in.Refused != sent.Refused {
+					wireFailure("wrong field")
 				}
 			case MsgUnsupported:
 				ev, in, ok := AskerFromMessage(d)
 				_ = in
 				if !ok || ev != AskerEvRecvUnsupported {
-					panic("wrong event")
+					wireFailure("wrong event")
 				}
 				if in.Proto != sent.Proto {
-					panic("wrong field")
+					wireFailure("wrong field")
+				}
+				if in.HasRound != false {
+					wireFailure("wrong presence: round")
+				}
+				if in.Round != sent.Round {
+					wireFailure("wrong field")
+				}
+				if in.HasVersion != false {
+					wireFailure("wrong presence: version")
+				}
+				if in.Version != sent.Version {
+					wireFailure("wrong field")
+				}
+				if in.HasRefused != true {
+					wireFailure("wrong presence: refused")
 				}
 				if in.Refused != sent.Refused {
-					panic("wrong field")
+					wireFailure("wrong field")
 				}
 			default:
-				panic("wrong type")
+				wireFailure("wrong type")
 			}
 		}
 		seen[AskerTraceRecord(state, v, event, msg, traced, step)] = true
@@ -169,72 +220,117 @@ func answererRecords(rng *conformRng, steps int) []string {
 		for _, sent := range step.Sends {
 			data, ok := Encode(sent)
 			if !ok {
-				panic("cannot encode send")
+				wireFailure("cannot encode send")
 			}
 			d, ok := Decode(data)
 			if !ok || d != sent {
-				panic("wire mismatch")
+				wireFailure("wire mismatch")
 			}
 			switch d.Type {
 			case MsgRoundRequest:
 				ev, in, ok := AnswererFromMessage(d)
 				_ = in
 				if !ok || ev != AnswererEvRecvRoundRequest {
-					panic("wrong event")
+					wireFailure("wrong event")
 				}
 				if in.Proto != sent.Proto {
-					panic("wrong field")
+					wireFailure("wrong field")
+				}
+				if in.HasRound != true {
+					wireFailure("wrong presence: round")
 				}
 				if in.Round != sent.Round {
-					panic("wrong field")
+					wireFailure("wrong field")
+				}
+				if in.HasVersion != (sent.Proto >= 10) {
+					wireFailure("wrong presence: version")
 				}
 				if in.Version != sent.Version {
-					panic("wrong field")
+					wireFailure("wrong field")
 				}
 			case MsgRoundAnswer:
 				ev, in, ok := AskerFromMessage(d)
 				_ = in
 				if !ok || ev != AskerEvRecvRoundAnswer {
-					panic("wrong event")
+					wireFailure("wrong event")
 				}
 				if in.Proto != sent.Proto {
-					panic("wrong field")
+					wireFailure("wrong field")
+				}
+				if in.HasRound != true {
+					wireFailure("wrong presence: round")
 				}
 				if in.Round != sent.Round {
-					panic("wrong field")
+					wireFailure("wrong field")
+				}
+				if in.HasVersion != (sent.Proto >= 10) {
+					wireFailure("wrong presence: version")
 				}
 				if in.Version != sent.Version {
-					panic("wrong field")
+					wireFailure("wrong field")
+				}
+				if in.HasRefused != false {
+					wireFailure("wrong presence: refused")
+				}
+				if in.Refused != sent.Refused {
+					wireFailure("wrong field")
 				}
 			case MsgVersionRefusal:
 				ev, in, ok := AskerFromMessage(d)
 				_ = in
 				if !ok || ev != AskerEvRecvVersionRefusal {
-					panic("wrong event")
+					wireFailure("wrong event")
 				}
 				if in.Proto != sent.Proto {
-					panic("wrong field")
+					wireFailure("wrong field")
+				}
+				if in.HasRound != true {
+					wireFailure("wrong presence: round")
 				}
 				if in.Round != sent.Round {
-					panic("wrong field")
+					wireFailure("wrong field")
+				}
+				if in.HasVersion != true {
+					wireFailure("wrong presence: version")
 				}
 				if in.Version != sent.Version {
-					panic("wrong field")
+					wireFailure("wrong field")
+				}
+				if in.HasRefused != false {
+					wireFailure("wrong presence: refused")
+				}
+				if in.Refused != sent.Refused {
+					wireFailure("wrong field")
 				}
 			case MsgUnsupported:
 				ev, in, ok := AskerFromMessage(d)
 				_ = in
 				if !ok || ev != AskerEvRecvUnsupported {
-					panic("wrong event")
+					wireFailure("wrong event")
 				}
 				if in.Proto != sent.Proto {
-					panic("wrong field")
+					wireFailure("wrong field")
+				}
+				if in.HasRound != false {
+					wireFailure("wrong presence: round")
+				}
+				if in.Round != sent.Round {
+					wireFailure("wrong field")
+				}
+				if in.HasVersion != false {
+					wireFailure("wrong presence: version")
+				}
+				if in.Version != sent.Version {
+					wireFailure("wrong field")
+				}
+				if in.HasRefused != true {
+					wireFailure("wrong presence: refused")
 				}
 				if in.Refused != sent.Refused {
-					panic("wrong field")
+					wireFailure("wrong field")
 				}
 			default:
-				panic("wrong type")
+				wireFailure("wrong type")
 			}
 		}
 		seen[AnswererTraceRecord(state, v, event, msg, traced, step)] = true

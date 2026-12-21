@@ -59,24 +59,10 @@ struct Timer {
 			break
 		}
 	}
-	// Error codes the commands name, and constants a definition names
-	// by a C++ identifier.
-	var codes []string
-	seenCode := map[string]bool{}
 	seenConst := map[string]bool{}
 	var consts []string
 	var symbols []string
 	for _, m := range p.machines() {
-		for i := range m.Transitions {
-			eachLeaf(&m.Transitions[i].Branch, func(br *Branch) {
-				for _, e := range br.Emits {
-					if code, ok := e.Args["code"]; ok && !seenCode[code] {
-						seenCode[code] = true
-						codes = append(codes, code)
-					}
-				}
-			})
-		}
 		for _, name := range m.Constants.Keys {
 			c := m.Constants.Values[name]
 			if isIdent(c.Cpp) && !seenConst[c.Cpp] {
@@ -88,10 +74,10 @@ struct Timer {
 			symbols = m.symbols()
 		}
 	}
-	if len(codes) > 0 {
-		fmt.Fprintf(&b, "enum class ErrorCode : std::uint8_t { None, %s };\n", strings.Join(codes, ", "))
+	if p.hasCode {
+		fmt.Fprintf(&b, "enum class ErrorCode : std::uint8_t { None, %s };\n", strings.Join(p.codes, ", "))
 		b.WriteString("inline const char* code_name(ErrorCode code) { switch (code) {\n")
-		for _, c := range codes {
+		for _, c := range p.codes {
 			fmt.Fprintf(&b, "case ErrorCode::%s: return %q;\n", c, c)
 		}
 		b.WriteString("default: return \"?\"; } }\n")
@@ -298,7 +284,10 @@ func emitCppFromMessage(b *strings.Builder, m *Machine) {
 				}
 				fmt.Fprintf(b, "        in.has_%s = %s;\n        if (in.has_%s) ", f, test, f)
 			}
-			fmt.Fprintf(b, "        in.%s = m.%s;\n", f, f)
+			if f == "proto" {
+				b.WriteString("        ")
+			}
+			fmt.Fprintf(b, "in.%s = m.%s;\n", f, f)
 		}
 		b.WriteString("        return true;\n")
 	}
@@ -331,6 +320,14 @@ func emitCppConform(p *Protocol, examples []wireExample) string {
 	b.WriteString("// Checks the codec against the wire examples, then writes random steps of\n// every machine as the TLA+ module StepRecords.\n")
 	fmt.Fprintf(&b, "#include \"%s.hpp\"\n\n#include <cstdio>\n#include <cstdlib>\n#include <fstream>\n#include <initializer_list>\n#include <set>\n\n", lower)
 	fmt.Fprintf(&b, "using namespace %s;\nusing namespace %s::machine;\n\nnamespace {\n\n", lower, lower)
+	if p.hasWire() {
+		b.WriteString(`[[noreturn]] void wire_failure(const char* reason) {
+    std::fprintf(stderr, "wire: %s\n", reason);
+    std::exit(1);
+}
+
+`)
+	}
 	b.WriteString("// The same generator, and the same draws in the same order, as the Go\n// program: the two must write the same file.\n")
 	b.WriteString("struct Rng {\n    std::uint64_t x;\n    std::uint64_t next() {\n        x = x * 6364136223846793005ULL + 1442695040888963407ULL;\n        return x >> 33;\n    }\n    std::uint64_t pick(std::uint64_t n) { return next() % n; }\n};\n\n")
 	b.WriteString("[[maybe_unused]] std::int64_t draw(Rng& rng, std::initializer_list<std::int64_t> d) {\n    return d.begin()[rng.pick(d.size())];\n}\n\n")

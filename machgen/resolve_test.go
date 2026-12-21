@@ -33,11 +33,11 @@ func TestDiagnostics(t *testing.T) {
 			t.Errorf("diagnostic %v for %.150s", err, s)
 		}
 	}
-	for _, s := range []string{"gaurd: false", "guard: msg.", "guard: next.", "guard: Probe.", "sends: [oops]", "guard: n", "updates: {n: true}", "log: {level: Info, text: \"\\0bad\"}"} {
+	for _, s := range []string{"gaurd: false", "guard: ''", "guard: msg.", "guard: next.", "guard: Probe.", "sends: [oops]", "guard: n", "updates: {n: true}", "log: {level: Info, text: \"\\0bad\"}"} {
 		invalid(strings.Replace(sample, "to: same", "to: same, "+s, 1))
 	}
 	for _, s := range []string{
-		"input: {x: {type: sym}}", "input: {foo_bar: {type: bool}, foo__bar: {type: bool}}",
+		"reject_unhandled: maybe", "commands: {a: {args: {row_id: u32}}, b: {args: {rowId: u32}}}", "input: {x: {type: sym}}", "input: {foo_bar: {type: bool}, foo__bar: {type: bool}}",
 		"operators: {a: {expr: 'b()'}, b: {expr: 'a()'}}", "effects: {work: {outcomes: []}}",
 		"constants: {limit: {cpp: '4', tla: '5'}}", "input: {x: {type: int, unexpected: 1}}", "timers: {retry: {}}\ninput: {x: null}",
 	} {
@@ -82,7 +82,12 @@ machines:
   Source:
     states: [Ready]
     initial: Ready
-    vars: {n: {type: u32, initial: 0}, old: {type: u32, initial: 0}, delta: {type: u32, initial: 0}}
+    vars:
+      n: {type: u32, initial: 0}
+      old: {type: u32, initial: 0}
+      delta: {type: u32, initial: 0}
+      signed_count: {type: int, initial: 2147483647}
+      schema: {type: u32, initial: 4294967295}
     externs: {fresh: {type: u32}, second: {type: u32}}
     events:
       tick:
@@ -96,7 +101,7 @@ machines:
         on: tick
         from: '*'
         to: same
-        updates: {delta: 'take() - second()', n: 'take()', old: 'n - 1'}
+        updates: {delta: 'take() - second()', n: 'take()', old: 'n - 1', signed_count: 'signed_count + 1', schema: 'schema + 1'}
         emits: [{report: {text: "\x01A", value: 'fresh()'}}]
         log: {level: Info, text: "\x01A"}
         sends: [{number: {value: 'take()', valid: true}}]
@@ -129,6 +134,8 @@ func TestStep(t *testing.T){
  var c counter
  step:=SourceStepOf(SourceInitialState,SourceInitialVars(),SourceEvTick,SourceInput{},&c)
  if c!=2||step.Vars.Delta!=0||step.Vars.N!=1||step.Vars.Old!=0||step.Sends[0].Value!=1||step.Cmds[0].Value!=1||step.Log!="\x01A"||step.Cmds[0].Text!=step.Log{t.Fatal(step)}
+ m,ok:=Decode([]byte{1,255,255,255,255,1})
+ if !ok||step.Vars.SignedCount!=2147483647||step.Vars.Schema!=4294967295||m.Value!=step.Vars.Schema{t.Fatal(step,m)}
  if _,ok:=Decode([]byte{1,1,0,0,0,2});ok{t.Fatal("bad bool")}
 }
 `
@@ -141,6 +148,9 @@ int main(){
  auto s=source_step(source_initial_state,{},SourceEvent::tick,{},fx);
  assert(fx.n==2 && s.vars.delta==0 && s.vars.n==1 && s.vars.old==0 && s.sends[0].value==1 && s.cmds[0].value==1);
  assert(std::string(s.log)=="\001A" && std::string(s.cmds[0].text)==s.log);
+ const std::uint8_t max[]={1,255,255,255,255,1};
+ auto m=decode(max,sizeof max);
+ assert(m && s.vars.signed_count==2147483647 && s.vars.schema==4294967295 && m->value==s.vars.schema);
  const std::uint8_t invalid[]={1,1,0,0,0,2};
  assert(!decode(invalid,sizeof invalid));
 }

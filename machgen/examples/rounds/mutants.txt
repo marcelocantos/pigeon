@@ -1,3 +1,6 @@
+Historical run before the review at 668ef03. The current check compares
+the surviving faults with ../rounds.survivors and leaves this file alone.
+
 as written: AnswererAny holds over 6 states
 as written: AskerAny holds over 128 states
 as written: RoundsSettles holds over 41602 states

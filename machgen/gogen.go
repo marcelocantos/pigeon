@@ -707,7 +707,17 @@ func goDraw(typ string, domain []int64) string {
 func emitGoConform(p *Protocol, examples []wireExample, importPath string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "// Code generated from %s by machgen. DO NOT EDIT.\n\npackage main\n\nimport . %q\n", baseName(p.Path), importPath)
+	if p.hasWire() {
+		b.WriteString("import \"os\"\n")
+	}
 	b.WriteString("import (\n\t\"bytes\"\n\t\"encoding/hex\"\n\t\"fmt\"\n\t\"io\"\n\t\"sort\"\n)\n\nvar _ = bytes.Equal\nvar _ = hex.DecodeString\n\n")
+	if p.hasWire() {
+		b.WriteString(`func wireFailure(reason string) {
+ fmt.Fprintln(os.Stderr,"wire:",reason)
+ os.Exit(1)
+}
+`)
+	}
 	b.WriteString("// conformRng is the generator the C++ program uses, drawn in the same\n// order: the two must write the same file.\ntype conformRng struct{ x uint64 }\n\n")
 	b.WriteString("func (r *conformRng) pick(n uint64) uint64 {\n\tr.x = r.x*6364136223846793005 + 1442695040888963407\n\treturn (r.x >> 33) % n\n}\n\n")
 	b.WriteString("func (r *conformRng) draw(d ...int64) int64 { return d[r.pick(uint64(len(d)))] }\n\n")

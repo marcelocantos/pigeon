@@ -21,6 +21,8 @@ import (
 // machines/*.yaml are. It loads as a protocol with one role and nothing
 // else, and generates what tools/machgen generated from it.
 type Protocol struct {
+	codes    []string
+	hasCode  bool
 	fault    string
 	Name     string            `yaml:"name"`
 	Desc     string            `yaml:"desc"`
@@ -194,7 +196,7 @@ func (p *Protocol) finish() error {
 			if _, ok := wireKinds[field.Wire]; !ok && p.hasWire() {
 				return fmt.Errorf("message %s field %s: wire must be one of u8 u16 u32 u64 i64 bool", name, f)
 			}
-			if f == "proto" || f == "type" {
+			if camel(f) == "Proto" || camel(f) == "Type" {
 				return fmt.Errorf("message %s: field name %q is reserved", name, f)
 			}
 			if t, seen := types[f]; seen && t != field.Type {
@@ -224,6 +226,23 @@ func (p *Protocol) finish() error {
 		if err := m.validate(); err != nil {
 			return fmt.Errorf("machine %s: %w", name, err)
 		}
+	}
+	seenCodes := map[string]bool{}
+	for _, m := range p.machines() {
+		p.hasCode = p.hasCode || m.arguments["code"] == "code"
+		for i := range m.Transitions {
+			eachLeaf(&m.Transitions[i].Branch, func(br *Branch) {
+				for _, e := range br.Emits {
+					if code, ok := e.Args["code"]; ok && !seenCodes[code] {
+						seenCodes[code] = true
+						p.codes = append(p.codes, code)
+					}
+				}
+			})
+		}
+	}
+	if err := checkNames("error codes", p.codes, 255, true); err != nil {
+		return err
 	}
 	if p.System != nil && len(p.Messages.Keys) > 0 && p.System.Network.Capacity <= 0 {
 		return fmt.Errorf("system: set a positive network capacity")

@@ -112,16 +112,16 @@ func receiveChecks(b *strings.Builder, p *Protocol, cpp bool) {
 		b.WriteString(`
         for (auto& sent : step.sends) {
             std::vector<std::uint8_t> bytes;
-            if (!encode(sent, bytes)) throw "cannot encode send";
+            if (!encode(sent, bytes)) wire_failure("cannot encode send");
             auto d = decode(bytes.data(), bytes.size());
-            if (!d || *d != sent) throw "wire mismatch";
+            if (!d || *d != sent) wire_failure("wire mismatch");
             switch (d->type) {
 `)
 	} else {
 		b.WriteString(`
  for _,sent:=range step.Sends {
- data,ok:=Encode(sent);if !ok{panic("cannot encode send")}
- d,ok:=Decode(data);if !ok||d!=sent{panic("wire mismatch")}
+ data,ok:=Encode(sent);if !ok{wireFailure("cannot encode send")}
+ d,ok:=Decode(data);if !ok||d!=sent{wireFailure("wire mismatch")}
  switch d.Type {
 `)
 	}
@@ -132,19 +132,34 @@ func receiveChecks(b *strings.Builder, p *Protocol, cpp bool) {
 			fmt.Fprintf(b, `            case MsgType::%s: {
                 %sEvent ev;
                 %sInput in;
-                if (!%s_from_message(*d, ev, in) || ev != %sEvent::recv_%s) throw "wrong event";
+                if (!%s_from_message(*d, ev, in) || ev != %sEvent::recv_%s) wire_failure("wrong event");
 `, key, n, n, strings.ToLower(n), n, key)
 		} else {
-			fmt.Fprintf(b, "case Msg%s: ev,in,ok:=%sFromMessage(d); _=in; if !ok||ev!=%sEv%s{panic(\"wrong event\")}\n", camel(key), n, n, camel("recv_"+key))
+			fmt.Fprintf(b, "case Msg%s: ev,in,ok:=%sFromMessage(d); _=in; if !ok||ev!=%sEv%s{wireFailure(\"wrong event\")}\n", camel(key), n, n, camel("recv_"+key))
 		}
 		for _, f := range p.msgFields() {
-			if f != "proto" && !msg.Fields.Has(f) {
-				continue
+			if f != "proto" {
+				if !p.Machines.Values[n].Input.Has("has_" + f) {
+					continue
+				}
+				want := fmt.Sprint(msg.Fields.Has(f))
+				if since := msg.Fields.Values[f].Since; since > 0 {
+					proto := "sent.Proto"
+					if cpp {
+						proto = "sent.proto"
+					}
+					want = fmt.Sprintf("(%s >= %d)", proto, since)
+				}
+				if cpp {
+					fmt.Fprintf(b, "                if (in.has_%s != %s) wire_failure(\"wrong presence: %s\");\n", f, want, f)
+				} else {
+					fmt.Fprintf(b, "if in.Has%s!=%s{wireFailure(\"wrong presence: %s\")}\n", camel(f), want, f)
+				}
 			}
 			if cpp {
-				fmt.Fprintf(b, "                if (in.%s != sent.%s) throw \"wrong field\";\n", f, f)
+				fmt.Fprintf(b, "                if (in.%s != sent.%s) wire_failure(\"wrong field\");\n", f, f)
 			} else {
-				fmt.Fprintf(b, "if in.%s!=sent.%s{panic(\"wrong field\")}\n", camel(f), camel(f))
+				fmt.Fprintf(b, "if in.%s!=sent.%s{wireFailure(\"wrong field\")}\n", camel(f), camel(f))
 			}
 		}
 		if cpp {
@@ -152,8 +167,8 @@ func receiveChecks(b *strings.Builder, p *Protocol, cpp bool) {
 		}
 	}
 	if cpp {
-		b.WriteString("            default: throw \"wrong type\";\n            }\n        }\n")
+		b.WriteString("            default: wire_failure(\"wrong type\");\n            }\n        }\n")
 	} else {
-		b.WriteString("default:panic(\"wrong type\")\n}}\n")
+		b.WriteString("default:wireFailure(\"wrong type\")\n}}\n")
 	}
 }

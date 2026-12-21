@@ -3,97 +3,93 @@
 Status: design with a working slice, on branch `machgen-merge`. Nothing
 here is wired into pigeon's build or gates yet.
 
-## Recommendation
+## What works
 
-Finish it, as sqlpipe's machgen grown to cover what pigeon's protogen
-covers, living in pigeon as the package `machgen/` and the command
-`cmd/machgen`. The base is machgen, not protogen: protogen's generated
-machines leave guards and most updates to hand-written callbacks, and no
-shipped pigeon code runs them, while machgen's step function is complete
-and is what sqlpipe ships. The first shippable step is sqlpipe building
-its machines with this tool (its outputs are byte-identical today) and
-T155 writing its round as a protocol description that also yields the
-system model, the seeded-fault run and the versioned wire examples.
+The 365 lines in `examples/rounds.yaml` describe an example of sqlpipe
+T155. The asker names the schema version its rows need, waits for the
+definition after a refusal, and retries after loss or reconnect. The
+answerer can refuse a newer protocol. This is a provisional fixed-width
+protocol. The deployed sqlpipe framing, noncontiguous versions and
+variable-length fields remain outside this example.
 
-What it is worth, plainly: it will not move the line count much (thousands
-of generated lines per protocol, not millions), but it is the first
-generator in the estate whose output is behaviour and whose checks come
-with it. One 365-line description gives 2,635 generated lines in two
-languages and four models, and 58 seeded faults were tried against it
-without anyone writing a test; 48 were caught.
+The example produces 3,252 lines including configuration and ownership
+metadata. The frozen peer and integration checks add 161 hand-written lines.
+The reviewed survivor list has ten entries.
 
-## What was built
+| Output | Lines |
+|---|---:|
+| C++20 header | 814 |
+| Go package | 926 |
+| TLA+ modules and configurations | 599 |
+| C++ and Go conformance executables | 725 |
+| Wire examples | 9 |
+| Protocol page | 157 |
+| Ownership manifest | 22 |
 
-`machgen/examples/rounds.yaml` describes the machine T155 needs (sqlpipe
-`docs/schema-as-rows.md` section 3): a round names the schema version its
-rows need; the answerer refuses with its own version when it has another;
-the asker waits for the definition and always starts a round after one; a
-reconnect starts a round; a retry timer covers loss; protocol 10 falls
-back to 9 against an old answerer. From that one file, `machgen gen`
-writes:
+## Contract for new protocols
 
-| Output | Lines | What it is |
-|---|---|---|
-| `gen/cpp/rounds.hpp` | 741 | messages, wire codec, both step functions, trace records (C++20, no dependencies) |
-| `gen/go/rounds/rounds.go` | 816 | the same in Go |
-| `gen/tla/*Machine.tla`, `*Any.tla` | 251 | each machine as a TLA+ operator, and each against any environment |
-| `gen/tla/RoundsSystem.tla`, `RoundsSettles.tla` | 267 | both machines, a network that loses, repeats and reorders, a link cut, schema changes; and the same system with patient timers and fairness |
-| `gen/tla/StepTrace.tla`, `StepUncovered.tla` | 50 | recorded steps checked against the operators; every transition must have been taken |
-| `gen/cpp/rounds_conform.cpp`, `gen/go/rounds/conform*.go` | 341 | random steps and wire-example checks in both languages |
-| `gen/wire/examples.json` | 9 | every message at every version, as bytes |
-| `gen/docs/rounds.md` | 121 | the protocol page |
+* Use a separate explicit `--out` directory per protocol. Regeneration
+  adopts identical files, refuses conflicting files and removes only
+  obsolete files matching the last manifest. Check mode ignores unrelated
+  files. Move a modified output aside before regenerating.
+* Use one value per constant, e.g. `limit: {value: 5}`. The legacy
+  sqlpipe entry point preserves its own bindings and checks its version
+  constants against the public header.
+* `int` is signed 32-bit, `seq` signed 64-bit, `round` unsigned 64-bit.
+  `u8`, `u16` and `u32` are unsigned. Addition and subtraction saturate
+  at both endpoints. Use a fresh supplier for a unique id. Wire widths
+  must match the logical type. Explicitly supply all send fields, even
+  fields omitted at earlier versions. Use zero or false for a default.
+* An extern returns one value per step, fetched lazily on first use.
+  Updates read pre-step variables. In a send, `next.x` reads the result.
+  Commands declare argument types, e.g. `args: {value: u32, note: text}`.
+  Text and error codes are literals. Numeric and Boolean arguments are
+  expressions. A log carries a level and text. Text cannot contain NUL.
+* Wire versions occupy one byte in a contiguous interval. The stable
+  envelope holds tag then version. Check `NewerOffer` / `newer_offer`
+  before decoding a request, and refuse a newer offer without reading
+  its body. Unknown versions still fail normal decoding. The receive
+  adapter supplies `has_x` alongside each field. Absent fields read as
+  zero. Supply any external guard facts separately. A refused delivery
+  consumes that copy of the message and leaves the machine unchanged.
+* Keep one generated Timer per timer in the serial executor. On an arm
+  command, save the new token in the callback. Cancel on disarm. Deliver
+  the firing event only if Fire accepts that token. The model assumes
+  this filtering. Calling the step function directly bypasses it.
 
-`machgen/examples/check.sh` runs everything below. What I saw it do:
+## What the checks establish
 
-1. **Stale gate.** `machgen gen --check` fails on a changed, missing or
-   extra generated file (tried all three).
-2. **Two languages, one behaviour.** The C++ and Go programs take the
-   same 20,000 random steps per machine (same generator, same draws) and
-   write the same file byte for byte: 20,708 distinct steps. TLC then
-   checks each recorded step against the generated TLA+ operator, and that
-   every transition was taken. Both codecs encode and decode the wire
-   examples, old version and new.
-3. **Models.** `machgen models` runs TLC on all of them. Each machine
-   against any environment: AskerAny (128 states), AnswererAny (6). The
-   system, RoundsSystem (242,871 states, 7 s on two cores): two
-   invariants, and every transition is taken by some run except the six
-   marked `unreachable`, which none takes. What it comes to,
-   RoundsSettles (41,602 states, 6 s): with patient timers the asker ends
-   Live at the answerer's version and stays there, within seven rounds.
-4. **Faults seeded in the generators.** Five, each caught by the check
-   meant for it: a wrong comparison in the C++ printer and a dropped
-   update in the Go printer (the two languages record different steps), a
-   wrong comparison in the TLA+ printer (a recorded step is not what the
-   operator gives), a byte-order fault in the C++ codec and a version
-   fault in the Go codec (the wire example at version 9 does not encode).
-5. **Faults seeded in the description.** `machgen mutants` makes 58
-   faulty descriptions (a guard dropped or negated, a transition removed,
-   an update or a send dropped, a move that stays put) and runs the
-   validator and the models on each: 4 refused by the validator, 44 by a
-   model, 10 survive. The list is `examples/rounds/mutants.txt`; the
-   survivors are discussed under costs below.
-6. **sqlpipe moves over unchanged.** `machgen --root <sqlpipe> --check`
-   reports the C++ region of `dist/sqlpipe.cpp` and every generated
-   `.tla` and `.cfg` identical to what sqlpipe's own `tools/machgen`
-   wrote, on `schema-as-rows` (7394d63) and on master (2fea9d0). Its four
-   machines also generate as standalone C++ and as Go, new for sqlpipe,
-   and pass check 2: master 17,553 distinct steps, replica 20,000,
-   notify 1,360, peer 904.
-7. **pigeon moves over with the same behaviour.** `machgen
-   convert-pigeon` turns `protocol/pathswitch.yaml` (428 lines) into
-   `examples/pathswitch.yaml` (298) and `protocol/pairing.yaml` (372) into
-   `examples/pairingceremony.yaml` (210). A test steps pigeon's own
-   generated Go machine and the converted one from every state, with
-   every value of every variable, on every event and every combination of
-   guard facts: 208,830 steps for PathSwitch's three actors and 8,136 for
-   pairing's two agree on next state, variables, actions and sends. In
-   7,680 of them the converted machine makes an update pigeon's generated
-   Go leaves to a hand-written action. Two faults seeded in the converted
-   machine were both caught. All ten of PathSwitch's invariants converted
-   and hold in the generated system model (20,760 states). Pairing keeps
-   2 of its 7 properties; the rest need cryptography or leads-to.
-   `session.yaml` (1,019 lines) converts and generates too, with 17
-   notes.
+1. The committed examples match a fresh generation. A separately built
+   C++ answerer from `examples/interop/v9.yaml` refuses a Go version 10
+   request and answers the version 9 retry. The test checks exact bytes,
+   presence and the final Live state.
+2. Each conformance executable takes 20,000 samples per machine, starting
+   with generated initial values. The two outputs agree on 20,767 distinct
+   rounds records. The programs pass sends through the codecs and adapters.
+   TLC compares recorded steps including command arguments, logs and ordered
+   effects. Extern call order is compared between executables. These are
+   sampled individual steps. The model does not check executor side effects.
+3. TLC explored 128 asker states, 6 answerer states, 242,871 system states
+   and 41,602 patient-timer states. The seven-round result applies inside
+   the generated page's bounds. In particular, histories with four
+   in-flight requests are outside the model. TLC cannot exercise the full
+   unsigned 32-bit or 64-bit ranges. Executable tests cover selected edges.
+4. Five printer faults must fail for their expected reasons. A compile
+   error fails the check. Description mutations must match the reviewed
+   list in `examples/rounds.survivors`. Missing or new survivors fail.
+5. The sqlpipe check runs vet and the original check invocation with
+   `GOWORK=off` in a disposable copy of its tool module. A local replace
+   selects this checkout. Standalone C++, Go and TLC also agree on all
+   four sqlpipe machines. The legacy emitted C++ and models remain unchanged.
+6. Pigeon comparisons cover bounded successful steps on the converted
+   inventory. They supply missing updates from the original specification.
+   For example, on offer_timeout in LANOffered, the old executable leaves
+   backoff_level at zero and invokes no action. The comparison changes
+   that result to one before comparing. The degraded timeout has the
+   same issue. Initial values, action failures, send destinations and
+   payloads are outside the comparison. Conversion can shrink its own
+   inventory. Pairing drops six variables and five properties. Session
+   is tested only through generation.
 
 The checks found three things nobody was looking for. The model found a
 real fault in my first draft of the round, in five steps: a repeated "unsupported" answer arriving after the fall back to
@@ -130,24 +126,12 @@ pigeon's own description already says in a comment.
 
 The line that decides the base: in pigeon, `LANOffered --offer_timeout-->
 RelayBackoff` updates `backoff_level` to `Min(backoff_level + 1,
-max_backoff_level)` in the model, and the generated Go does nothing unless
-someone writes that callback. A test in pigeon
+max_backoff_level)` in the model, and the generated Go leaves that value unchanged. A test in pigeon
 (`pathswitch_executor_fidelity_test.go`) asserts the shipped Go does not
 use the generated PathSwitch machines. The real protocol logic is
 hand-written twice (C: `session.c`, `session_handshake.c`, `pairing.c`;
 Go: `session.go`, `lan.go`, `lan_upgrade.go`). protogen generates
 plumbing around behaviour; machgen generates the behaviour.
-
-The merged tool on this branch is 6,590 lines of Go: sqlpipe's 2,152
-copied in, about 3,300 added for messages, versions, timers, the system
-model, Go, standalone C++, wire, documentation and seeded faults, and
-1,100 for the converter from pigeon's form and its comparison test.
-
-So: machgen's meaning (pure step, one expression language, every case
-handled, steps checked against the model) with protogen's reach (several
-actors, messages, the system model, more languages, wire formats). The
-home is pigeon because the other languages, the wire work and the
-protocols that need them are already there.
 
 ### What one description covers
 
@@ -205,10 +189,9 @@ iPad: BundleFollow (299 / 300 lines, already pure), DeviceSync (413 /
 377), DirectVoice's retry table (401 / 800), HostedSpeech and
 HostedRecognition (588 / 471). That is about 3,650 lines, half of it a
 second copy that can drift from the first. It needs Kotlin or Java and
-Swift printers: about 800 lines each on the pattern of `gogen.go`, with
-the conformance run proving them against the Go and C++ ones for free.
+Swift printers, conformance executables and device integration.
 
-**pigeon's own protocols, last.** PathSwitch converts whole. Pairing and
+**pigeon's own protocols, last.** PathSwitch retains ten invariants. Pairing and
 session keep their protogen models for what the new models cannot say
 (cryptography, leads-to). The gain there is running the generated step in
 production instead of a hand copy, and deleting 5,204 lines of backend
@@ -226,8 +209,8 @@ become about 4,000 lines of description. Payments have no code yet; they
 have exactly this shape (retries, repeats, a ledger that must settle),
 and would be the first protocol designed in it rather than moved to it.
 
-Against the 50 million: this does not get there by volume. A protocol
-description yields about seven generated lines for one written. What it
+Against the 50 million: this does not get there by volume. The rounds
+description yields about nine generated lines for one written. What it
 changes is which lines need reading. If the merge were not worth it, the
 thing worth keeping would be the conformance run alone (same random
 steps in every language, checked against the model), bolted onto
@@ -235,21 +218,17 @@ protogen; that is the part that lets nobody read the output.
 
 ## Costs and limits seen
 
-- The seeded-fault run is the slow part: 4 minutes for 58 faults on
-  three cores, against about a minute for everything else on three
-  protocols. My first version took 8 minutes and caught 40 of 78; adding
-  `settles` and the every-transition check, and running the cheap models
-  first, got it here. It should run only the faults in transitions that
-  changed.
-- The 10 survivors, all looked at. Eight are in the fall back and the
-  retry: updates that set what is already set, a retry that reuses its
-  round number, and a fall back that forgets to ask again, which the
-  retry timer then does for it. No property says "asks at once", so the
-  models are right to pass them. One drops a guard that only matters
-  against an answerer older than the base version, which the system does
-  not contain. One makes a schema change do nothing: no property says a
-  change must be seen. That last is a gap in the description's
-  properties, not in the generator.
+- Mutation checking is last. Each variant can start four independent
+  model checks, including network exploration and temporal checking.
+  The suite runs two single-worker JVMs concurrently and stops at the
+  first rejection per variant. The 58 variants and the original took
+  312 seconds together on the development Mac. The remaining checks
+  took 68 seconds.
+- Of ten accepted survivors, six leave an already true flag or Asking
+  state unchanged. Two omit a fresh round id. One removes a fallback
+  guard that matters only below the supported version range. One makes
+  a schema change do nothing. Dropping the immediate fallback request
+  is caught by the settling model.
 - What a command or effect does is outside every generated model, so a
   dropped `emits:` is not seeded: nothing here would catch it.
 - `settles` needs a timer that waits long enough to mean a loss
@@ -257,8 +236,7 @@ protogen; that is the part that lets nobody read the output.
   is true of the protocol, not of the model. `within` is there because
   TLC's size bound otherwise hides a system that never stops.
 - The converted system models are not pigeon's: no adversary, no
-  cryptography, unordered channels. The converted machines are the same;
-  the models are thinner.
+  cryptography, unordered channels. Successful-step comparison has the limits listed above.
 - The converter turns guards that read another actor's variable into
   facts the executor supplies. That is what pigeon's executors do today,
   but it is less than the old model said.
@@ -304,11 +282,9 @@ protogen; that is the part that lets nobody read the output.
 3. **protogen's future.** Recommend keeping it for pairing and session
    until their models can be said in the new form; no new protocol starts
    in it.
-4. **Surviving faults.** Recommend a committed list of accepted survivors
-   with a reason each, and a gate that fails on a new one. Not built.
-5. **Timers in the model.** Recommend both, as built: impatient for
+4. **Timers in the model.** Recommend both, as built: impatient for
    safety, patient for `settles`.
-6. **The repeated-refusal question** for sqlpipe's `replica.yaml`, above:
+5. **The repeated-refusal question** for sqlpipe's `replica.yaml`, above:
    recommend the T155 worker answers it before the wire version is fixed.
 
 ## Using it
@@ -321,4 +297,26 @@ protogen; that is the part that lets nobody read the output.
     go run ./cmd/machgen mutants --spec machgen/examples/rounds.yaml --jar formal/tla2tools.jar
     go run ./cmd/machgen convert-pigeon --in protocol/pathswitch.yaml --out machgen/examples/pathswitch.yaml
     go run ./cmd/machgen --root ../sqlpipe --check  # sqlpipe's machines, as its own tool writes them
-    machgen/examples/check.sh                      # all of the above (about 6 minutes; `quick` for 1)
+    SQLPIPE_ROOT=/path/to/sqlpipe machgen/examples/check.sh consumer
+    SQLPIPE_ROOT=/path/to/sqlpipe machgen/examples/check.sh sqlpipe
+    SQLPIPE_ROOT=/path/to/sqlpipe machgen/examples/check.sh
+
+The consumer-only check needs Go and a sqlpipe checkout. To switch the
+real tool once the pigeon commit is published, keep the module in
+`tools/machgen`. Replace its five Go sources with
+`machgen/examples/consumer/main.go.txt` installed as `main.go`. From
+that module, set `PIGEON_COMMIT` to the reachable revision and run
+
+    export GOWORK=off
+    go mod edit -go=1.26.0
+    go get github.com/marcelocantos/pigeon/machgen@"$PIGEON_COMMIT"
+    go mod tidy
+    go vet ./...
+    go run . --root ../.. --check
+
+Keep the existing sqlpipe executor and model gates. Commit the tool
+and its module files without any local replace directive.
+
+For model checks set TLA2TOOLS to an absolute jar path if it is outside the usual locations.
+Use `quick` for the examples without sqlpipe or mutations. The full run
+requires sqlpipe and runs the expensive mutation check once at the end.

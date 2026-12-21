@@ -574,23 +574,23 @@ inline bool asker_from_message(const Msg& m, AskerEvent& event, AskerInput& in) 
         event = AskerEvent::recv_round_answer;
         in.proto = m.proto;
         in.has_round = true;
-        if (in.has_round)         in.round = m.round;
+        if (in.has_round) in.round = m.round;
         in.has_version = m.proto >= 10;
-        if (in.has_version)         in.version = m.version;
+        if (in.has_version) in.version = m.version;
         return true;
     case MsgType::version_refusal:
         event = AskerEvent::recv_version_refusal;
         in.proto = m.proto;
         in.has_round = true;
-        if (in.has_round)         in.round = m.round;
+        if (in.has_round) in.round = m.round;
         in.has_version = true;
-        if (in.has_version)         in.version = m.version;
+        if (in.has_version) in.version = m.version;
         return true;
     case MsgType::unsupported:
         event = AskerEvent::recv_unsupported;
         in.proto = m.proto;
         in.has_refused = true;
-        if (in.has_refused)         in.refused = m.refused;
+        if (in.has_refused) in.refused = m.refused;
         return true;
     default:
         return false;
@@ -800,9 +800,9 @@ inline bool answerer_from_message(const Msg& m, AnswererEvent& event, AnswererIn
         event = AnswererEvent::recv_round_request;
         in.proto = m.proto;
         in.has_round = true;
-        if (in.has_round)         in.round = m.round;
+        if (in.has_round) in.round = m.round;
         in.has_version = m.proto >= 10;
-        if (in.has_version)         in.version = m.version;
+        if (in.has_version) in.version = m.version;
         return true;
     default:
         return false;

@@ -1,8 +1,8 @@
 {
-  "cpp/rounds.hpp": "dee4adf47ea67e8803c444a779aba7546e35fc0a333eb43a53a94eb391b2cb6f",
-  "cpp/rounds_conform.cpp": "421eab7d958b4a2e5b581948cca87290d9019f0da85e512ff2da35dd9b6fddf3",
+  "cpp/rounds.hpp": "03745a58567031b5bd9482a6459b0e1a992b84a2c5f88660a2bca1ee5db38ba4",
+  "cpp/rounds_conform.cpp": "e45374dc491daf54db4b1490c705cbb57ecf830dc642bfa1020face8246f5c33",
   "docs/rounds.md": "4597cf3930fb3b1a590de34f98491b457e0fb56e4bb595272537fdd71bd36514",
-  "go/rounds/conform/draw.go": "d4b23dd20c6d145aff3f8fc0727018599cecd42066f7c722db9c3d925fa55c04",
+  "go/rounds/conform/draw.go": "7e4d3fbdbed6cb7410ff87eed3b5032843a0125ae6787e1474e093db5a037c23",
   "go/rounds/conform/main.go": "56edbd8c86c11c8ffe706cc151fccc70d284e3e5dba88f9371a56d079648c854",
   "go/rounds/rounds.go": "8cc595e8e76005fdf3b938434bf39c237deed8b250072a5273769f807018bcc8",
   "tla/AnswererAny.cfg": "e3e2a898adcda2d36904aaf43845bbad3d3bd5456ed411f79d6a176fab40c752",
