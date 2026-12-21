@@ -102,6 +102,7 @@ For each event the transitions are tried in this order and the first that fits i
 Checked against any peer and any executor:
 
 - **version_never_goes_back** (step): A schema version is never reused.
+- **a_schema_change_moves_the_version** (step): A schema change takes the version to the next one: a change that leaves it where it was would let a replica's tables and the rows it is sent disagree unnoticed.
 
 ## The system
 

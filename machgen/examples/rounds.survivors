@@ -7,4 +7,3 @@ Asker retry_round: update of round dropped
 Asker retry_round: update of round_open dropped
 Asker retry_round: update of retry_armed dropped
 Asker retry_round: stays instead of going to Asking
-Answerer schema_moved: update of version dropped

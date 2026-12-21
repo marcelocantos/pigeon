@@ -20,6 +20,8 @@ Take(event, msg, fx) ==
     LET step == AnswererStep(state, v, event, msg, fx) IN
     /\ Assert(AnswererStepProp_version_never_goes_back(state, v, event, msg, step.next, step.vars),
               <<"step property version_never_goes_back fails", state, v, event, msg, fx, step>>)
+    /\ Assert(AnswererStepProp_a_schema_change_moves_the_version(state, v, event, msg, step.next, step.vars),
+              <<"step property a_schema_change_moves_the_version fails", state, v, event, msg, fx, step>>)
     /\ state' = step.next
     /\ v' = step.vars
 

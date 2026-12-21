@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -27,6 +28,9 @@ type Options struct {
 	Fault string
 }
 
+// knownFaults are the faults the generators can seed on request.
+var knownFaults = []string{"cpp-le", "cpp-wire-endian", "go-drop-update", "go-wire-since", "tla-ge"}
+
 // Generate returns every output for one protocol, keyed by path below the
 // output directory.
 func Generate(p *Protocol, opts Options) (map[string]string, error) {
@@ -35,6 +39,11 @@ func Generate(p *Protocol, opts Options) (map[string]string, error) {
 	}
 	if err := p.safeNames(); err != nil {
 		return nil, err
+	}
+	// A misspelt fault would seed nothing, and the test it was meant to
+	// turn red would pass.
+	if opts.Fault != "" && !slices.Contains(knownFaults, opts.Fault) {
+		return nil, fmt.Errorf("unknown fault %q (known: %s)", opts.Fault, strings.Join(knownFaults, ", "))
 	}
 	copyP := *p
 	copyP.fault = opts.Fault

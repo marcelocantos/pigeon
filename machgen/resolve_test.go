@@ -46,8 +46,30 @@ func TestDiagnostics(t *testing.T) {
 	for _, s := range []string{"name: P\nmachines: {}", "name: P\nmachines: {A: null}", strings.ReplaceAll(sample, "tick", "class"), strings.ReplaceAll(sample, "again", "none"), strings.ReplaceAll(sample, "Probe", "../other"), strings.Replace(sample, "to: same", "to: same, updates: {n: 'n + msg.x'}", 1) + "input: {x: {type: int}}\n"} {
 		invalid(s)
 	}
-	for _, pair := range [][2]string{{"version: have", "vlaue: have"}, {", version: have", ""}, {"proto: wire_version, ", ""}, {"current: 10", "current: 256"}, {"versions: {current: 10, base: 9}", ""}, {"type: u32, wire: u32", "type: int, wire: u32"}, {"type: u8, wire: u8", "type: u32, wire: u8"}, {"    timers:", "    timers:" + "\n      retry: {}"}, {"    vars:", "    vars:\n      retry_armed: {type: bool, initial: false}"}, {"  Asker:", "  Asker:\n    symbols: [x]"}, {"round_request", "none"}, {"version: have", "version: msg.refused"}, {"round_answer: {proto: msg.proto, round: msg.round, version: version}", "round_request"}} {
+	for _, pair := range [][2]string{{"version: have", "vlaue: have"}, {", version: have", ""}, {"proto: wire_version, ", ""}, {"current: 10", "current: 256"}, {"versions: {current: 10, base: 9}", ""}, {"type: u32, wire: u32", "type: int, wire: u32"}, {"type: u8, wire: u8", "type: u32, wire: u8"}, {"    timers:", "    timers:" + "\n      retry: {}"}, {"    vars:", "    vars:\n      retry_armed: {type: bool, initial: false}"}, {"  Asker:", "  Asker:\n    symbols: [x]"}, {"round_request", "none"}, {"version: have", "version: msg.refused"}, {"round_answer: {proto: msg.proto, round: msg.round, version: version}", "round_request"},
+		{"kind: step\n        expr: 'next.have >= have'", "kind: stepp\n        expr: 'next.have >= have'"},
+		{"have: {type: u32,", "have: {type: u33,"},
+		{"have: {type: u32,", "have: {type: boolean,"},
+		{"emits: [apply_rows]", "emits: [apply_rows]\n        log: {level: Info}"},
+		{"initial: current_version\n        configured: [current_version, base_version]\n        desc: the newest", "initial: 'current_version + 1000'\n        desc: the newest"},
+		{"initial: current_version\n        configured: [current_version, base_version]\n        desc: the newest", "initial: '256 + 1'\n        desc: the newest"},
+		{"      - name: retry_not_asking\n", "      - name: retry_dup\n        on: retry_fired\n        from: [Asking]\n        to: Asking\n      - name: retry_not_asking\n"},
+		{"      budget: 2\n", "      budget: 2\n      fields: {version: 3}\n"},
+		{"guard: 'msg.version <= have'", "guard: '" + strings.Repeat("(", 500000) + "true" + strings.Repeat(")", 500000) + "'"},
+		{"guard: 'msg.version <= have'", "guard: '" + strings.Repeat("!", 500000) + "true'"}} {
 		invalid(strings.Replace(string(rounds), pair[0], pair[1], 1))
+	}
+	// The message names what is wrong, not a symptom of it.
+	for _, c := range [][3]string{
+		{"version: have}}]\n        start: [retry]\n        desc: >-\n          On a reconnect", "vlaue: have}}]\n        start: [retry]\n        desc: >-\n          On a reconnect", `"vlaue"`},
+		{"kind: step\n        expr: 'next.have >= have'", "kind: stepp\n        expr: 'next.have >= have'", `"stepp"`},
+		{"have: {type: u32,", "have: {type: u33,", `"u33"`},
+		{"      budget: 2\n", "      budget: 2\n      fields: {version: 3}\n", "msg.version"},
+	} {
+		_, err := ParseProtocol("bad.yaml", []byte(strings.Replace(string(rounds), c[0], c[1], 1)))
+		if err == nil || !strings.Contains(err.Error(), c[2]) || strings.Contains(err.Error(), "sends: sends:") {
+			t.Errorf("diagnostic %v should mention %s", err, c[2])
+		}
 	}
 	s := sample
 	for i := 1; i < 256; i++ {
@@ -162,6 +184,21 @@ int main(){
 		cmd.Dir = dir
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, out)
+		}
+	}
+}
+
+func TestUnknownFaultIsRefused(t *testing.T) {
+	p, err := ParseProtocol("probe.yaml", []byte(sample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Generate(p, Options{Fault: "cpp-lee"}); err == nil || !strings.Contains(err.Error(), "cpp-lee") {
+		t.Errorf("a misspelt fault was accepted: %v", err)
+	}
+	for _, f := range knownFaults {
+		if _, err := Generate(p, Options{Fault: f}); err != nil {
+			t.Errorf("fault %s: %v", f, err)
 		}
 	}
 }

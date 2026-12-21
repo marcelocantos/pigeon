@@ -38,6 +38,12 @@ func run(args []string) error {
 		check := fs.Bool("check", false, "write nothing; fail if any output is out of date")
 		fault := fs.String("fault", "", "seed a named fault in a generator (for testing the tests)")
 		fs.Parse(args[1:])
+		if fs.NArg() > 0 {
+			return fmt.Errorf("gen takes no positional arguments (got %q): use --spec for the description", fs.Arg(0))
+		}
+		if *spec == "" {
+			return fmt.Errorf("gen requires --spec description.yaml")
+		}
 		if *out == "" {
 			return fmt.Errorf("gen requires --out directory")
 		}

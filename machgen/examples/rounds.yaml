@@ -312,6 +312,13 @@ machines:
         kind: step
         expr: 'next.version >= version'
         desc: A schema version is never reused.
+      - name: a_schema_change_moves_the_version
+        kind: step
+        expr: 'event != schema_changed || next.version == version + 1'
+        desc: >-
+          A schema change takes the version to the next one: a change that
+          leaves it where it was would let a replica's tables and the rows
+          it is sent disagree unnoticed.
 
 system:
   network: {lose: 1, duplicate: 1, capacity: 3}

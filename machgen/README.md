@@ -5,25 +5,25 @@ here is wired into pigeon's build or gates yet.
 
 ## What works
 
-The 365 lines in `examples/rounds.yaml` describe an example of sqlpipe
+The 372 lines in `examples/rounds.yaml` describe an example of sqlpipe
 T155. The asker names the schema version its rows need, waits for the
 definition after a refusal, and retries after loss or reconnect. The
 answerer can refuse a newer protocol. This is a provisional fixed-width
 protocol. The deployed sqlpipe framing, noncontiguous versions and
 variable-length fields remain outside this example.
 
-The example produces 3,252 lines including configuration and ownership
+The example produces 3,261 lines including configuration and ownership
 metadata. The frozen peer and integration checks add 161 hand-written lines.
-The reviewed survivor list has ten entries.
+The reviewed survivor list has nine entries.
 
 | Output | Lines |
 |---|---:|
 | C++20 header | 814 |
 | Go package | 926 |
-| TLA+ modules and configurations | 599 |
+| TLA+ modules and configurations | 607 |
 | C++ and Go conformance executables | 725 |
 | Wire examples | 9 |
-| Protocol page | 157 |
+| Protocol page | 158 |
 | Ownership manifest | 22 |
 
 ## Contract for new protocols
@@ -224,11 +224,25 @@ protogen; that is the part that lets nobody read the output.
   first rejection per variant. The 58 variants and the original took
   312 seconds together on the development Mac. The remaining checks
   took 68 seconds.
-- Of ten accepted survivors, six leave an already true flag or Asking
-  state unchanged. Two omit a fresh round id. One removes a fallback
-  guard that matters only below the supported version range. One makes
-  a schema change do nothing. Dropping the immediate fallback request
-  is caught by the settling model.
+- Of nine accepted survivors, six leave an already true flag or Asking
+  state unchanged. Two omit a fresh round id (`retry_round` and
+  `unsupported_fall_back` do not take a new round from `fresh_round()`).
+  One removes a fallback guard that matters only below the supported
+  version range. Dropping the immediate fallback request is caught by
+  the settling model.
+  The two round survivors are not a missing property. The machine models
+  give the supplier any value, so no property of one machine can tell
+  "takes `fresh_round()`" from "ignores it": the correct machine may be
+  handed the round it already has. The system model's supplier is
+  `round + 1`, but nothing the protocol states depends on distinct ids:
+  an answer to a reused round carries the same schema version, because the
+  answerer refuses a request whose version is not its own. A check would
+  need the identity of the request an answer belongs to, which a
+  property cannot see (it reads machine variables and `quiet`), or a
+  counter kept in the shipped machine only for the check. Freshness is
+  therefore the supplier's contract, and a machine that forgets to take
+  a new round is a fault no check here finds. The tenth survivor, a schema change that
+  did nothing, was caught by `a_schema_change_moves_the_version`.
 - What a command or effect does is outside every generated model, so a
   dropped `emits:` is not seeded: nothing here would catch it.
 - `settles` needs a timer that waits long enough to mean a loss

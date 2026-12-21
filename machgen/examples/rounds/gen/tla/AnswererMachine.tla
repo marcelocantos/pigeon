@@ -42,4 +42,10 @@ AnswererStep(state, v, event, msg, fx) ==
 AnswererStepProp_version_never_goes_back(state, v, event, msg, next, nv) ==
     (nv.version >= v.version)
 
+\* A schema change takes the version to the next one: a change that leaves it
+\* where it was would let a replica's tables and the rows it is sent disagree
+\* unnoticed.
+AnswererStepProp_a_schema_change_moves_the_version(state, v, event, msg, next, nv) ==
+    ((event /= "schema_changed") \/ (nv.version = (LET z == (v.version + 1) IN IF z < 0 THEN 0 ELSE IF z <= 2147483647 THEN z ELSE IF z > (2^32 - 1) THEN (2^32 - 1) ELSE z)))
+
 ====

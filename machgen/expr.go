@@ -46,9 +46,14 @@ type (
 )
 
 type exprParser struct {
-	toks []string
-	pos  int
+	toks  []string
+	pos   int
+	depth int
 }
+
+// maxExprDepth bounds how deeply an expression nests, so that a runaway
+// description is refused instead of exhausting the stack.
+const maxExprDepth = 200
 
 func tokenizeExpr(src string) ([]string, error) {
 	var toks []string
@@ -125,6 +130,10 @@ func (p *exprParser) accept(tok string) bool {
 }
 
 func (p *exprParser) expr() (Expr, error) {
+	if p.depth++; p.depth > maxExprDepth {
+		return nil, fmt.Errorf("expression nests deeper than %d levels", maxExprDepth)
+	}
+	defer func() { p.depth-- }()
 	cond, err := p.binary(0)
 	if err != nil {
 		return nil, err
@@ -186,6 +195,10 @@ func (p *exprParser) binary(level int) (Expr, error) {
 
 func (p *exprParser) unary() (Expr, error) {
 	if p.accept("!") {
+		if p.depth++; p.depth > maxExprDepth {
+			return nil, fmt.Errorf("expression nests deeper than %d levels", maxExprDepth)
+		}
+		defer func() { p.depth-- }()
 		x, err := p.unary()
 		if err != nil {
 			return nil, err

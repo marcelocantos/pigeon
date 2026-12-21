@@ -443,6 +443,34 @@ func (m *Machine) validate() error {
 		}
 	}
 
+	// A transition with no guard takes every case of its event in its
+	// states, so a later one that covers nothing else is dead text.
+	for i, t := range m.Transitions {
+		if t.auto || t.Unreachable {
+			continue
+		}
+		dead := true
+		for _, state := range m.States {
+			if !t.From.Matches(state) {
+				continue
+			}
+			shadowed := false
+			for _, earlier := range m.Transitions[:i] {
+				if earlier.On == t.On && earlier.From.Matches(state) && earlier.Guard == "" {
+					shadowed = true
+					break
+				}
+			}
+			if !shadowed {
+				dead = false
+				break
+			}
+		}
+		if dead {
+			return fmt.Errorf("transition %s on %s can never be taken: earlier transitions without a guard handle every state it covers", t.Name, t.On)
+		}
+	}
+
 	if m.RejectUnhandled {
 		return nil
 	}

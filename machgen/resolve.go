@@ -6,6 +6,7 @@ package machgen
 import (
 	"fmt"
 	"go/token"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -259,6 +260,16 @@ func (r resolver) infer(e Expr, want string) (string, error) {
 		if arithmetic {
 			if a == "" {
 				a = want
+				if a != "" {
+					// Both operands were bare numbers or constants: they
+					// take the width the context gives, so check them
+					// against it.
+					for _, side := range []Expr{x.L, x.R} {
+						if _, err := r.infer(side, a); err != nil {
+							return "", err
+						}
+					}
+				}
 			}
 			if a == "" {
 				return "", fmt.Errorf("give arithmetic a fixed-width operand")
@@ -348,6 +359,29 @@ func (m *Machine) resolve() error {
 	}
 	if len(m.Events.Keys) == 0 {
 		return fmt.Errorf("events: declare at least one event")
+	}
+	// Say what is wrong with a declared type or property kind before the
+	// expressions that depend on it produce a puzzling message.
+	for _, d := range []struct {
+		what string
+		keys []string
+		typ  func(string) string
+	}{
+		{"var", m.Vars.Keys, func(k string) string { return m.Vars.Values[k].Type }},
+		{"input", m.Input.Keys, func(k string) string { return m.Input.Values[k].Type }},
+		{"extern", m.Externs.Keys, func(k string) string { return m.Externs.Values[k].Type }},
+		{"derived", m.Derived.Keys, func(k string) string { return m.Derived.Values[k].Type }},
+	} {
+		for _, k := range d.keys {
+			if _, ok := varTypes[d.typ(k)]; !ok {
+				return fmt.Errorf("%s %s: unknown type %q (use %s)", d.what, k, d.typ(k), strings.Join(slices.Sorted(maps.Keys(varTypes)), ", "))
+			}
+		}
+	}
+	for _, p := range m.Properties {
+		if p.Kind != "invariant" && p.Kind != "step" {
+			return fmt.Errorf("property %s: kind is invariant or step, not %q", p.Name, p.Kind)
+		}
 	}
 	for _, k := range m.Effects.Keys {
 		out := m.Effects.Values[k].Outcomes
@@ -461,8 +495,8 @@ func (r resolver) branch(b Branch) error {
 			return fmt.Errorf("updates %s: %w", k, err)
 		}
 	}
-	if b.Log != nil && (!slices.Contains([]string{"Debug", "Info", "Warn", "Error"}, b.Log.Level) || strings.ContainsRune(b.Log.Text, 0)) {
-		return fmt.Errorf("use a valid log level and text without NUL")
+	if b.Log != nil && (!slices.Contains([]string{"Debug", "Info", "Warn", "Error"}, b.Log.Level) || b.Log.Text == "" || strings.ContainsRune(b.Log.Text, 0)) {
+		return fmt.Errorf("use a log level (Debug, Info, Warn or Error) and non-empty text without NUL")
 	}
 	for _, e := range b.Emits {
 		for _, a := range m.Commands.Values[e.Command].Args.Keys {

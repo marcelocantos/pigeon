@@ -5,7 +5,9 @@ package machgen
 
 import (
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -466,15 +468,22 @@ func (m *Machine) validateSends(where string, b Branch) error {
 				return fmt.Errorf("%s: send of %s must say the version it is written at (proto)", where, s.Msg)
 			}
 		}
-		for _, f := range msg.Fields.Keys {
-			if _, ok := s.Fields[f]; !ok {
-				return fmt.Errorf("%s: sends: supply %s.%s explicitly", where, s.Msg, f)
+		// A misspelt field name is the likelier cause of a missing one, so
+		// name it first.
+		for _, f := range slices.Sorted(maps.Keys(s.Fields)) {
+			if f != "proto" || m.proto.Versions == nil {
+				if !msg.Fields.Has(f) {
+					return fmt.Errorf("%s: message %s has no field %q (its fields: %s)", where, s.Msg, f, strings.Join(msg.Fields.Keys, ", "))
+				}
 			}
 		}
-		for f, src := range s.Fields {
-			if (f != "proto" || m.proto.Versions == nil) && !msg.Fields.Has(f) {
-				return fmt.Errorf("%s: message %s has no field %q", where, s.Msg, f)
+		for _, f := range msg.Fields.Keys {
+			if _, ok := s.Fields[f]; !ok {
+				return fmt.Errorf("%s: supply %s.%s explicitly", where, s.Msg, f)
 			}
+		}
+		for _, f := range slices.Sorted(maps.Keys(s.Fields)) {
+			src := s.Fields[f]
 			if _, err := m.expression(src); err != nil {
 				return fmt.Errorf("%s: send %s.%s: %w", where, s.Msg, f, err)
 			}
@@ -554,9 +563,16 @@ func (p *Protocol) validateSystem() error {
 		if !e.Owed && !e.Free && e.Budget <= 0 {
 			return fmt.Errorf("environment %s: needs a budget, owed: true or free: true", name)
 		}
-		for f := range e.Fields {
+		uses, err := m.usesOf(e.Event)
+		if err != nil {
+			return fmt.Errorf("environment %s: %w", name, err)
+		}
+		for _, f := range slices.Sorted(maps.Keys(e.Fields)) {
 			if !m.Input.Has(f) {
 				return fmt.Errorf("environment %s: %s has no input %q", name, e.To, f)
+			}
+			if !uses.fields[f] {
+				return fmt.Errorf("environment %s: no transition of %s on %s reads msg.%s, so this field would be ignored", name, e.To, e.Event, f)
 			}
 		}
 	}
