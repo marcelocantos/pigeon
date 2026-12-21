@@ -14,12 +14,13 @@
 #   no other. Port mapping cannot replace it on Fly.io, which does not
 #   rewrite UDP ports, so UDP 443 must be bound inside the machine.
 
-# golang:1.27.4-alpine3.23 (go.mod's toolchain)
-FROM golang:1.27.4-alpine3.23@sha256:f70850ef6ce341e8b6427f677049145d63c0b7ce002d4d7e3d464828b1b96dcd AS build
+# golang:1.27.5-alpine3.25 (go.mod's toolchain). 1.27.5 publishes no
+# alpine3.23 image; 1.27.5-alpine is this 3.25 index.
+FROM golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 WORKDIR /src
 
 # Build deps for libsodium's autotools chain + cgo, git to fetch it, and
-# libcap for setcap. Package versions follow the Alpine 3.23 branch (its
+# libcap for setcap. Package versions follow the Alpine 3.25 branch (its
 # signed index); they are build-time only and never reach the image.
 RUN apk add --no-cache build-base autoconf automake libtool bash pkgconf git libcap
 
