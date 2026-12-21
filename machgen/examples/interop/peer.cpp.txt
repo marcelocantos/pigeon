@@ -1,0 +1,26 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+#include "oldpeer.hpp"
+#include <iostream>
+#include <iterator>
+
+int main() {
+    using namespace oldpeer;
+    using namespace oldpeer::machine;
+    std::vector<std::uint8_t> bytes(std::istreambuf_iterator<char>(std::cin), {});
+    AnswererInput in;
+    AnswererEvent event;
+    if (newer_offer(bytes.data(), bytes.size(), 1)) {
+        event = AnswererEvent::newer_offer;
+        in.proto = bytes[1];
+    } else {
+        auto m = decode(bytes.data(), bytes.size());
+        if (!m || !answerer_from_message(*m, event, in) || !in.has_round) return 1;
+    }
+    struct {} fx;
+    auto step = answerer_step(answerer_initial_state, {}, event, in, fx);
+    if (step.sends.size() != 1 || !encode(step.sends.front(), bytes)) return 2;
+    std::cout.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    return !std::cout;
+}

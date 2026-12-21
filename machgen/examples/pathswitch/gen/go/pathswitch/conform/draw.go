@@ -1,7 +1,8 @@
 // Code generated from pathswitch.yaml by machgen. DO NOT EDIT.
 
-package pathswitch
+package main
 
+import . "github.com/marcelocantos/pigeon/machgen/examples/pathswitch/gen/go/pathswitch"
 import (
 	"bytes"
 	"encoding/hex"
@@ -38,6 +39,10 @@ func backendRecords(rng *conformRng, steps int) []string {
 		v.BDispatcherPath = Sym(rng.draw(0, 1, 2, 3, 4, 5, 6))
 		v.MonitorTarget = Sym(rng.draw(0, 1, 2, 3, 4, 5, 6))
 		v.BLanSignal = Sym(rng.draw(0, 1, 2, 3, 4, 5, 6))
+		if i == 0 {
+			state = BackendInitialState
+			v = BackendInitialVars()
+		}
 		event := BackendEvent(rng.pick(9))
 		var msg BackendInput
 		msg.ChallengeValid = rng.draw(0, 1) != 0
@@ -67,6 +72,10 @@ func clientRecords(rng *conformRng, steps int) []string {
 		v.CActivePath = Sym(rng.draw(0, 1, 2, 3, 4, 5, 6))
 		v.CDispatcherPath = Sym(rng.draw(0, 1, 2, 3, 4, 5, 6))
 		v.CLanSignal = Sym(rng.draw(0, 1, 2, 3, 4, 5, 6))
+		if i == 0 {
+			state = ClientInitialState
+			v = ClientInitialVars()
+		}
 		event := ClientEvent(rng.pick(9))
 		var msg ClientInput
 		msg.LanEnabled = rng.draw(0, 1) != 0
@@ -93,6 +102,10 @@ func relayRecords(rng *conformRng, steps int) []string {
 		state := RelayState(rng.pick(3))
 		var v RelayVars
 		v.RelayBridge = Sym(rng.draw(0, 1, 2, 3, 4, 5, 6))
+		if i == 0 {
+			state = RelayInitialState
+			v = RelayInitialVars()
+		}
 		event := RelayEvent(rng.pick(5))
 		var msg RelayInput
 		fx := &relayRandFx{}

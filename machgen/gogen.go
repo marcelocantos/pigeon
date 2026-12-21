@@ -216,6 +216,13 @@ func emitGo(p *Protocol, examples []wireExample, importPath string) (map[string]
 	}
 	fmt.Fprintf(&b, "package %s\n\nimport (\n\t\"strconv\"\n\t\"strings\"\n)\n\n", lower)
 	b.WriteString("type LogLevel uint8\n\nconst (\n\tLogDebug LogLevel = iota\n\tLogInfo\n\tLogWarn\n\tLogError\n)\n\n")
+	b.WriteString(`func traceHex(s string) string{
+ const digits="0123456789abcdef"
+ var b strings.Builder
+ for _,c:=range []byte(s){b.WriteByte(digits[c>>4]);b.WriteByte(digits[c&15])}
+ return b.String()
+}
+`)
 	b.WriteString("func traceBool(r *strings.Builder, v bool) {\n\tif v {\n\t\tr.WriteString(\"TRUE\")\n\t} else {\n\t\tr.WriteString(\"FALSE\")\n\t}\n}\n\nvar _ = strconv.Quote\n\n")
 	emitArithmetic(&b, p, false)
 	for _, m := range p.machines() {
@@ -253,9 +260,9 @@ func(t *Timer) Fire(token *bool)bool{
 	}
 	files := map[string]string{
 		lower + ".go": b.String(),
-		"conform.go":  emitGoConform(p, examples),
 	}
 	if importPath != "" {
+		files["conform/draw.go"] = emitGoConform(p, examples, importPath)
 		files["conform/main.go"] = fmt.Sprintf(`// Code generated from %s by machgen. DO NOT EDIT.
 
 // conform checks the codec against the wire examples, then writes random
@@ -269,7 +276,6 @@ import (
 	"os"
 	"strconv"
 
-	gen %q
 )
 
 func main() {
@@ -277,7 +283,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: conform <StepRecords.tla> <seed> <steps>")
 		os.Exit(2)
 	}
-	if bad := gen.CheckWireExamples(); len(bad) > 0 {
+	if bad := CheckWireExamples(); len(bad) > 0 {
 		for _, line := range bad {
 			fmt.Fprintln(os.Stderr, "wire:", line)
 		}
@@ -287,7 +293,7 @@ func main() {
 	steps, _ := strconv.Atoi(os.Args[3])
 	out, err := os.Create(os.Args[1])
 	if err == nil {
-		err = gen.WriteStepRecords(out, seed, steps)
+		err = WriteStepRecords(out, seed, steps)
 	}
 	if err == nil {
 		err = out.Close()
@@ -297,7 +303,7 @@ func main() {
 		os.Exit(1)
 	}
 }
-`, baseName(p.Path), importPath)
+`, baseName(p.Path))
 	}
 	return files, nil
 }
@@ -518,7 +524,7 @@ func emitGoMachine(b *strings.Builder, m *Machine) error {
 	if m.hasMessages() {
 		b.WriteString("\tSends      []Msg\n")
 	}
-	b.WriteString("\tLogLevel   LogLevel\n\tLog        string\n}\n\n")
+	b.WriteString("\tLogged bool\n\tLogLevel   LogLevel\n\tLog        string\n}\n\n")
 
 	fmt.Fprintf(b, "// %sFx supplies the effects and externs the definition names.\ntype %sFx interface {\n", n, n)
 	for _, name := range m.Effects.Keys {
@@ -587,6 +593,7 @@ func emitGoMachine(b *strings.Builder, m *Machine) error {
 			b.WriteString("})\n")
 		}
 		if br.Log != nil {
+			fmt.Fprintf(b, "%sstep.Logged=true\n", indent)
 			fmt.Fprintf(b, "%sstep.LogLevel = Log%s\n%sstep.Log = %q\n", indent, br.Log.Level, indent, br.Log.Text)
 		}
 		fmt.Fprintf(b, "%sreturn step\n", indent)
@@ -659,7 +666,7 @@ func emitGoMachine(b *strings.Builder, m *Machine) error {
 	b.WriteString("\t}\n\treturn step\n}\n\n")
 
 	// The recorder.
-	fmt.Fprintf(b, "// %sTraced is an Fx for a recorded step: it passes every call through\n// and keeps what it returned. An effect the step did not consult stays\n// \"-\", an extern zero.\ntype %sTraced struct {\n\tFx %sFx\n", n, n, n)
+	fmt.Fprintf(b, "// %sTraced is an Fx for a recorded step: it passes every call through\n// and keeps what it returned. An effect the step did not consult stays\n// \"-\", an extern zero.\ntype %sTraced struct {\n\tFx %sFx\nRan,Calls []string\n", n, n, n)
 	for _, name := range m.Effects.Keys {
 		fmt.Fprintf(b, "\t%sSeen string\n", camel(name))
 	}
@@ -668,10 +675,10 @@ func emitGoMachine(b *strings.Builder, m *Machine) error {
 	}
 	b.WriteString("}\n\n")
 	for _, name := range m.Effects.Keys {
-		fmt.Fprintf(b, "func (t *%sTraced) %s() %s%sOutcome {\n\to := t.Fx.%s()\n\tt.%sSeen = o.String()\n\treturn o\n}\n\n", n, camel(name), n, camel(name), camel(name), camel(name))
+		fmt.Fprintf(b, "func (t *%sTraced) %s() %s%sOutcome {\nt.Ran=append(t.Ran,strconv.Quote(%q))\nt.Calls=append(t.Calls,strconv.Quote(%q))\n\to := t.Fx.%s()\n\tt.%sSeen = o.String()\n\treturn o\n}\n\n", n, camel(name), n, camel(name), name, name, camel(name), camel(name))
 	}
 	for _, name := range m.Externs.Keys {
-		fmt.Fprintf(b, "func (t *%sTraced) %s() %s {\n\tt.%sSeen = t.Fx.%s()\n\treturn t.%sSeen\n}\n\n", n, camel(name), goTypes[m.Externs.Values[name].Type], camel(name), camel(name), camel(name))
+		fmt.Fprintf(b, "func (t *%sTraced) %s() %s {\nt.Calls=append(t.Calls,strconv.Quote(%q))\n\tt.%sSeen = t.Fx.%s()\n\treturn t.%sSeen\n}\n\n", n, camel(name), goTypes[m.Externs.Values[name].Type], name, camel(name), camel(name), camel(name))
 	}
 	fmt.Fprintf(b, "func trace%sVars(r *strings.Builder, v %sVars) {\n\tr.WriteString(\"[\")\n", n, n)
 	for i, name := range m.Vars.Keys {
@@ -726,6 +733,7 @@ func emitGoMachine(b *strings.Builder, m *Machine) error {
 	if m.hasMessages() {
 		b.WriteString("\tr.WriteString(\">>, sends |-> <<\")\n\tfor i, s := range step.Sends {\n\t\tif i > 0 {\n\t\t\tr.WriteString(\", \")\n\t\t}\n\t\ts.trace(r)\n\t}\n")
 	}
+	goObservations(b, m)
 	b.WriteString("\tr.WriteString(`>>, transition |-> \"` + step.Transition.String() + `\"]`)\n\treturn r.String()\n}\n\n")
 
 	if m.hasMessages() {
@@ -778,10 +786,9 @@ func goDraw(typ string, domain []int64) string {
 // emitGoConform writes the Go half of what holds the outputs to the
 // description: the wire examples, and the same random steps the C++
 // program records.
-func emitGoConform(p *Protocol, examples []wireExample) string {
-	lower := strings.ToLower(p.Name)
+func emitGoConform(p *Protocol, examples []wireExample, importPath string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "// Code generated from %s by machgen. DO NOT EDIT.\n\npackage %s\n\n", baseName(p.Path), lower)
+	fmt.Fprintf(&b, "// Code generated from %s by machgen. DO NOT EDIT.\n\npackage main\n\nimport . %q\n", baseName(p.Path), importPath)
 	b.WriteString("import (\n\t\"bytes\"\n\t\"encoding/hex\"\n\t\"fmt\"\n\t\"io\"\n\t\"sort\"\n)\n\nvar _ = bytes.Equal\nvar _ = hex.DecodeString\n\n")
 	b.WriteString("// conformRng is the generator the C++ program uses, drawn in the same\n// order: the two must write the same file.\ntype conformRng struct{ x uint64 }\n\n")
 	b.WriteString("func (r *conformRng) pick(n uint64) uint64 {\n\tr.x = r.x*6364136223846793005 + 1442695040888963407\n\treturn (r.x >> 33) % n\n}\n\n")
@@ -807,6 +814,7 @@ func emitGoConform(p *Protocol, examples []wireExample) string {
 		for _, name := range m.Vars.Keys {
 			fmt.Fprintf(&b, "\t\tv.%s = %s\n", camel(name), goDraw(m.Vars.Values[name].Type, m.randomDomain(m.Vars.Values[name].Type, false)))
 		}
+		fmt.Fprintf(&b, "if i==0{state=%sInitialState; v=%sInitialVars()}\n", n, n)
 		fmt.Fprintf(&b, "\t\tevent := %sEvent(rng.pick(%d))\n\t\tvar msg %sInput\n", n, len(m.Events.Keys), n)
 		for _, name := range m.Input.Keys {
 			fmt.Fprintf(&b, "\t\tmsg.%s = %s\n", camel(name), goDraw(m.Input.Values[name].Type, m.randomDomain(m.Input.Values[name].Type, false)))
@@ -824,6 +832,7 @@ func emitGoConform(p *Protocol, examples []wireExample) string {
 			}
 		}
 		fmt.Fprintf(&b, "\t\ttraced := &%sTraced{Fx: fx}\n\t\tstep := %sStepOf(state, v, event, msg, traced)\n", n, n)
+		receiveChecks(&b, p, false)
 		fmt.Fprintf(&b, "\t\tseen[%sTraceRecord(state, v, event, msg, traced, step)] = true\n\t}\n", n)
 		b.WriteString("\tout := make([]string, 0, len(seen))\n\tfor r := range seen {\n\t\tout = append(out, r)\n\t}\n\tsort.Strings(out)\n\treturn out\n}\n\n")
 	}

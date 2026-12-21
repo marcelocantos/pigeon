@@ -1,7 +1,8 @@
 // Code generated from pairingceremony.yaml by machgen. DO NOT EDIT.
 
-package pairingceremony
+package main
 
+import . "github.com/marcelocantos/pigeon/machgen/examples/pairingceremony/gen/go/pairingceremony"
 import (
 	"bytes"
 	"encoding/hex"
@@ -37,6 +38,10 @@ func responderRecords(rng *conformRng, steps int) []string {
 		v.ResponderSecret = Sym(rng.draw(0, 1, 2, 3, 4, 5, 6, 7))
 		v.ResponderVerdict = Sym(rng.draw(0, 1, 2, 3, 4, 5, 6, 7))
 		v.ResponderPeerVerdict = Sym(rng.draw(0, 1, 2, 3, 4, 5, 6, 7))
+		if i == 0 {
+			state = ResponderInitialState
+			v = ResponderInitialVars()
+		}
 		event := ResponderEvent(rng.pick(9))
 		var msg ResponderInput
 		fx := &responderRandFx{}
@@ -64,6 +69,10 @@ func initiatorRecords(rng *conformRng, steps int) []string {
 		v.InitiatorTokenPsk = Sym(rng.draw(0, 1, 2, 3, 4, 5, 6, 7))
 		v.InitiatorVerdict = Sym(rng.draw(0, 1, 2, 3, 4, 5, 6, 7))
 		v.InitiatorPeerVerdict = Sym(rng.draw(0, 1, 2, 3, 4, 5, 6, 7))
+		if i == 0 {
+			state = InitiatorInitialState
+			v = InitiatorInitialVars()
+		}
 		event := InitiatorEvent(rng.pick(8))
 		var msg InitiatorInput
 		fx := &initiatorRandFx{}

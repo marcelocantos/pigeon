@@ -46,6 +46,7 @@ void asker_records(Rng& rng, int steps, std::set<std::string>& out) {
         v.round_open = draw(rng, {0LL, 1LL}) != 0;
         v.wire_version = static_cast<std::uint8_t>(draw(rng, {9LL, 10LL}));
         v.retry_armed = draw(rng, {0LL, 1LL}) != 0;
+        if (!i) { state = asker_initial_state; v = {}; }
         auto event = static_cast<AskerEvent>(rng.pick(6));
         AskerInput msg;
         msg.version = static_cast<std::uint32_t>(draw(rng, {0LL, 1LL, 2LL}));
@@ -59,6 +60,51 @@ void asker_records(Rng& rng, int steps, std::set<std::string>& out) {
         fx.fresh_round_v = static_cast<RoundId>(draw(rng, {1LL, 2LL}));
         AskerTraced<AskerRandFx> traced{fx};
         auto step = asker_step(state, v, event, msg, traced);
+
+        for (auto& sent : step.sends) {
+            std::vector<std::uint8_t> bytes;
+            if (!encode(sent, bytes)) throw "cannot encode send";
+            auto d = decode(bytes.data(), bytes.size());
+            if (!d || *d != sent) throw "wire mismatch";
+            switch (d->type) {
+            case MsgType::round_request: {
+                AnswererEvent ev;
+                AnswererInput in;
+                if (!answerer_from_message(*d, ev, in) || ev != AnswererEvent::recv_round_request) throw "wrong event";
+                if (in.proto != sent.proto) throw "wrong field";
+                if (in.round != sent.round) throw "wrong field";
+                if (in.version != sent.version) throw "wrong field";
+                break;
+            }
+            case MsgType::round_answer: {
+                AskerEvent ev;
+                AskerInput in;
+                if (!asker_from_message(*d, ev, in) || ev != AskerEvent::recv_round_answer) throw "wrong event";
+                if (in.proto != sent.proto) throw "wrong field";
+                if (in.round != sent.round) throw "wrong field";
+                if (in.version != sent.version) throw "wrong field";
+                break;
+            }
+            case MsgType::version_refusal: {
+                AskerEvent ev;
+                AskerInput in;
+                if (!asker_from_message(*d, ev, in) || ev != AskerEvent::recv_version_refusal) throw "wrong event";
+                if (in.proto != sent.proto) throw "wrong field";
+                if (in.round != sent.round) throw "wrong field";
+                if (in.version != sent.version) throw "wrong field";
+                break;
+            }
+            case MsgType::unsupported: {
+                AskerEvent ev;
+                AskerInput in;
+                if (!asker_from_message(*d, ev, in) || ev != AskerEvent::recv_unsupported) throw "wrong event";
+                if (in.proto != sent.proto) throw "wrong field";
+                if (in.refused != sent.refused) throw "wrong field";
+                break;
+            }
+            default: throw "wrong type";
+            }
+        }
         out.insert(asker_trace_record(state, v, event, msg, traced, step));
     }
 }
@@ -72,6 +118,7 @@ void answerer_records(Rng& rng, int steps, std::set<std::string>& out) {
         AnswererVars v;
         v.version = static_cast<std::uint32_t>(draw(rng, {0LL, 1LL, 2LL}));
         v.max_proto = static_cast<std::uint8_t>(draw(rng, {9LL, 10LL}));
+        if (!i) { state = answerer_initial_state; v = {}; }
         auto event = static_cast<AnswererEvent>(rng.pick(2));
         AnswererInput msg;
         msg.proto = static_cast<std::uint8_t>(draw(rng, {9LL, 10LL}));
@@ -82,6 +129,51 @@ void answerer_records(Rng& rng, int steps, std::set<std::string>& out) {
         AnswererRandFx fx;
         AnswererTraced<AnswererRandFx> traced{fx};
         auto step = answerer_step(state, v, event, msg, traced);
+
+        for (auto& sent : step.sends) {
+            std::vector<std::uint8_t> bytes;
+            if (!encode(sent, bytes)) throw "cannot encode send";
+            auto d = decode(bytes.data(), bytes.size());
+            if (!d || *d != sent) throw "wire mismatch";
+            switch (d->type) {
+            case MsgType::round_request: {
+                AnswererEvent ev;
+                AnswererInput in;
+                if (!answerer_from_message(*d, ev, in) || ev != AnswererEvent::recv_round_request) throw "wrong event";
+                if (in.proto != sent.proto) throw "wrong field";
+                if (in.round != sent.round) throw "wrong field";
+                if (in.version != sent.version) throw "wrong field";
+                break;
+            }
+            case MsgType::round_answer: {
+                AskerEvent ev;
+                AskerInput in;
+                if (!asker_from_message(*d, ev, in) || ev != AskerEvent::recv_round_answer) throw "wrong event";
+                if (in.proto != sent.proto) throw "wrong field";
+                if (in.round != sent.round) throw "wrong field";
+                if (in.version != sent.version) throw "wrong field";
+                break;
+            }
+            case MsgType::version_refusal: {
+                AskerEvent ev;
+                AskerInput in;
+                if (!asker_from_message(*d, ev, in) || ev != AskerEvent::recv_version_refusal) throw "wrong event";
+                if (in.proto != sent.proto) throw "wrong field";
+                if (in.round != sent.round) throw "wrong field";
+                if (in.version != sent.version) throw "wrong field";
+                break;
+            }
+            case MsgType::unsupported: {
+                AskerEvent ev;
+                AskerInput in;
+                if (!asker_from_message(*d, ev, in) || ev != AskerEvent::recv_unsupported) throw "wrong event";
+                if (in.proto != sent.proto) throw "wrong field";
+                if (in.refused != sent.refused) throw "wrong field";
+                break;
+            }
+            default: throw "wrong type";
+            }
+        }
         out.insert(answerer_trace_record(state, v, event, msg, traced, step));
     }
 }

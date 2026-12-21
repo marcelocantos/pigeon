@@ -17,6 +17,15 @@ const (
 	LogError
 )
 
+func traceHex(s string) string {
+	const digits = "0123456789abcdef"
+	var b strings.Builder
+	for _, c := range []byte(s) {
+		b.WriteByte(digits[c>>4])
+		b.WriteByte(digits[c&15])
+	}
+	return b.String()
+}
 func traceBool(r *strings.Builder, v bool) {
 	if v {
 		r.WriteString("TRUE")
@@ -219,6 +228,7 @@ type ResponderStep struct {
 	Transition ResponderTransition
 	Cmds       []ResponderCmd
 	Sends      []Msg
+	Logged     bool
 	LogLevel   LogLevel
 	Log        string
 }
@@ -329,7 +339,8 @@ func ResponderStepOf(state ResponderState, v ResponderVars, event ResponderEvent
 // and keeps what it returned. An effect the step did not consult stays
 // "-", an extern zero.
 type ResponderTraced struct {
-	Fx ResponderFx
+	Fx         ResponderFx
+	Ran, Calls []string
 }
 
 func traceResponderVars(r *strings.Builder, v ResponderVars) {
@@ -374,6 +385,14 @@ func ResponderTraceRecord(state ResponderState, v ResponderVars, event Responder
 			r.WriteString(", ")
 		}
 		s.trace(r)
+	}
+
+	r.WriteString(">>, ran |-> <<" + strings.Join(fx.Ran, ", ") + ">>, calls |-> <<" + strings.Join(fx.Calls, ", ") + ">>, args |-> <<")
+	var args []string
+
+	r.WriteString(strings.Join(args, ", ") + ">>, log |-> <<")
+	if step.Logged {
+		r.WriteString(strconv.Itoa(int(step.LogLevel)) + ", " + strconv.Quote(traceHex(step.Log)))
 	}
 	r.WriteString(`>>, transition |-> "` + step.Transition.String() + `"]`)
 	return r.String()
@@ -525,6 +544,7 @@ type InitiatorStep struct {
 	Transition InitiatorTransition
 	Cmds       []InitiatorCmd
 	Sends      []Msg
+	Logged     bool
 	LogLevel   LogLevel
 	Log        string
 }
@@ -628,7 +648,8 @@ func InitiatorStepOf(state InitiatorState, v InitiatorVars, event InitiatorEvent
 // and keeps what it returned. An effect the step did not consult stays
 // "-", an extern zero.
 type InitiatorTraced struct {
-	Fx InitiatorFx
+	Fx         InitiatorFx
+	Ran, Calls []string
 }
 
 func traceInitiatorVars(r *strings.Builder, v InitiatorVars) {
@@ -671,6 +692,14 @@ func InitiatorTraceRecord(state InitiatorState, v InitiatorVars, event Initiator
 			r.WriteString(", ")
 		}
 		s.trace(r)
+	}
+
+	r.WriteString(">>, ran |-> <<" + strings.Join(fx.Ran, ", ") + ">>, calls |-> <<" + strings.Join(fx.Calls, ", ") + ">>, args |-> <<")
+	var args []string
+
+	r.WriteString(strings.Join(args, ", ") + ">>, log |-> <<")
+	if step.Logged {
+		r.WriteString(strconv.Itoa(int(step.LogLevel)) + ", " + strconv.Quote(traceHex(step.Log)))
 	}
 	r.WriteString(`>>, transition |-> "` + step.Transition.String() + `"]`)
 	return r.String()

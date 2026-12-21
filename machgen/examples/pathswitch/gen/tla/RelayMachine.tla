@@ -27,28 +27,28 @@ RelayTransitions == {"idle_backend_register", "backend_registered_client_connect
 RelayStep(state, v, event, msg, fx) ==
   CASE event = "backend_register" ->
         IF state \in {"Idle"} THEN
-          [next |-> "BackendRegistered", vars |-> v, cmds |-> <<>>, transition |-> "idle_backend_register", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "BackendRegistered", vars |-> v, cmds |-> <<>>, transition |-> "idle_backend_register", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "client_connect" ->
         IF state \in {"BackendRegistered"} THEN
-          [next |-> "Bridged", vars |-> [v EXCEPT !.relay_bridge = "active"], cmds |-> <<"bridge_streams">>, transition |-> "backend_registered_client_connect", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "Bridged", vars |-> [v EXCEPT !.relay_bridge = "active"], cmds |-> <<"bridge_streams">>, transition |-> "backend_registered_client_connect", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "client_disconnect" ->
         IF state \in {"Bridged"} THEN
-          [next |-> "BackendRegistered", vars |-> [v EXCEPT !.relay_bridge = "idle"], cmds |-> <<"unbridge">>, transition |-> "bridged_client_disconnect", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "BackendRegistered", vars |-> [v EXCEPT !.relay_bridge = "idle"], cmds |-> <<"unbridge">>, transition |-> "bridged_client_disconnect", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "backend_disconnect" ->
         IF state \in {"BackendRegistered"} THEN
-          [next |-> "Idle", vars |-> v, cmds |-> <<>>, transition |-> "backend_registered_backend_disconnect", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "Idle", vars |-> v, cmds |-> <<>>, transition |-> "backend_registered_backend_disconnect", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "recv_relay_resume" ->
         IF state \in {"Bridged"} THEN
-          [next |-> "Bridged", vars |-> v, cmds |-> <<"rebridge_streams">>, transition |-> "bridged_recv_relay_resume", ran |-> <<>>, sends |-> <<[type |-> "relay_resumed"]>>]
+          [next |-> "Bridged", vars |-> v, cmds |-> <<"rebridge_streams">>, transition |-> "bridged_recv_relay_resume", ran |-> <<>>, sends |-> <<[type |-> "relay_resumed"]>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
 
 ====

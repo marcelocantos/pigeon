@@ -10,8 +10,6 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-
-	gen "github.com/marcelocantos/pigeon/machgen/examples/pairingceremony/gen/go/pairingceremony"
 )
 
 func main() {
@@ -19,7 +17,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: conform <StepRecords.tla> <seed> <steps>")
 		os.Exit(2)
 	}
-	if bad := gen.CheckWireExamples(); len(bad) > 0 {
+	if bad := CheckWireExamples(); len(bad) > 0 {
 		for _, line := range bad {
 			fmt.Fprintln(os.Stderr, "wire:", line)
 		}
@@ -29,7 +27,7 @@ func main() {
 	steps, _ := strconv.Atoi(os.Args[3])
 	out, err := os.Create(os.Args[1])
 	if err == nil {
-		err = gen.WriteStepRecords(out, seed, steps)
+		err = WriteStepRecords(out, seed, steps)
 	}
 	if err == nil {
 		err = out.Close()

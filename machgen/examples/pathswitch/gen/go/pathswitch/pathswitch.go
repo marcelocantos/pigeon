@@ -17,6 +17,15 @@ const (
 	LogError
 )
 
+func traceHex(s string) string {
+	const digits = "0123456789abcdef"
+	var b strings.Builder
+	for _, c := range []byte(s) {
+		b.WriteByte(digits[c>>4])
+		b.WriteByte(digits[c&15])
+	}
+	return b.String()
+}
 func traceBool(r *strings.Builder, v bool) {
 	if v {
 		r.WriteString("TRUE")
@@ -231,6 +240,7 @@ type BackendStep struct {
 	Transition BackendTransition
 	Cmds       []BackendCmd
 	Sends      []Msg
+	Logged     bool
 	LogLevel   LogLevel
 	Log        string
 }
@@ -363,7 +373,8 @@ func BackendStepOf(state BackendState, v BackendVars, event BackendEvent, msg Ba
 // and keeps what it returned. An effect the step did not consult stays
 // "-", an extern zero.
 type BackendTraced struct {
-	Fx BackendFx
+	Fx         BackendFx
+	Ran, Calls []string
 }
 
 func traceBackendVars(r *strings.Builder, v BackendVars) {
@@ -414,6 +425,14 @@ func BackendTraceRecord(state BackendState, v BackendVars, event BackendEvent, m
 			r.WriteString(", ")
 		}
 		s.trace(r)
+	}
+
+	r.WriteString(">>, ran |-> <<" + strings.Join(fx.Ran, ", ") + ">>, calls |-> <<" + strings.Join(fx.Calls, ", ") + ">>, args |-> <<")
+	var args []string
+
+	r.WriteString(strings.Join(args, ", ") + ">>, log |-> <<")
+	if step.Logged {
+		r.WriteString(strconv.Itoa(int(step.LogLevel)) + ", " + strconv.Quote(traceHex(step.Log)))
 	}
 	r.WriteString(`>>, transition |-> "` + step.Transition.String() + `"]`)
 	return r.String()
@@ -556,6 +575,7 @@ type ClientStep struct {
 	Transition ClientTransition
 	Cmds       []ClientCmd
 	Sends      []Msg
+	Logged     bool
 	LogLevel   LogLevel
 	Log        string
 }
@@ -649,7 +669,8 @@ func ClientStepOf(state ClientState, v ClientVars, event ClientEvent, msg Client
 // and keeps what it returned. An effect the step did not consult stays
 // "-", an extern zero.
 type ClientTraced struct {
-	Fx ClientFx
+	Fx         ClientFx
+	Ran, Calls []string
 }
 
 func traceClientVars(r *strings.Builder, v ClientVars) {
@@ -692,6 +713,14 @@ func ClientTraceRecord(state ClientState, v ClientVars, event ClientEvent, msg C
 			r.WriteString(", ")
 		}
 		s.trace(r)
+	}
+
+	r.WriteString(">>, ran |-> <<" + strings.Join(fx.Ran, ", ") + ">>, calls |-> <<" + strings.Join(fx.Calls, ", ") + ">>, args |-> <<")
+	var args []string
+
+	r.WriteString(strings.Join(args, ", ") + ">>, log |-> <<")
+	if step.Logged {
+		r.WriteString(strconv.Itoa(int(step.LogLevel)) + ", " + strconv.Quote(traceHex(step.Log)))
 	}
 	r.WriteString(`>>, transition |-> "` + step.Transition.String() + `"]`)
 	return r.String()
@@ -819,6 +848,7 @@ type RelayStep struct {
 	Transition RelayTransition
 	Cmds       []RelayCmd
 	Sends      []Msg
+	Logged     bool
 	LogLevel   LogLevel
 	Log        string
 }
@@ -876,7 +906,8 @@ func RelayStepOf(state RelayState, v RelayVars, event RelayEvent, msg RelayInput
 // and keeps what it returned. An effect the step did not consult stays
 // "-", an extern zero.
 type RelayTraced struct {
-	Fx RelayFx
+	Fx         RelayFx
+	Ran, Calls []string
 }
 
 func traceRelayVars(r *strings.Builder, v RelayVars) {
@@ -913,6 +944,14 @@ func RelayTraceRecord(state RelayState, v RelayVars, event RelayEvent, msg Relay
 			r.WriteString(", ")
 		}
 		s.trace(r)
+	}
+
+	r.WriteString(">>, ran |-> <<" + strings.Join(fx.Ran, ", ") + ">>, calls |-> <<" + strings.Join(fx.Calls, ", ") + ">>, args |-> <<")
+	var args []string
+
+	r.WriteString(strings.Join(args, ", ") + ">>, log |-> <<")
+	if step.Logged {
+		r.WriteString(strconv.Itoa(int(step.LogLevel)) + ", " + strconv.Quote(traceHex(step.Log)))
 	}
 	r.WriteString(`>>, transition |-> "` + step.Transition.String() + `"]`)
 	return r.String()

@@ -128,7 +128,9 @@ Checked of the whole system:
 
 ## Exploration limits
 
-**Backend**\n
+
+**Backend**
+
 - int inputs use {0, 1, 2, 3, 4, 5, 6}. Numeric state is bounded to ±6 in the individual model.
 
 - seq inputs use {(0 - 1), 0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
@@ -140,7 +142,9 @@ Checked of the whole system:
 - u16 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
 
 - u32 inputs use {0, 1, 2, 3, 4, 5, 6}. Numeric state is bounded to ±6 in the individual model.
-**Client**\n
+
+**Client**
+
 - int inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
 
 - seq inputs use {(0 - 1), 0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
@@ -152,7 +156,9 @@ Checked of the whole system:
 - u16 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
 
 - u32 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
-**Relay**\n
+
+**Relay**
+
 - int inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
 
 - seq inputs use {(0 - 1), 0, 1, 2}. Numeric state is bounded to ±3 in the individual model.

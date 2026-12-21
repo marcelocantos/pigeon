@@ -26,47 +26,47 @@ AskerTransitions == {"retry_fired_unarmed", "link_started", "definition_old", "d
 \* were consulted (ran).
 AskerStep(state, v, event, msg, fx) ==
   CASE event = "link_up" ->
-        [next |-> "Asking", vars |-> [v EXCEPT !.round = fx.fresh_round, !.round_open = TRUE, !.retry_armed = TRUE], cmds |-> <<"arm_retry">>, transition |-> "link_started", ran |-> <<>>, sends |-> <<[type |-> "round_request", proto |-> v.wire_version, round |-> fx.fresh_round, version |-> (IF (v.wire_version >= 10) THEN v.have ELSE 0), refused |-> 0]>>]
+        [next |-> "Asking", vars |-> [v EXCEPT !.round = fx.fresh_round, !.round_open = TRUE, !.retry_armed = TRUE], cmds |-> <<"arm_retry">>, transition |-> "link_started", ran |-> <<>>, sends |-> <<[type |-> "round_request", proto |-> v.wire_version, round |-> fx.fresh_round, version |-> (IF (v.wire_version >= 10) THEN v.have ELSE 0), refused |-> 0]>>, args |-> <<>>, log |-> <<>>]
     [] event = "definition_arrived" ->
         IF (msg.version <= v.have) THEN
-          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "definition_old", ran |-> <<>>, sends |-> <<>>]
+          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "definition_old", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> "Asking", vars |-> [v EXCEPT !.have = msg.version, !.round = fx.fresh_round, !.round_open = TRUE, !.retry_armed = TRUE], cmds |-> <<"arm_retry">>, transition |-> "definition_adopted", ran |-> <<>>, sends |-> <<[type |-> "round_request", proto |-> v.wire_version, round |-> fx.fresh_round, version |-> (IF (v.wire_version >= 10) THEN msg.version ELSE 0), refused |-> 0]>>]
+        [next |-> "Asking", vars |-> [v EXCEPT !.have = msg.version, !.round = fx.fresh_round, !.round_open = TRUE, !.retry_armed = TRUE], cmds |-> <<"arm_retry">>, transition |-> "definition_adopted", ran |-> <<>>, sends |-> <<[type |-> "round_request", proto |-> v.wire_version, round |-> fx.fresh_round, version |-> (IF (v.wire_version >= 10) THEN msg.version ELSE 0), refused |-> 0]>>, args |-> <<>>, log |-> <<>>]
     [] event = "recv_round_answer" ->
         IF (((msg.round /= v.round) \/ ~(v.round_open))) THEN
-          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "answer_stale", ran |-> <<>>, sends |-> <<>>]
+          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "answer_stale", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
         IF state \in {"Asking"} THEN
-          [next |-> "Live", vars |-> [v EXCEPT !.rows = msg.version, !.round_open = FALSE, !.retry_armed = FALSE], cmds |-> <<"apply_rows", "disarm_retry">>, transition |-> "answer_applied", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "Live", vars |-> [v EXCEPT !.rows = msg.version, !.round_open = FALSE, !.retry_armed = FALSE], cmds |-> <<"apply_rows", "disarm_retry">>, transition |-> "answer_applied", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "answer_unexpected", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "answer_unexpected", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "recv_version_refusal" ->
         IF (((msg.round /= v.round) \/ ~(v.round_open))) THEN
-          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "refusal_stale", ran |-> <<>>, sends |-> <<>>]
+          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "refusal_stale", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
         IF state \in {"Asking"} THEN
-          [next |-> "Waiting", vars |-> [v EXCEPT !.round_open = FALSE, !.retry_armed = FALSE], cmds |-> <<"ask_system_channel", "disarm_retry">>, transition |-> "refusal_wait", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "Waiting", vars |-> [v EXCEPT !.round_open = FALSE, !.retry_armed = FALSE], cmds |-> <<"ask_system_channel", "disarm_retry">>, transition |-> "refusal_wait", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "refusal_unexpected", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "refusal_unexpected", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "recv_unsupported" ->
         IF (msg.refused /= v.wire_version) THEN
-          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "unsupported_stale", ran |-> <<>>, sends |-> <<>>]
+          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "unsupported_stale", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
         IF state \in {"Asking"} /\ (v.wire_version > 9) THEN
-          [next |-> "Asking", vars |-> [v EXCEPT !.wire_version = 9, !.round = fx.fresh_round, !.round_open = TRUE, !.retry_armed = TRUE], cmds |-> <<"arm_retry">>, transition |-> "unsupported_fall_back", ran |-> <<>>, sends |-> <<[type |-> "round_request", proto |-> 9, round |-> fx.fresh_round, version |-> (IF (9 >= 10) THEN v.have ELSE 0), refused |-> 0]>>]
+          [next |-> "Asking", vars |-> [v EXCEPT !.wire_version = 9, !.round = fx.fresh_round, !.round_open = TRUE, !.retry_armed = TRUE], cmds |-> <<"arm_retry">>, transition |-> "unsupported_fall_back", ran |-> <<>>, sends |-> <<[type |-> "round_request", proto |-> 9, round |-> fx.fresh_round, version |-> (IF (9 >= 10) THEN v.have ELSE 0), refused |-> 0]>>, args |-> <<>>, log |-> <<>>]
         ELSE
         IF state \in {"Asking"} THEN
-          [next |-> "Held", vars |-> [v EXCEPT !.round_open = FALSE, !.retry_armed = FALSE], cmds |-> <<"disarm_retry">>, transition |-> "unsupported_at_base", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "Held", vars |-> [v EXCEPT !.round_open = FALSE, !.retry_armed = FALSE], cmds |-> <<"disarm_retry">>, transition |-> "unsupported_at_base", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "unsupported_unexpected", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "unsupported_unexpected", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "retry_fired" ->
         IF ~(v.retry_armed) THEN
-          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "retry_fired_unarmed", ran |-> <<>>, sends |-> <<>>]
+          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "retry_fired_unarmed", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
         IF state \in {"Asking"} THEN
-          [next |-> "Asking", vars |-> [v EXCEPT !.round = fx.fresh_round, !.round_open = TRUE, !.retry_armed = TRUE], cmds |-> <<"arm_retry">>, transition |-> "retry_round", ran |-> <<>>, sends |-> <<[type |-> "round_request", proto |-> v.wire_version, round |-> fx.fresh_round, version |-> (IF (v.wire_version >= 10) THEN v.have ELSE 0), refused |-> 0]>>]
+          [next |-> "Asking", vars |-> [v EXCEPT !.round = fx.fresh_round, !.round_open = TRUE, !.retry_armed = TRUE], cmds |-> <<"arm_retry">>, transition |-> "retry_round", ran |-> <<>>, sends |-> <<[type |-> "round_request", proto |-> v.wire_version, round |-> fx.fresh_round, version |-> (IF (v.wire_version >= 10) THEN v.have ELSE 0), refused |-> 0]>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> [v EXCEPT !.retry_armed = FALSE], cmds |-> <<>>, transition |-> "retry_not_asking", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> [v EXCEPT !.retry_armed = FALSE], cmds |-> <<>>, transition |-> "retry_not_asking", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
 
 \* The machine's own properties (machines/asker.yaml, `properties:`).
 \* Checked in AskerAny.tla against an environment that does anything.

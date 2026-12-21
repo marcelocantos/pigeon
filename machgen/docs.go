@@ -144,7 +144,7 @@ func emitDocs(p *Protocol, examples []wireExample) string {
 	}
 	b.WriteString("\n## Exploration limits\n\n")
 	for _, m := range p.machines() {
-		fmt.Fprintf(&b, "**%s**\\n", m.Name)
+		fmt.Fprintf(&b, "\n**%s**\n", m.Name)
 		for _, t := range []string{"int", "seq", "round", "u8", "u16", "u32"} {
 			fmt.Fprintf(&b, "\n- %s inputs use %s. Numeric state is bounded to ±%d in the individual model.\n", t, m.anyDomain(t, false), m.bound(t))
 		}

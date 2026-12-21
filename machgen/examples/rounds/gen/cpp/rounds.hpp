@@ -45,6 +45,16 @@ struct Timer {
 
 
 namespace detail {
+inline std::string trace_hex(const char* s) {
+    const char* digits = "0123456789abcdef";
+    std::string out(1, '"');
+    if (s) for (; *s; ++s) {
+        auto c = static_cast<unsigned char>(*s);
+        out += digits[c >> 4];
+        out += digits[c & 15];
+    }
+    return out + '"';
+}
 /// Set to record every step as a TLA+ record (a test seam).
 inline void (*machine_trace)(const char* machine, const std::string& record) = nullptr;
 inline void trace_int(std::string& r, std::int64_t v) { r += std::to_string(v); }
@@ -488,8 +498,9 @@ inline const char* cmd_name(AskerCmdKind k) {
 template <class Fx>
 struct AskerTraced {
     Fx& fx;
+    std::string ran{}, calls{};
     RoundId fresh_round_seen{};
-    RoundId fresh_round() { return fresh_round_seen = fx.fresh_round(); }
+    RoundId fresh_round() { if (!calls.empty()) calls += ", "; calls += "\"fresh_round\""; return fresh_round_seen = fx.fresh_round(); }
 };
 
 inline void asker_trace_vars(std::string& r, const AskerVars& v) {
@@ -533,6 +544,11 @@ std::string asker_trace_record(AskerState state, const AskerVars& v, AskerEvent 
         if (i) r += ", ";
         trace_msg(r, step.sends[i]);
     }
+
+    r += ">>, ran |-> <<" + fx.ran + ">>, calls |-> <<" + fx.calls + ">>, args |-> <<";
+
+    r += ">>, log |-> <<";
+    if (step.log) r += std::to_string(static_cast<int>(step.log_level)) + ", " + detail::trace_hex(step.log);
     r += ">>, transition |-> \""; r += transition_name(step.transition);
     r += "\"]";
     return r;
@@ -715,6 +731,7 @@ inline const char* cmd_name(AnswererCmdKind k) {
 template <class Fx>
 struct AnswererTraced {
     Fx& fx;
+    std::string ran{}, calls{};
 };
 
 inline void answerer_trace_vars(std::string& r, const AnswererVars& v) {
@@ -753,6 +770,11 @@ std::string answerer_trace_record(AnswererState state, const AnswererVars& v, An
         if (i) r += ", ";
         trace_msg(r, step.sends[i]);
     }
+
+    r += ">>, ran |-> <<" + fx.ran + ">>, calls |-> <<" + fx.calls + ">>, args |-> <<";
+
+    r += ">>, log |-> <<";
+    if (step.log) r += std::to_string(static_cast<int>(step.log_level)) + ", " + detail::trace_hex(step.log);
     r += ">>, transition |-> \""; r += transition_name(step.transition);
     r += "\"]";
     return r;

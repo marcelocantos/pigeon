@@ -27,60 +27,60 @@ ResponderTransitions == {"idle_pair_begin", "registering_relay_relay_registered"
 ResponderStep(state, v, event, msg, fx) ==
   CASE event = "pair_begin" ->
         IF state \in {"Idle"} THEN
-          [next |-> "RegisteringRelay", vars |-> v, cmds |-> <<"register_relay">>, transition |-> "idle_pair_begin", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "RegisteringRelay", vars |-> v, cmds |-> <<"register_relay">>, transition |-> "idle_pair_begin", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "relay_registered" ->
         IF state \in {"RegisteringRelay"} THEN
-          [next |-> "WaitingForMessage1", vars |-> [v EXCEPT !.responder_token_psk = "psk"], cmds |-> <<"mint_token">>, transition |-> "registering_relay_relay_registered", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "WaitingForMessage1", vars |-> [v EXCEPT !.responder_token_psk = "psk"], cmds |-> <<"mint_token">>, transition |-> "registering_relay_relay_registered", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "user_accept" ->
         IF state \in {"AwaitingUserVerdict"} THEN
-          [next |-> "AwaitingPeerVerdict", vars |-> [v EXCEPT !.responder_verdict = "accept"], cmds |-> <<>>, transition |-> "awaiting_user_verdict_user_accept", ran |-> <<>>, sends |-> <<[type |-> "accept_to_initiator"]>>]
+          [next |-> "AwaitingPeerVerdict", vars |-> [v EXCEPT !.responder_verdict = "accept"], cmds |-> <<>>, transition |-> "awaiting_user_verdict_user_accept", ran |-> <<>>, sends |-> <<[type |-> "accept_to_initiator"]>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "user_reject" ->
         IF state \in {"AwaitingUserVerdict"} THEN
-          [next |-> "Rejected", vars |-> [v EXCEPT !.responder_verdict = "reject"], cmds |-> <<>>, transition |-> "awaiting_user_verdict_user_reject", ran |-> <<>>, sends |-> <<[type |-> "reject_to_initiator"]>>]
+          [next |-> "Rejected", vars |-> [v EXCEPT !.responder_verdict = "reject"], cmds |-> <<>>, transition |-> "awaiting_user_verdict_user_reject", ran |-> <<>>, sends |-> <<[type |-> "reject_to_initiator"]>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "abort" ->
         IF state \in {"RegisteringRelay"} THEN
-          [next |-> "Aborted", vars |-> v, cmds |-> <<>>, transition |-> "registering_relay_abort", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "Aborted", vars |-> v, cmds |-> <<>>, transition |-> "registering_relay_abort", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
         IF state \in {"WaitingForMessage1"} THEN
-          [next |-> "Aborted", vars |-> v, cmds |-> <<>>, transition |-> "waiting_for_message1_abort", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "Aborted", vars |-> v, cmds |-> <<>>, transition |-> "waiting_for_message1_abort", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
         IF state \in {"AwaitingConfirm"} THEN
-          [next |-> "Aborted", vars |-> v, cmds |-> <<>>, transition |-> "awaiting_confirm_abort", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "Aborted", vars |-> v, cmds |-> <<>>, transition |-> "awaiting_confirm_abort", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
         IF state \in {"AwaitingUserVerdict"} THEN
-          [next |-> "Aborted", vars |-> v, cmds |-> <<>>, transition |-> "awaiting_user_verdict_abort", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "Aborted", vars |-> v, cmds |-> <<>>, transition |-> "awaiting_user_verdict_abort", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
         IF state \in {"AwaitingPeerVerdict"} THEN
-          [next |-> "Aborted", vars |-> v, cmds |-> <<>>, transition |-> "awaiting_peer_verdict_abort", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "Aborted", vars |-> v, cmds |-> <<>>, transition |-> "awaiting_peer_verdict_abort", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "recv_message1" ->
         IF state \in {"WaitingForMessage1"} THEN
-          [next |-> "AwaitingConfirm", vars |-> [v EXCEPT !.responder_secret = "pairing_secret"], cmds |-> <<"write_message2">>, transition |-> "waiting_for_message1_recv_message1", ran |-> <<>>, sends |-> <<[type |-> "message2"]>>]
+          [next |-> "AwaitingConfirm", vars |-> [v EXCEPT !.responder_secret = "pairing_secret"], cmds |-> <<"write_message2">>, transition |-> "waiting_for_message1_recv_message1", ran |-> <<>>, sends |-> <<[type |-> "message2"]>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "recv_confirm" ->
         IF state \in {"AwaitingConfirm"} THEN
-          [next |-> "AwaitingUserVerdict", vars |-> [v EXCEPT !.responder_psk_consumed = "is_true"], cmds |-> <<"verify_confirm">>, transition |-> "awaiting_confirm_recv_confirm", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "AwaitingUserVerdict", vars |-> [v EXCEPT !.responder_psk_consumed = "is_true"], cmds |-> <<"verify_confirm">>, transition |-> "awaiting_confirm_recv_confirm", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "recv_accept_to_responder" ->
         IF state \in {"AwaitingPeerVerdict"} THEN
-          [next |-> "Paired", vars |-> [v EXCEPT !.responder_peer_verdict = "accept"], cmds |-> <<"store_record">>, transition |-> "awaiting_peer_verdict_recv_accept_to_responder", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "Paired", vars |-> [v EXCEPT !.responder_peer_verdict = "accept"], cmds |-> <<"store_record">>, transition |-> "awaiting_peer_verdict_recv_accept_to_responder", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "recv_reject_to_responder" ->
         IF state \in {"AwaitingPeerVerdict"} THEN
-          [next |-> "Rejected", vars |-> [v EXCEPT !.responder_peer_verdict = "reject"], cmds |-> <<>>, transition |-> "awaiting_peer_verdict_recv_reject_to_responder", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "Rejected", vars |-> [v EXCEPT !.responder_peer_verdict = "reject"], cmds |-> <<>>, transition |-> "awaiting_peer_verdict_recv_reject_to_responder", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
 
 ====

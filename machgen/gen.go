@@ -30,6 +30,9 @@ type Options struct {
 // Generate returns every output for one protocol, keyed by path below the
 // output directory.
 func Generate(p *Protocol, opts Options) (map[string]string, error) {
+	if p == nil || len(p.Machines.Keys) == 0 {
+		return nil, fmt.Errorf("supply a parsed protocol with at least one machine")
+	}
 	if err := p.safeNames(); err != nil {
 		return nil, err
 	}
@@ -147,7 +150,9 @@ func readOutput(root *os.Root, path string) (string, error) {
 	if !fs.ValidPath(path) || !filepath.IsLocal(path) || strings.Contains(path, "\\") {
 		return "", fmt.Errorf("unsafe output path %q", path)
 	}
-	for part := path; part != "."; part = filepath.Dir(part) {
+	part := ""
+	for _, component := range strings.Split(path, "/") {
+		part = filepath.Join(part, component)
 		info, err := root.Lstat(part)
 		if err != nil {
 			return "", err

@@ -1,0 +1,39 @@
+# Frozen participant. The stable envelope is tag, offered version.
+name: OldPeer
+versions: {base: 9, current: 9}
+messages:
+  round_request:
+    tag: 1
+    from: Asker
+    to: Answerer
+    fields: {round: {type: round, wire: u64}}
+  round_answer:
+    tag: 2
+    from: Answerer
+    to: Asker
+    fields: {round: {type: round, wire: u64}}
+  unsupported:
+    tag: 4
+    from: Answerer
+    to: Asker
+    fields: {refused: {type: u8, wire: u8}}
+machines:
+  Asker:
+    states: [Idle]
+    initial: Idle
+    reject_unhandled: true
+  Answerer:
+    states: [Serving]
+    initial: Serving
+    events: {newer_offer: {}}
+    transitions:
+      - name: refuse
+        on: newer_offer
+        from: '*'
+        to: same
+        sends: [{unsupported: {proto: current_version, refused: msg.proto}}]
+      - name: answer
+        on: recv_round_request
+        from: '*'
+        to: same
+        sends: [{round_answer: {proto: current_version, round: msg.round}}]

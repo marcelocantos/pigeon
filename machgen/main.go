@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -49,6 +50,10 @@ func run(check bool) error {
 	}
 	sort.Strings(paths)
 
+	header, err := os.ReadFile("dist/sqlpipe.h")
+	if err != nil {
+		return err
+	}
 	var machines []*Machine
 	for _, path := range paths {
 		m, err := loadMachine(path)
@@ -57,6 +62,18 @@ func run(check bool) error {
 		}
 		if !identifier.MatchString(m.Name) {
 			return fmt.Errorf("%s: invalid machine name %q", path, m.Name)
+		}
+		for _, key := range m.Constants.Keys {
+			c := m.Constants.Values[key]
+			if !isIdent(c.Cpp) {
+				continue
+			}
+			// sqlpipe declares its public protocol constants as decimal constexprs.
+			pattern := regexp.MustCompile(`(?m)^inline\s+constexpr\s+std::uint32_t\s+` + regexp.QuoteMeta(c.Cpp) + `\s*=\s*([0-9]+)\s*;`)
+			match := pattern.FindSubmatch(header)
+			if len(match) != 2 || string(match[1]) != c.Value() {
+				return fmt.Errorf("%s: constant %s must match %s in dist/sqlpipe.h", path, key, c.Cpp)
+			}
 		}
 		machines = append(machines, m)
 	}

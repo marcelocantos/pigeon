@@ -13,6 +13,9 @@ Agrees(got, r) ==
     /\ got.vars = r.vars
     /\ got.cmds = r.cmds
     /\ got.transition = r.transition
+    /\ got.ran = r.ran
+    /\ got.log = r.log
+    /\ got.args = r.args
     /\ got.sends = r.sends
 
 Check(machine, got, r) ==

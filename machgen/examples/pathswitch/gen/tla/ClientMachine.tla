@@ -27,51 +27,51 @@ ClientTransitions == {"relay_connected_recv_lan_offer_lan_enabled", "relay_conne
 ClientStep(state, v, event, msg, fx) ==
   CASE event = "lan_dial_ok" ->
         IF state \in {"LANConnecting"} THEN
-          [next |-> "LANVerifying", vars |-> v, cmds |-> <<>>, transition |-> "lanconnecting_lan_dial_ok", ran |-> <<>>, sends |-> <<[type |-> "lan_verify"]>>]
+          [next |-> "LANVerifying", vars |-> v, cmds |-> <<>>, transition |-> "lanconnecting_lan_dial_ok", ran |-> <<>>, sends |-> <<[type |-> "lan_verify"]>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "lan_dial_failed" ->
         IF state \in {"LANConnecting"} THEN
-          [next |-> "RelayConnected", vars |-> v, cmds |-> <<>>, transition |-> "lanconnecting_lan_dial_failed", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "RelayConnected", vars |-> v, cmds |-> <<>>, transition |-> "lanconnecting_lan_dial_failed", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "verify_timeout" ->
         IF state \in {"LANVerifying"} THEN
-          [next |-> "RelayConnected", vars |-> [v EXCEPT !.c_dispatcher_path = "relay"], cmds |-> <<>>, transition |-> "lanverifying_verify_timeout", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "RelayConnected", vars |-> [v EXCEPT !.c_dispatcher_path = "relay"], cmds |-> <<>>, transition |-> "lanverifying_verify_timeout", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "lan_error" ->
         IF state \in {"LANActive"} THEN
-          [next |-> "RelayFallback", vars |-> [v EXCEPT !.c_active_path = "relay", !.c_dispatcher_path = "relay", !.c_lan_signal = "pending"], cmds |-> <<"fallback_to_relay">>, transition |-> "lanactive_lan_error", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "RelayFallback", vars |-> [v EXCEPT !.c_active_path = "relay", !.c_dispatcher_path = "relay", !.c_lan_signal = "pending"], cmds |-> <<"fallback_to_relay">>, transition |-> "lanactive_lan_error", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "relay_ok" ->
         IF state \in {"RelayFallback"} THEN
-          [next |-> "RelayConnected", vars |-> v, cmds |-> <<>>, transition |-> "relay_fallback_relay_ok", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "RelayConnected", vars |-> v, cmds |-> <<>>, transition |-> "relay_fallback_relay_ok", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "recv_lan_offer" ->
         IF state \in {"RelayConnected"} /\ msg.lan_enabled THEN
-          [next |-> "LANConnecting", vars |-> v, cmds |-> <<"dial_lan">>, transition |-> "relay_connected_recv_lan_offer_lan_enabled", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "LANConnecting", vars |-> v, cmds |-> <<"dial_lan">>, transition |-> "relay_connected_recv_lan_offer_lan_enabled", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
         IF state \in {"RelayConnected"} /\ msg.lan_disabled THEN
-          [next |-> "RelayConnected", vars |-> v, cmds |-> <<>>, transition |-> "relay_connected_recv_lan_offer_lan_disabled", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "RelayConnected", vars |-> v, cmds |-> <<>>, transition |-> "relay_connected_recv_lan_offer_lan_disabled", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
         IF state \in {"LANActive"} /\ msg.lan_enabled THEN
-          [next |-> "LANConnecting", vars |-> v, cmds |-> <<"dial_lan">>, transition |-> "lanactive_recv_lan_offer_lan_enabled", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "LANConnecting", vars |-> v, cmds |-> <<"dial_lan">>, transition |-> "lanactive_recv_lan_offer_lan_enabled", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "recv_lan_confirm" ->
         IF state \in {"LANVerifying"} THEN
-          [next |-> "LANActive", vars |-> [v EXCEPT !.c_active_path = "lan", !.c_dispatcher_path = "lan", !.c_lan_signal = "ready"], cmds |-> <<"activate_lan">>, transition |-> "lanverifying_recv_lan_confirm", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "LANActive", vars |-> [v EXCEPT !.c_active_path = "lan", !.c_dispatcher_path = "lan", !.c_lan_signal = "ready"], cmds |-> <<"activate_lan">>, transition |-> "lanverifying_recv_lan_confirm", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "recv_path_ping" ->
         IF state \in {"LANActive"} THEN
-          [next |-> "LANActive", vars |-> v, cmds |-> <<>>, transition |-> "lanactive_recv_path_ping", ran |-> <<>>, sends |-> <<[type |-> "path_pong"]>>]
+          [next |-> "LANActive", vars |-> v, cmds |-> <<>>, transition |-> "lanactive_recv_path_ping", ran |-> <<>>, sends |-> <<[type |-> "path_pong"]>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "recv_relay_resumed" ->
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
 
 ====

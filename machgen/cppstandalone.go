@@ -90,6 +90,11 @@ struct Timer {
 	}
 	if len(codes) > 0 {
 		fmt.Fprintf(&b, "enum class ErrorCode : std::uint8_t { None, %s };\n", strings.Join(codes, ", "))
+		b.WriteString("inline const char* code_name(ErrorCode code) { switch (code) {\n")
+		for _, c := range codes {
+			fmt.Fprintf(&b, "case ErrorCode::%s: return %q;\n", c, c)
+		}
+		b.WriteString("default: return \"?\"; } }\n")
 	}
 	for _, c := range consts {
 		b.WriteString(c + "\n")
@@ -103,6 +108,17 @@ struct Timer {
 		b.WriteString("    }\n    return \"?\";\n}\n")
 	}
 	b.WriteString("\nnamespace detail {\n")
+	b.WriteString(`inline std::string trace_hex(const char* s) {
+    const char* digits = "0123456789abcdef";
+    std::string out(1, '"');
+    if (s) for (; *s; ++s) {
+        auto c = static_cast<unsigned char>(*s);
+        out += digits[c >> 4];
+        out += digits[c & 15];
+    }
+    return out + '"';
+}
+`)
 	b.WriteString("/// Set to record every step as a TLA+ record (a test seam).\n")
 	b.WriteString("inline void (*machine_trace)(const char* machine, const std::string& record) = nullptr;\n")
 	b.WriteString("inline void trace_int(std::string& r, std::int64_t v) { r += std::to_string(v); }\n")
@@ -337,6 +353,7 @@ func emitCppConform(p *Protocol, examples []wireExample) string {
 		for _, name := range m.Vars.Keys {
 			fmt.Fprintf(&b, "        v.%s = %s;\n", name, cppDraw(m.Vars.Values[name].Type, m.randomDomain(m.Vars.Values[name].Type, false)))
 		}
+		fmt.Fprintf(&b, "        if (!i) { state = %s_initial_state; v = {}; }\n", low)
 		fmt.Fprintf(&b, "        auto event = static_cast<%sEvent>(rng.pick(%d));\n        %sInput msg;\n", n, len(m.Events.Keys), n)
 		for _, name := range m.Input.Keys {
 			fmt.Fprintf(&b, "        msg.%s = %s;\n", name, cppDraw(m.Input.Values[name].Type, m.randomDomain(m.Input.Values[name].Type, false)))
@@ -355,6 +372,7 @@ func emitCppConform(p *Protocol, examples []wireExample) string {
 		}
 		fmt.Fprintf(&b, "        %sTraced<%sRandFx> traced{fx};\n", n, n)
 		fmt.Fprintf(&b, "        auto step = %s_step(state, v, event, msg, traced);\n", low)
+		receiveChecks(&b, p, true)
 		fmt.Fprintf(&b, "        out.insert(%s_trace_record(state, v, event, msg, traced, step));\n    }\n}\n\n", low)
 	}
 

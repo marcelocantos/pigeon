@@ -39,6 +39,16 @@ inline const char* sym_name(Sym s) {
 }
 
 namespace detail {
+inline std::string trace_hex(const char* s) {
+    const char* digits = "0123456789abcdef";
+    std::string out(1, '"');
+    if (s) for (; *s; ++s) {
+        auto c = static_cast<unsigned char>(*s);
+        out += digits[c >> 4];
+        out += digits[c & 15];
+    }
+    return out + '"';
+}
 /// Set to record every step as a TLA+ record (a test seam).
 inline void (*machine_trace)(const char* machine, const std::string& record) = nullptr;
 inline void trace_int(std::string& r, std::int64_t v) { r += std::to_string(v); }
@@ -357,6 +367,7 @@ inline const char* cmd_name(BackendCmdKind k) {
 template <class Fx>
 struct BackendTraced {
     Fx& fx;
+    std::string ran{}, calls{};
 };
 
 inline void backend_trace_vars(std::string& r, const BackendVars& v) {
@@ -397,6 +408,11 @@ std::string backend_trace_record(BackendState state, const BackendVars& v, Backe
         if (i) r += ", ";
         trace_msg(r, step.sends[i]);
     }
+
+    r += ">>, ran |-> <<" + fx.ran + ">>, calls |-> <<" + fx.calls + ">>, args |-> <<";
+
+    r += ">>, log |-> <<";
+    if (step.log) r += std::to_string(static_cast<int>(step.log_level)) + ", " + detail::trace_hex(step.log);
     r += ">>, transition |-> \""; r += transition_name(step.transition);
     r += "\"]";
     return r;
@@ -657,6 +673,7 @@ inline const char* cmd_name(ClientCmdKind k) {
 template <class Fx>
 struct ClientTraced {
     Fx& fx;
+    std::string ran{}, calls{};
 };
 
 inline void client_trace_vars(std::string& r, const ClientVars& v) {
@@ -693,6 +710,11 @@ std::string client_trace_record(ClientState state, const ClientVars& v, ClientEv
         if (i) r += ", ";
         trace_msg(r, step.sends[i]);
     }
+
+    r += ">>, ran |-> <<" + fx.ran + ">>, calls |-> <<" + fx.calls + ">>, args |-> <<";
+
+    r += ">>, log |-> <<";
+    if (step.log) r += std::to_string(static_cast<int>(step.log_level)) + ", " + detail::trace_hex(step.log);
     r += ">>, transition |-> \""; r += transition_name(step.transition);
     r += "\"]";
     return r;
@@ -892,6 +914,7 @@ inline const char* cmd_name(RelayCmdKind k) {
 template <class Fx>
 struct RelayTraced {
     Fx& fx;
+    std::string ran{}, calls{};
 };
 
 inline void relay_trace_vars(std::string& r, const RelayVars& v) {
@@ -926,6 +949,11 @@ std::string relay_trace_record(RelayState state, const RelayVars& v, RelayEvent 
         if (i) r += ", ";
         trace_msg(r, step.sends[i]);
     }
+
+    r += ">>, ran |-> <<" + fx.ran + ">>, calls |-> <<" + fx.calls + ">>, args |-> <<";
+
+    r += ">>, log |-> <<";
+    if (step.log) r += std::to_string(static_cast<int>(step.log_level)) + ", " + detail::trace_hex(step.log);
     r += ">>, transition |-> \""; r += transition_name(step.transition);
     r += "\"]";
     return r;

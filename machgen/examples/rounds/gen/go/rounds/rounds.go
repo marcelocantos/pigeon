@@ -19,6 +19,15 @@ const (
 	LogError
 )
 
+func traceHex(s string) string {
+	const digits = "0123456789abcdef"
+	var b strings.Builder
+	for _, c := range []byte(s) {
+		b.WriteByte(digits[c>>4])
+		b.WriteByte(digits[c&15])
+	}
+	return b.String()
+}
 func traceBool(r *strings.Builder, v bool) {
 	if v {
 		r.WriteString("TRUE")
@@ -400,6 +409,7 @@ type AskerStep struct {
 	Transition AskerTransition
 	Cmds       []AskerCmd
 	Sends      []Msg
+	Logged     bool
 	LogLevel   LogLevel
 	Log        string
 }
@@ -565,10 +575,12 @@ func AskerStepOf(state AskerState, v AskerVars, event AskerEvent, msg AskerInput
 // "-", an extern zero.
 type AskerTraced struct {
 	Fx             AskerFx
+	Ran, Calls     []string
 	FreshRoundSeen uint64
 }
 
 func (t *AskerTraced) FreshRound() uint64 {
+	t.Calls = append(t.Calls, strconv.Quote("fresh_round"))
 	t.FreshRoundSeen = t.Fx.FreshRound()
 	return t.FreshRoundSeen
 }
@@ -629,6 +641,14 @@ func AskerTraceRecord(state AskerState, v AskerVars, event AskerEvent, msg Asker
 			r.WriteString(", ")
 		}
 		s.trace(r)
+	}
+
+	r.WriteString(">>, ran |-> <<" + strings.Join(fx.Ran, ", ") + ">>, calls |-> <<" + strings.Join(fx.Calls, ", ") + ">>, args |-> <<")
+	var args []string
+
+	r.WriteString(strings.Join(args, ", ") + ">>, log |-> <<")
+	if step.Logged {
+		r.WriteString(strconv.Itoa(int(step.LogLevel)) + ", " + strconv.Quote(traceHex(step.Log)))
 	}
 	r.WriteString(`>>, transition |-> "` + step.Transition.String() + `"]`)
 	return r.String()
@@ -775,6 +795,7 @@ type AnswererStep struct {
 	Transition AnswererTransition
 	Cmds       []AnswererCmd
 	Sends      []Msg
+	Logged     bool
 	LogLevel   LogLevel
 	Log        string
 }
@@ -823,7 +844,8 @@ func AnswererStepOf(state AnswererState, v AnswererVars, event AnswererEvent, ms
 // and keeps what it returned. An effect the step did not consult stays
 // "-", an extern zero.
 type AnswererTraced struct {
-	Fx AnswererFx
+	Fx         AnswererFx
+	Ran, Calls []string
 }
 
 func traceAnswererVars(r *strings.Builder, v AnswererVars) {
@@ -870,6 +892,14 @@ func AnswererTraceRecord(state AnswererState, v AnswererVars, event AnswererEven
 			r.WriteString(", ")
 		}
 		s.trace(r)
+	}
+
+	r.WriteString(">>, ran |-> <<" + strings.Join(fx.Ran, ", ") + ">>, calls |-> <<" + strings.Join(fx.Calls, ", ") + ">>, args |-> <<")
+	var args []string
+
+	r.WriteString(strings.Join(args, ", ") + ">>, log |-> <<")
+	if step.Logged {
+		r.WriteString(strconv.Itoa(int(step.LogLevel)) + ", " + strconv.Quote(traceHex(step.Log)))
 	}
 	r.WriteString(`>>, transition |-> "` + step.Transition.String() + `"]`)
 	return r.String()

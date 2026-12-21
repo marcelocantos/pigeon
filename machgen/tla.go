@@ -214,6 +214,13 @@ func emitTLA(m *Machine) (map[string]string, error) {
 			}
 			sends = ", sends |-> <<" + text + ">>"
 		}
+		if !m.legacy {
+			details, err := m.observations(br)
+			if err != nil {
+				return "", err
+			}
+			sends += details
+		}
 		return fmt.Sprintf("[next |-> %s, vars |-> %s, cmds |-> <<%s>>, transition |-> %q, ran |-> <<%s>>%s]",
 			next, vars, strings.Join(cmds, ", "), t.Name, strings.Join(effects, ", "), sends), nil
 	}
@@ -262,6 +269,9 @@ func emitTLA(m *Machine) (map[string]string, error) {
 	dropped := "[next |-> state, vars |-> v, cmds |-> <<>>, transition |-> \"none\", ran |-> <<>>]"
 	if m.hasMessages() {
 		dropped = "[next |-> state, vars |-> v, cmds |-> <<>>, transition |-> \"none\", ran |-> <<>>, sends |-> <<>>]"
+	}
+	if !m.legacy {
+		dropped = strings.TrimSuffix(dropped, "]") + ", args |-> <<>>, log |-> <<>>]"
 	}
 	for i, event := range m.Events.Keys {
 		lead := "  CASE "
@@ -341,6 +351,9 @@ func emitStepTrace(machines []*Machine) string {
 	fmt.Fprintf(&b, "EXTENDS %s, StepRecords, StepUncovered, TLC\n\n", strings.Join(modules, ", "))
 	b.WriteString("VARIABLE done\n\n")
 	b.WriteString("Agrees(got, r) ==\n    /\\ got.next = r.next\n    /\\ got.vars = r.vars\n    /\\ got.cmds = r.cmds\n    /\\ got.transition = r.transition\n")
+	if len(machines) > 0 && !machines[0].legacy {
+		b.WriteString("    /\\ got.ran = r.ran\n    /\\ got.log = r.log\n    /\\ got.args = r.args\n")
+	}
 	if len(machines) > 0 && machines[0].hasMessages() {
 		b.WriteString("    /\\ got.sends = r.sends\n")
 	}

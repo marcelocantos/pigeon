@@ -1,0 +1,10 @@
+Asker unsupported_fall_back: guard dropped (wire_version > base_version)
+Asker unsupported_fall_back: update of round dropped
+Asker unsupported_fall_back: update of round_open dropped
+Asker unsupported_fall_back: update of retry_armed dropped
+Asker unsupported_fall_back: stays instead of going to Asking
+Asker retry_round: update of round dropped
+Asker retry_round: update of round_open dropped
+Asker retry_round: update of retry_armed dropped
+Asker retry_round: stays instead of going to Asking
+Answerer schema_moved: update of version dropped

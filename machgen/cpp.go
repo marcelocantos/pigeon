@@ -516,6 +516,9 @@ func emitCppTrace(b *strings.Builder, m *Machine) {
 	fmt.Fprintf(b, "/// `fx` for a recorded step: passes every call through and keeps what it\n"+
 		"/// returned. An effect the step did not consult stays \"-\", an extern 0.\n")
 	fmt.Fprintf(b, "template <class Fx>\nstruct %sTraced {\n    Fx& fx;\n", n)
+	if !m.legacy {
+		b.WriteString("    std::string ran{}, calls{};\n")
+	}
 	for _, name := range m.Effects.Keys {
 		fmt.Fprintf(b, "    const char* %s_seen = \"-\";\n", name)
 	}
@@ -523,12 +526,20 @@ func emitCppTrace(b *strings.Builder, m *Machine) {
 		fmt.Fprintf(b, "    %s %s_seen{};\n", varTypes[m.Externs.Values[name].Type], name)
 	}
 	for _, name := range m.Effects.Keys {
-		fmt.Fprintf(b, "    %s%sOutcome %s() {\n        auto o = fx.%s();\n        %s_seen = outcome_name(o);\n        return o;\n    }\n",
-			n, camel(name), name, name, name)
+		record := ""
+		if !m.legacy {
+			record = fmt.Sprintf("        if (!ran.empty()) ran += \", \";\n        ran += %s;\n        if (!calls.empty()) calls += \", \";\n        calls += %s;\n", cppQuote(fmt.Sprintf("%q", name)), cppQuote(fmt.Sprintf("%q", name)))
+		}
+		fmt.Fprintf(b, "    %s%sOutcome %s() {\n%s        auto o = fx.%s();\n        %s_seen = outcome_name(o);\n        return o;\n    }\n",
+			n, camel(name), name, record, name, name)
 	}
 	for _, name := range m.Externs.Keys {
-		fmt.Fprintf(b, "    %s %s() { return %s_seen = fx.%s(); }\n",
-			varTypes[m.Externs.Values[name].Type], name, name, name)
+		record := ""
+		if !m.legacy {
+			record = fmt.Sprintf("if (!calls.empty()) calls += \", \"; calls += %s; ", cppQuote(fmt.Sprintf("%q", name)))
+		}
+		fmt.Fprintf(b, "    %s %s() { %sreturn %s_seen = fx.%s(); }\n",
+			varTypes[m.Externs.Values[name].Type], name, record, name, name)
 	}
 	b.WriteString("};\n\n")
 
@@ -595,6 +606,9 @@ func emitCppTrace(b *strings.Builder, m *Machine) {
 	if m.hasMessages() {
 		b.WriteString("    r += \">>, sends |-> <<\";\n")
 		b.WriteString("    for (std::size_t i = 0; i < step.sends.size(); ++i) {\n        if (i) r += \", \";\n        trace_msg(r, step.sends[i]);\n    }\n")
+	}
+	if !m.legacy {
+		cppObservations(b, m)
 	}
 	b.WriteString("    r += \">>, transition |-> \\\"\"; r += transition_name(step.transition);\n")
 	b.WriteString("    r += \"\\\"]\";\n    return r;\n}\n\n")

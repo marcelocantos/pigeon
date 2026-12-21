@@ -98,7 +98,9 @@ Checked of the whole system:
 
 ## Exploration limits
 
-**Responder**\n
+
+**Responder**
+
 - int inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
 
 - seq inputs use {(0 - 1), 0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
@@ -110,7 +112,9 @@ Checked of the whole system:
 - u16 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
 
 - u32 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
-**Initiator**\n
+
+**Initiator**
+
 - int inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
 
 - seq inputs use {(0 - 1), 0, 1, 2}. Numeric state is bounded to ±3 in the individual model.

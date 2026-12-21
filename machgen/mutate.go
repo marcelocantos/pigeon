@@ -110,12 +110,20 @@ var (
 
 // runTLC checks one module in dir with one worker.
 func runTLC(jar, dir, module string) tlcResult {
-	meta, _ := os.MkdirTemp("", "machgen-tlc")
+	abs, err := filepath.Abs(jar)
+	if err != nil {
+		return tlcResult{Why: "TLC failed: " + err.Error()}
+	}
+	jar = abs
+	meta, err := os.MkdirTemp("", "machgen-tlc")
+	if err != nil {
+		return tlcResult{Why: "TLC failed: " + err.Error()}
+	}
 	defer os.RemoveAll(meta)
 	cmd := exec.Command("java", "-XX:+UseParallelGC", "-XX:ActiveProcessorCount=1", "-cp", jar, "tlc2.TLC",
 		"-workers", "1", "-metadir", meta, "-config", module+".cfg", module+".tla")
 	cmd.Dir = dir
-	out, _ := cmd.CombinedOutput()
+	out, runErr := cmd.CombinedOutput()
 	log := string(out)
 	res := tlcResult{Taken: map[int]bool{}}
 	for _, hit := range reTaken.FindAllStringSubmatch(log, -1) {
@@ -126,7 +134,7 @@ func runTLC(jar, dir, module string) tlcResult {
 		res.States = s[len(s)-1][1]
 	}
 	switch {
-	case strings.Contains(log, "Model checking completed. No error has been found"):
+	case runErr == nil && strings.Contains(log, "Model checking completed. No error has been found"):
 		res.OK = true
 	case strings.Contains(log, "Invariant Within_"):
 		res.Why = "it never comes to rest (a counter passes what it settles within)"
@@ -139,7 +147,7 @@ func runTLC(jar, dir, module string) tlcResult {
 	case strings.Contains(log, "a message is sent at a version it does not exist at"):
 		res.Why = "a message sent at a version it does not exist at"
 	default:
-		res.Why = "TLC failed: " + firstError(log)
+		res.Why = fmt.Sprintf("TLC failed: %v: %s", runErr, firstError(log))
 	}
 	return res
 }
@@ -315,7 +323,7 @@ func RunMutants(spec, jar string, jobs int, w io.Writer) error {
 			refused, _, err := checkModels(mp, jar)
 			switch {
 			case err != nil:
-				results[k] = "validator: " + err.Error()
+				results[k] = "error: " + err.Error()
 			case refused == "":
 				results[k] = "SURVIVED"
 			default:
@@ -348,6 +356,23 @@ func RunMutants(spec, jar string, jobs int, w io.Writer) error {
 	}
 	if by["broken"] > 0 {
 		return fmt.Errorf("%d variants could not be checked", by["broken"])
+	}
+	return checkSurvivors(strings.TrimSuffix(spec, filepath.Ext(spec))+".survivors", survivors)
+}
+
+func checkSurvivors(path string, got []string) error {
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	var accepted []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if line != "" && !strings.HasPrefix(line, "#") {
+			accepted = append(accepted, line)
+		}
+	}
+	if strings.Join(got, "\n") != strings.Join(accepted, "\n") {
+		return fmt.Errorf("survivors differ from %s: review the changed faults before updating the baseline", path)
 	}
 	return nil
 }

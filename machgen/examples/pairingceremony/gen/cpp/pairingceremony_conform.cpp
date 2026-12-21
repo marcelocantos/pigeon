@@ -43,6 +43,7 @@ void responder_records(Rng& rng, int steps, std::set<std::string>& out) {
         v.responder_secret = static_cast<Sym>(draw(rng, {0LL, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL, 7LL}));
         v.responder_verdict = static_cast<Sym>(draw(rng, {0LL, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL, 7LL}));
         v.responder_peer_verdict = static_cast<Sym>(draw(rng, {0LL, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL, 7LL}));
+        if (!i) { state = responder_initial_state; v = {}; }
         auto event = static_cast<ResponderEvent>(rng.pick(9));
         ResponderInput msg;
         ResponderRandFx fx;
@@ -63,6 +64,7 @@ void initiator_records(Rng& rng, int steps, std::set<std::string>& out) {
         v.initiator_token_psk = static_cast<Sym>(draw(rng, {0LL, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL, 7LL}));
         v.initiator_verdict = static_cast<Sym>(draw(rng, {0LL, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL, 7LL}));
         v.initiator_peer_verdict = static_cast<Sym>(draw(rng, {0LL, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL, 7LL}));
+        if (!i) { state = initiator_initial_state; v = {}; }
         auto event = static_cast<InitiatorEvent>(rng.pick(8));
         InitiatorInput msg;
         InitiatorRandFx fx;

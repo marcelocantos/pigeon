@@ -6,6 +6,8 @@ package machgen
 import (
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -64,5 +66,91 @@ func TestDomains(t *testing.T) {
 	}
 	if d := p.machines()[0].anyDomain("u32", false); !strings.Contains(d, "99, 100, 101") {
 		t.Fatal(d)
+	}
+}
+
+func TestSurvivorRatchet(t *testing.T) {
+	path := t.TempDir() + "/empty"
+	if err := checkSurvivors(path, []string{"new fault"}); err == nil {
+		t.Fatal("new survivor allowed")
+	}
+}
+
+func TestGeneratedEdges(t *testing.T) {
+	const spec = `name: Edges
+machines:
+  Source:
+    states: [Ready]
+    initial: Ready
+    vars: {n: {type: u32, initial: 0}, old: {type: u32, initial: 0}}
+    externs: {fresh: {type: u32}}
+    events:
+      tick:
+        desc: |
+          Line one
+          Line two
+    commands: {report: {args: {text: text, value: u32}}}
+    operators: {take: {expr: 'fresh()'}}
+    transitions:
+      - name: update
+        on: tick
+        from: '*'
+        to: same
+        updates: {n: 'take()', old: 'n - 1'}
+        emits: [{report: {text: "\x01A", value: 'fresh()'}}]
+        log: {level: Info, text: "\x01A"}
+        sends: [{number: {value: 'take()', valid: true}}]
+  Sink:
+    states: [Ready]
+    initial: Ready
+    transitions: [{name: receive, on: recv_number, from: '*', to: same}]
+messages:
+  number:
+    tag: 1
+    from: Source
+    to: Sink
+    fields: {value: {type: u32, wire: u32}, valid: {type: bool, wire: bool}}
+`
+	p, err := ParseProtocol("edges.yaml", []byte(spec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := Generate(p, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	files["go/edges/edges_test.go"] = `package edges
+import "testing"
+type counter uint32
+func(c *counter)Fresh()uint32{*c++;return uint32(*c)}
+func TestStep(t *testing.T){
+ var c counter
+ step:=SourceStepOf(SourceInitialState,SourceInitialVars(),SourceEvTick,SourceInput{},&c)
+ if c!=1||step.Vars.N!=1||step.Vars.Old!=0||step.Sends[0].Value!=1||step.Cmds[0].Value!=1||step.Log!="\x01A"||step.Cmds[0].Text!=step.Log{t.Fatal(step)}
+ if _,ok:=Decode([]byte{1,1,0,0,0,2});ok{t.Fatal("bad bool")}
+}
+`
+	files["cpp/test.cpp"] = `#include "edges.hpp"
+#include <cassert>
+using namespace edges;
+using namespace edges::machine;
+int main(){
+ struct { unsigned n=0; unsigned fresh(){return ++n;} } fx;
+ auto s=source_step(source_initial_state,{},SourceEvent::tick,{},fx);
+ assert(fx.n==1 && s.vars.n==1 && s.vars.old==0 && s.sends[0].value==1 && s.cmds[0].value==1);
+ assert(std::string(s.log)=="\001A" && std::string(s.cmds[0].text)==s.log);
+ const std::uint8_t invalid[]={1,1,0,0,0,2};
+ assert(!decode(invalid,sizeof invalid));
+}
+`
+	if err := WriteOrCheck(dir, files, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []*exec.Cmd{exec.Command("go", "test", "go/edges/edges.go", "go/edges/edges_test.go"), exec.Command("c++", "-std=c++20", "cpp/test.cpp", "-o", "probe"), exec.Command(filepath.Join(dir, "probe"))} {
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
 	}
 }

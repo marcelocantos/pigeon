@@ -26,15 +26,15 @@ AnswererTransitions == {"schema_moved", "request_too_new", "request_at_another_v
 \* were consulted (ran).
 AnswererStep(state, v, event, msg, fx) ==
   CASE event = "schema_changed" ->
-        [next |-> state, vars |-> [v EXCEPT !.version = (LET z == (v.version + 1) IN IF z < 0 THEN 0 ELSE IF z <= 2147483647 THEN z ELSE IF z > (2^32 - 1) THEN (2^32 - 1) ELSE z)], cmds |-> <<>>, transition |-> "schema_moved", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> [v EXCEPT !.version = (LET z == (v.version + 1) IN IF z < 0 THEN 0 ELSE IF z <= 2147483647 THEN z ELSE IF z > (2^32 - 1) THEN (2^32 - 1) ELSE z)], cmds |-> <<>>, transition |-> "schema_moved", ran |-> <<>>, sends |-> <<>>, args |-> <<>>, log |-> <<>>]
     [] event = "recv_round_request" ->
         IF (msg.proto > v.max_proto) THEN
-          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "request_too_new", ran |-> <<>>, sends |-> <<[type |-> "unsupported", proto |-> v.max_proto, round |-> 0, version |-> 0, refused |-> msg.proto]>>]
+          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "request_too_new", ran |-> <<>>, sends |-> <<[type |-> "unsupported", proto |-> v.max_proto, round |-> 0, version |-> 0, refused |-> msg.proto]>>, args |-> <<>>, log |-> <<>>]
         ELSE
         IF ((msg.proto >= 10) /\ (msg.version /= v.version)) THEN
-          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "request_at_another_version", ran |-> <<>>, sends |-> <<[type |-> "version_refusal", proto |-> msg.proto, round |-> msg.round, version |-> v.version, refused |-> 0]>>]
+          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "request_at_another_version", ran |-> <<>>, sends |-> <<[type |-> "version_refusal", proto |-> msg.proto, round |-> msg.round, version |-> v.version, refused |-> 0]>>, args |-> <<>>, log |-> <<>>]
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "request_answered", ran |-> <<>>, sends |-> <<[type |-> "round_answer", proto |-> msg.proto, round |-> msg.round, version |-> (IF (msg.proto >= 10) THEN v.version ELSE 0), refused |-> 0]>>]
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "request_answered", ran |-> <<>>, sends |-> <<[type |-> "round_answer", proto |-> msg.proto, round |-> msg.round, version |-> (IF (msg.proto >= 10) THEN v.version ELSE 0), refused |-> 0]>>, args |-> <<>>, log |-> <<>>]
 
 \* The machine's own properties (machines/answerer.yaml, `properties:`).
 \* Checked in AnswererAny.tla against an environment that does anything.

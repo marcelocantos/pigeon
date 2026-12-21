@@ -44,6 +44,7 @@ void backend_records(Rng& rng, int steps, std::set<std::string>& out) {
         v.b_dispatcher_path = static_cast<Sym>(draw(rng, {0LL, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL}));
         v.monitor_target = static_cast<Sym>(draw(rng, {0LL, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL}));
         v.b_lan_signal = static_cast<Sym>(draw(rng, {0LL, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL}));
+        if (!i) { state = backend_initial_state; v = {}; }
         auto event = static_cast<BackendEvent>(rng.pick(9));
         BackendInput msg;
         msg.challenge_valid = draw(rng, {0LL, 1LL}) != 0;
@@ -66,6 +67,7 @@ void client_records(Rng& rng, int steps, std::set<std::string>& out) {
         v.c_active_path = static_cast<Sym>(draw(rng, {0LL, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL}));
         v.c_dispatcher_path = static_cast<Sym>(draw(rng, {0LL, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL}));
         v.c_lan_signal = static_cast<Sym>(draw(rng, {0LL, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL}));
+        if (!i) { state = client_initial_state; v = {}; }
         auto event = static_cast<ClientEvent>(rng.pick(9));
         ClientInput msg;
         msg.lan_enabled = draw(rng, {0LL, 1LL}) != 0;
@@ -85,6 +87,7 @@ void relay_records(Rng& rng, int steps, std::set<std::string>& out) {
         auto state = static_cast<RelayState>(rng.pick(3));
         RelayVars v;
         v.relay_bridge = static_cast<Sym>(draw(rng, {0LL, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL}));
+        if (!i) { state = relay_initial_state; v = {}; }
         auto event = static_cast<RelayEvent>(rng.pick(5));
         RelayInput msg;
         RelayRandFx fx;

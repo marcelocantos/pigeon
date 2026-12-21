@@ -30,6 +30,7 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 mode="${1:-all}"
+export GOWORK=off GOMAXPROCS=2
 steps="${MACHGEN_STEPS:-20000}"
 sqlpipe="${SQLPIPE_ROOT:-$root/../sqlpipe}"
 jar="${TLA2TOOLS:-}"
@@ -57,7 +58,7 @@ if [[ "$mode" != quick ]]; then
     tool="$work/consumer/tools/machgen"
     mkdir -p "$tool" "$work/consumer/dist"
     cp "$sqlpipe/tools/machgen"/go.{mod,sum} "$tool/"
-    cp "$sqlpipe/dist/sqlpipe.cpp" "$work/consumer/dist/"
+    cp "$sqlpipe/dist/sqlpipe."{cpp,h} "$work/consumer/dist/"
     cp -R "$sqlpipe/machines" "$work/consumer/"
     mkdir "$work/consumer/formal"
     cp "$sqlpipe/formal/"*.{tla,cfg} "$work/consumer/formal/"
@@ -75,8 +76,8 @@ fi
 
 # tlc DIR MODULE: run TLC; print its verdict line. Non-zero unless clean.
 tlc() {
-    (cd "$1" && java -XX:+UseParallelGC -XX:ActiveProcessorCount=2 -cp "$jar" tlc2.TLC -workers 2 \
-        -metadir "$work/meta.$RANDOM" -config "$2.cfg" "$2.tla" >"$2.log" 2>&1) || true
+    (cd "$1" && java -Xmx5g -XX:+UseParallelGC -XX:ActiveProcessorCount=2 -cp "$jar" tlc2.TLC -workers 2 \
+        -metadir "$work/meta.$RANDOM" -config "$2.cfg" "$2.tla" >"$2.log" 2>&1) || return 1
     grep -q "Model checking completed. No error has been found" "$1/$2.log"
 }
 states() { sed -n 's/.* \([0-9]*\) distinct states found.*/\1/p' "$1/$2.log" | tail -1; }
@@ -88,7 +89,7 @@ conform() {
     local gen="$1" name="$2" out="$3" godir="${4:-$1/go/$2}"
     mkdir -p "$out"
     c++ -std=c++20 -Wall -Wno-unused-local-typedef -O1 -o "$out/conform_cpp" "$gen/cpp/${name}_conform.cpp" 2>"$out/cpp.log" \
-        || { echo "C++ does not compile"; return 1; }
+        || { echo "C++ does not compile: $(head -3 "$out/cpp.log")"; return 1; }
     (cd "$godir" && go build -o "$out/conform_go" ./conform) 2>"$out/go.log" \
         || { echo "Go does not compile: $(head -3 "$out/go.log" | tr '\n' ' ')"; return 1; }
     "$out/conform_cpp" "$out/cpp.tla" 1 "$steps" 2>"$out/cpp.err" || { echo "C++: $(head -1 "$out/cpp.err")"; return 1; }
@@ -106,6 +107,8 @@ conform() {
     echo "ok $(grep -c '^[ ,] \[state' "$out/cpp.tla") distinct steps"
 }
 
+(cd "$root" && go test ./machgen/...)
+say "Go checks including frozen peer passed"
 for spec in "$here"/*.yaml; do
     name="$(basename "$spec" .yaml)"
     gen="$here/$name/gen"
@@ -117,6 +120,7 @@ for spec in "$here"/*.yaml; do
     verdict="$(conform "$gen" "$name" "$work/$name")" || { echo "error: $name: $verdict" >&2; exit 1; }
     say "$name: wire examples hold in C++ and Go; both record the same steps; TLC agrees ($verdict)"
     # 3
+    if [[ "$name" == rounds && "$mode" == all ]]; then continue; fi # mutants checks the original once
     "$machgen" models --spec "$spec" --jar "$jar" >"$work/$name/models.txt" || { cat "$work/$name/models.txt" >&2; exit 1; }
     say "$name: $(tr '\n' ';' <"$work/$name/models.txt" | sed 's/;$//; s/;/; /g')"
 done
@@ -134,14 +138,12 @@ for f in cpp-le tla-ge go-drop-update cpp-wire-endian go-wire-since; do
     if verdict="$(conform "$work/fault-$f" rounds "$work/fault-$f/out" "$work/fault-$f/mod/machgen/examples/rounds/gen/go/rounds")"; then
         echo "error: generator fault $f was not caught" >&2; exit 1
     fi
+    case "$f:$verdict" in
+        cpp-le:"C++ and Go record different steps"|go-drop-update:"C++ and Go record different steps"|tla-ge:"a recorded step is not what the TLA+ operator gives"|cpp-wire-endian:"C++: wire: "*"does not encode to its example"|go-wire-since:"Go: wire: "*"does not encode to its example") ;;
+        *) echo "wrong failure for $f: $verdict" >&2; exit 1 ;;
+    esac
     say "generator fault $f: caught ($verdict)"
 done
-
-# 5
-"$machgen" mutants --spec "$here/rounds.yaml" --jar "$jar" --jobs 3 >"$work/mutants.txt"
-tail -n +1 "$work/mutants.txt" | grep -E "^as written|seeded faults|survived:" | sed 's/^/       /'
-cp "$work/mutants.txt" "$here/rounds/mutants.txt"
-say "rounds: seeded faults in the description checked (machgen/examples/rounds/mutants.txt)"
 
 fi
 
@@ -160,6 +162,12 @@ fi
     done
  )
 
-# 7
-(cd "$root" && go test ./machgen/... 2>&1 | { grep -v "no test files" || true; })
-say "go test ./machgen/... passed"
+if [[ "$mode" == all ]]; then
+    # 5. Most expensive check last. Two independent single-worker JVMs.
+    "$machgen" mutants --spec "$here/rounds.yaml" --jar "$jar" --jobs 2 >"$work/mutants.txt" || {
+        cat "$work/mutants.txt" >&2
+        exit 1
+    }
+    grep -E "^as written|seeded faults|survived:" "$work/mutants.txt"
+    say "rounds: survivor baseline agrees"
+fi
