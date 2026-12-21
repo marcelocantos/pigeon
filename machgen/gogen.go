@@ -22,8 +22,8 @@ var goTypes = map[string]string{
 	"round": "uint64",
 	"bool":  "bool",
 	"u32":   "uint32",
-	"int":   "int",
-	"sym":   "Sym",
+	"int":   "int32", "u8": "uint8", "u16": "uint16",
+	"sym": "Sym",
 }
 
 type goPrinter struct {
@@ -60,7 +60,7 @@ func (g goPrinter) expr(e Expr, want string) (string, string, error) {
 		return "", "", fmt.Errorf("unknown name %q", e.Ident)
 	case Call:
 		if op, ok := m.Operators.Values[e.Ident]; ok {
-			parsed, err := parseExpr(op.Expr)
+			parsed, err := m.expression(op.Expr)
 			if err != nil {
 				return "", "", err
 			}
@@ -68,7 +68,7 @@ func (g goPrinter) expr(e Expr, want string) (string, string, error) {
 			return "(" + text + ")", typ, err
 		}
 		if x, ok := m.Externs.Values[e.Ident]; ok {
-			return "fx." + camel(e.Ident) + "()", x.Type, nil
+			return "read" + camel(e.Ident) + "()", x.Type, nil
 		}
 		return "", "", fmt.Errorf("unknown operator or extern %q", e.Ident)
 	case MsgRef:
@@ -105,6 +105,9 @@ func (g goPrinter) expr(e Expr, want string) (string, string, error) {
 				typ = rt
 			}
 		}
+		if t := m.arithmetic[e]; t != "" {
+			return arithmeticName(e.Op, t) + "(" + l + ", " + r + ")", t, nil
+		}
 		return "(" + l + " " + e.Op + " " + r + ")", typ, nil
 	case Ternary:
 		c, _, err := g.expr(e.Cond, "bool")
@@ -140,7 +143,7 @@ func (g goPrinter) expr(e Expr, want string) (string, string, error) {
 
 // as prints an expression as a value of one definition type.
 func (g goPrinter) as(src string, typ string) (string, error) {
-	e, err := parseExpr(src)
+	e, err := g.m.expression(src)
 	if err != nil {
 		return "", err
 	}
@@ -214,6 +217,22 @@ func emitGo(p *Protocol, examples []wireExample, importPath string) (map[string]
 	fmt.Fprintf(&b, "package %s\n\nimport (\n\t\"strconv\"\n\t\"strings\"\n)\n\n", lower)
 	b.WriteString("type LogLevel uint8\n\nconst (\n\tLogDebug LogLevel = iota\n\tLogInfo\n\tLogWarn\n\tLogError\n)\n\n")
 	b.WriteString("func traceBool(r *strings.Builder, v bool) {\n\tif v {\n\t\tr.WriteString(\"TRUE\")\n\t} else {\n\t\tr.WriteString(\"FALSE\")\n\t}\n}\n\nvar _ = strconv.Quote\n\n")
+	emitArithmetic(&b, p, false)
+	for _, m := range p.machines() {
+		if len(m.Timers.Keys) > 0 {
+			b.WriteString(`// Timer belongs to the serial executor. Keep the token in the callback.
+type Timer struct { current *bool }
+func(t *Timer) Arm()*bool{t.current=new(bool);return t.current}
+func(t *Timer) Cancel(){t.current=nil}
+func(t *Timer) Fire(token *bool)bool{
+ if token==nil||token!=t.current{return false}
+ t.Cancel()
+ return true
+}
+`)
+			break
+		}
+	}
 	symbols := p.machines()[0].symbols()
 	if len(symbols) > 0 {
 		var names []string
@@ -315,6 +334,9 @@ func emitGoMessages(b *strings.Builder, p *Protocol) {
 	b.WriteString("func getLE(d []byte, at *int, width int) (uint64, bool) {\n\tif len(d)-*at < width {\n\t\treturn 0, false\n\t}\n\tvar v uint64\n\tfor i := 0; i < width; i++ {\n\t\tv |= uint64(d[*at+i]) << (8 * i)\n\t}\n\t*at += width\n\treturn v, true\n}\n\n")
 
 	versioned := p.Versions != nil
+	if versioned {
+		fmt.Fprintf(b, "// NewerOffer recognises the stable envelope before decoding a future body.\nfunc NewerOffer(d []byte, tag byte) bool {return len(d)>=2 && d[0]==tag && d[1]>%d}\n", p.Versions.Current)
+	}
 	b.WriteString("// Encode gives the bytes of a message at the version it names. It is\n// false when the message does not exist at that version.\nfunc Encode(m Msg) ([]byte, bool) {\n")
 	if versioned {
 		fmt.Fprintf(b, "\tif m.Proto < %d || m.Proto > %d {\n\t\treturn nil, false\n\t}\n", p.Versions.Base, p.Versions.Current)
@@ -337,7 +359,7 @@ func emitGoMessages(b *strings.Builder, p *Protocol) {
 				value = "boolBit(m." + camel(f) + ")"
 			}
 			line := fmt.Sprintf("out = putLE(out, %s, %d)", value, wireKinds[field.Wire])
-			if versioned && field.Since > 0 && fault != "go-wire-since" {
+			if versioned && field.Since > 0 && p.fault != "go-wire-since" {
 				fmt.Fprintf(b, "\t\tif m.Proto >= %d {\n\t\t\t%s\n\t\t}\n", field.Since, line)
 			} else {
 				b.WriteString("\t\t" + line + "\n")
@@ -354,7 +376,7 @@ func emitGoMessages(b *strings.Builder, p *Protocol) {
 	}
 	fmt.Fprintf(b, "\tif len(d) < %d {\n\t\treturn m, false\n\t}\n\tat := %d\n", head, head)
 	if versioned {
-		fmt.Fprintf(b, "\tm.Proto = uint32(d[1])\n\tif m.Proto < %d || m.Proto > %d {\n\t\treturn m, false\n\t}\n", p.Versions.Base, p.Versions.Current)
+		fmt.Fprintf(b, "\tm.Proto = d[1]\n\tif m.Proto < %d || m.Proto > %d {\n\t\treturn m, false\n\t}\n", p.Versions.Base, p.Versions.Current)
 	}
 	b.WriteString("\tswitch d[0] {\n")
 	for _, name := range p.Messages.Keys {
@@ -372,7 +394,13 @@ func emitGoMessages(b *strings.Builder, p *Protocol) {
 			case field.Wire == "i64":
 				value = goTypes[field.Type] + "(int64(x))"
 			}
+			if field.Type == "bool" {
+				value = "x != 0"
+			}
 			body := fmt.Sprintf("x, ok := getLE(d, &at, %d)\n\t\t\tif !ok {\n\t\t\t\treturn m, false\n\t\t\t}\n\t\t\tm.%s = %s", wireKinds[field.Wire], camel(f), value)
+			if field.Type == "bool" {
+				body = strings.Replace(body, "if !ok", "if !ok || x > 1", 1)
+			}
 			if versioned && field.Since > 0 {
 				fmt.Fprintf(b, "\t\tif m.Proto >= %d {\n\t\t\t%s\n\t\t}\n", field.Since, body)
 			} else {
@@ -469,7 +497,7 @@ func emitGoMachine(b *strings.Builder, m *Machine) error {
 	var argNames []string
 	seenArg := map[string]bool{}
 	for _, name := range m.Commands.Keys {
-		for _, a := range m.Commands.Values[name].Args {
+		for _, a := range m.Commands.Values[name].Args.Keys {
 			if !seenArg[a] {
 				seenArg[a] = true
 				argNames = append(argNames, a)
@@ -478,7 +506,11 @@ func emitGoMachine(b *strings.Builder, m *Machine) error {
 	}
 	fmt.Fprintf(b, "// %sCmd is a command the executor must carry out after a step.\ntype %sCmd struct {\n\tKind %sCmdKind\n", n, n, n)
 	for _, a := range argNames {
-		fmt.Fprintf(b, "\t%s string\n", camel(a))
+		typ := goTypes[m.arguments[a]]
+		if typ == "" {
+			typ = "string"
+		}
+		fmt.Fprintf(b, "\t%s %s\n", camel(a), typ)
 	}
 	b.WriteString("}\n\n")
 
@@ -499,7 +531,13 @@ func emitGoMachine(b *strings.Builder, m *Machine) error {
 
 	fmt.Fprintf(b, "// %sStepOf is one step of the %s machine. Everything but the effects and\n// externs is decided here.\n", n, n)
 	fmt.Fprintf(b, "func %sStepOf(state %sState, v %sVars, event %sEvent, msg %sInput, fx %sFx) %sStep {\n", n, n, n, n, n, n, n)
-	fmt.Fprintf(b, "\tstep := %sStep{Next: state, Vars: v}\n\tswitch event {\n", n)
+	fmt.Fprintf(b, "\tstep := %sStep{Next: state, Vars: v}\n", n)
+	for _, k := range m.Externs.Keys {
+		key := camel(k)
+		typ := goTypes[m.Externs.Values[k].Type]
+		fmt.Fprintf(b, "var saved%[1]s %[2]s\nvar have%[1]s bool\nread%[1]s:=func()%[2]s{if !have%[1]s{saved%[1]s=fx.%[1]s(); have%[1]s=true}; return saved%[1]s}\n_ = read%[1]s\n", key, typ)
+	}
+	b.WriteString("switch event {\n")
 
 	leaf := func(t Transition, br Branch, indent string) error {
 		fmt.Fprintf(b, "%sstep.Transition = %sTr%s\n", indent, n, camel(t.Name))
@@ -507,7 +545,7 @@ func emitGoMachine(b *strings.Builder, m *Machine) error {
 			fmt.Fprintf(b, "%sstep.Next = %s%s\n", indent, n, br.To)
 		}
 		for i, name := range br.Updates.Keys {
-			if fault == "go-drop-update" && i == 0 {
+			if m.fault == "go-drop-update" && i == 0 {
 				continue
 			}
 			text, err := g.as(br.Updates.Values[name], m.Vars.Values[name].Type)
@@ -520,7 +558,15 @@ func emitGoMachine(b *strings.Builder, m *Machine) error {
 			fmt.Fprintf(b, "%sstep.Cmds = append(step.Cmds, %sCmd{Kind: %sCmd%s", indent, n, n, camel(e.Command))
 			for _, a := range argNames {
 				if value, ok := e.Args[a]; ok {
-					fmt.Fprintf(b, ", %s: %q", camel(a), value)
+					if typ := m.arguments[a]; typ == "text" || typ == "code" {
+						fmt.Fprintf(b, ", %s: %q", camel(a), value)
+					} else {
+						text, err := g.as(value, typ)
+						if err != nil {
+							return err
+						}
+						fmt.Fprintf(b, ", %s: %s", camel(a), text)
+					}
 				}
 			}
 			b.WriteString("})\n")
@@ -697,7 +743,15 @@ func emitGoMachine(b *strings.Builder, m *Machine) error {
 				fields = append([]string{"proto"}, fields...)
 			}
 			for _, f := range fields {
-				fmt.Fprintf(b, "\t\tin.%s = m.%s\n", camel(f), camel(f))
+				if f == "proto" {
+					b.WriteString("in.Proto=m.Proto\n")
+					continue
+				}
+				test := "true"
+				if since := msg.Fields.Values[f].Since; since > 0 {
+					test = fmt.Sprintf("m.Proto >= %d", since)
+				}
+				fmt.Fprintf(b, "in.Has%[1]s=%[2]s\nif in.Has%[1]s { in.%[1]s=m.%[1]s }\n", camel(f), test)
 			}
 			fmt.Fprintf(b, "\t\treturn %sEv%s, in, true\n", n, camel("recv_"+name))
 		}

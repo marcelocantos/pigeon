@@ -38,8 +38,8 @@ void backend_records(Rng& rng, int steps, std::set<std::string>& out) {
     for (int i = 0; i < steps; ++i) {
         auto state = static_cast<BackendState>(rng.pick(5));
         BackendVars v;
-        v.ping_failures = static_cast<int>(draw(rng, {0LL, 1LL, 2LL}));
-        v.backoff_level = static_cast<int>(draw(rng, {0LL, 1LL, 2LL}));
+        v.ping_failures = static_cast<std::int32_t>(draw(rng, {0LL, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL}));
+        v.backoff_level = static_cast<std::int32_t>(draw(rng, {0LL, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL}));
         v.b_active_path = static_cast<Sym>(draw(rng, {0LL, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL}));
         v.b_dispatcher_path = static_cast<Sym>(draw(rng, {0LL, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL}));
         v.monitor_target = static_cast<Sym>(draw(rng, {0LL, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL}));

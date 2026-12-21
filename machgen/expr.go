@@ -220,6 +220,9 @@ func (p *exprParser) primary() (Expr, error) {
 			return nil, fmt.Errorf("expected '.' after msg")
 		}
 		field := p.peek()
+		if !identifier.MatchString(field) {
+			return nil, fmt.Errorf("expected field name after '.'")
+		}
 		p.pos++
 		return MsgRef{field}, nil
 	case tok == "next":
@@ -227,6 +230,9 @@ func (p *exprParser) primary() (Expr, error) {
 			return nil, fmt.Errorf("expected '.' after next")
 		}
 		field := p.peek()
+		if !identifier.MatchString(field) {
+			return nil, fmt.Errorf("expected field name after '.'")
+		}
 		p.pos++
 		return NextRef{field}, nil
 	case unicode.IsLetter(rune(tok[0])) || tok[0] == '_':
@@ -238,6 +244,9 @@ func (p *exprParser) primary() (Expr, error) {
 		}
 		if p.accept(".") {
 			field := p.peek()
+			if !identifier.MatchString(field) {
+				return nil, fmt.Errorf("expected field name after '.'")
+			}
 			p.pos++
 			return Qual{tok, field}, nil
 		}
@@ -297,6 +306,13 @@ func printExpr(e Expr, s Scope) (string, error) {
 		r, err := printExpr(e.R, s)
 		if err != nil {
 			return "", err
+		}
+		if e.Op == "+" || e.Op == "-" {
+			if a, ok := s.(interface {
+				arithmeticExpr(Binary, string, string) string
+			}); ok {
+				return a.arithmeticExpr(e, l, r), nil
+			}
 		}
 		return s.Binary(e.Op, l, r), nil
 	case Ternary:

@@ -5,6 +5,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -14,6 +16,33 @@ namespace rounds {
 using Seq = std::int64_t;
 using RoundId = std::uint64_t;
 enum class LogLevel : std::uint8_t { Debug, Info, Warn, Error };
+inline std::uint32_t add_u32(std::uint32_t a, std::uint32_t b) {
+    constexpr auto hi = std::numeric_limits<std::uint32_t>::max();
+    constexpr auto lo = std::numeric_limits<std::uint32_t>::lowest();
+    if (a > hi - b) { return hi; }
+    return a + b;
+}
+
+inline RoundId add_round(RoundId a, RoundId b) {
+    constexpr auto hi = std::numeric_limits<RoundId>::max();
+    constexpr auto lo = std::numeric_limits<RoundId>::lowest();
+    if (a > hi - b) { return hi; }
+    return a + b;
+}
+
+// One token per arm. Only the current callback may deliver the event.
+struct Timer {
+    using Token = std::shared_ptr<const bool>;
+    Token current;
+    Token arm() { return current = std::make_shared<const bool>(true); }
+    void cancel() { current.reset(); }
+    bool fire(const Token& token) {
+        if (!current || current != token) return false;
+        cancel();
+        return true;
+    }
+};
+
 
 namespace detail {
 /// Set to record every step as a TLA+ record (a test seam).
@@ -47,10 +76,10 @@ inline const char* msg_name(MsgType t) {
 /// message does not define, or that its version does not carry, are zero.
 struct Msg {
     MsgType type = MsgType::none;
-    std::uint32_t proto{};
+    std::uint8_t proto{};
     RoundId round{};
-    int version{};
-    std::uint32_t refused{};
+    std::uint32_t version{};
+    std::uint8_t refused{};
     bool operator==(const Msg&) const = default;
 };
 
@@ -75,6 +104,9 @@ inline bool get_le(const std::uint8_t* d, std::size_t n, std::size_t& at, int wi
     return true;
 }
 } // namespace detail
+
+// Read the stable envelope before decoding a future body.
+inline bool newer_offer(const std::uint8_t* d, std::size_t n, std::uint8_t tag) { return n >= 2 && d[0] == tag && d[1] > 10; }
 
 /// The bytes of a message at the version it names. False when the
 /// message does not exist at that version.
@@ -130,7 +162,7 @@ inline std::optional<Msg> decode(const std::uint8_t* d, std::size_t n) {
         }
         if (m.proto >= 10) {
             if (!detail::get_le(d, n, at, 4, x)) return std::nullopt;
-            m.version = static_cast<int>(x);
+            m.version = static_cast<std::uint32_t>(x);
         }
         break;
     case 2:
@@ -141,7 +173,7 @@ inline std::optional<Msg> decode(const std::uint8_t* d, std::size_t n) {
         }
         if (m.proto >= 10) {
             if (!detail::get_le(d, n, at, 4, x)) return std::nullopt;
-            m.version = static_cast<int>(x);
+            m.version = static_cast<std::uint32_t>(x);
         }
         break;
     case 3:
@@ -153,14 +185,14 @@ inline std::optional<Msg> decode(const std::uint8_t* d, std::size_t n) {
         }
         {
             if (!detail::get_le(d, n, at, 4, x)) return std::nullopt;
-            m.version = static_cast<int>(x);
+            m.version = static_cast<std::uint32_t>(x);
         }
         break;
     case 4:
         m.type = MsgType::unsupported;
         {
             if (!detail::get_le(d, n, at, 1, x)) return std::nullopt;
-            m.refused = static_cast<std::uint32_t>(x);
+            m.refused = static_cast<std::uint8_t>(x);
         }
         break;
     default:
@@ -235,25 +267,28 @@ inline const char* transition_name(AskerTransition t) {
 /// The Asker machine's variables.
 struct AskerVars {
     /// the schema version this side's tables are at (0: no definition yet)
-    int have = 0;
+    std::uint32_t have = 0;
     /// the schema version the rows held were read under
-    int rows = 0;
+    std::uint32_t rows = 0;
     /// the round in progress, or the last one
     RoundId round = 0;
     /// an answer to `round` is still wanted
     bool round_open = false;
     /// the protocol version this side is offering
-    std::uint32_t wire_version = 10;
+    std::uint8_t wire_version = 10;
     /// timer retry is running. An answer is wanted and has not come.
     bool retry_armed = false;
 };
 
 /// Facts about an event that the Asker machine's guards read.
 struct AskerInput {
-    int version{};  ///< the schema version a definition brings, or a message names
-    std::uint32_t proto{};  ///< the version the message was written at
+    std::uint32_t version{};  ///< the schema version a definition brings, or a message names
+    std::uint8_t proto{};  ///< the version the message was written at
+    bool has_round{};  ///< the wire message carried round
     RoundId round{};  ///< the round this answers
-    std::uint32_t refused{};  ///< the protocol version it refuses
+    bool has_version{};  ///< the wire message carried version
+    bool has_refused{};  ///< the wire message carried refused
+    std::uint8_t refused{};  ///< the protocol version it refuses
 };
 
 enum class AskerCmdKind : std::uint8_t {
@@ -290,16 +325,18 @@ AskerStep asker_step(AskerState state, const AskerVars& v, AskerEvent event,
     step.next = state;
     step.vars = v;
     (void)msg; (void)fx;
+    std::optional<RoundId> saved_fresh_round;
+    auto read_fresh_round = [&]() { if (!saved_fresh_round) saved_fresh_round = fx.fresh_round(); return *saved_fresh_round; };
     switch (event) {
     case AskerEvent::link_up:
         {
             step.transition = AskerTransition::link_started;
             step.next = S::Asking;
-            step.vars.round = fx.fresh_round();
+            step.vars.round = read_fresh_round();
             step.vars.round_open = true;
             step.vars.retry_armed = true;
             step.cmds.push_back({AskerCmdKind::arm_retry});
-            step.sends.push_back(Msg{MsgType::round_request, static_cast<std::uint32_t>(v.wire_version), static_cast<RoundId>(step.vars.round), static_cast<int>((v.wire_version >= 10) ? v.have : 0), static_cast<std::uint32_t>(0)});
+            step.sends.push_back(Msg{MsgType::round_request, static_cast<std::uint8_t>(v.wire_version), static_cast<RoundId>(step.vars.round), static_cast<std::uint32_t>((v.wire_version >= 10) ? v.have : 0), static_cast<std::uint8_t>(0)});
             return step;
         }
         break;
@@ -312,11 +349,11 @@ AskerStep asker_step(AskerState state, const AskerVars& v, AskerEvent event,
             step.transition = AskerTransition::definition_adopted;
             step.next = S::Asking;
             step.vars.have = msg.version;
-            step.vars.round = fx.fresh_round();
+            step.vars.round = read_fresh_round();
             step.vars.round_open = true;
             step.vars.retry_armed = true;
             step.cmds.push_back({AskerCmdKind::arm_retry});
-            step.sends.push_back(Msg{MsgType::round_request, static_cast<std::uint32_t>(v.wire_version), static_cast<RoundId>(step.vars.round), static_cast<int>((v.wire_version >= 10) ? step.vars.have : 0), static_cast<std::uint32_t>(0)});
+            step.sends.push_back(Msg{MsgType::round_request, static_cast<std::uint8_t>(v.wire_version), static_cast<RoundId>(step.vars.round), static_cast<std::uint32_t>((v.wire_version >= 10) ? step.vars.have : 0), static_cast<std::uint8_t>(0)});
             return step;
         }
         break;
@@ -368,11 +405,11 @@ AskerStep asker_step(AskerState state, const AskerVars& v, AskerEvent event,
             step.transition = AskerTransition::unsupported_fall_back;
             step.next = S::Asking;
             step.vars.wire_version = 9;
-            step.vars.round = fx.fresh_round();
+            step.vars.round = read_fresh_round();
             step.vars.round_open = true;
             step.vars.retry_armed = true;
             step.cmds.push_back({AskerCmdKind::arm_retry});
-            step.sends.push_back(Msg{MsgType::round_request, static_cast<std::uint32_t>(step.vars.wire_version), static_cast<RoundId>(step.vars.round), static_cast<int>((step.vars.wire_version >= 10) ? v.have : 0), static_cast<std::uint32_t>(0)});
+            step.sends.push_back(Msg{MsgType::round_request, static_cast<std::uint8_t>(step.vars.wire_version), static_cast<RoundId>(step.vars.round), static_cast<std::uint32_t>((step.vars.wire_version >= 10) ? v.have : 0), static_cast<std::uint8_t>(0)});
             return step;
         }
         if (state == S::Asking) {
@@ -396,11 +433,11 @@ AskerStep asker_step(AskerState state, const AskerVars& v, AskerEvent event,
         if (state == S::Asking) {
             step.transition = AskerTransition::retry_round;
             step.next = S::Asking;
-            step.vars.round = fx.fresh_round();
+            step.vars.round = read_fresh_round();
             step.vars.round_open = true;
             step.vars.retry_armed = true;
             step.cmds.push_back({AskerCmdKind::arm_retry});
-            step.sends.push_back(Msg{MsgType::round_request, static_cast<std::uint32_t>(v.wire_version), static_cast<RoundId>(step.vars.round), static_cast<int>((v.wire_version >= 10) ? v.have : 0), static_cast<std::uint32_t>(0)});
+            step.sends.push_back(Msg{MsgType::round_request, static_cast<std::uint8_t>(v.wire_version), static_cast<RoundId>(step.vars.round), static_cast<std::uint32_t>((v.wire_version >= 10) ? v.have : 0), static_cast<std::uint8_t>(0)});
             return step;
         }
         {
@@ -478,7 +515,10 @@ std::string asker_trace_record(AskerState state, const AskerVars& v, AskerEvent 
     r += "\", msg |-> [";
     r += "version |-> "; detail::trace_int(r, static_cast<std::int64_t>(msg.version));
     r += ", proto |-> "; detail::trace_int(r, static_cast<std::int64_t>(msg.proto));
+    r += ", has_round |-> "; detail::trace_bool(r, msg.has_round);
     r += ", round |-> "; detail::trace_round(r, msg.round);
+    r += ", has_version |-> "; detail::trace_bool(r, msg.has_version);
+    r += ", has_refused |-> "; detail::trace_bool(r, msg.has_refused);
     r += ", refused |-> "; detail::trace_int(r, static_cast<std::int64_t>(msg.refused));
     r += "], fx |-> [";
     r += "fresh_round |-> "; detail::trace_round(r, fx.fresh_round_seen);
@@ -517,19 +557,24 @@ inline bool asker_from_message(const Msg& m, AskerEvent& event, AskerInput& in) 
     case MsgType::round_answer:
         event = AskerEvent::recv_round_answer;
         in.proto = m.proto;
-        in.round = m.round;
-        in.version = m.version;
+        in.has_round = true;
+        if (in.has_round)         in.round = m.round;
+        in.has_version = m.proto >= 10;
+        if (in.has_version)         in.version = m.version;
         return true;
     case MsgType::version_refusal:
         event = AskerEvent::recv_version_refusal;
         in.proto = m.proto;
-        in.round = m.round;
-        in.version = m.version;
+        in.has_round = true;
+        if (in.has_round)         in.round = m.round;
+        in.has_version = true;
+        if (in.has_version)         in.version = m.version;
         return true;
     case MsgType::unsupported:
         event = AskerEvent::recv_unsupported;
         in.proto = m.proto;
-        in.refused = m.refused;
+        in.has_refused = true;
+        if (in.has_refused)         in.refused = m.refused;
         return true;
     default:
         return false;
@@ -571,16 +616,18 @@ inline const char* transition_name(AnswererTransition t) {
 /// The Answerer machine's variables.
 struct AnswererVars {
     /// the schema version of its tables
-    int version = 1;
+    std::uint32_t version = 1;
     /// the newest protocol version this peer speaks
-    std::uint32_t max_proto = 10;
+    std::uint8_t max_proto = 10;
 };
 
 /// Facts about an event that the Answerer machine's guards read.
 struct AnswererInput {
-    std::uint32_t proto{};  ///< the version the message was written at
+    std::uint8_t proto{};  ///< the version the message was written at
+    bool has_round{};  ///< the wire message carried round
     RoundId round{};  ///< the round this starts
-    int version{};  ///< the schema version the asker's tables are at
+    bool has_version{};  ///< the wire message carried version
+    std::uint32_t version{};  ///< the schema version the asker's tables are at
 };
 
 enum class AnswererCmdKind : std::uint8_t {
@@ -617,24 +664,24 @@ AnswererStep answerer_step(AnswererState state, const AnswererVars& v, AnswererE
     case AnswererEvent::schema_changed:
         {
             step.transition = AnswererTransition::schema_moved;
-            step.vars.version = (v.version + 1);
+            step.vars.version = add_u32(v.version, 1);
             return step;
         }
         break;
     case AnswererEvent::recv_round_request:
         if (msg.proto > v.max_proto) {
             step.transition = AnswererTransition::request_too_new;
-            step.sends.push_back(Msg{MsgType::unsupported, static_cast<std::uint32_t>(v.max_proto), static_cast<RoundId>(0), static_cast<int>(0), static_cast<std::uint32_t>(msg.proto)});
+            step.sends.push_back(Msg{MsgType::unsupported, static_cast<std::uint8_t>(v.max_proto), static_cast<RoundId>(0), static_cast<std::uint32_t>(0), static_cast<std::uint8_t>(msg.proto)});
             return step;
         }
         if ((msg.proto >= 10) && (msg.version != v.version)) {
             step.transition = AnswererTransition::request_at_another_version;
-            step.sends.push_back(Msg{MsgType::version_refusal, static_cast<std::uint32_t>(msg.proto), static_cast<RoundId>(msg.round), static_cast<int>(v.version), static_cast<std::uint32_t>(0)});
+            step.sends.push_back(Msg{MsgType::version_refusal, static_cast<std::uint8_t>(msg.proto), static_cast<RoundId>(msg.round), static_cast<std::uint32_t>(v.version), static_cast<std::uint8_t>(0)});
             return step;
         }
         {
             step.transition = AnswererTransition::request_answered;
-            step.sends.push_back(Msg{MsgType::round_answer, static_cast<std::uint32_t>(msg.proto), static_cast<RoundId>(msg.round), static_cast<int>((msg.proto >= 10) ? v.version : 0), static_cast<std::uint32_t>(0)});
+            step.sends.push_back(Msg{MsgType::round_answer, static_cast<std::uint8_t>(msg.proto), static_cast<RoundId>(msg.round), static_cast<std::uint32_t>((msg.proto >= 10) ? v.version : 0), static_cast<std::uint8_t>(0)});
             return step;
         }
         break;
@@ -688,7 +735,9 @@ std::string answerer_trace_record(AnswererState state, const AnswererVars& v, An
     r += ", event |-> \""; r += event_name(event);
     r += "\", msg |-> [";
     r += "proto |-> "; detail::trace_int(r, static_cast<std::int64_t>(msg.proto));
+    r += ", has_round |-> "; detail::trace_bool(r, msg.has_round);
     r += ", round |-> "; detail::trace_round(r, msg.round);
+    r += ", has_version |-> "; detail::trace_bool(r, msg.has_version);
     r += ", version |-> "; detail::trace_int(r, static_cast<std::int64_t>(msg.version));
     r += "], fx |-> [";
     (void)fx;
@@ -728,8 +777,10 @@ inline bool answerer_from_message(const Msg& m, AnswererEvent& event, AnswererIn
     case MsgType::round_request:
         event = AnswererEvent::recv_round_request;
         in.proto = m.proto;
-        in.round = m.round;
-        in.version = m.version;
+        in.has_round = true;
+        if (in.has_round)         in.round = m.round;
+        in.has_version = m.proto >= 10;
+        if (in.has_version)         in.version = m.version;
         return true;
     default:
         return false;

@@ -40,18 +40,21 @@ void asker_records(Rng& rng, int steps, std::set<std::string>& out) {
     for (int i = 0; i < steps; ++i) {
         auto state = static_cast<AskerState>(rng.pick(5));
         AskerVars v;
-        v.have = static_cast<int>(draw(rng, {0LL, 1LL, 2LL}));
-        v.rows = static_cast<int>(draw(rng, {0LL, 1LL, 2LL}));
+        v.have = static_cast<std::uint32_t>(draw(rng, {0LL, 1LL, 2LL}));
+        v.rows = static_cast<std::uint32_t>(draw(rng, {0LL, 1LL, 2LL}));
         v.round = static_cast<RoundId>(draw(rng, {0LL, 1LL, 2LL}));
         v.round_open = draw(rng, {0LL, 1LL}) != 0;
-        v.wire_version = static_cast<std::uint32_t>(draw(rng, {0LL, 9LL, 10LL, 10LL, 11LL}));
+        v.wire_version = static_cast<std::uint8_t>(draw(rng, {9LL, 10LL}));
         v.retry_armed = draw(rng, {0LL, 1LL}) != 0;
         auto event = static_cast<AskerEvent>(rng.pick(6));
         AskerInput msg;
-        msg.version = static_cast<int>(draw(rng, {0LL, 1LL, 2LL}));
-        msg.proto = static_cast<std::uint32_t>(draw(rng, {0LL, 9LL, 10LL, 10LL, 11LL}));
+        msg.version = static_cast<std::uint32_t>(draw(rng, {0LL, 1LL, 2LL}));
+        msg.proto = static_cast<std::uint8_t>(draw(rng, {9LL, 10LL}));
+        msg.has_round = draw(rng, {0LL, 1LL}) != 0;
         msg.round = static_cast<RoundId>(draw(rng, {0LL, 1LL, 2LL}));
-        msg.refused = static_cast<std::uint32_t>(draw(rng, {0LL, 9LL, 10LL, 10LL, 11LL}));
+        msg.has_version = draw(rng, {0LL, 1LL}) != 0;
+        msg.has_refused = draw(rng, {0LL, 1LL}) != 0;
+        msg.refused = static_cast<std::uint8_t>(draw(rng, {9LL, 10LL}));
         AskerRandFx fx;
         fx.fresh_round_v = static_cast<RoundId>(draw(rng, {1LL, 2LL}));
         AskerTraced<AskerRandFx> traced{fx};
@@ -67,13 +70,15 @@ void answerer_records(Rng& rng, int steps, std::set<std::string>& out) {
     for (int i = 0; i < steps; ++i) {
         auto state = static_cast<AnswererState>(rng.pick(1));
         AnswererVars v;
-        v.version = static_cast<int>(draw(rng, {0LL, 1LL, 2LL}));
-        v.max_proto = static_cast<std::uint32_t>(draw(rng, {0LL, 9LL, 10LL, 10LL, 11LL}));
+        v.version = static_cast<std::uint32_t>(draw(rng, {0LL, 1LL, 2LL}));
+        v.max_proto = static_cast<std::uint8_t>(draw(rng, {9LL, 10LL}));
         auto event = static_cast<AnswererEvent>(rng.pick(2));
         AnswererInput msg;
-        msg.proto = static_cast<std::uint32_t>(draw(rng, {0LL, 9LL, 10LL, 10LL, 11LL}));
+        msg.proto = static_cast<std::uint8_t>(draw(rng, {9LL, 10LL}));
+        msg.has_round = draw(rng, {0LL, 1LL}) != 0;
         msg.round = static_cast<RoundId>(draw(rng, {0LL, 1LL, 2LL}));
-        msg.version = static_cast<int>(draw(rng, {0LL, 1LL, 2LL}));
+        msg.has_version = draw(rng, {0LL, 1LL}) != 0;
+        msg.version = static_cast<std::uint32_t>(draw(rng, {0LL, 1LL, 2LL}));
         AnswererRandFx fx;
         AnswererTraced<AnswererRandFx> traced{fx};
         auto step = answerer_step(state, v, event, msg, traced);
@@ -85,13 +90,13 @@ int wire_examples() {
     int bad = 0;
     struct Example { const char* name; Msg msg; std::vector<std::uint8_t> bytes; };
     const Example examples[] = {
-        {"round_request at version 9", Msg{MsgType::round_request, static_cast<std::uint32_t>(9LL), static_cast<RoundId>(72623859790382856LL), static_cast<int>(0LL), static_cast<std::uint32_t>(0LL)}, {0x01, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01}},
-        {"round_request at version 10", Msg{MsgType::round_request, static_cast<std::uint32_t>(10LL), static_cast<RoundId>(72623859790382856LL), static_cast<int>(16909061LL), static_cast<std::uint32_t>(0LL)}, {0x01, 0x0a, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x05, 0x03, 0x02, 0x01}},
-        {"round_answer at version 9", Msg{MsgType::round_answer, static_cast<std::uint32_t>(9LL), static_cast<RoundId>(72623859790382856LL), static_cast<int>(0LL), static_cast<std::uint32_t>(0LL)}, {0x02, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01}},
-        {"round_answer at version 10", Msg{MsgType::round_answer, static_cast<std::uint32_t>(10LL), static_cast<RoundId>(72623859790382856LL), static_cast<int>(16909061LL), static_cast<std::uint32_t>(0LL)}, {0x02, 0x0a, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x05, 0x03, 0x02, 0x01}},
-        {"version_refusal at version 10", Msg{MsgType::version_refusal, static_cast<std::uint32_t>(10LL), static_cast<RoundId>(72623859790382856LL), static_cast<int>(16909061LL), static_cast<std::uint32_t>(0LL)}, {0x03, 0x0a, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x05, 0x03, 0x02, 0x01}},
-        {"unsupported at version 9", Msg{MsgType::unsupported, static_cast<std::uint32_t>(9LL), static_cast<RoundId>(0LL), static_cast<int>(0LL), static_cast<std::uint32_t>(160LL)}, {0x04, 0x09, 0xa0}},
-        {"unsupported at version 10", Msg{MsgType::unsupported, static_cast<std::uint32_t>(10LL), static_cast<RoundId>(0LL), static_cast<int>(0LL), static_cast<std::uint32_t>(160LL)}, {0x04, 0x0a, 0xa0}},
+        {"round_request at version 9", Msg{MsgType::round_request, static_cast<std::uint8_t>(9LL), static_cast<RoundId>(72623859790382856LL), static_cast<std::uint32_t>(0LL), static_cast<std::uint8_t>(0LL)}, {0x01, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01}},
+        {"round_request at version 10", Msg{MsgType::round_request, static_cast<std::uint8_t>(10LL), static_cast<RoundId>(72623859790382856LL), static_cast<std::uint32_t>(16909061LL), static_cast<std::uint8_t>(0LL)}, {0x01, 0x0a, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x05, 0x03, 0x02, 0x01}},
+        {"round_answer at version 9", Msg{MsgType::round_answer, static_cast<std::uint8_t>(9LL), static_cast<RoundId>(72623859790382856LL), static_cast<std::uint32_t>(0LL), static_cast<std::uint8_t>(0LL)}, {0x02, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01}},
+        {"round_answer at version 10", Msg{MsgType::round_answer, static_cast<std::uint8_t>(10LL), static_cast<RoundId>(72623859790382856LL), static_cast<std::uint32_t>(16909061LL), static_cast<std::uint8_t>(0LL)}, {0x02, 0x0a, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x05, 0x03, 0x02, 0x01}},
+        {"version_refusal at version 10", Msg{MsgType::version_refusal, static_cast<std::uint8_t>(10LL), static_cast<RoundId>(72623859790382856LL), static_cast<std::uint32_t>(16909061LL), static_cast<std::uint8_t>(0LL)}, {0x03, 0x0a, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x05, 0x03, 0x02, 0x01}},
+        {"unsupported at version 9", Msg{MsgType::unsupported, static_cast<std::uint8_t>(9LL), static_cast<RoundId>(0LL), static_cast<std::uint32_t>(0LL), static_cast<std::uint8_t>(160LL)}, {0x04, 0x09, 0xa0}},
+        {"unsupported at version 10", Msg{MsgType::unsupported, static_cast<std::uint8_t>(10LL), static_cast<RoundId>(0LL), static_cast<std::uint32_t>(0LL), static_cast<std::uint8_t>(160LL)}, {0x04, 0x0a, 0xa0}},
     };
     for (const auto& e : examples) {
         std::vector<std::uint8_t> out;

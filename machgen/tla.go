@@ -52,7 +52,7 @@ func (s tlaScope) Name(ident string) (string, error) {
 
 func (s tlaScope) Call(ident string) (string, error) {
 	if op, ok := s.m.Operators.Values[ident]; ok {
-		e, err := parseExpr(op.Expr)
+		e, err := s.m.expression(op.Expr)
 		if err != nil {
 			return "", err
 		}
@@ -77,12 +77,12 @@ func (s tlaScope) Msg(field string) (string, error) {
 
 func (tlaScope) Not(x string) string { return "~(" + x + ")" }
 
-func (tlaScope) Binary(op, l, r string) string {
+func (s tlaScope) Binary(op, l, r string) string {
 	tla := map[string]string{"==": "=", "!=": "/=", "&&": "/\\", "||": "\\/"}
 	if t, ok := tla[op]; ok {
 		op = t
 	}
-	if fault == "tla-ge" && op == ">=" {
+	if s.m != nil && s.m.fault == "tla-ge" && op == ">=" {
 		op = ">"
 	}
 	return "(" + l + " " + op + " " + r + ")"
@@ -100,7 +100,7 @@ func (tlaScope) Bool(v bool) string {
 }
 
 func (s tlaScope) print(src string) (string, error) {
-	e, err := parseExpr(src)
+	e, err := s.m.expression(src)
 	if err != nil {
 		return "", err
 	}
@@ -409,7 +409,7 @@ func (s tlaPropScope) Next(field string) (string, error) {
 }
 
 func (s tlaPropScope) print(src string) (string, error) {
-	e, err := parseExpr(src)
+	e, err := s.m.expression(src)
 	if err != nil {
 		return "", err
 	}
@@ -499,7 +499,7 @@ func (m *Machine) usesOf(event string) (eventUses, error) {
 		if src == "" {
 			return nil
 		}
-		e, err := parseExpr(src)
+		e, err := m.expression(src)
 		if err != nil {
 			return err
 		}
@@ -563,6 +563,9 @@ func (m *Machine) usesOf(event string) (eventUses, error) {
 // value of a definition type: few, and on both sides of every comparison
 // the definitions make.
 func (m *Machine) anyDomain(typ string, nonzero bool) string {
+	if !m.legacy && numeric(typ) {
+		return "{" + strings.ReplaceAll(goInts(m.randomDomain(typ, nonzero)), "-1", "(0 - 1)") + "}"
+	}
 	switch typ {
 	case "bool":
 		return "BOOLEAN"
@@ -604,14 +607,18 @@ func emitAny(m *Machine) (map[string]string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "---- MODULE %sAny ----\n", n)
 	fmt.Fprintf(&b, "\\* Generated from machines/%s.yaml by tools/machgen. Do not edit.\n", strings.ToLower(n))
-	fmt.Fprintf(&b, "\\*\n\\* The %s machine alone, against an environment that does anything: it\n", n)
-	b.WriteString("\\* picks every event, every fact about the message that the event's\n")
-	b.WriteString("\\* transitions read, and every effect outcome and extern value they\n")
-	b.WriteString("\\* consult. The machine's own properties must hold whatever it picks, so\n")
-	b.WriteString("\\* they hold of the shipped code under every executor and every peer.\n")
-	b.WriteString("\\* Values are tried from small sets: a sequence from -1 to 2, a round id\n")
-	b.WriteString("\\* from 0 to 2, a version from 0, the named versions and the one after\n")
-	b.WriteString("\\* each. An extern that mirrors a variable returns that variable.\n\n")
+	if !m.legacy {
+		b.WriteString("\\* Bounded exploration. See the protocol page for domains and limits.\n\n")
+	} else {
+		fmt.Fprintf(&b, "\\*\n\\* The %s machine alone, against an environment that does anything: it\n", n)
+		b.WriteString("\\* picks every event, every fact about the message that the event's\n")
+		b.WriteString("\\* transitions read, and every effect outcome and extern value they\n")
+		b.WriteString("\\* consult. The machine's own properties must hold whatever it picks, so\n")
+		b.WriteString("\\* they hold of the shipped code under every executor and every peer.\n")
+		b.WriteString("\\* Values are tried from small sets: a sequence from -1 to 2, a round id\n")
+		b.WriteString("\\* from 0 to 2, a version from 0, the named versions and the one after\n")
+		b.WriteString("\\* each. An extern that mirrors a variable returns that variable.\n\n")
+	}
 	fmt.Fprintf(&b, "EXTENDS %sMachine, TLC\n\nVARIABLES state, v\n\nvars == <<state, v>>\n\n", n)
 
 	// Init: the initial variables, with every configured alternative.
@@ -715,7 +722,9 @@ func emitAny(m *Machine) (map[string]string, error) {
 	// A counter the environment can push up for ever is cut off.
 	var bounds []string
 	for _, name := range m.Vars.Keys {
-		if m.Vars.Values[name].Type == "int" {
+		if typ := m.Vars.Values[name].Type; !m.legacy && numeric(typ) {
+			bounds = append(bounds, fmt.Sprintf("v.%s \\in (0 - %d)..%d", name, m.bound(typ), m.bound(typ)))
+		} else if typ == "int" {
 			bounds = append(bounds, fmt.Sprintf("v.%s <= 3", name))
 		}
 	}

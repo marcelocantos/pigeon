@@ -129,7 +129,7 @@ func Run(t *testing.T, a Actor) (steps, leftToAction int) {
 		if name == "" {
 			t.Fatalf("%s: variable %s is not one of pigeon's", a.Name, field.Name)
 		}
-		v := variable{name: name, isInt: field.Type.Kind() == reflect.Int}
+		v := variable{name: name, isInt: field.Type.Kind() == reflect.Int32}
 		if v.isInt {
 			for n := 0; n <= a.MaxInt; n++ {
 				v.values = append(v.values, strconv.Itoa(n))

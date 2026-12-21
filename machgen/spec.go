@@ -5,7 +5,6 @@ package machgen
 
 import (
 	"fmt"
-	"os"
 	"sort"
 
 	"gopkg.in/yaml.v3"
@@ -89,7 +88,13 @@ type Machine struct {
 	Desc    string   `yaml:"desc"`
 	// proto is the protocol this machine is a role of, or nil for a
 	// machine defined in a file of its own (sqlpipe's machines/*.yaml).
-	proto *Protocol
+	proto      *Protocol
+	legacy     bool
+	fault      string
+	arithmetic map[Binary]string
+	resolved   map[string]Expr
+	domains    map[string][]int64
+	arguments  map[string]string
 }
 
 // Property is something the machine must do whatever its environment
@@ -118,9 +123,10 @@ type Described struct {
 }
 
 type Constant struct {
-	Cpp  string `yaml:"cpp"`
-	TLA  string `yaml:"tla"`
-	Desc string `yaml:"desc"`
+	Number string `yaml:"value"`
+	Cpp    string `yaml:"cpp"`
+	TLA    string `yaml:"tla"`
+	Desc   string `yaml:"desc"`
 }
 
 // Value is the constant as a number, for the languages that are given
@@ -169,9 +175,28 @@ type Effect struct {
 	Desc     string   `yaml:"desc"`
 }
 
+type Arguments struct{ Ordered[string] }
+
+func (a *Arguments) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.MappingNode {
+		return a.Ordered.UnmarshalYAML(n)
+	}
+	var list []string
+	if err := n.Decode(&list); err != nil {
+		return err
+	}
+	for _, k := range list {
+		if k != "code" && k != "text" {
+			return fmt.Errorf("line %d: specify argument types", n.Line)
+		}
+		a.Set(k, k)
+	}
+	return nil
+}
+
 type Command struct {
-	Args []string `yaml:"args"`
-	Desc string   `yaml:"desc"`
+	Args Arguments `yaml:"args"`
+	Desc string    `yaml:"desc"`
 }
 
 // Emit is one entry of an `emits` list: a command name, or a command name
@@ -205,6 +230,7 @@ type Log struct {
 // step (to, updates, emits) or names an effect whose outcome picks among
 // further branches.
 type Branch struct {
+	Desc     string            `yaml:"desc"`
 	Guard    string            `yaml:"guard"`
 	Effect   string            `yaml:"effect"`
 	Outcomes Ordered[Branches] `yaml:"outcomes"`
@@ -273,7 +299,6 @@ type Transition struct {
 	Name string `yaml:"name"`
 	On   string `yaml:"on"`
 	From From   `yaml:"from"`
-	Desc string `yaml:"desc"`
 	// Unreachable says no run of the system takes this transition: it is
 	// there so that every case is handled. The system model checks it both
 	// ways.
@@ -284,21 +309,16 @@ type Transition struct {
 }
 
 func loadMachine(path string) (*Machine, error) {
-	data, err := os.ReadFile(path)
+	p, err := LoadProtocol(path)
 	if err != nil {
 		return nil, err
 	}
-	var m Machine
-	if err := yaml.Unmarshal(data, &m); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+	if !p.Alone {
+		return nil, fmt.Errorf("%s: expected a standalone sqlpipe machine", path)
 	}
-	if err := m.desugar(); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	if err := m.validate(); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	return &m, nil
+	m := p.machines()[0]
+	m.legacy = true
+	return m, nil
 }
 
 var varTypes = map[string]string{
@@ -306,8 +326,8 @@ var varTypes = map[string]string{
 	"round": "RoundId",
 	"bool":  "bool",
 	"u32":   "std::uint32_t",
-	"int":   "int",
-	"sym":   "Sym",
+	"int":   "std::int32_t", "u8": "std::uint8_t", "u16": "std::uint16_t",
+	"sym": "Sym",
 }
 
 func (m *Machine) hasState(s string) bool {
@@ -381,12 +401,12 @@ func (m *Machine) validate() error {
 		if _, ok := varTypes[d.Type]; !ok {
 			return fmt.Errorf("derived %s: unknown type %q", name, d.Type)
 		}
-		if _, err := parseExpr(d.Expr); err != nil {
+		if _, err := m.expression(d.Expr); err != nil {
 			return fmt.Errorf("derived %s: %w", name, err)
 		}
 	}
 	for _, name := range m.Operators.Keys {
-		if _, err := parseExpr(m.Operators.Values[name].Expr); err != nil {
+		if _, err := m.expression(m.Operators.Values[name].Expr); err != nil {
 			return fmt.Errorf("operator %s: %w", name, err)
 		}
 	}
@@ -415,7 +435,7 @@ func (m *Machine) validate() error {
 	}
 	for _, name := range m.Vars.Keys {
 		for _, value := range m.Vars.Values[name].Configured {
-			if _, err := parseExpr(value); err != nil {
+			if _, err := m.expression(value); err != nil {
 				return fmt.Errorf("var %s configured: %w", name, err)
 			}
 		}
@@ -445,7 +465,7 @@ func (m *Machine) validate() error {
 // that each outcome's branches end with one that has no guard.
 func (m *Machine) validateBranch(where string, b Branch) error {
 	if b.Guard != "" {
-		if _, err := parseExpr(b.Guard); err != nil {
+		if _, err := m.expression(b.Guard); err != nil {
 			return fmt.Errorf("%s: guard: %w", where, err)
 		}
 	}
@@ -460,7 +480,7 @@ func (m *Machine) validateBranch(where string, b Branch) error {
 			if !m.Vars.Has(v) {
 				return fmt.Errorf("%s: update of unknown var %q", where, v)
 			}
-			if _, err := parseExpr(b.Updates.Values[v]); err != nil {
+			if _, err := m.expression(b.Updates.Values[v]); err != nil {
 				return fmt.Errorf("%s: update %s: %w", where, v, err)
 			}
 		}
@@ -469,24 +489,23 @@ func (m *Machine) validateBranch(where string, b Branch) error {
 			if !ok {
 				return fmt.Errorf("%s: unknown command %q", where, e.Command)
 			}
-			if len(cmd.Args) != len(e.Args) {
-				return fmt.Errorf("%s: command %s takes arguments %v", where, e.Command, cmd.Args)
+			if len(cmd.Args.Keys) != len(e.Args) {
+				return fmt.Errorf("%s: command %s takes arguments %v", where, e.Command, cmd.Args.Keys)
 			}
-			for _, a := range cmd.Args {
+			for _, a := range cmd.Args.Keys {
 				if _, ok := e.Args[a]; !ok {
 					return fmt.Errorf("%s: command %s is missing argument %q", where, e.Command, a)
 				}
 			}
 		}
-		return nil
+		return m.validateSends(where, b)
 	}
-
 	effect, ok := m.Effects.Values[b.Effect]
 	if !ok {
 		return fmt.Errorf("%s: unknown effect %q", where, b.Effect)
 	}
-	if b.To != "" || len(b.Emits) > 0 || len(b.Updates.Keys) > 0 {
-		return fmt.Errorf("%s: a branch with an effect puts to/updates/emits under outcomes", where)
+	if b.Log != nil || len(b.Sends)+len(b.Start)+len(b.Cancel) > 0 || b.To != "" || len(b.Emits) > 0 || len(b.Updates.Keys) > 0 {
+		return fmt.Errorf("%s: a branch with an effect puts all updates, sends, commands, timers and logs under outcomes", where)
 	}
 	want := append([]string(nil), effect.Outcomes...)
 	got := append([]string(nil), b.Outcomes.Keys...)

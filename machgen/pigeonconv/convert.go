@@ -363,7 +363,7 @@ func (c *converter) machine(b, env *strings.Builder, info *actorInfo, guardExpr 
 	if len(names) > 0 {
 		b.WriteString("    constants:\n")
 		for _, name := range names {
-			fmt.Fprintf(b, "      %s: {cpp: '%s', tla: '%s', desc: %s}\n", name, c.constants[name], c.constants[name], quote(c.vars[name].Desc))
+			fmt.Fprintf(b, "      %s: {value: '%s', desc: %s}\n", name, c.constants[name], quote(c.vars[name].Desc))
 		}
 	}
 	if len(varLines) > 0 {

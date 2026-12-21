@@ -42,7 +42,6 @@ Backend_Taken == [relay_connected_lan_server_ready |-> 1, lanoffered_recv_lan_ve
 
 Backend_On_lan_server_ready(msg, rest) ==
     LET step == BackendStep(Backend_state, Backend_v, "lan_server_ready", msg, Backend_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Backend", step.transition, Backend_Taken)
     /\ Backend_state' = step.next
     /\ Backend_v' = step.vars
@@ -51,7 +50,6 @@ Backend_On_lan_server_ready(msg, rest) ==
 
 Backend_On_offer_timeout(msg, rest) ==
     LET step == BackendStep(Backend_state, Backend_v, "offer_timeout", msg, Backend_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Backend", step.transition, Backend_Taken)
     /\ Backend_state' = step.next
     /\ Backend_v' = step.vars
@@ -60,7 +58,6 @@ Backend_On_offer_timeout(msg, rest) ==
 
 Backend_On_ping_tick(msg, rest) ==
     LET step == BackendStep(Backend_state, Backend_v, "ping_tick", msg, Backend_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Backend", step.transition, Backend_Taken)
     /\ Backend_state' = step.next
     /\ Backend_v' = step.vars
@@ -69,7 +66,6 @@ Backend_On_ping_tick(msg, rest) ==
 
 Backend_On_ping_timeout(msg, rest) ==
     LET step == BackendStep(Backend_state, Backend_v, "ping_timeout", msg, Backend_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Backend", step.transition, Backend_Taken)
     /\ Backend_state' = step.next
     /\ Backend_v' = step.vars
@@ -78,7 +74,6 @@ Backend_On_ping_timeout(msg, rest) ==
 
 Backend_On_backoff_expired(msg, rest) ==
     LET step == BackendStep(Backend_state, Backend_v, "backoff_expired", msg, Backend_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Backend", step.transition, Backend_Taken)
     /\ Backend_state' = step.next
     /\ Backend_v' = step.vars
@@ -87,7 +82,6 @@ Backend_On_backoff_expired(msg, rest) ==
 
 Backend_On_lan_server_changed(msg, rest) ==
     LET step == BackendStep(Backend_state, Backend_v, "lan_server_changed", msg, Backend_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Backend", step.transition, Backend_Taken)
     /\ Backend_state' = step.next
     /\ Backend_v' = step.vars
@@ -95,19 +89,16 @@ Backend_On_lan_server_changed(msg, rest) ==
     /\ UNCHANGED <<Client_state, Client_v, Relay_state, Relay_v>>
 
 Backend_On_readvertise_tick(msg, rest) ==
-    \E m_lan_server_available \in BOOLEAN :
-      LET step == BackendStep(Backend_state, Backend_v, "readvertise_tick", [msg EXCEPT !.lan_server_available = m_lan_server_available], Backend_Fx) IN
-      /\ step.transition /= "none"
-      /\ Taken("Backend", step.transition, Backend_Taken)
-      /\ Backend_state' = step.next
-      /\ Backend_v' = step.vars
-      /\ net' = AddAll(rest, step.sends)
-      /\ UNCHANGED <<Client_state, Client_v, Relay_state, Relay_v>>
+    LET step == BackendStep(Backend_state, Backend_v, "readvertise_tick", msg, Backend_Fx) IN
+    /\ Taken("Backend", step.transition, Backend_Taken)
+    /\ Backend_state' = step.next
+    /\ Backend_v' = step.vars
+    /\ net' = AddAll(rest, step.sends)
+    /\ UNCHANGED <<Client_state, Client_v, Relay_state, Relay_v>>
 
 Backend_On_recv_lan_verify(msg, rest) ==
     \E m_challenge_valid \in BOOLEAN, m_challenge_invalid \in BOOLEAN :
       LET step == BackendStep(Backend_state, Backend_v, "recv_lan_verify", [msg EXCEPT !.challenge_valid = m_challenge_valid, !.challenge_invalid = m_challenge_invalid], Backend_Fx) IN
-      /\ step.transition /= "none"
       /\ Taken("Backend", step.transition, Backend_Taken)
       /\ Backend_state' = step.next
       /\ Backend_v' = step.vars
@@ -116,7 +107,6 @@ Backend_On_recv_lan_verify(msg, rest) ==
 
 Backend_On_recv_path_pong(msg, rest) ==
     LET step == BackendStep(Backend_state, Backend_v, "recv_path_pong", msg, Backend_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Backend", step.transition, Backend_Taken)
     /\ Backend_state' = step.next
     /\ Backend_v' = step.vars
@@ -129,7 +119,6 @@ Client_Taken == [relay_connected_recv_lan_offer_lan_enabled |-> 14, relay_connec
 
 Client_On_lan_dial_ok(msg, rest) ==
     LET step == ClientStep(Client_state, Client_v, "lan_dial_ok", msg, Client_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Client", step.transition, Client_Taken)
     /\ Client_state' = step.next
     /\ Client_v' = step.vars
@@ -138,7 +127,6 @@ Client_On_lan_dial_ok(msg, rest) ==
 
 Client_On_lan_dial_failed(msg, rest) ==
     LET step == ClientStep(Client_state, Client_v, "lan_dial_failed", msg, Client_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Client", step.transition, Client_Taken)
     /\ Client_state' = step.next
     /\ Client_v' = step.vars
@@ -147,7 +135,6 @@ Client_On_lan_dial_failed(msg, rest) ==
 
 Client_On_verify_timeout(msg, rest) ==
     LET step == ClientStep(Client_state, Client_v, "verify_timeout", msg, Client_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Client", step.transition, Client_Taken)
     /\ Client_state' = step.next
     /\ Client_v' = step.vars
@@ -156,7 +143,6 @@ Client_On_verify_timeout(msg, rest) ==
 
 Client_On_lan_error(msg, rest) ==
     LET step == ClientStep(Client_state, Client_v, "lan_error", msg, Client_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Client", step.transition, Client_Taken)
     /\ Client_state' = step.next
     /\ Client_v' = step.vars
@@ -165,7 +151,6 @@ Client_On_lan_error(msg, rest) ==
 
 Client_On_relay_ok(msg, rest) ==
     LET step == ClientStep(Client_state, Client_v, "relay_ok", msg, Client_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Client", step.transition, Client_Taken)
     /\ Client_state' = step.next
     /\ Client_v' = step.vars
@@ -175,7 +160,6 @@ Client_On_relay_ok(msg, rest) ==
 Client_On_recv_lan_offer(msg, rest) ==
     \E m_lan_enabled \in BOOLEAN, m_lan_disabled \in BOOLEAN :
       LET step == ClientStep(Client_state, Client_v, "recv_lan_offer", [msg EXCEPT !.lan_enabled = m_lan_enabled, !.lan_disabled = m_lan_disabled], Client_Fx) IN
-      /\ step.transition /= "none"
       /\ Taken("Client", step.transition, Client_Taken)
       /\ Client_state' = step.next
       /\ Client_v' = step.vars
@@ -184,7 +168,6 @@ Client_On_recv_lan_offer(msg, rest) ==
 
 Client_On_recv_lan_confirm(msg, rest) ==
     LET step == ClientStep(Client_state, Client_v, "recv_lan_confirm", msg, Client_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Client", step.transition, Client_Taken)
     /\ Client_state' = step.next
     /\ Client_v' = step.vars
@@ -193,7 +176,6 @@ Client_On_recv_lan_confirm(msg, rest) ==
 
 Client_On_recv_path_ping(msg, rest) ==
     LET step == ClientStep(Client_state, Client_v, "recv_path_ping", msg, Client_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Client", step.transition, Client_Taken)
     /\ Client_state' = step.next
     /\ Client_v' = step.vars
@@ -202,7 +184,6 @@ Client_On_recv_path_ping(msg, rest) ==
 
 Client_On_recv_relay_resumed(msg, rest) ==
     LET step == ClientStep(Client_state, Client_v, "recv_relay_resumed", msg, Client_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Client", step.transition, Client_Taken)
     /\ Client_state' = step.next
     /\ Client_v' = step.vars
@@ -215,7 +196,6 @@ Relay_Taken == [idle_backend_register |-> 24, backend_registered_client_connect 
 
 Relay_On_backend_register(msg, rest) ==
     LET step == RelayStep(Relay_state, Relay_v, "backend_register", msg, Relay_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Relay", step.transition, Relay_Taken)
     /\ Relay_state' = step.next
     /\ Relay_v' = step.vars
@@ -224,7 +204,6 @@ Relay_On_backend_register(msg, rest) ==
 
 Relay_On_client_connect(msg, rest) ==
     LET step == RelayStep(Relay_state, Relay_v, "client_connect", msg, Relay_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Relay", step.transition, Relay_Taken)
     /\ Relay_state' = step.next
     /\ Relay_v' = step.vars
@@ -233,7 +212,6 @@ Relay_On_client_connect(msg, rest) ==
 
 Relay_On_client_disconnect(msg, rest) ==
     LET step == RelayStep(Relay_state, Relay_v, "client_disconnect", msg, Relay_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Relay", step.transition, Relay_Taken)
     /\ Relay_state' = step.next
     /\ Relay_v' = step.vars
@@ -242,7 +220,6 @@ Relay_On_client_disconnect(msg, rest) ==
 
 Relay_On_backend_disconnect(msg, rest) ==
     LET step == RelayStep(Relay_state, Relay_v, "backend_disconnect", msg, Relay_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Relay", step.transition, Relay_Taken)
     /\ Relay_state' = step.next
     /\ Relay_v' = step.vars
@@ -251,7 +228,6 @@ Relay_On_backend_disconnect(msg, rest) ==
 
 Relay_On_recv_relay_resume(msg, rest) ==
     LET step == RelayStep(Relay_state, Relay_v, "recv_relay_resume", msg, Relay_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Relay", step.transition, Relay_Taken)
     /\ Relay_state' = step.next
     /\ Relay_v' = step.vars
@@ -315,7 +291,8 @@ Step(patient) ==
     \/ /\ Backend_On_lan_server_changed(BackendNoInput, net)
        /\ UNCHANGED spent
     \* backend_readvertise_tick
-    \/ /\ Backend_On_readvertise_tick(BackendNoInput, net)
+    \/ /\ \E env_lan_server_available \in BOOLEAN :
+         /\ Backend_On_readvertise_tick([BackendNoInput EXCEPT !.lan_server_available = env_lan_server_available], net)
        /\ UNCHANGED spent
     \* client_lan_dial_ok
     \/ /\ Client_On_lan_dial_ok(ClientNoInput, net)
@@ -359,6 +336,8 @@ Quiet ==
 
 \* Messages in flight are followed this far.
 Capacity == BagCardinality(net) <= 3
+
+Finite == Backend_v.ping_failures \in (0 - 6)..6 /\ Backend_v.backoff_level \in (0 - 6)..6
 
 \* Each endpoint's traffic flows through exactly one valid path
 Inv_PathConsistency ==

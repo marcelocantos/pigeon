@@ -35,10 +35,30 @@ func emitCppStandalone(p *Protocol, examples []wireExample) (map[string]string, 
 	lower := strings.ToLower(p.Name)
 	var b strings.Builder
 	fmt.Fprintf(&b, "// Generated from %s by machgen. Do not edit: change the\n// description and regenerate.\n", baseName(p.Path))
-	b.WriteString("#pragma once\n\n#include <array>\n#include <cstddef>\n#include <cstdint>\n#include <optional>\n#include <string>\n#include <vector>\n\n")
+	b.WriteString("#pragma once\n\n#include <array>\n#include <cstddef>\n#include <cstdint>\n#include <memory>\n#include <limits>\n#include <optional>\n#include <string>\n#include <vector>\n\n")
 	fmt.Fprintf(&b, "namespace %s {\n\n", lower)
 	b.WriteString("using Seq = std::int64_t;\nusing RoundId = std::uint64_t;\nenum class LogLevel : std::uint8_t { Debug, Info, Warn, Error };\n")
 
+	emitArithmetic(&b, p, true)
+	for _, m := range p.machines() {
+		if len(m.Timers.Keys) > 0 {
+			b.WriteString(`// One token per arm. Only the current callback may deliver the event.
+struct Timer {
+    using Token = std::shared_ptr<const bool>;
+    Token current;
+    Token arm() { return current = std::make_shared<const bool>(true); }
+    void cancel() { current.reset(); }
+    bool fire(const Token& token) {
+        if (!current || current != token) return false;
+        cancel();
+        return true;
+    }
+};
+
+`)
+			break
+		}
+	}
 	// Error codes the commands name, and constants a definition names
 	// by a C++ identifier.
 	var codes []string
@@ -148,7 +168,7 @@ func emitCppMessages(b *strings.Builder, p *Protocol) {
 		return
 	}
 	b.WriteString("namespace detail {\ninline void put_le(std::vector<std::uint8_t>& out, std::uint64_t v, int width) {\n")
-	if fault == "cpp-wire-endian" {
+	if p.fault == "cpp-wire-endian" {
 		b.WriteString("    for (int i = width - 1; i >= 0; --i) out.push_back(static_cast<std::uint8_t>(v >> (8 * i)));\n")
 	} else {
 		b.WriteString("    for (int i = 0; i < width; ++i) out.push_back(static_cast<std::uint8_t>(v >> (8 * i)));\n")
@@ -159,6 +179,9 @@ func emitCppMessages(b *strings.Builder, p *Protocol) {
 	b.WriteString("    at += width;\n    return true;\n}\n} // namespace detail\n\n")
 
 	versioned := p.Versions != nil
+	if versioned {
+		fmt.Fprintf(b, "// Read the stable envelope before decoding a future body.\ninline bool newer_offer(const std::uint8_t* d, std::size_t n, std::uint8_t tag) { return n >= 2 && d[0] == tag && d[1] > %d; }\n\n", p.Versions.Current)
+	}
 	b.WriteString("/// The bytes of a message at the version it names. False when the\n/// message does not exist at that version.\n")
 	b.WriteString("inline bool encode(const Msg& m, std::vector<std::uint8_t>& out) {\n    out.clear();\n")
 	if versioned {
@@ -192,7 +215,7 @@ func emitCppMessages(b *strings.Builder, p *Protocol) {
 	b.WriteString("inline std::optional<Msg> decode(const std::uint8_t* d, std::size_t n) {\n")
 	head := 1
 	if versioned {
-		head = 2
+		head = 2 // tag and version
 	}
 	fmt.Fprintf(b, "    if (n < %d) return std::nullopt;\n    Msg m;\n    std::size_t at = %d;\n    std::uint64_t x = 0;\n    (void)x;\n", head, head)
 	if versioned {
@@ -217,6 +240,9 @@ func emitCppMessages(b *strings.Builder, p *Protocol) {
 				value = fmt.Sprintf("static_cast<%s>(static_cast<std::int64_t>(x))", typ)
 			}
 			line := fmt.Sprintf("if (!detail::get_le(d, n, at, %d, x)) return std::nullopt;\n            m.%s = %s;", width, f, value)
+			if field.Type == "bool" {
+				line = strings.Replace(line, "x))", "x) || x > 1)", 1)
+			}
 			if versioned && field.Since > 0 {
 				fmt.Fprintf(b, "        if (m.proto >= %d) {\n            %s\n        }\n", field.Since, line)
 			} else {
@@ -249,6 +275,13 @@ func emitCppFromMessage(b *strings.Builder, m *Machine) {
 			fields = append([]string{"proto"}, fields...)
 		}
 		for _, f := range fields {
+			if f != "proto" {
+				test := "true"
+				if since := msg.Fields.Values[f].Since; since > 0 {
+					test = fmt.Sprintf("m.proto >= %d", since)
+				}
+				fmt.Fprintf(b, "        in.has_%s = %s;\n        if (in.has_%s) ", f, test, f)
+			}
 			fmt.Fprintf(b, "        in.%s = m.%s;\n", f, f)
 		}
 		b.WriteString("        return true;\n")

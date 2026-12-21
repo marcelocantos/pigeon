@@ -33,7 +33,7 @@ func (s cppScope) Name(ident string) (string, error) {
 
 func (s cppScope) Call(ident string) (string, error) {
 	if op, ok := s.m.Operators.Values[ident]; ok {
-		e, err := parseExpr(op.Expr)
+		e, err := s.m.expression(op.Expr)
 		if err != nil {
 			return "", err
 		}
@@ -44,6 +44,9 @@ func (s cppScope) Call(ident string) (string, error) {
 		return "(" + text + ")", nil
 	}
 	if s.m.Externs.Has(ident) {
+		if !s.m.legacy {
+			return "read_" + ident + "()", nil
+		}
 		return "fx." + ident + "()", nil
 	}
 	return "", fmt.Errorf("unknown operator or extern %q", ident)
@@ -57,8 +60,8 @@ func (s cppScope) Msg(field string) (string, error) {
 }
 
 func (cppScope) Not(x string) string { return "!(" + x + ")" }
-func (cppScope) Binary(op, l, r string) string {
-	if fault == "cpp-le" && op == "<=" {
+func (s cppScope) Binary(op, l, r string) string {
+	if s.m.fault == "cpp-le" && op == "<=" {
 		op = "<"
 	}
 	return "(" + l + " " + op + " " + r + ")"
@@ -67,7 +70,7 @@ func (cppScope) Ternary(c, t, e string) string { return "(" + c + " ? " + t + " 
 func (cppScope) Bool(v bool) string            { return fmt.Sprint(v) }
 
 func (s cppScope) print(src string) (string, error) {
-	e, err := parseExpr(src)
+	e, err := s.m.expression(src)
 	if err != nil {
 		return "", err
 	}
@@ -126,14 +129,31 @@ func comment(b *strings.Builder, indent, text string) {
 // named here rather than in every definition file.
 var cmdArgTypes = map[string]string{
 	"code": "ErrorCode",
-	"text": "const char*",
+	"text": "const char*", "bool": "bool", "u32": "std::uint32_t",
 }
 
+// Octal escapes always end after three digits, even before a hex digit.
+func cppQuote(text string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, v := range []byte(text) {
+		if v < 32 || v >= 127 {
+			fmt.Fprintf(&b, "\\%03o", v)
+		} else {
+			if v == '"' || v == '\\' {
+				b.WriteByte('\\')
+			}
+			b.WriteByte(v)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
 func cmdArgValue(arg, value string) string {
 	if arg == "code" {
 		return "ErrorCode::" + value
 	}
-	return fmt.Sprintf("%q", value)
+	return cppQuote(value)
 }
 
 // Each step reaches at most one leaf. Its commands determine the storage
@@ -158,6 +178,12 @@ func inlineCommandCapacity(transitions []Transition) int {
 
 // emitCpp writes one machine: its enums, variable and input structs, and
 // the step function.
+func (m *Machine) cppType(t string) string {
+	if m.legacy && t == "int" {
+		return "int"
+	}
+	return varTypes[t]
+}
 func emitCpp(m *Machine) (string, error) {
 	var b strings.Builder
 	scope := cppScope{m}
@@ -200,7 +226,7 @@ func emitCpp(m *Machine) (string, error) {
 			return "", fmt.Errorf("var %s initial: %w", name, err)
 		}
 		comment(&b, "    ", v.Desc)
-		fmt.Fprintf(&b, "    %s %s = %s;\n", varTypes[v.Type], name, init)
+		fmt.Fprintf(&b, "    %s %s = %s;\n", m.cppType(v.Type), name, init)
 	}
 	b.WriteString("};\n\n")
 
@@ -239,8 +265,8 @@ func emitCpp(m *Machine) (string, error) {
 	var argNames []string
 	seenArg := map[string]bool{}
 	for _, name := range m.Commands.Keys {
-		for _, a := range m.Commands.Values[name].Args {
-			if _, ok := cmdArgTypes[a]; !ok {
+		for _, a := range m.Commands.Values[name].Args.Keys {
+			if _, ok := cmdArgTypes[m.arguments[a]]; !ok {
 				return "", fmt.Errorf("command %s: argument %q has no C++ type in machgen", name, a)
 			}
 			if !seenArg[a] {
@@ -252,7 +278,7 @@ func emitCpp(m *Machine) (string, error) {
 	fmt.Fprintf(&b, "/// A command the executor must carry out after a step.\n")
 	fmt.Fprintf(&b, "struct %sCmd {\n    %sCmdKind kind;\n", n, n)
 	for _, a := range argNames {
-		fmt.Fprintf(&b, "    %s %s{};\n", cmdArgTypes[a], a)
+		fmt.Fprintf(&b, "    %s %s{};\n", cmdArgTypes[m.arguments[a]], a)
 	}
 	b.WriteString("};\n\n")
 
@@ -280,6 +306,11 @@ func emitCpp(m *Machine) (string, error) {
 	fmt.Fprintf(&b, "    using S = %s;\n", m.StateType)
 	fmt.Fprintf(&b, "    %sStep step;\n    step.next = state;\n    step.vars = v;\n", n)
 	b.WriteString("    (void)msg; (void)fx;\n")
+	if !m.legacy {
+		for _, k := range m.Externs.Keys {
+			fmt.Fprintf(&b, "    std::optional<%s> saved_%s;\n    auto read_%s = [&]() { if (!saved_%s) saved_%s = fx.%s(); return *saved_%s; };\n", varTypes[m.Externs.Values[k].Type], k, k, k, k, k, k)
+		}
+	}
 	b.WriteString("    switch (event) {\n")
 
 	// leaf writes the end of a step: target state, updates, commands, log.
@@ -312,7 +343,17 @@ func emitCpp(m *Machine) (string, error) {
 			}
 			for i := 0; i <= last; i++ {
 				if value, ok := e.Args[argNames[i]]; ok {
-					fmt.Fprintf(&b, ", %s", cmdArgValue(argNames[i], value))
+					typ := m.arguments[argNames[i]]
+					if typ == "text" || typ == "code" {
+						value = cmdArgValue(typ, value)
+					} else {
+						var err error
+						value, err = scope.print(value)
+						if err != nil {
+							return err
+						}
+					}
+					fmt.Fprintf(&b, ", %s", value)
 				} else {
 					b.WriteString(", {}")
 				}
@@ -340,7 +381,7 @@ func emitCpp(m *Machine) (string, error) {
 		}
 		if br.Log != nil {
 			fmt.Fprintf(&b, "%sstep.log_level = LogLevel::%s;\n", indent, br.Log.Level)
-			fmt.Fprintf(&b, "%sstep.log = %q;\n", indent, br.Log.Text)
+			fmt.Fprintf(&b, "%sstep.log = %s;\n", indent, cppQuote(br.Log.Text))
 		}
 		fmt.Fprintf(&b, "%sreturn step;\n", indent)
 		return nil

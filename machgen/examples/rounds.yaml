@@ -36,7 +36,7 @@ messages:
     desc: start a round; at version 10 it names the schema version the rows need
     fields:
       round: {type: round, wire: u64, desc: the round this starts}
-      version: {type: int, wire: u32, since: 10, desc: 'the schema version the asker''s tables are at'}
+      version: {type: u32, wire: u32, since: 10, desc: 'the schema version the asker''s tables are at'}
   round_answer:
     tag: 2
     from: Answerer
@@ -44,7 +44,7 @@ messages:
     desc: the rows that bring the asker to the answerer's state
     fields:
       round: {type: round, wire: u64, desc: the round this answers}
-      version: {type: int, wire: u32, since: 10, desc: the schema version the rows were read under}
+      version: {type: u32, wire: u32, since: 10, desc: the schema version the rows were read under}
   version_refusal:
     tag: 3
     since: 10
@@ -53,14 +53,14 @@ messages:
     desc: 'the answerer has another schema version, and names it'
     fields:
       round: {type: round, wire: u64, desc: the round this refuses}
-      version: {type: int, wire: u32, desc: 'the answerer''s schema version'}
+      version: {type: u32, wire: u32, desc: 'the answerer''s schema version'}
   unsupported:
     tag: 4
     from: Answerer
     to: Asker
     desc: the answerer does not speak the protocol version the request was written at
     fields:
-      refused: {type: u32, wire: u8, desc: the protocol version it refuses}
+      refused: {type: u8, wire: u8, desc: the protocol version it refuses}
 
 machines:
   Asker:
@@ -72,18 +72,18 @@ machines:
     initial: Idle
 
     vars:
-      have: {type: int, initial: '0', desc: 'the schema version this side''s tables are at (0: no definition yet)'}
-      rows: {type: int, initial: '0', desc: the schema version the rows held were read under}
+      have: {type: u32, initial: '0', desc: 'the schema version this side''s tables are at (0: no definition yet)'}
+      rows: {type: u32, initial: '0', desc: the schema version the rows held were read under}
       round: {type: round, initial: '0', desc: 'the round in progress, or the last one'}
       round_open: {type: bool, initial: 'false', desc: an answer to `round` is still wanted}
       wire_version:
-        type: u32
+        type: u8
         initial: current_version
         configured: [current_version, base_version]
         desc: the protocol version this side is offering
 
     input:
-      version: {type: int, desc: 'the schema version a definition brings, or a message names'}
+      version: {type: u32, desc: 'the schema version a definition brings, or a message names'}
 
     operators:
       stale:
@@ -266,9 +266,9 @@ machines:
     initial: Serving
 
     vars:
-      version: {type: int, initial: '1', desc: the schema version of its tables}
+      version: {type: u32, initial: '1', desc: the schema version of its tables}
       max_proto:
-        type: u32
+        type: u8
         initial: current_version
         configured: [current_version, base_version]
         desc: the newest protocol version this peer speaks

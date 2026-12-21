@@ -18,8 +18,8 @@ machines:
     initial: RelayConnected
     reject_unhandled: true
     constants:
-      max_backoff_level: {cpp: '5', tla: '5', desc: 'cap on backoff level (2^5 * base = 32x base interval)'}
-      max_ping_failures: {cpp: '3', tla: '3', desc: 'threshold before fallback'}
+      max_backoff_level: {value: '5', desc: 'cap on backoff level (2^5 * base = 32x base interval)'}
+      max_ping_failures: {value: '3', desc: 'threshold before fallback'}
     vars:
       ping_failures: {type: int, initial: '0', desc: 'consecutive failed pings on the direct path'}
       backoff_level: {type: int, initial: '0', desc: 'current exponential backoff level (0 = no backoff)'}

@@ -32,7 +32,7 @@ BackendStep(state, v, event, msg, fx) ==
         [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
     [] event = "offer_timeout" ->
         IF state \in {"LANOffered"} THEN
-          [next |-> "RelayBackoff", vars |-> [v EXCEPT !.backoff_level = (IF ((v.backoff_level + 1) < 5) THEN (v.backoff_level + 1) ELSE 5)], cmds |-> <<>>, transition |-> "lanoffered_offer_timeout", ran |-> <<>>, sends |-> <<>>]
+          [next |-> "RelayBackoff", vars |-> [v EXCEPT !.backoff_level = (IF ((LET z == (v.backoff_level + 1) IN IF z < 0 THEN (IF z >= (0 - 2147483647) THEN z ELSE IF z < (0 - 2^31) THEN (0 - 2^31) ELSE z) ELSE IF z <= 2147483647 THEN z ELSE IF z > (2^31 - 1) THEN (2^31 - 1) ELSE z) < 5) THEN (LET z == (v.backoff_level + 1) IN IF z < 0 THEN (IF z >= (0 - 2147483647) THEN z ELSE IF z < (0 - 2^31) THEN (0 - 2^31) ELSE z) ELSE IF z <= 2147483647 THEN z ELSE IF z > (2^31 - 1) THEN (2^31 - 1) ELSE z) ELSE 5)], cmds |-> <<>>, transition |-> "lanoffered_offer_timeout", ran |-> <<>>, sends |-> <<>>]
         ELSE
         [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
     [] event = "ping_tick" ->
@@ -47,11 +47,11 @@ BackendStep(state, v, event, msg, fx) ==
         IF state \in {"LANActive"} THEN
           [next |-> "LANDegraded", vars |-> [v EXCEPT !.ping_failures = 1], cmds |-> <<>>, transition |-> "lanactive_ping_timeout", ran |-> <<>>, sends |-> <<>>]
         ELSE
-        IF state \in {"LANDegraded"} /\ ((v.ping_failures + 1) < 3) THEN
-          [next |-> "LANDegraded", vars |-> [v EXCEPT !.ping_failures = (v.ping_failures + 1)], cmds |-> <<>>, transition |-> "landegraded_ping_timeout_under_max_failures", ran |-> <<>>, sends |-> <<>>]
+        IF state \in {"LANDegraded"} /\ ((LET z == (v.ping_failures + 1) IN IF z < 0 THEN (IF z >= (0 - 2147483647) THEN z ELSE IF z < (0 - 2^31) THEN (0 - 2^31) ELSE z) ELSE IF z <= 2147483647 THEN z ELSE IF z > (2^31 - 1) THEN (2^31 - 1) ELSE z) < 3) THEN
+          [next |-> "LANDegraded", vars |-> [v EXCEPT !.ping_failures = (LET z == (v.ping_failures + 1) IN IF z < 0 THEN (IF z >= (0 - 2147483647) THEN z ELSE IF z < (0 - 2^31) THEN (0 - 2^31) ELSE z) ELSE IF z <= 2147483647 THEN z ELSE IF z > (2^31 - 1) THEN (2^31 - 1) ELSE z)], cmds |-> <<>>, transition |-> "landegraded_ping_timeout_under_max_failures", ran |-> <<>>, sends |-> <<>>]
         ELSE
-        IF state \in {"LANDegraded"} /\ ((v.ping_failures + 1) >= 3) THEN
-          [next |-> "RelayBackoff", vars |-> [v EXCEPT !.backoff_level = (IF ((v.backoff_level + 1) < 5) THEN (v.backoff_level + 1) ELSE 5), !.b_active_path = "relay", !.monitor_target = "none", !.b_dispatcher_path = "relay", !.b_lan_signal = "pending", !.ping_failures = 0], cmds |-> <<"fallback_to_relay">>, transition |-> "landegraded_ping_timeout_at_max_failures", ran |-> <<>>, sends |-> <<>>]
+        IF state \in {"LANDegraded"} /\ ((LET z == (v.ping_failures + 1) IN IF z < 0 THEN (IF z >= (0 - 2147483647) THEN z ELSE IF z < (0 - 2^31) THEN (0 - 2^31) ELSE z) ELSE IF z <= 2147483647 THEN z ELSE IF z > (2^31 - 1) THEN (2^31 - 1) ELSE z) >= 3) THEN
+          [next |-> "RelayBackoff", vars |-> [v EXCEPT !.backoff_level = (IF ((LET z == (v.backoff_level + 1) IN IF z < 0 THEN (IF z >= (0 - 2147483647) THEN z ELSE IF z < (0 - 2^31) THEN (0 - 2^31) ELSE z) ELSE IF z <= 2147483647 THEN z ELSE IF z > (2^31 - 1) THEN (2^31 - 1) ELSE z) < 5) THEN (LET z == (v.backoff_level + 1) IN IF z < 0 THEN (IF z >= (0 - 2147483647) THEN z ELSE IF z < (0 - 2^31) THEN (0 - 2^31) ELSE z) ELSE IF z <= 2147483647 THEN z ELSE IF z > (2^31 - 1) THEN (2^31 - 1) ELSE z) ELSE 5), !.b_active_path = "relay", !.monitor_target = "none", !.b_dispatcher_path = "relay", !.b_lan_signal = "pending", !.ping_failures = 0], cmds |-> <<"fallback_to_relay">>, transition |-> "landegraded_ping_timeout_at_max_failures", ran |-> <<>>, sends |-> <<>>]
         ELSE
         [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>, sends |-> <<>>]
     [] event = "backoff_expired" ->

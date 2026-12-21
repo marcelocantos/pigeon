@@ -5,6 +5,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>

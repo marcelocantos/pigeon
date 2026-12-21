@@ -29,6 +29,37 @@ func traceBool(r *strings.Builder, v bool) {
 
 var _ = strconv.Quote
 
+func add_u32(a, b uint32) uint32 {
+	const lo = 0
+	const hi = 4294967295
+	if a > hi-b {
+		return hi
+	}
+	return a + b
+}
+
+func add_round(a, b uint64) uint64 {
+	const lo = 0
+	const hi = 18446744073709551615
+	if a > hi-b {
+		return hi
+	}
+	return a + b
+}
+
+// Timer belongs to the serial executor. Keep the token in the callback.
+type Timer struct{ current *bool }
+
+func (t *Timer) Arm() *bool { t.current = new(bool); return t.current }
+func (t *Timer) Cancel()    { t.current = nil }
+func (t *Timer) Fire(token *bool) bool {
+	if token == nil || token != t.current {
+		return false
+	}
+	t.Cancel()
+	return true
+}
+
 // MsgType says which message a record is.
 type MsgType uint8
 
@@ -53,22 +84,22 @@ func (x MsgType) String() string {
 // are zero.
 type Msg struct {
 	Type    MsgType
-	Proto   uint32
+	Proto   uint8
 	Round   uint64
-	Version int
-	Refused uint32
+	Version uint32
+	Refused uint8
 }
 
 func (m Msg) trace(r *strings.Builder) {
 	r.WriteString(`[type |-> "` + m.Type.String() + `"`)
 	r.WriteString(", proto |-> ")
-	r.WriteString(strconv.FormatUint(uint64(m.Proto), 10))
+	r.WriteString(strconv.FormatInt(int64(m.Proto), 10))
 	r.WriteString(", round |-> ")
 	r.WriteString(strconv.FormatUint(uint64(m.Round), 10))
 	r.WriteString(", version |-> ")
-	r.WriteString(strconv.FormatInt(int64(m.Version), 10))
+	r.WriteString(strconv.FormatUint(uint64(m.Version), 10))
 	r.WriteString(", refused |-> ")
-	r.WriteString(strconv.FormatUint(uint64(m.Refused), 10))
+	r.WriteString(strconv.FormatInt(int64(m.Refused), 10))
 	r.WriteString("]")
 }
 
@@ -90,6 +121,9 @@ func getLE(d []byte, at *int, width int) (uint64, bool) {
 	*at += width
 	return v, true
 }
+
+// NewerOffer recognises the stable envelope before decoding a future body.
+func NewerOffer(d []byte, tag byte) bool { return len(d) >= 2 && d[0] == tag && d[1] > 10 }
 
 // Encode gives the bytes of a message at the version it names. It is
 // false when the message does not exist at that version.
@@ -148,7 +182,7 @@ func Decode(d []byte) (Msg, bool) {
 		return m, false
 	}
 	at := 2
-	m.Proto = uint32(d[1])
+	m.Proto = d[1]
 	if m.Proto < 9 || m.Proto > 10 {
 		return m, false
 	}
@@ -167,7 +201,7 @@ func Decode(d []byte) (Msg, bool) {
 			if !ok {
 				return m, false
 			}
-			m.Version = int(x)
+			m.Version = uint32(x)
 		}
 	case 2:
 		m.Type = MsgRoundAnswer
@@ -183,7 +217,7 @@ func Decode(d []byte) (Msg, bool) {
 			if !ok {
 				return m, false
 			}
-			m.Version = int(x)
+			m.Version = uint32(x)
 		}
 	case 3:
 		m.Type = MsgVersionRefusal
@@ -202,7 +236,7 @@ func Decode(d []byte) (Msg, bool) {
 			if !ok {
 				return m, false
 			}
-			m.Version = int(x)
+			m.Version = uint32(x)
 		}
 	case 4:
 		m.Type = MsgUnsupported
@@ -211,7 +245,7 @@ func Decode(d []byte) (Msg, bool) {
 			if !ok {
 				return m, false
 			}
-			m.Refused = uint32(x)
+			m.Refused = uint8(x)
 		}
 	default:
 		return m, false
@@ -301,15 +335,15 @@ func (x AskerTransition) String() string {
 // AskerVars are the Asker machine's variables.
 type AskerVars struct {
 	// the schema version this side's tables are at (0: no definition yet)
-	Have int
+	Have uint32
 	// the schema version the rows held were read under
-	Rows int
+	Rows uint32
 	// the round in progress, or the last one
 	Round uint64
 	// an answer to `round` is still wanted
 	RoundOpen bool
 	// the protocol version this side is offering
-	WireVersion uint32
+	WireVersion uint8
 	// timer retry is running. An answer is wanted and has not come.
 	RetryArmed bool
 }
@@ -327,10 +361,13 @@ func AskerInitialVars() AskerVars {
 
 // AskerInput is the facts about an event that the machine's guards read.
 type AskerInput struct {
-	Version int    // the schema version a definition brings, or a message names
-	Proto   uint32 // the version the message was written at
-	Round   uint64 // the round this answers
-	Refused uint32 // the protocol version it refuses
+	Version    uint32 // the schema version a definition brings, or a message names
+	Proto      uint8  // the version the message was written at
+	HasRound   bool   // the wire message carried round
+	Round      uint64 // the round this answers
+	HasVersion bool   // the wire message carried version
+	HasRefused bool   // the wire message carried refused
+	Refused    uint8  // the protocol version it refuses
 }
 
 type AskerCmdKind uint8
@@ -376,16 +413,26 @@ type AskerFx interface {
 // externs is decided here.
 func AskerStepOf(state AskerState, v AskerVars, event AskerEvent, msg AskerInput, fx AskerFx) AskerStep {
 	step := AskerStep{Next: state, Vars: v}
+	var savedFreshRound uint64
+	var haveFreshRound bool
+	readFreshRound := func() uint64 {
+		if !haveFreshRound {
+			savedFreshRound = fx.FreshRound()
+			haveFreshRound = true
+		}
+		return savedFreshRound
+	}
+	_ = readFreshRound
 	switch event {
 	case AskerEvLinkUp:
 		{
 			step.Transition = AskerTrLinkStarted
 			step.Next = AskerAsking
-			step.Vars.Round = fx.FreshRound()
+			step.Vars.Round = readFreshRound()
 			step.Vars.RoundOpen = true
 			step.Vars.RetryArmed = true
 			step.Cmds = append(step.Cmds, AskerCmd{Kind: AskerCmdArmRetry})
-			step.Sends = append(step.Sends, Msg{Type: MsgRoundRequest, Proto: v.WireVersion, Round: step.Vars.Round, Version: func() int {
+			step.Sends = append(step.Sends, Msg{Type: MsgRoundRequest, Proto: v.WireVersion, Round: step.Vars.Round, Version: func() uint32 {
 				if v.WireVersion >= 10 {
 					return v.Have
 				}
@@ -402,11 +449,11 @@ func AskerStepOf(state AskerState, v AskerVars, event AskerEvent, msg AskerInput
 			step.Transition = AskerTrDefinitionAdopted
 			step.Next = AskerAsking
 			step.Vars.Have = msg.Version
-			step.Vars.Round = fx.FreshRound()
+			step.Vars.Round = readFreshRound()
 			step.Vars.RoundOpen = true
 			step.Vars.RetryArmed = true
 			step.Cmds = append(step.Cmds, AskerCmd{Kind: AskerCmdArmRetry})
-			step.Sends = append(step.Sends, Msg{Type: MsgRoundRequest, Proto: v.WireVersion, Round: step.Vars.Round, Version: func() int {
+			step.Sends = append(step.Sends, Msg{Type: MsgRoundRequest, Proto: v.WireVersion, Round: step.Vars.Round, Version: func() uint32 {
 				if v.WireVersion >= 10 {
 					return step.Vars.Have
 				}
@@ -460,11 +507,11 @@ func AskerStepOf(state AskerState, v AskerVars, event AskerEvent, msg AskerInput
 			step.Transition = AskerTrUnsupportedFallBack
 			step.Next = AskerAsking
 			step.Vars.WireVersion = 9
-			step.Vars.Round = fx.FreshRound()
+			step.Vars.Round = readFreshRound()
 			step.Vars.RoundOpen = true
 			step.Vars.RetryArmed = true
 			step.Cmds = append(step.Cmds, AskerCmd{Kind: AskerCmdArmRetry})
-			step.Sends = append(step.Sends, Msg{Type: MsgRoundRequest, Proto: step.Vars.WireVersion, Round: step.Vars.Round, Version: func() int {
+			step.Sends = append(step.Sends, Msg{Type: MsgRoundRequest, Proto: step.Vars.WireVersion, Round: step.Vars.Round, Version: func() uint32 {
 				if step.Vars.WireVersion >= 10 {
 					return v.Have
 				}
@@ -492,11 +539,11 @@ func AskerStepOf(state AskerState, v AskerVars, event AskerEvent, msg AskerInput
 		if state == AskerAsking {
 			step.Transition = AskerTrRetryRound
 			step.Next = AskerAsking
-			step.Vars.Round = fx.FreshRound()
+			step.Vars.Round = readFreshRound()
 			step.Vars.RoundOpen = true
 			step.Vars.RetryArmed = true
 			step.Cmds = append(step.Cmds, AskerCmd{Kind: AskerCmdArmRetry})
-			step.Sends = append(step.Sends, Msg{Type: MsgRoundRequest, Proto: v.WireVersion, Round: step.Vars.Round, Version: func() int {
+			step.Sends = append(step.Sends, Msg{Type: MsgRoundRequest, Proto: v.WireVersion, Round: step.Vars.Round, Version: func() uint32 {
 				if v.WireVersion >= 10 {
 					return v.Have
 				}
@@ -529,15 +576,15 @@ func (t *AskerTraced) FreshRound() uint64 {
 func traceAskerVars(r *strings.Builder, v AskerVars) {
 	r.WriteString("[")
 	r.WriteString("have |-> ")
-	r.WriteString(strconv.FormatInt(int64(v.Have), 10))
+	r.WriteString(strconv.FormatUint(uint64(v.Have), 10))
 	r.WriteString(", rows |-> ")
-	r.WriteString(strconv.FormatInt(int64(v.Rows), 10))
+	r.WriteString(strconv.FormatUint(uint64(v.Rows), 10))
 	r.WriteString(", round |-> ")
 	r.WriteString(strconv.FormatUint(uint64(v.Round), 10))
 	r.WriteString(", round_open |-> ")
 	traceBool(r, v.RoundOpen)
 	r.WriteString(", wire_version |-> ")
-	r.WriteString(strconv.FormatUint(uint64(v.WireVersion), 10))
+	r.WriteString(strconv.FormatInt(int64(v.WireVersion), 10))
 	r.WriteString(", retry_armed |-> ")
 	traceBool(r, v.RetryArmed)
 	r.WriteString("]")
@@ -551,13 +598,19 @@ func AskerTraceRecord(state AskerState, v AskerVars, event AskerEvent, msg Asker
 	traceAskerVars(r, v)
 	r.WriteString(`, event |-> "` + event.String() + `", msg |-> [`)
 	r.WriteString("version |-> ")
-	r.WriteString(strconv.FormatInt(int64(msg.Version), 10))
+	r.WriteString(strconv.FormatUint(uint64(msg.Version), 10))
 	r.WriteString(", proto |-> ")
-	r.WriteString(strconv.FormatUint(uint64(msg.Proto), 10))
+	r.WriteString(strconv.FormatInt(int64(msg.Proto), 10))
+	r.WriteString(", has_round |-> ")
+	traceBool(r, msg.HasRound)
 	r.WriteString(", round |-> ")
 	r.WriteString(strconv.FormatUint(uint64(msg.Round), 10))
+	r.WriteString(", has_version |-> ")
+	traceBool(r, msg.HasVersion)
+	r.WriteString(", has_refused |-> ")
+	traceBool(r, msg.HasRefused)
 	r.WriteString(", refused |-> ")
-	r.WriteString(strconv.FormatUint(uint64(msg.Refused), 10))
+	r.WriteString(strconv.FormatInt(int64(msg.Refused), 10))
 	r.WriteString("], fx |-> [")
 	r.WriteString("fresh_round |-> ")
 	r.WriteString(strconv.FormatUint(uint64(fx.FreshRoundSeen), 10))
@@ -588,17 +641,32 @@ func AskerFromMessage(m Msg) (AskerEvent, AskerInput, bool) {
 	switch m.Type {
 	case MsgRoundAnswer:
 		in.Proto = m.Proto
-		in.Round = m.Round
-		in.Version = m.Version
+		in.HasRound = true
+		if in.HasRound {
+			in.Round = m.Round
+		}
+		in.HasVersion = m.Proto >= 10
+		if in.HasVersion {
+			in.Version = m.Version
+		}
 		return AskerEvRecvRoundAnswer, in, true
 	case MsgVersionRefusal:
 		in.Proto = m.Proto
-		in.Round = m.Round
-		in.Version = m.Version
+		in.HasRound = true
+		if in.HasRound {
+			in.Round = m.Round
+		}
+		in.HasVersion = true
+		if in.HasVersion {
+			in.Version = m.Version
+		}
 		return AskerEvRecvVersionRefusal, in, true
 	case MsgUnsupported:
 		in.Proto = m.Proto
-		in.Refused = m.Refused
+		in.HasRefused = true
+		if in.HasRefused {
+			in.Refused = m.Refused
+		}
 		return AskerEvRecvUnsupported, in, true
 	}
 	return 0, in, false
@@ -663,9 +731,9 @@ func (x AnswererTransition) String() string {
 // AnswererVars are the Answerer machine's variables.
 type AnswererVars struct {
 	// the schema version of its tables
-	Version int
+	Version uint32
 	// the newest protocol version this peer speaks
-	MaxProto uint32
+	MaxProto uint8
 }
 
 func AnswererInitialVars() AnswererVars {
@@ -677,9 +745,11 @@ func AnswererInitialVars() AnswererVars {
 
 // AnswererInput is the facts about an event that the machine's guards read.
 type AnswererInput struct {
-	Proto   uint32 // the version the message was written at
-	Round   uint64 // the round this starts
-	Version int    // the schema version the asker's tables are at
+	Proto      uint8  // the version the message was written at
+	HasRound   bool   // the wire message carried round
+	Round      uint64 // the round this starts
+	HasVersion bool   // the wire message carried version
+	Version    uint32 // the schema version the asker's tables are at
 }
 
 type AnswererCmdKind uint8
@@ -721,7 +791,7 @@ func AnswererStepOf(state AnswererState, v AnswererVars, event AnswererEvent, ms
 	case AnswererEvSchemaChanged:
 		{
 			step.Transition = AnswererTrSchemaMoved
-			step.Vars.Version = v.Version + 1
+			step.Vars.Version = add_u32(v.Version, 1)
 			return step
 		}
 	case AnswererEvRecvRoundRequest:
@@ -737,7 +807,7 @@ func AnswererStepOf(state AnswererState, v AnswererVars, event AnswererEvent, ms
 		}
 		{
 			step.Transition = AnswererTrRequestAnswered
-			step.Sends = append(step.Sends, Msg{Type: MsgRoundAnswer, Proto: msg.Proto, Round: msg.Round, Version: func() int {
+			step.Sends = append(step.Sends, Msg{Type: MsgRoundAnswer, Proto: msg.Proto, Round: msg.Round, Version: func() uint32 {
 				if msg.Proto >= 10 {
 					return v.Version
 				}
@@ -759,9 +829,9 @@ type AnswererTraced struct {
 func traceAnswererVars(r *strings.Builder, v AnswererVars) {
 	r.WriteString("[")
 	r.WriteString("version |-> ")
-	r.WriteString(strconv.FormatInt(int64(v.Version), 10))
+	r.WriteString(strconv.FormatUint(uint64(v.Version), 10))
 	r.WriteString(", max_proto |-> ")
-	r.WriteString(strconv.FormatUint(uint64(v.MaxProto), 10))
+	r.WriteString(strconv.FormatInt(int64(v.MaxProto), 10))
 	r.WriteString("]")
 }
 
@@ -773,11 +843,15 @@ func AnswererTraceRecord(state AnswererState, v AnswererVars, event AnswererEven
 	traceAnswererVars(r, v)
 	r.WriteString(`, event |-> "` + event.String() + `", msg |-> [`)
 	r.WriteString("proto |-> ")
-	r.WriteString(strconv.FormatUint(uint64(msg.Proto), 10))
+	r.WriteString(strconv.FormatInt(int64(msg.Proto), 10))
+	r.WriteString(", has_round |-> ")
+	traceBool(r, msg.HasRound)
 	r.WriteString(", round |-> ")
 	r.WriteString(strconv.FormatUint(uint64(msg.Round), 10))
+	r.WriteString(", has_version |-> ")
+	traceBool(r, msg.HasVersion)
 	r.WriteString(", version |-> ")
-	r.WriteString(strconv.FormatInt(int64(msg.Version), 10))
+	r.WriteString(strconv.FormatUint(uint64(msg.Version), 10))
 	r.WriteString("], fx |-> [")
 	_ = fx
 	r.WriteString(`key \in {} |-> key`)
@@ -808,8 +882,14 @@ func AnswererFromMessage(m Msg) (AnswererEvent, AnswererInput, bool) {
 	switch m.Type {
 	case MsgRoundRequest:
 		in.Proto = m.Proto
-		in.Round = m.Round
-		in.Version = m.Version
+		in.HasRound = true
+		if in.HasRound {
+			in.Round = m.Round
+		}
+		in.HasVersion = m.Proto >= 10
+		if in.HasVersion {
+			in.Version = m.Version
+		}
 		return AnswererEvRecvRoundRequest, in, true
 	}
 	return 0, in, false

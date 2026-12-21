@@ -6,6 +6,7 @@ package machgen
 import (
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -125,20 +126,47 @@ func (m *Machine) randomDomain(typ string, nonzero bool) []int64 {
 			out = append(out, int64(i))
 		}
 		return out
-	case "seq":
-		return []int64{-1, 0, 1, 2}
-	case "u32":
-		out := []int64{0}
-		for _, name := range m.Constants.Keys {
-			var n int64
-			if _, err := fmt.Sscan(m.Constants.Values[name].Value(), &n); err == nil {
-				out = append(out, n, n+1)
+	case "u8":
+		if m.proto != nil && m.proto.Versions != nil {
+			v := m.proto.Versions
+			var out []int64
+			for i := v.Base; i <= v.Current; i++ {
+				out = append(out, int64(i))
 			}
+			return out
 		}
-		return out
 	}
-	if nonzero {
-		return []int64{1, 2}
+	out := []int64{0, 1, 2}
+	if typ == "seq" {
+		out = append(out, -1)
 	}
-	return []int64{0, 1, 2}
+	if typ == "u32" || typ == "int" {
+		for _, k := range m.Constants.Keys {
+			if m.proto != nil && m.proto.Versions != nil && (k == "base_version" || k == "current_version") {
+				continue
+			}
+			var n int64
+			fmt.Sscan(m.Constants.Values[k].Value(), &n)
+			out = append(out, n, n+1)
+		}
+	}
+	for _, n := range m.domains[typ] {
+		out = append(out, n)
+		if n > 0 {
+			out = append(out, n-1)
+		}
+		if n < 2147483647 {
+			out = append(out, n+1)
+		}
+	}
+	slices.Sort(out)
+	return slices.DeleteFunc(slices.Compact(out), func(n int64) bool { return n == 0 && nonzero || n > int64(1<<widths[typ]-1) && typ != "round" })
+}
+
+func (m *Machine) bound(typ string) int {
+	limit := 3
+	for _, n := range m.randomDomain(typ, false) {
+		limit = max(limit, int(n))
+	}
+	return limit
 }

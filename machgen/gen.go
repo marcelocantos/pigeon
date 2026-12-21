@@ -33,8 +33,18 @@ func Generate(p *Protocol, opts Options) (map[string]string, error) {
 	if err := p.safeNames(); err != nil {
 		return nil, err
 	}
-	fault = opts.Fault
-	defer func() { fault = "" }()
+	copyP := *p
+	copyP.fault = opts.Fault
+	copyP.Machines = Ordered[*Machine]{}
+	for _, m := range p.machines() {
+		c := *m
+		c.fault = opts.Fault
+		if c.proto != nil {
+			c.proto = &copyP
+		}
+		copyP.Machines.Set(m.Name, &c)
+	}
+	p = &copyP
 	files := map[string]string{}
 	add := func(dir string, more map[string]string, err error) error {
 		if err != nil {
@@ -90,9 +100,6 @@ func Generate(p *Protocol, opts Options) (map[string]string, error) {
 	}
 	return files, nil
 }
-
-// fault is the generator fault being seeded, or "".
-var fault string
 
 // emitUncovered excuses no transition: the random steps reach them all,
 // or the description has one that nothing can take.

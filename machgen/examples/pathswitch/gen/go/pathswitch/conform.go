@@ -32,8 +32,8 @@ func backendRecords(rng *conformRng, steps int) []string {
 	for i := 0; i < steps; i++ {
 		state := BackendState(rng.pick(5))
 		var v BackendVars
-		v.PingFailures = int(rng.draw(0, 1, 2))
-		v.BackoffLevel = int(rng.draw(0, 1, 2))
+		v.PingFailures = int32(rng.draw(0, 1, 2, 3, 4, 5, 6))
+		v.BackoffLevel = int32(rng.draw(0, 1, 2, 3, 4, 5, 6))
 		v.BActivePath = Sym(rng.draw(0, 1, 2, 3, 4, 5, 6))
 		v.BDispatcherPath = Sym(rng.draw(0, 1, 2, 3, 4, 5, 6))
 		v.MonitorTarget = Sym(rng.draw(0, 1, 2, 3, 4, 5, 6))

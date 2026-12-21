@@ -14,12 +14,7 @@
 | `relay_resume` | 0 | Client | Relay |  | client reconnects relay stream after direct path failure |
 | `relay_resumed` | 0 | Relay | Client |  | relay confirms stream is re-bridged |
 
-One byte of tag, then the fields in order, little-endian.
-
-### Examples
-
-| Message | Version | Bytes |
-|---|---|---|
+Transport and encoding are external.
 
 ## Backend
 
@@ -101,22 +96,22 @@ Messages arrive in any order. Up to 0 may be lost and up to 0 repeated. The mode
 
 | The world | Does | When | How often |
 |---|---|---|---|
-| backend_lan_server_ready | `lan_server_ready` on Backend |  | up to 0 times |
-| backend_offer_timeout | `offer_timeout` on Backend |  | up to 0 times |
-| backend_ping_tick | `ping_tick` on Backend |  | up to 0 times |
-| backend_ping_timeout | `ping_timeout` on Backend |  | up to 0 times |
-| backend_backoff_expired | `backoff_expired` on Backend |  | up to 0 times |
-| backend_lan_server_changed | `lan_server_changed` on Backend |  | up to 0 times |
-| backend_readvertise_tick | `readvertise_tick` on Backend |  | up to 0 times |
-| client_lan_dial_ok | `lan_dial_ok` on Client |  | up to 0 times |
-| client_lan_dial_failed | `lan_dial_failed` on Client |  | up to 0 times |
-| client_verify_timeout | `verify_timeout` on Client |  | up to 0 times |
-| client_lan_error | `lan_error` on Client |  | up to 0 times |
-| client_relay_ok | `relay_ok` on Client |  | up to 0 times |
-| relay_backend_register | `backend_register` on Relay |  | up to 0 times |
-| relay_client_connect | `client_connect` on Relay |  | up to 0 times |
-| relay_client_disconnect | `client_disconnect` on Relay |  | up to 0 times |
-| relay_backend_disconnect | `backend_disconnect` on Relay |  | up to 0 times |
+| backend_lan_server_ready | `lan_server_ready` on Backend |  | unlimited |
+| backend_offer_timeout | `offer_timeout` on Backend |  | unlimited |
+| backend_ping_tick | `ping_tick` on Backend |  | unlimited |
+| backend_ping_timeout | `ping_timeout` on Backend |  | unlimited |
+| backend_backoff_expired | `backoff_expired` on Backend |  | unlimited |
+| backend_lan_server_changed | `lan_server_changed` on Backend |  | unlimited |
+| backend_readvertise_tick | `readvertise_tick` on Backend |  | unlimited |
+| client_lan_dial_ok | `lan_dial_ok` on Client |  | unlimited |
+| client_lan_dial_failed | `lan_dial_failed` on Client |  | unlimited |
+| client_verify_timeout | `verify_timeout` on Client |  | unlimited |
+| client_lan_error | `lan_error` on Client |  | unlimited |
+| client_relay_ok | `relay_ok` on Client |  | unlimited |
+| relay_backend_register | `backend_register` on Relay |  | unlimited |
+| relay_client_connect | `client_connect` on Relay |  | unlimited |
+| relay_client_disconnect | `client_disconnect` on Relay |  | unlimited |
+| relay_backend_disconnect | `backend_disconnect` on Relay |  | unlimited |
 
 Checked of the whole system:
 
@@ -130,3 +125,44 @@ Checked of the whole system:
 - **MonitorOffOnFallback**: Health monitor stops on fallback
 - **LANSignalReady**: The backend's LANReady signal is only "ready" when LAN is its active path
 - **LANSignalPendingOnFallback**: An endpoint's LANReady signal resets to pending when it falls back
+
+## Exploration limits
+
+**Backend**\n
+- int inputs use {0, 1, 2, 3, 4, 5, 6}. Numeric state is bounded to ±6 in the individual model.
+
+- seq inputs use {(0 - 1), 0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- round inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u8 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u16 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u32 inputs use {0, 1, 2, 3, 4, 5, 6}. Numeric state is bounded to ±6 in the individual model.
+**Client**\n
+- int inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- seq inputs use {(0 - 1), 0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- round inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u8 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u16 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u32 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+**Relay**\n
+- int inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- seq inputs use {(0 - 1), 0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- round inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u8 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u16 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u32 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+The system follows at most 3 messages in flight. Larger histories are excluded. Patient timers require an empty network. Weak fairness applies to the aggregate step only. An owed event prevents quiet but can starve. The system uses the individual limits unless overridden below.

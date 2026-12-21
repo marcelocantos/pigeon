@@ -14,12 +14,7 @@
 | `accept_to_responder` | 0 | Initiator | Responder |  | verdict record 0x01 (accept): the initiator's second primary-stream record (counter 1) |
 | `reject_to_responder` | 0 | Initiator | Responder |  | verdict record 0x00 (reject): the initiator's second primary-stream record (counter 1) |
 
-One byte of tag, then the fields in order, little-endian.
-
-### Examples
-
-| Message | Version | Bytes |
-|---|---|---|
+Transport and encoding are external.
 
 ## Responder
 
@@ -85,18 +80,47 @@ Messages arrive in any order. Up to 0 may be lost and up to 0 repeated. The mode
 
 | The world | Does | When | How often |
 |---|---|---|---|
-| responder_pair_begin | `pair_begin` on Responder |  | up to 0 times |
-| responder_relay_registered | `relay_registered` on Responder |  | up to 0 times |
-| responder_user_accept | `user_accept` on Responder |  | up to 0 times |
-| responder_user_reject | `user_reject` on Responder |  | up to 0 times |
-| responder_abort | `abort` on Responder |  | up to 0 times |
-| initiator_token_accepted | `token_accepted` on Initiator |  | up to 0 times |
-| initiator_abort | `abort` on Initiator |  | up to 0 times |
-| initiator_relay_connected | `relay_connected` on Initiator |  | up to 0 times |
-| initiator_user_accept | `user_accept` on Initiator |  | up to 0 times |
-| initiator_user_reject | `user_reject` on Initiator |  | up to 0 times |
+| responder_pair_begin | `pair_begin` on Responder |  | unlimited |
+| responder_relay_registered | `relay_registered` on Responder |  | unlimited |
+| responder_user_accept | `user_accept` on Responder |  | unlimited |
+| responder_user_reject | `user_reject` on Responder |  | unlimited |
+| responder_abort | `abort` on Responder |  | unlimited |
+| initiator_token_accepted | `token_accepted` on Initiator |  | unlimited |
+| initiator_abort | `abort` on Initiator |  | unlimited |
+| initiator_relay_connected | `relay_connected` on Initiator |  | unlimited |
+| initiator_user_accept | `user_accept` on Initiator |  | unlimited |
+| initiator_user_reject | `user_reject` on Initiator |  | unlimited |
 
 Checked of the whole system:
 
 - **PairedRequiresBothAccepts**: A side stores a record only if its own user and the peer's user both accepted.
 - **RejectStoresNothing**: A reject verdict on either side means neither side stores a record.
+
+## Exploration limits
+
+**Responder**\n
+- int inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- seq inputs use {(0 - 1), 0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- round inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u8 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u16 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u32 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+**Initiator**\n
+- int inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- seq inputs use {(0 - 1), 0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- round inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u8 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u16 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u32 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+The system follows at most 3 messages in flight. Larger histories are excluded. Patient timers require an empty network. Weak fairness applies to the aggregate step only. An owed event prevents quiet but can starve. The system uses the individual limits unless overridden below.

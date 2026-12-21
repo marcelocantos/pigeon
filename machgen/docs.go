@@ -39,15 +39,19 @@ func emitDocs(p *Protocol, examples []wireExample) string {
 			}
 			fmt.Fprintf(&b, "| `%s`%s | %d | %s | %s | %s | %s |\n", name, since, msg.Tag, msg.From, msg.To, strings.Join(fields, "; "), msg.Desc)
 		}
-		b.WriteString("\nOne byte of tag")
-		if p.Versions != nil {
-			b.WriteString(", one of version")
+		if p.hasWire() {
+			b.WriteString("\nOne byte of tag")
+			if p.Versions != nil {
+				b.WriteString(", one of version")
+			}
+			b.WriteString(", then the fields in order, little-endian.\n\n### Examples\n\n| Message | Version | Bytes |\n|---|---|---|\n")
+			for _, ex := range examples {
+				fmt.Fprintf(&b, "| `%s` | %d | `%s` |\n", ex.Msg, ex.Proto, ex.Hex)
+			}
+			b.WriteString("\n")
+		} else {
+			b.WriteString("\nTransport and encoding are external.\n\n")
 		}
-		b.WriteString(", then the fields in order, little-endian.\n\n### Examples\n\n| Message | Version | Bytes |\n|---|---|---|\n")
-		for _, ex := range examples {
-			fmt.Fprintf(&b, "| `%s` | %d | `%s` |\n", ex.Msg, ex.Proto, ex.Hex)
-		}
-		b.WriteString("\n")
 	}
 	for _, m := range p.machines() {
 		fmt.Fprintf(&b, "## %s\n\n", m.Name)
@@ -118,8 +122,10 @@ func emitDocs(p *Protocol, examples []wireExample) string {
 		for _, name := range s.Environment.Keys {
 			e := s.Environment.Values[name]
 			often := fmt.Sprintf("up to %d times", e.Budget)
-			if e.Owed {
-				often = "always, in the end"
+			if e.Free {
+				often = "unlimited"
+			} else if e.Owed {
+				often = "owed while enabled"
 			}
 			does := fmt.Sprintf("`%s` on %s", e.Event, e.To)
 			if e.Clears {
@@ -134,6 +140,24 @@ func emitDocs(p *Protocol, examples []wireExample) string {
 		b.WriteString("\nChecked of the whole system:\n\n")
 		for _, prop := range s.Properties {
 			fmt.Fprintf(&b, "- **%s**: %s\n", prop.Name, prop.Desc)
+		}
+	}
+	b.WriteString("\n## Exploration limits\n\n")
+	for _, m := range p.machines() {
+		fmt.Fprintf(&b, "**%s**\\n", m.Name)
+		for _, t := range []string{"int", "seq", "round", "u8", "u16", "u32"} {
+			fmt.Fprintf(&b, "\n- %s inputs use %s. Numeric state is bounded to ±%d in the individual model.\n", t, m.anyDomain(t, false), m.bound(t))
+		}
+	}
+	if s := p.System; s != nil {
+		fmt.Fprintf(&b, "\nThe system follows at most %d messages in flight. Larger histories are excluded. Patient timers require an empty network. Weak fairness applies to the aggregate step only. An owed event prevents quiet but can starve. The system uses the individual limits unless overridden below.\n", s.Network.Capacity)
+		for _, k := range s.Bounds.Keys {
+			fmt.Fprintf(&b, "\n- %s safety limit %d.\n", k, s.Bounds.Values[k])
+		}
+		for _, prop := range s.Properties {
+			for _, k := range prop.Within.Keys {
+				fmt.Fprintf(&b, "- %s must settle within %d. Exploration allows one extra step to detect a breach.\n", k, prop.Within.Values[k])
+			}
 		}
 	}
 	return b.String()

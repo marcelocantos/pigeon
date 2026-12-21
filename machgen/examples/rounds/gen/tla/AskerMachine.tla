@@ -13,7 +13,7 @@ AskerInitialVars == [have |-> 0, rows |-> 0, round |-> 0, round_open |-> FALSE, 
 
 \* Every input field at its zero value. The model fills in the ones an
 \* event defines with EXCEPT.
-AskerNoInput == [version |-> 0, proto |-> 0, round |-> 0, refused |-> 0]
+AskerNoInput == [version |-> 0, proto |-> 0, has_round |-> FALSE, round |-> 0, has_version |-> FALSE, has_refused |-> FALSE, refused |-> 0]
 
 AskerEvents == {"link_up", "definition_arrived", "recv_round_answer", "recv_version_refusal", "recv_unsupported", "retry_fired"}
 

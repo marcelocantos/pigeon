@@ -35,18 +35,21 @@ func askerRecords(rng *conformRng, steps int) []string {
 	for i := 0; i < steps; i++ {
 		state := AskerState(rng.pick(5))
 		var v AskerVars
-		v.Have = int(rng.draw(0, 1, 2))
-		v.Rows = int(rng.draw(0, 1, 2))
+		v.Have = uint32(rng.draw(0, 1, 2))
+		v.Rows = uint32(rng.draw(0, 1, 2))
 		v.Round = uint64(rng.draw(0, 1, 2))
 		v.RoundOpen = rng.draw(0, 1) != 0
-		v.WireVersion = uint32(rng.draw(0, 9, 10, 10, 11))
+		v.WireVersion = uint8(rng.draw(9, 10))
 		v.RetryArmed = rng.draw(0, 1) != 0
 		event := AskerEvent(rng.pick(6))
 		var msg AskerInput
-		msg.Version = int(rng.draw(0, 1, 2))
-		msg.Proto = uint32(rng.draw(0, 9, 10, 10, 11))
+		msg.Version = uint32(rng.draw(0, 1, 2))
+		msg.Proto = uint8(rng.draw(9, 10))
+		msg.HasRound = rng.draw(0, 1) != 0
 		msg.Round = uint64(rng.draw(0, 1, 2))
-		msg.Refused = uint32(rng.draw(0, 9, 10, 10, 11))
+		msg.HasVersion = rng.draw(0, 1) != 0
+		msg.HasRefused = rng.draw(0, 1) != 0
+		msg.Refused = uint8(rng.draw(9, 10))
 		fx := &askerRandFx{}
 		fx.freshRoundV = uint64(rng.draw(1, 2))
 		traced := &AskerTraced{Fx: fx}
@@ -69,13 +72,15 @@ func answererRecords(rng *conformRng, steps int) []string {
 	for i := 0; i < steps; i++ {
 		state := AnswererState(rng.pick(1))
 		var v AnswererVars
-		v.Version = int(rng.draw(0, 1, 2))
-		v.MaxProto = uint32(rng.draw(0, 9, 10, 10, 11))
+		v.Version = uint32(rng.draw(0, 1, 2))
+		v.MaxProto = uint8(rng.draw(9, 10))
 		event := AnswererEvent(rng.pick(2))
 		var msg AnswererInput
-		msg.Proto = uint32(rng.draw(0, 9, 10, 10, 11))
+		msg.Proto = uint8(rng.draw(9, 10))
+		msg.HasRound = rng.draw(0, 1) != 0
 		msg.Round = uint64(rng.draw(0, 1, 2))
-		msg.Version = int(rng.draw(0, 1, 2))
+		msg.HasVersion = rng.draw(0, 1) != 0
+		msg.Version = uint32(rng.draw(0, 1, 2))
 		fx := &answererRandFx{}
 		traced := &AnswererTraced{Fx: fx}
 		step := AnswererStepOf(state, v, event, msg, traced)

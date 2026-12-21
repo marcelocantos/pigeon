@@ -5,6 +5,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -14,6 +16,14 @@ namespace pathswitch {
 using Seq = std::int64_t;
 using RoundId = std::uint64_t;
 enum class LogLevel : std::uint8_t { Debug, Info, Warn, Error };
+inline std::int32_t add_int(std::int32_t a, std::int32_t b) {
+    constexpr auto hi = std::numeric_limits<std::int32_t>::max();
+    constexpr auto lo = std::numeric_limits<std::int32_t>::lowest();
+    if (b > 0 && a > hi - b) { return hi; }
+    if (b < 0 && a < lo - b) { return lo; }
+    return a + b;
+}
+
 enum class Sym : std::uint8_t { lan, ready, relay, none, pending, active, idle };
 inline const char* sym_name(Sym s) {
     switch (s) {
@@ -137,9 +147,9 @@ inline const char* transition_name(BackendTransition t) {
 /// The Backend machine's variables.
 struct BackendVars {
     /// consecutive failed pings on the direct path
-    int ping_failures = 0;
+    std::int32_t ping_failures = 0;
     /// current exponential backoff level (0 = no backoff)
-    int backoff_level = 0;
+    std::int32_t backoff_level = 0;
     /// backend: "relay" or "lan", which path carries application traffic
     Sym b_active_path = Sym::relay;
     /// backend: which path the datagram dispatcher reads from ("relay",
@@ -205,7 +215,7 @@ BackendStep backend_step(BackendState state, const BackendVars& v, BackendEvent 
         if (state == S::LANOffered) {
             step.transition = BackendTransition::lanoffered_offer_timeout;
             step.next = S::RelayBackoff;
-            step.vars.backoff_level = (((v.backoff_level + 1) < 5) ? (v.backoff_level + 1) : 5);
+            step.vars.backoff_level = ((add_int(v.backoff_level, 1) < 5) ? add_int(v.backoff_level, 1) : 5);
             return step;
         }
         break;
@@ -230,16 +240,16 @@ BackendStep backend_step(BackendState state, const BackendVars& v, BackendEvent 
             step.vars.ping_failures = 1;
             return step;
         }
-        if ((state == S::LANDegraded) && ((v.ping_failures + 1) < 3)) {
+        if ((state == S::LANDegraded) && (add_int(v.ping_failures, 1) < 3)) {
             step.transition = BackendTransition::landegraded_ping_timeout_under_max_failures;
             step.next = S::LANDegraded;
-            step.vars.ping_failures = (v.ping_failures + 1);
+            step.vars.ping_failures = add_int(v.ping_failures, 1);
             return step;
         }
-        if ((state == S::LANDegraded) && ((v.ping_failures + 1) >= 3)) {
+        if ((state == S::LANDegraded) && (add_int(v.ping_failures, 1) >= 3)) {
             step.transition = BackendTransition::landegraded_ping_timeout_at_max_failures;
             step.next = S::RelayBackoff;
-            step.vars.backoff_level = (((v.backoff_level + 1) < 5) ? (v.backoff_level + 1) : 5);
+            step.vars.backoff_level = ((add_int(v.backoff_level, 1) < 5) ? add_int(v.backoff_level, 1) : 5);
             step.vars.b_active_path = Sym::relay;
             step.vars.monitor_target = Sym::none;
             step.vars.b_dispatcher_path = Sym::relay;

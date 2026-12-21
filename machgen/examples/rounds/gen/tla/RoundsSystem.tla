@@ -41,7 +41,7 @@ Init ==
     /\ net = EmptyBag
     /\ spent = [lose |-> 0, duplicate |-> 0, link_cut |-> 0, schema_change |-> 0]
 
-Asker_Fx == [fresh_round |-> (Asker_v.round + 1)]
+Asker_Fx == [fresh_round |-> (LET z == (Asker_v.round + 1) IN IF z < 0 THEN 0 ELSE IF z <= 2147483647 THEN z ELSE IF z > (2^64 - 1) THEN (2^64 - 1) ELSE z)]
 
 Asker_Taken == [retry_fired_unarmed |-> 1, link_started |-> 2, definition_old |-> 3, definition_adopted |-> 4, answer_stale |-> 5, answer_applied |-> 6, answer_unexpected |-> 7, refusal_stale |-> 8, refusal_wait |-> 9, refusal_unexpected |-> 10, unsupported_stale |-> 11, unsupported_fall_back |-> 12, unsupported_at_base |-> 13, unsupported_unexpected |-> 14, retry_round |-> 15, retry_not_asking |-> 16]
 
@@ -151,42 +151,42 @@ Step(patient) ==
     \* round_request: Asker to Answerer
     \/ \E m \in BagToSet(net) :
          /\ m.type = "round_request"
-         /\ Answerer_On_recv_round_request([AnswererNoInput EXCEPT !.proto = m.proto, !.round = m.round, !.version = m.version], net (-) SetToBag({m}))
+         /\ Answerer_On_recv_round_request([AnswererNoInput EXCEPT !.proto = m.proto, !.round = m.round, !.has_round = TRUE, !.version = m.version, !.has_version = m.proto >= 10], net (-) SetToBag({m}))
          /\ UNCHANGED spent
     \/ \E m \in BagToSet(net) :
          /\ m.type = "round_request"
          /\ spent.duplicate < 1
-         /\ Answerer_On_recv_round_request([AnswererNoInput EXCEPT !.proto = m.proto, !.round = m.round, !.version = m.version], net)
+         /\ Answerer_On_recv_round_request([AnswererNoInput EXCEPT !.proto = m.proto, !.round = m.round, !.has_round = TRUE, !.version = m.version, !.has_version = m.proto >= 10], net)
          /\ spent' = [spent EXCEPT !.duplicate = @ + 1]
     \* round_answer: Answerer to Asker
     \/ \E m \in BagToSet(net) :
          /\ m.type = "round_answer"
-         /\ Asker_On_recv_round_answer([AskerNoInput EXCEPT !.proto = m.proto, !.round = m.round, !.version = m.version], net (-) SetToBag({m}))
+         /\ Asker_On_recv_round_answer([AskerNoInput EXCEPT !.proto = m.proto, !.round = m.round, !.has_round = TRUE, !.version = m.version, !.has_version = m.proto >= 10], net (-) SetToBag({m}))
          /\ UNCHANGED spent
     \/ \E m \in BagToSet(net) :
          /\ m.type = "round_answer"
          /\ spent.duplicate < 1
-         /\ Asker_On_recv_round_answer([AskerNoInput EXCEPT !.proto = m.proto, !.round = m.round, !.version = m.version], net)
+         /\ Asker_On_recv_round_answer([AskerNoInput EXCEPT !.proto = m.proto, !.round = m.round, !.has_round = TRUE, !.version = m.version, !.has_version = m.proto >= 10], net)
          /\ spent' = [spent EXCEPT !.duplicate = @ + 1]
     \* version_refusal: Answerer to Asker
     \/ \E m \in BagToSet(net) :
          /\ m.type = "version_refusal"
-         /\ Asker_On_recv_version_refusal([AskerNoInput EXCEPT !.proto = m.proto, !.round = m.round, !.version = m.version], net (-) SetToBag({m}))
+         /\ Asker_On_recv_version_refusal([AskerNoInput EXCEPT !.proto = m.proto, !.round = m.round, !.has_round = TRUE, !.version = m.version, !.has_version = TRUE], net (-) SetToBag({m}))
          /\ UNCHANGED spent
     \/ \E m \in BagToSet(net) :
          /\ m.type = "version_refusal"
          /\ spent.duplicate < 1
-         /\ Asker_On_recv_version_refusal([AskerNoInput EXCEPT !.proto = m.proto, !.round = m.round, !.version = m.version], net)
+         /\ Asker_On_recv_version_refusal([AskerNoInput EXCEPT !.proto = m.proto, !.round = m.round, !.has_round = TRUE, !.version = m.version, !.has_version = TRUE], net)
          /\ spent' = [spent EXCEPT !.duplicate = @ + 1]
     \* unsupported: Answerer to Asker
     \/ \E m \in BagToSet(net) :
          /\ m.type = "unsupported"
-         /\ Asker_On_recv_unsupported([AskerNoInput EXCEPT !.proto = m.proto, !.refused = m.refused], net (-) SetToBag({m}))
+         /\ Asker_On_recv_unsupported([AskerNoInput EXCEPT !.proto = m.proto, !.refused = m.refused, !.has_refused = TRUE], net (-) SetToBag({m}))
          /\ UNCHANGED spent
     \/ \E m \in BagToSet(net) :
          /\ m.type = "unsupported"
          /\ spent.duplicate < 1
-         /\ Asker_On_recv_unsupported([AskerNoInput EXCEPT !.proto = m.proto, !.refused = m.refused], net)
+         /\ Asker_On_recv_unsupported([AskerNoInput EXCEPT !.proto = m.proto, !.refused = m.refused, !.has_refused = TRUE], net)
          /\ spent' = [spent EXCEPT !.duplicate = @ + 1]
     \* a message is lost
     \/ \E m \in BagToSet(net) :
@@ -234,6 +234,8 @@ Quiet ==
 
 \* Messages in flight are followed this far.
 Capacity == BagCardinality(net) <= 3
+
+Finite == Asker_v.have \in (0 - 3)..3 /\ Asker_v.rows \in (0 - 3)..3 /\ Asker_v.round \in (0 - 8)..8 /\ Asker_v.wire_version \in (0 - 10)..10 /\ Answerer_v.version \in (0 - 3)..3 /\ Answerer_v.max_proto \in (0 - 10)..10
 
 \* Counters are followed this far.
 Counted == Asker_v.round <= 5

@@ -40,7 +40,6 @@ Responder_Taken == [idle_pair_begin |-> 1, registering_relay_relay_registered |-
 
 Responder_On_pair_begin(msg, rest) ==
     LET step == ResponderStep(Responder_state, Responder_v, "pair_begin", msg, Responder_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Responder", step.transition, Responder_Taken)
     /\ Responder_state' = step.next
     /\ Responder_v' = step.vars
@@ -49,7 +48,6 @@ Responder_On_pair_begin(msg, rest) ==
 
 Responder_On_relay_registered(msg, rest) ==
     LET step == ResponderStep(Responder_state, Responder_v, "relay_registered", msg, Responder_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Responder", step.transition, Responder_Taken)
     /\ Responder_state' = step.next
     /\ Responder_v' = step.vars
@@ -58,7 +56,6 @@ Responder_On_relay_registered(msg, rest) ==
 
 Responder_On_user_accept(msg, rest) ==
     LET step == ResponderStep(Responder_state, Responder_v, "user_accept", msg, Responder_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Responder", step.transition, Responder_Taken)
     /\ Responder_state' = step.next
     /\ Responder_v' = step.vars
@@ -67,7 +64,6 @@ Responder_On_user_accept(msg, rest) ==
 
 Responder_On_user_reject(msg, rest) ==
     LET step == ResponderStep(Responder_state, Responder_v, "user_reject", msg, Responder_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Responder", step.transition, Responder_Taken)
     /\ Responder_state' = step.next
     /\ Responder_v' = step.vars
@@ -76,7 +72,6 @@ Responder_On_user_reject(msg, rest) ==
 
 Responder_On_abort(msg, rest) ==
     LET step == ResponderStep(Responder_state, Responder_v, "abort", msg, Responder_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Responder", step.transition, Responder_Taken)
     /\ Responder_state' = step.next
     /\ Responder_v' = step.vars
@@ -85,7 +80,6 @@ Responder_On_abort(msg, rest) ==
 
 Responder_On_recv_message1(msg, rest) ==
     LET step == ResponderStep(Responder_state, Responder_v, "recv_message1", msg, Responder_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Responder", step.transition, Responder_Taken)
     /\ Responder_state' = step.next
     /\ Responder_v' = step.vars
@@ -94,7 +88,6 @@ Responder_On_recv_message1(msg, rest) ==
 
 Responder_On_recv_confirm(msg, rest) ==
     LET step == ResponderStep(Responder_state, Responder_v, "recv_confirm", msg, Responder_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Responder", step.transition, Responder_Taken)
     /\ Responder_state' = step.next
     /\ Responder_v' = step.vars
@@ -103,7 +96,6 @@ Responder_On_recv_confirm(msg, rest) ==
 
 Responder_On_recv_accept_to_responder(msg, rest) ==
     LET step == ResponderStep(Responder_state, Responder_v, "recv_accept_to_responder", msg, Responder_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Responder", step.transition, Responder_Taken)
     /\ Responder_state' = step.next
     /\ Responder_v' = step.vars
@@ -112,7 +104,6 @@ Responder_On_recv_accept_to_responder(msg, rest) ==
 
 Responder_On_recv_reject_to_responder(msg, rest) ==
     LET step == ResponderStep(Responder_state, Responder_v, "recv_reject_to_responder", msg, Responder_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Responder", step.transition, Responder_Taken)
     /\ Responder_state' = step.next
     /\ Responder_v' = step.vars
@@ -125,7 +116,6 @@ Initiator_Taken == [idle_token_accepted |-> 14, idle_abort |-> 15, connecting_re
 
 Initiator_On_token_accepted(msg, rest) ==
     LET step == InitiatorStep(Initiator_state, Initiator_v, "token_accepted", msg, Initiator_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Initiator", step.transition, Initiator_Taken)
     /\ Initiator_state' = step.next
     /\ Initiator_v' = step.vars
@@ -134,7 +124,6 @@ Initiator_On_token_accepted(msg, rest) ==
 
 Initiator_On_abort(msg, rest) ==
     LET step == InitiatorStep(Initiator_state, Initiator_v, "abort", msg, Initiator_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Initiator", step.transition, Initiator_Taken)
     /\ Initiator_state' = step.next
     /\ Initiator_v' = step.vars
@@ -143,7 +132,6 @@ Initiator_On_abort(msg, rest) ==
 
 Initiator_On_relay_connected(msg, rest) ==
     LET step == InitiatorStep(Initiator_state, Initiator_v, "relay_connected", msg, Initiator_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Initiator", step.transition, Initiator_Taken)
     /\ Initiator_state' = step.next
     /\ Initiator_v' = step.vars
@@ -152,7 +140,6 @@ Initiator_On_relay_connected(msg, rest) ==
 
 Initiator_On_user_accept(msg, rest) ==
     LET step == InitiatorStep(Initiator_state, Initiator_v, "user_accept", msg, Initiator_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Initiator", step.transition, Initiator_Taken)
     /\ Initiator_state' = step.next
     /\ Initiator_v' = step.vars
@@ -161,7 +148,6 @@ Initiator_On_user_accept(msg, rest) ==
 
 Initiator_On_user_reject(msg, rest) ==
     LET step == InitiatorStep(Initiator_state, Initiator_v, "user_reject", msg, Initiator_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Initiator", step.transition, Initiator_Taken)
     /\ Initiator_state' = step.next
     /\ Initiator_v' = step.vars
@@ -170,7 +156,6 @@ Initiator_On_user_reject(msg, rest) ==
 
 Initiator_On_recv_message2(msg, rest) ==
     LET step == InitiatorStep(Initiator_state, Initiator_v, "recv_message2", msg, Initiator_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Initiator", step.transition, Initiator_Taken)
     /\ Initiator_state' = step.next
     /\ Initiator_v' = step.vars
@@ -179,7 +164,6 @@ Initiator_On_recv_message2(msg, rest) ==
 
 Initiator_On_recv_accept_to_initiator(msg, rest) ==
     LET step == InitiatorStep(Initiator_state, Initiator_v, "recv_accept_to_initiator", msg, Initiator_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Initiator", step.transition, Initiator_Taken)
     /\ Initiator_state' = step.next
     /\ Initiator_v' = step.vars
@@ -188,7 +172,6 @@ Initiator_On_recv_accept_to_initiator(msg, rest) ==
 
 Initiator_On_recv_reject_to_initiator(msg, rest) ==
     LET step == InitiatorStep(Initiator_state, Initiator_v, "recv_reject_to_initiator", msg, Initiator_Fx) IN
-    /\ step.transition /= "none"
     /\ Taken("Initiator", step.transition, Initiator_Taken)
     /\ Initiator_state' = step.next
     /\ Initiator_v' = step.vars

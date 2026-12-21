@@ -27,6 +27,18 @@ func traceBool(r *strings.Builder, v bool) {
 
 var _ = strconv.Quote
 
+func add_int(a, b int32) int32 {
+	const lo = -2147483648
+	const hi = 2147483647
+	if b > 0 && a > hi-b {
+		return hi
+	}
+	if b < 0 && a < lo-b {
+		return lo
+	}
+	return a + b
+}
+
 // Sym is a value compared only for equality.
 type Sym uint8
 
@@ -158,9 +170,9 @@ func (x BackendTransition) String() string {
 // BackendVars are the Backend machine's variables.
 type BackendVars struct {
 	// consecutive failed pings on the direct path
-	PingFailures int
+	PingFailures int32
 	// current exponential backoff level (0 = no backoff)
-	BackoffLevel int
+	BackoffLevel int32
 	// backend: "relay" or "lan", which path carries application traffic
 	BActivePath Sym
 	// backend: which path the datagram dispatcher reads from ("relay", "lan")
@@ -243,9 +255,9 @@ func BackendStepOf(state BackendState, v BackendVars, event BackendEvent, msg Ba
 		if state == BackendLANOffered {
 			step.Transition = BackendTrLanofferedOfferTimeout
 			step.Next = BackendRelayBackoff
-			step.Vars.BackoffLevel = func() int {
-				if (v.BackoffLevel + 1) < 5 {
-					return (v.BackoffLevel + 1)
+			step.Vars.BackoffLevel = func() int32 {
+				if add_int(v.BackoffLevel, 1) < 5 {
+					return add_int(v.BackoffLevel, 1)
 				}
 				return 5
 			}()
@@ -271,18 +283,18 @@ func BackendStepOf(state BackendState, v BackendVars, event BackendEvent, msg Ba
 			step.Vars.PingFailures = 1
 			return step
 		}
-		if (state == BackendLANDegraded) && ((v.PingFailures + 1) < 3) {
+		if (state == BackendLANDegraded) && (add_int(v.PingFailures, 1) < 3) {
 			step.Transition = BackendTrLandegradedPingTimeoutUnderMaxFailures
 			step.Next = BackendLANDegraded
-			step.Vars.PingFailures = v.PingFailures + 1
+			step.Vars.PingFailures = add_int(v.PingFailures, 1)
 			return step
 		}
-		if (state == BackendLANDegraded) && ((v.PingFailures + 1) >= 3) {
+		if (state == BackendLANDegraded) && (add_int(v.PingFailures, 1) >= 3) {
 			step.Transition = BackendTrLandegradedPingTimeoutAtMaxFailures
 			step.Next = BackendRelayBackoff
-			step.Vars.BackoffLevel = func() int {
-				if (v.BackoffLevel + 1) < 5 {
-					return (v.BackoffLevel + 1)
+			step.Vars.BackoffLevel = func() int32 {
+				if add_int(v.BackoffLevel, 1) < 5 {
+					return add_int(v.BackoffLevel, 1)
 				}
 				return 5
 			}()

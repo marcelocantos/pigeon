@@ -13,7 +13,7 @@ AnswererInitialVars == [version |-> 1, max_proto |-> 10]
 
 \* Every input field at its zero value. The model fills in the ones an
 \* event defines with EXCEPT.
-AnswererNoInput == [proto |-> 0, round |-> 0, version |-> 0]
+AnswererNoInput == [proto |-> 0, has_round |-> FALSE, round |-> 0, has_version |-> FALSE, version |-> 0]
 
 AnswererEvents == {"schema_changed", "recv_round_request"}
 
@@ -26,7 +26,7 @@ AnswererTransitions == {"schema_moved", "request_too_new", "request_at_another_v
 \* were consulted (ran).
 AnswererStep(state, v, event, msg, fx) ==
   CASE event = "schema_changed" ->
-        [next |-> state, vars |-> [v EXCEPT !.version = (v.version + 1)], cmds |-> <<>>, transition |-> "schema_moved", ran |-> <<>>, sends |-> <<>>]
+        [next |-> state, vars |-> [v EXCEPT !.version = (LET z == (v.version + 1) IN IF z < 0 THEN 0 ELSE IF z <= 2147483647 THEN z ELSE IF z > (2^32 - 1) THEN (2^32 - 1) ELSE z)], cmds |-> <<>>, transition |-> "schema_moved", ran |-> <<>>, sends |-> <<>>]
     [] event = "recv_round_request" ->
         IF (msg.proto > v.max_proto) THEN
           [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "request_too_new", ran |-> <<>>, sends |-> <<[type |-> "unsupported", proto |-> v.max_proto, round |-> 0, version |-> 0, refused |-> msg.proto]>>]

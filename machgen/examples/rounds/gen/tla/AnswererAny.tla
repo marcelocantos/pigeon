@@ -1,14 +1,6 @@
 ---- MODULE AnswererAny ----
 \* Generated from machines/answerer.yaml by tools/machgen. Do not edit.
-\*
-\* The Answerer machine alone, against an environment that does anything: it
-\* picks every event, every fact about the message that the event's
-\* transitions read, and every effect outcome and extern value they
-\* consult. The machine's own properties must hold whatever it picks, so
-\* they hold of the shipped code under every executor and every peer.
-\* Values are tried from small sets: a sequence from -1 to 2, a round id
-\* from 0 to 2, a version from 0, the named versions and the one after
-\* each. An extern that mirrors a variable returns that variable.
+\* Bounded exploration. See the protocol page for domains and limits.
 
 EXTENDS AnswererMachine, TLC
 
@@ -33,14 +25,14 @@ Take(event, msg, fx) ==
 
 Next ==
     \/ Take("schema_changed", AnswererNoInput, Base)
-    \/ \E m_proto \in {0, 9, (9 + 1), 10, (10 + 1)}, m_round \in 0..2, m_version \in 0..2 :
+    \/ \E m_proto \in {9, 10}, m_round \in {0, 1, 2}, m_version \in {0, 1, 2} :
          Take("recv_round_request", [AnswererNoInput EXCEPT !.proto = m_proto, !.round = m_round, !.version = m_version],
               Base)
 
 Spec == Init /\ [][Next]_vars
 
 \* A counter the environment can push up for ever is followed this far.
-Bounded == v.version <= 3
+Bounded == v.version \in (0 - 3)..3 /\ v.max_proto \in (0 - 10)..10
 
 
 ====

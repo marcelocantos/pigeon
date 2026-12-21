@@ -41,11 +41,11 @@ States: Idle, Asking, Waiting, Live, Held. Starts in Idle.
 
 | Variable | Type | Starts | Meaning |
 |---|---|---|---|
-| `have` | int | `0` | the schema version this side's tables are at (0: no definition yet) |
-| `rows` | int | `0` | the schema version the rows held were read under |
+| `have` | u32 | `0` | the schema version this side's tables are at (0: no definition yet) |
+| `rows` | u32 | `0` | the schema version the rows held were read under |
 | `round` | round | `0` | the round in progress, or the last one |
 | `round_open` | bool | `false` | an answer to `round` is still wanted |
-| `wire_version` | u32 | `current_version` | the protocol version this side is offering |
+| `wire_version` | u8 | `current_version` | the protocol version this side is offering |
 | `retry_armed` | bool | `false` | timer retry is running. An answer is wanted and has not come. |
 
 For each event the transitions are tried in this order and the first that fits is taken.
@@ -87,8 +87,8 @@ States: Serving. Starts in Serving.
 
 | Variable | Type | Starts | Meaning |
 |---|---|---|---|
-| `version` | int | `1` | the schema version of its tables |
-| `max_proto` | u32 | `current_version` | the newest protocol version this peer speaks |
+| `version` | u32 | `1` | the schema version of its tables |
+| `max_proto` | u8 | `current_version` | the newest protocol version this peer speaks |
 
 For each event the transitions are tried in this order and the first that fits is taken.
 
@@ -109,13 +109,45 @@ Messages arrive in any order. Up to 1 may be lost and up to 1 repeated. The mode
 
 | The world | Does | When | How often |
 |---|---|---|---|
-| connect | `link_up` on Asker | `Asker.state == Idle` | always, in the end |
+| connect | `link_up` on Asker | `Asker.state == Idle` | owed while enabled |
 | link_cut | `link_up` on Asker, and every message in flight is lost | `Asker.state != Idle` | up to 1 times |
 | schema_change | `schema_changed` on Answerer |  | up to 2 times |
-| definition | `definition_arrived` on Asker | `Asker.have != Answerer.version` | always, in the end |
+| definition | `definition_arrived` on Asker | `Asker.have != Answerer.version` | owed while enabled |
 
 Checked of the whole system:
 
 - **live_rows_fit_the_tables**: Between two version-10 sides, a Live asker holds rows read under the version its tables are at.
 - **quiet_means_converged**: When nothing is in flight, no timer runs and no definition is owed, the asker is Live at the answerer's version: no loss, repetition, reordering, cut or schema change leaves it stopped.
 - **converges**: Once the losses, repeats, cuts and schema changes stop, the asker comes to Live at the answerer's version and stays there, having started no more than seven rounds.
+
+## Exploration limits
+
+**Asker**\n
+- int inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- seq inputs use {(0 - 1), 0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- round inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u8 inputs use {9, 10}. Numeric state is bounded to ±10 in the individual model.
+
+- u16 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u32 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+**Answerer**\n
+- int inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- seq inputs use {(0 - 1), 0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- round inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u8 inputs use {9, 10}. Numeric state is bounded to ±10 in the individual model.
+
+- u16 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+- u32 inputs use {0, 1, 2}. Numeric state is bounded to ±3 in the individual model.
+
+The system follows at most 3 messages in flight. Larger histories are excluded. Patient timers require an empty network. Weak fairness applies to the aggregate step only. An owed event prevents quiet but can starve. The system uses the individual limits unless overridden below.
+
+- Asker.round safety limit 5.
+- Asker.round must settle within 7. Exploration allows one extra step to detect a breach.
