@@ -180,6 +180,9 @@ func modelFiles(p *Protocol) (map[string]string, error) {
 // machine's any-environment model and on the system model. It returns
 // the first check that refuses, or "".
 func checkModels(p *Protocol, jar string) (refusedBy string, states map[string]string, err error) {
+	if err := p.safeNames(); err != nil {
+		return "", nil, err
+	}
 	files, err := modelFiles(p)
 	if err != nil {
 		return "", nil, err

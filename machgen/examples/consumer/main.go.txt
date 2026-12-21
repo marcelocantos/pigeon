@@ -1,0 +1,26 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+package main
+
+import (
+	"flag"
+	"log"
+	"os"
+
+	"github.com/marcelocantos/pigeon/machgen"
+)
+
+func main() {
+	root := flag.String("root", ".", "sqlpipe checkout")
+	check := flag.Bool("check", false, "check without writing")
+	flag.Parse()
+	if flag.NArg() != 0 {
+		log.Fatal("unexpected arguments")
+	}
+	if err := os.Chdir(*root); err != nil {
+		log.Fatal(err)
+	}
+	if err := machgen.RunSqlpipe(*check); err != nil {
+		log.Fatal(err)
+	}
+}

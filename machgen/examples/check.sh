@@ -39,13 +39,39 @@ for candidate in "$root/formal/tla2tools.jar" "$sqlpipe/formal/tla2tools.jar" \
 done
 [[ -f "$jar" ]] || { echo "error: no tla2tools.jar; set TLA2TOOLS" >&2; exit 1; }
 
-work="$(mktemp -d)"
+work="$(mktemp -d "${TMPDIR:-/tmp}/machgen.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
 t0=$SECONDS
 say() { printf '%4ss  %s\n' "$((SECONDS - t0))" "$*"; }
 
 (cd "$root" && go build -o "$work/machgen" ./cmd/machgen)
 machgen="$work/machgen"
+
+if [[ "$mode" != quick ]]; then
+    [[ -f "$sqlpipe/tools/machgen/go.mod" && -d "$sqlpipe/machines" ]] || {
+        echo "error: set SQLPIPE_ROOT to a sqlpipe checkout" >&2
+        exit 1
+    }
+    # Test the replacement from a disposable copy of the consumer module.
+    # Leave the independent generated files and the original module untouched.
+    tool="$work/consumer/tools/machgen"
+    mkdir -p "$tool" "$work/consumer/dist"
+    cp "$sqlpipe/tools/machgen"/go.{mod,sum} "$tool/"
+    cp "$sqlpipe/dist/sqlpipe.cpp" "$work/consumer/dist/"
+    cp -R "$sqlpipe/machines" "$work/consumer/"
+    mkdir "$work/consumer/formal"
+    cp "$sqlpipe/formal/"*.{tla,cfg} "$work/consumer/formal/"
+    cp "$here/consumer/main.go.txt" "$tool/main.go"
+    (cd "$tool"
+     export GOWORK=off
+     go mod edit -go=1.26.0 -require=github.com/marcelocantos/pigeon@v0.0.0 \
+         -replace="github.com/marcelocantos/pigeon=$root"
+     go mod tidy
+     go vet ./...
+     go run . --root ../.. --check)
+    say "sqlpipe: consumer vet and byte comparison passed with GOWORK=off"
+    [[ "$mode" != consumer ]] || exit 0
+fi
 
 # tlc DIR MODULE: run TLC; print its verdict line. Non-zero unless clean.
 tlc() {
@@ -120,7 +146,7 @@ say "rounds: seeded faults in the description checked (machgen/examples/rounds/m
 fi
 
 # 6
-if [[ -d "$sqlpipe/machines" ]]; then
+(
     "$machgen" --root "$sqlpipe" --check
     say "sqlpipe: C++ region and TLA+ models byte-identical to tools/machgen's ($(cd "$sqlpipe" && git rev-parse --short HEAD))"
     for spec in "$sqlpipe"/machines/*.yaml; do
@@ -132,9 +158,7 @@ if [[ -d "$sqlpipe/machines" ]]; then
         verdict="$(conform "$work/sq/$name" "$name" "$work/sq/$name/out" "$work/sq/mod/machgen/x/$name")" || { echo "error: sqlpipe $name: $verdict" >&2; exit 1; }
         say "sqlpipe $name: standalone C++ and Go record the same steps; TLC agrees ($verdict)"
     done
-else
-    echo "skipped: no sqlpipe at $sqlpipe (set SQLPIPE_ROOT)"
-fi
+ )
 
 # 7
 (cd "$root" && go test ./machgen/... 2>&1 | { grep -v "no test files" || true; })

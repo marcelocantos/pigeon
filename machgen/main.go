@@ -17,6 +17,7 @@
 package machgen
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -53,6 +54,9 @@ func run(check bool) error {
 		m, err := loadMachine(path)
 		if err != nil {
 			return err
+		}
+		if !identifier.MatchString(m.Name) {
+			return fmt.Errorf("%s: invalid machine name %q", path, m.Name)
 		}
 		machines = append(machines, m)
 	}
@@ -91,9 +95,17 @@ func run(check bool) error {
 
 	outputs["formal/StepTrace.tla"] = emitStepTrace(machines)
 
+	root, err := os.OpenRoot(".")
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	var stale []string
 	for path, want := range outputs {
-		have, err := os.ReadFile(path)
+		have, err := readOutput(root, path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 		if err == nil && string(have) == want {
 			continue
 		}
@@ -101,7 +113,7 @@ func run(check bool) error {
 			stale = append(stale, path)
 			continue
 		}
-		if err := os.WriteFile(path, []byte(want), 0o644); err != nil {
+		if err := replaceFile(root, path, want); err != nil {
 			return err
 		}
 		fmt.Println("machgen: wrote", path)

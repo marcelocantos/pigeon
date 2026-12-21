@@ -4,11 +4,16 @@
 package machgen
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"go/format"
-	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -25,6 +30,9 @@ type Options struct {
 // Generate returns every output for one protocol, keyed by path below the
 // output directory.
 func Generate(p *Protocol, opts Options) (map[string]string, error) {
+	if err := p.safeNames(); err != nil {
+		return nil, err
+	}
 	fault = opts.Fault
 	defer func() { fault = "" }()
 	files := map[string]string{}
@@ -98,47 +106,151 @@ func emitUncovered(p *Protocol) string {
 	return b.String()
 }
 
-// WriteOrCheck writes the files below dir, or with check fails if any is
-// missing, different, or there that should not be.
-func WriteOrCheck(dir string, files map[string]string, check bool) error {
-	var stale []string
-	for path, want := range files {
-		full := filepath.Join(dir, path)
-		have, err := os.ReadFile(full)
-		if err == nil && string(have) == want {
-			continue
+var identifier = regexp.MustCompile("^[A-Za-z][A-Za-z0-9_]*$")
+
+func (p *Protocol) safeNames() error {
+	for _, name := range append([]string{p.Name}, p.Machines.Keys...) {
+		if !identifier.MatchString(name) {
+			return fmt.Errorf("invalid protocol or machine name %q: use an identifier", name)
 		}
-		if check {
-			stale = append(stale, path)
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(full, []byte(want), 0o644); err != nil {
-			return err
-		}
-	}
-	// A generated file the description no longer produces is stale too.
-	filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		rel, _ := filepath.Rel(dir, path)
-		if _, ok := files[rel]; !ok {
-			if check {
-				stale = append(stale, rel+" (not generated)")
-			} else {
-				os.Remove(path)
-			}
-		}
-		return nil
-	})
-	if len(stale) > 0 {
-		sort.Strings(stale)
-		return fmt.Errorf("out of date in %s: %s (generated output is never edited: change the description and run machgen gen)", dir, strings.Join(stale, ", "))
 	}
 	return nil
 }
 
-var _ io.Writer
+// Replace by rename so an existing hard link never redirects a write.
+func replaceFile(root *os.Root, path, text string) (err error) {
+	tmp := filepath.Join(filepath.Dir(path), ".machgen-"+rand.Text())
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, root.Remove(tmp))
+		}
+	}()
+	_, err = f.WriteString(text)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return root.Rename(tmp, path)
+}
+
+func readOutput(root *os.Root, path string) (string, error) {
+	if !fs.ValidPath(path) || !filepath.IsLocal(path) || strings.Contains(path, "\\") {
+		return "", fmt.Errorf("unsafe output path %q", path)
+	}
+	for part := path; part != "."; part = filepath.Dir(part) {
+		info, err := root.Lstat(part)
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || (part == path && !info.Mode().IsRegular()) {
+			return "", fmt.Errorf("unsafe output path %q", part)
+		}
+	}
+	data, err := root.ReadFile(path)
+	return string(data), err
+}
+
+// One protocol per directory. Only unchanged files in the last successful
+// manifest are eligible for removal. Adopt identical pre-manifest outputs.
+func WriteOrCheck(dir string, files map[string]string, check bool) error {
+	if dir == "" {
+		return fmt.Errorf("specify --out directory")
+	}
+	if !check {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	const manifest = ".machgen.json"
+	before, err := readOutput(root, manifest)
+	old := map[string]string{}
+	if err == nil {
+		if err = json.Unmarshal([]byte(before), &old); err != nil {
+			return fmt.Errorf("%s: %w", manifest, err)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	digest := func(text string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(text))) }
+	next := map[string]string{}
+	var stale, write, remove []string
+	for path, want := range files {
+		if path == manifest {
+			return fmt.Errorf("reserved output %s", path)
+		}
+		next[path] = digest(want)
+		have, err := readOutput(root, path)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if err == nil {
+			if have == want {
+				continue
+			}
+			if digest(have) != old[path] {
+				return fmt.Errorf("%s: modified or unowned file, move it aside before regenerating", path)
+			}
+		}
+		write = append(write, path)
+	}
+	for path, hash := range old {
+		if _, keep := files[path]; keep {
+			continue
+		}
+		if strings.HasPrefix(path, "docs/") || path == manifest {
+			return fmt.Errorf("%s belongs to another generation, use a separate output directory", dir)
+		}
+		have, err := readOutput(root, path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if digest(have) != hash {
+			return fmt.Errorf("%s: refusing to remove modified file", path)
+		}
+		remove = append(remove, path)
+	}
+	data, err := json.MarshalIndent(next, "", "  ")
+	if err != nil {
+		return err
+	}
+	after := string(data) + "\n"
+	if check {
+		stale = append(write, remove...)
+		if before != after {
+			stale = append(stale, manifest)
+		}
+		if len(stale) > 0 {
+			sort.Strings(stale)
+			return fmt.Errorf("out of date in %s: %s (run machgen gen)", dir, strings.Join(stale, ", "))
+		}
+		return nil
+	}
+	for _, path := range write {
+		if err := root.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			return err
+		}
+		if err := replaceFile(root, path, files[path]); err != nil {
+			return err
+		}
+	}
+	for _, path := range remove {
+		if err := root.Remove(path); err != nil {
+			return err
+		}
+	}
+	if before == after {
+		return nil
+	}
+	return replaceFile(root, manifest, after)
+}

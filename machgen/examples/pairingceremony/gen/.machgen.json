@@ -1,0 +1,15 @@
+{
+  "cpp/pairingceremony.hpp": "b03755faf0259bab63718111e9d6999b5cef40b0addc714dad74a4b70f1d61cc",
+  "cpp/pairingceremony_conform.cpp": "765d64677cc8fb78b9dbb0a960e95905904050293d2fa298a6a917b57a78a155",
+  "docs/pairingceremony.md": "d804d276f7280375b72326fffb598152ee6190afe48b9111c84b3b43952849d7",
+  "go/pairingceremony/conform.go": "8b470119142e02a8b5bae3fbc9718896ff86573ec747ee469f5ff4f0871b16a9",
+  "go/pairingceremony/conform/main.go": "4657080ebabdaa2ee60d899157fcab27f037cd373bee3224a5e43bffe31a8800",
+  "go/pairingceremony/pairingceremony.go": "56ba8339b95d1118b7347ce56961ab2508bedad85ddea7ed786e57b92124891e",
+  "tla/InitiatorMachine.tla": "53166d91ccbe276503f1c0989ed9c802a16a83d247eb1baa7f5408926475056f",
+  "tla/PairingCeremonySystem.cfg": "b1b6ba16ed689bdadb242062d75a7394628db9e64277437f72bdfdf2df2d82ec",
+  "tla/PairingCeremonySystem.tla": "7188cb4139a70d60fdb58fbb3b37a6f40e027360ef49672855863a7697a0e515",
+  "tla/ResponderMachine.tla": "b461c910c91d2c712e4f619c056c095d38a577c1edadd4354bd19e188bc238ef",
+  "tla/StepTrace.cfg": "5ee1b213582e78cc11e568c4f6bdc72f382b125ee96c4bf4ecb052adb285033a",
+  "tla/StepTrace.tla": "093f60915efe9b13f34a84a6dca5189720e09ed79a218343e597ae08854eb966",
+  "tla/StepUncovered.tla": "387dbac1c5bd3af4cf01c0f7790ee2a6c7131a8ad5a7966966dd46e235522631"
+}

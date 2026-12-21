@@ -15,6 +15,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/marcelocantos/pigeon/machgen"
 	"github.com/marcelocantos/pigeon/machgen/pigeonconv"
@@ -37,6 +38,9 @@ func run(args []string) error {
 		check := fs.Bool("check", false, "write nothing; fail if any output is out of date")
 		fault := fs.String("fault", "", "seed a named fault in a generator (for testing the tests)")
 		fs.Parse(args[1:])
+		if *out == "" {
+			return fmt.Errorf("gen requires --out directory")
+		}
 		p, err := machgen.LoadProtocol(*spec)
 		if err != nil {
 			return err
@@ -52,6 +56,9 @@ func run(args []string) error {
 		in := fs.String("in", "", "a protocol written for pigeon's protogen")
 		out := fs.String("out", "", "the machgen description to write (its notes go beside it)")
 		fs.Parse(args[1:])
+		if !strings.HasSuffix(*out, ".yaml") {
+			return fmt.Errorf("specify --out file.yaml")
+		}
 		p, err := protocol.LoadYAML(*in)
 		if err != nil {
 			return err
