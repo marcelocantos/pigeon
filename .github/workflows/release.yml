@@ -198,7 +198,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         working-directory: dist
-        run: gh release upload --clobber "${VERSION}" pigeon-*.tar.gz SHA256SUMS
+        # This job has no checkout, so gh cannot find the repository from
+        # a git remote: name it, as the verify step below does.
+        run: gh release upload --clobber -R "${GITHUB_REPOSITORY}" "${VERSION}" pigeon-*.tar.gz SHA256SUMS
 
       # What a consumer does (README "Verifying a release"), against the
       # assets as published: checksums match and each file carries a
