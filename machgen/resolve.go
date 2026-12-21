@@ -78,6 +78,9 @@ func (m *Machine) expression(src string) (Expr, error) {
 }
 
 type resolver struct {
+	system                           bool
+	reads                            *int
+	budget                           *int
 	m                                *Machine
 	active                           map[string]bool
 	event                            string
@@ -92,6 +95,9 @@ func compatible(a, b string) bool { return a == b || a == "" && numeric(b) || b 
 var widths = map[string]int{"int": 31, "round": 64, "seq": 63, "u32": 32, "u16": 16, "u8": 8, "": 32}
 
 func (r resolver) check(src, want string) error {
+	// Bound operator expansion, including acyclic doubling chains.
+	remaining := maxExpressionNodes
+	r.budget = &remaining
 	e, err := r.m.expression(src)
 	if err != nil {
 		return err
@@ -107,7 +113,17 @@ func (r resolver) check(src, want string) error {
 	return nil
 }
 
+const maxExpressionNodes = 4096
+
 func (r resolver) infer(e Expr, want string) (string, error) {
+	if r.budget == nil {
+		remaining := maxExpressionNodes
+		r.budget = &remaining
+	}
+	*r.budget--
+	if *r.budget < 0 {
+		return "", fmt.Errorf("expression too large after expansion, simplify the operators")
+	}
 	m := r.m
 	switch x := e.(type) {
 	case Bool:
@@ -120,7 +136,31 @@ func (r resolver) infer(e Expr, want string) (string, error) {
 			return "", fmt.Errorf("literal %s out of range for %s", x.Text, want)
 		}
 		return "", nil
+	case Qual:
+		if r.system {
+			if role := m.proto.Machines.Values[x.Role]; role != nil {
+				if x.Field == "state" {
+					return "state", nil
+				}
+				if v, ok := role.Vars.Values[x.Field]; ok {
+					return v.Type, nil
+				}
+			}
+		}
 	case Name:
+		if r.system {
+			if x.Ident == "quiet" {
+				return "bool", nil
+			}
+			for _, role := range m.proto.machines() {
+				if role.hasState(x.Ident) {
+					return "state", nil
+				}
+				if c, ok := role.Constants.Values[x.Ident]; ok {
+					return r.infer(Num{c.Value()}, want)
+				}
+			}
+		}
 		if !r.initial {
 			if x.Ident == "state" && !r.derived || m.hasState(x.Ident) {
 				return "state", nil
@@ -169,6 +209,7 @@ func (r resolver) infer(e Expr, want string) (string, error) {
 			return r.infer(body, want)
 		}
 		if f, ok := m.Externs.Values[x.Ident]; ok && !r.initial && !r.derived && !r.property {
+			*r.reads++
 			return f.Type, nil
 		}
 	case Not:
@@ -184,11 +225,16 @@ func (r resolver) infer(e Expr, want string) (string, error) {
 		if arithmetic {
 			hint = want
 		}
+		before := *r.reads
 		a, err := r.infer(x.L, hint)
 		if err != nil {
 			return "", err
 		}
+		middle := *r.reads
 		b, err := r.infer(x.R, a)
+		if before != middle && middle != *r.reads && x.Op != "&&" && x.Op != "||" {
+			m.ordered[x] = true
+		}
 		if err != nil {
 			return "", err
 		}
@@ -217,11 +263,18 @@ func (r resolver) infer(e Expr, want string) (string, error) {
 			if a == "" {
 				return "", fmt.Errorf("give arithmetic a fixed-width operand")
 			}
+			if prev, ok := m.arithmetic[x]; ok && prev != a {
+				return "", fmt.Errorf("same arithmetic is used with widths %s and %s, use a typed variable", prev, a)
+			}
 			m.arithmetic[x] = a
 			return a, nil
 		}
 		if numeric(a) && a != "" {
 			for _, v := range []Expr{x.L, x.R} {
+				if k, ok := v.(Name); ok && m.Constants.Has(k.Ident) && k.Ident != "base_version" && k.Ident != "current_version" && (a == "u8" || a == "u16" || a == "seq" || a == "round") {
+					num, _ := strconv.ParseInt(m.Constants.Values[k.Ident].Value(), 10, 64)
+					m.domains[a] = append(m.domains[a], num)
+				}
 				if n, ok := v.(Num); ok {
 					num, _ := strconv.ParseInt(n.Text, 10, 64)
 					m.domains[a] = append(m.domains[a], num)
@@ -246,8 +299,25 @@ func (r resolver) infer(e Expr, want string) (string, error) {
 		if !compatible(a, b) {
 			return "", fmt.Errorf("different conditional types %s and %s", a, b)
 		}
-		if a == "" {
+		if a == "" && b != "" {
+			if _, err := r.infer(x.Then, b); err != nil {
+				return "", err
+			}
 			a = b
+		}
+		if b == "" && a != "" {
+			if _, err := r.infer(x.Else, a); err != nil {
+				return "", err
+			}
+		}
+		if a == "" {
+			a = want
+		}
+		if a != "" {
+			if prev := m.conditional[x]; prev != "" && prev != a {
+				return "", fmt.Errorf("conditional has conflicting widths %s and %s", prev, a)
+			}
+			m.conditional[x] = a
 		}
 		return a, nil
 	}
@@ -257,7 +327,9 @@ func (r resolver) infer(e Expr, want string) (string, error) {
 func (m *Machine) resolve() error {
 	m.resolved = map[string]Expr{}
 	m.domains = map[string][]int64{}
+	m.ordered = map[Binary]bool{}
 	m.arithmetic = map[Binary]string{}
+	m.conditional = map[Ternary]string{}
 	m.arguments = map[string]string{}
 	var transitions []string
 	for _, t := range m.Transitions {
@@ -293,13 +365,13 @@ func (m *Machine) resolve() error {
 		}
 		for _, a := range args.Keys {
 			typ := args.Values[a]
-			if camel(a) == "Kind" || typ != "text" && typ != "code" && typ != "bool" && typ != "u32" || typ == "code" && a != "code" || m.arguments[a] != "" && m.arguments[a] != typ {
+			if a == "code" && typ != "code" || camel(a) == "Kind" || typ != "text" && typ != "code" && typ != "bool" && typ != "u32" || typ == "code" && a != "code" || m.arguments[a] != "" && m.arguments[a] != typ {
 				return fmt.Errorf("command %s: use a consistent text, code, bool or u32 argument for %s", k, a)
 			}
 			m.arguments[a] = typ
 		}
 	}
-	r := resolver{m: m, active: map[string]bool{}}
+	r := resolver{reads: new(int), m: m, active: map[string]bool{}}
 	for _, k := range m.Operators.Keys {
 		if _, err := r.infer(Call{k}, ""); err != nil {
 			return fmt.Errorf("operator %s: %w", k, err)
@@ -332,6 +404,9 @@ func (m *Machine) resolve() error {
 	}
 	for _, k := range m.Externs.Keys {
 		x := m.Externs.Values[k]
+		if x.Mirrors != "" && m.Vars.Values[x.Mirrors].Type != x.Type {
+			return fmt.Errorf("extern %s: mirrors must name a variable of the same type", k)
+		}
 		if x.Type == "sym" && len(m.symbols()) == 0 {
 			return fmt.Errorf("extern %s: declare symbols", k)
 		}
@@ -366,7 +441,8 @@ func (r resolver) branch(b Branch) error {
 			return fmt.Errorf("guard: %w", err)
 		}
 	}
-	for _, list := range b.Outcomes.Values {
+	for _, key := range b.Outcomes.Keys {
+		list := b.Outcomes.Values[key]
 		for _, sub := range list {
 			if err := r.branch(sub); err != nil {
 				return err
@@ -382,7 +458,8 @@ func (r resolver) branch(b Branch) error {
 		return fmt.Errorf("use a valid log level and text without NUL")
 	}
 	for _, e := range b.Emits {
-		for a, v := range e.Args {
+		for _, a := range m.Commands.Values[e.Command].Args.Keys {
+			v := e.Args[a]
 			switch m.arguments[a] {
 			case "text":
 				if strings.ContainsRune(v, 0) {
@@ -403,12 +480,150 @@ func (r resolver) branch(b Branch) error {
 		return err
 	}
 	r.next = true
-	for _, s := range b.Sends {
-		for f, src := range s.Fields {
+	for i, s := range b.Sends {
+		for _, f := range m.proto.msgFields() {
+			src, ok := s.Fields[f]
+			if !ok {
+				continue
+			}
 			if err := r.check(src, m.proto.fieldType(f)); err != nil {
 				return fmt.Errorf("sends %s.%s: %w", s.Msg, f, err)
 			}
 		}
+		layout, err := m.sendFields(s)
+		if err != nil {
+			return err
+		}
+		for _, f := range layout {
+			if x, ok := f.Expr.(Ternary); ok {
+				m.conditional[x] = f.Type
+			}
+		}
+		b.Sends[i].layout = layout
+	}
+	return nil
+}
+
+// System expressions have qualified variables and no implicit current role.
+func (p *Protocol) resolveSystem() error {
+	s := p.System
+	if s.Network.Lose < 0 || s.Network.Duplicate < 0 || s.Network.Capacity < 0 {
+		return fmt.Errorf("system network: use nonnegative budgets")
+	}
+	if err := checkNames("environment", s.Environment.Keys, 0, false); err != nil {
+		return err
+	}
+	s.expressions = &Machine{proto: p, resolved: map[string]Expr{}, arithmetic: map[Binary]string{}, conditional: map[Ternary]string{}, domains: map[string][]int64{}}
+	r := resolver{reads: new(int), m: s.expressions, system: true}
+	for _, k := range s.Environment.Keys {
+		e := s.Environment.Values[k]
+		if e.Budget < 0 || e.Owed && e.When == "" {
+			return fmt.Errorf("environment %s: use nonnegative budgets and provide when for owed events", k)
+		}
+		if e.When != "" {
+			if err := r.check(e.When, "bool"); err != nil {
+				return fmt.Errorf("environment %s when: %w", k, err)
+			}
+		}
+		for f, src := range e.Fields {
+			if err := r.check(src, p.Machines.Values[e.To].Input.Values[f].Type); err != nil {
+				return fmt.Errorf("environment %s field %s: %w", k, f, err)
+			}
+		}
+	}
+	bounds := []Ordered[int]{s.Bounds}
+	var names []string
+	for _, prop := range s.Properties {
+		names = append(names, prop.Name)
+		if err := r.check(prop.Expr, "bool"); err != nil {
+			return fmt.Errorf("system property %s: %w", prop.Name, err)
+		}
+		bounds = append(bounds, prop.Within)
+	}
+	for _, limits := range bounds {
+		for _, key := range limits.Keys {
+			role, k, _ := strings.Cut(key, ".")
+			m := p.Machines.Values[role]
+			if m == nil || !m.Vars.Has(k) || !numeric(m.Vars.Values[k].Type) || limits.Values[key] < 0 {
+				return fmt.Errorf("system bounds: specify a numeric Role.variable and a nonnegative limit for %q", key)
+			}
+		}
+	}
+	return checkNames("properties", names, 0, false)
+}
+
+// Distinct source names can still collide after prefixes, case conversion
+// and implicit declarations. Check the package as a whole before printing.
+func (p *Protocol) namespace() error {
+	var names []string
+	names = append(names, "LogLevel", "LogInfo", "LogDebug", "LogWarn", "LogError")
+	if len(p.Messages.Keys) > 0 {
+		names = append(names, "Msg", "MsgType", "MsgNone")
+		for _, k := range p.Messages.Keys {
+			names = append(names, "Msg"+camel(k))
+		}
+	}
+	if p.hasWire() {
+		names = append(names, "Encode", "Decode", "NewerOffer")
+	}
+	if len(p.Symbols) > 0 {
+		names = append(names, "Sym")
+		for _, k := range p.Symbols {
+			names = append(names, "Sym"+camel(k))
+		}
+	}
+	for _, m := range p.machines() {
+		n := m.Name
+		for _, suffix := range []string{"State", "Event", "Transition", "Vars", "Input", "CmdKind", "Cmd", "Step", "Fx", "StepOf", "InitialVars", "InitialState", "TrNone", "Traced", "TraceRecord", "FromMessage"} {
+			names = append(names, n+suffix)
+		}
+		for _, k := range m.States {
+			names = append(names, n+k)
+		}
+		for _, k := range m.Derived.Keys {
+			names = append(names, n+camel(k))
+		}
+		for _, k := range m.Events.Keys {
+			names = append(names, n+"Ev"+camel(k))
+		}
+		for _, k := range m.Commands.Keys {
+			names = append(names, n+"Cmd"+camel(k))
+		}
+		for _, t := range m.Transitions {
+			names = append(names, n+"Tr"+camel(t.Name))
+		}
+		for _, k := range m.Effects.Keys {
+			names = append(names, n+camel(k)+"Outcome")
+			for _, o := range m.Effects.Values[k].Outcomes {
+				names = append(names, n+camel(k)+camel(o))
+			}
+		}
+		seen := map[string]bool{"state": true, "event": true, "msg": true, "next": true}
+		for _, k := range slices.Concat(m.States, m.symbols(), m.Constants.Keys, m.Vars.Keys) {
+			if seen[k] {
+				return fmt.Errorf("machine %s: rename ambiguous name %q", n, k)
+			}
+			seen[k] = true
+		}
+		for _, k := range m.Externs.Keys {
+			if m.Operators.Has(k) || k == "fx" || k == "ran" || k == "calls" {
+				return fmt.Errorf("machine %s: rename ambiguous extern %s", n, k)
+			}
+		}
+		var props []string
+		for _, prop := range m.Properties {
+			props = append(props, prop.Name)
+		}
+		if err := checkNames("properties", props, 0, false); err != nil {
+			return err
+		}
+	}
+	seen := map[string]bool{}
+	for _, k := range names {
+		if seen[k] {
+			return fmt.Errorf("generated name %s collides: rename one declaration", k)
+		}
+		seen[k] = true
 	}
 	return nil
 }

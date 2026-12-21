@@ -4,6 +4,7 @@
 package machgen
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"testing"
@@ -38,5 +39,35 @@ func TestOwnership(t *testing.T) {
 	}
 	if WriteOrCheck("", nil, false) == nil {
 		t.Error("missing --out")
+	}
+}
+
+func TestConcurrentFaults(t *testing.T) {
+	p, err := LoadProtocol("examples/rounds.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	normal, err := Generate(p, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fault := range []string{"cpp-le", "tla-ge", "go-drop-update", "cpp-wire-endian", "go-wire-since", ""} {
+		expected, err := Generate(p, Options{Fault: fault})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fault != "" && maps.Equal(normal, expected) {
+			t.Fatalf("fault %s had no effect", fault)
+		}
+		t.Run(fault, func(t *testing.T) {
+			t.Parallel()
+			got, err := Generate(p, Options{Fault: fault})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !maps.Equal(got, expected) {
+				t.Fatalf("fault %q leaked across calls", fault)
+			}
+		})
 	}
 }

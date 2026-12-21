@@ -82,8 +82,8 @@ machines:
   Source:
     states: [Ready]
     initial: Ready
-    vars: {n: {type: u32, initial: 0}, old: {type: u32, initial: 0}}
-    externs: {fresh: {type: u32}}
+    vars: {n: {type: u32, initial: 0}, old: {type: u32, initial: 0}, delta: {type: u32, initial: 0}}
+    externs: {fresh: {type: u32}, second: {type: u32}}
     events:
       tick:
         desc: |
@@ -96,7 +96,7 @@ machines:
         on: tick
         from: '*'
         to: same
-        updates: {n: 'take()', old: 'n - 1'}
+        updates: {delta: 'take() - second()', n: 'take()', old: 'n - 1'}
         emits: [{report: {text: "\x01A", value: 'fresh()'}}]
         log: {level: Info, text: "\x01A"}
         sends: [{number: {value: 'take()', valid: true}}]
@@ -123,11 +123,12 @@ messages:
 	files["go/edges/edges_test.go"] = `package edges
 import "testing"
 type counter uint32
+func(c *counter)Second()uint32{*c++;return uint32(*c)}
 func(c *counter)Fresh()uint32{*c++;return uint32(*c)}
 func TestStep(t *testing.T){
  var c counter
  step:=SourceStepOf(SourceInitialState,SourceInitialVars(),SourceEvTick,SourceInput{},&c)
- if c!=1||step.Vars.N!=1||step.Vars.Old!=0||step.Sends[0].Value!=1||step.Cmds[0].Value!=1||step.Log!="\x01A"||step.Cmds[0].Text!=step.Log{t.Fatal(step)}
+ if c!=2||step.Vars.Delta!=0||step.Vars.N!=1||step.Vars.Old!=0||step.Sends[0].Value!=1||step.Cmds[0].Value!=1||step.Log!="\x01A"||step.Cmds[0].Text!=step.Log{t.Fatal(step)}
  if _,ok:=Decode([]byte{1,1,0,0,0,2});ok{t.Fatal("bad bool")}
 }
 `
@@ -136,9 +137,9 @@ func TestStep(t *testing.T){
 using namespace edges;
 using namespace edges::machine;
 int main(){
- struct { unsigned n=0; unsigned fresh(){return ++n;} } fx;
+ struct { unsigned n=0; unsigned fresh(){return ++n;} unsigned second(){return ++n;} } fx;
  auto s=source_step(source_initial_state,{},SourceEvent::tick,{},fx);
- assert(fx.n==1 && s.vars.n==1 && s.vars.old==0 && s.sends[0].value==1 && s.cmds[0].value==1);
+ assert(fx.n==2 && s.vars.delta==0 && s.vars.n==1 && s.vars.old==0 && s.sends[0].value==1 && s.cmds[0].value==1);
  assert(std::string(s.log)=="\001A" && std::string(s.cmds[0].text)==s.log);
  const std::uint8_t invalid[]={1,1,0,0,0,2};
  assert(!decode(invalid,sizeof invalid));

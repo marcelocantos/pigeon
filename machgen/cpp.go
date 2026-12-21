@@ -66,8 +66,10 @@ func (s cppScope) Binary(op, l, r string) string {
 	}
 	return "(" + l + " " + op + " " + r + ")"
 }
-func (cppScope) Ternary(c, t, e string) string { return "(" + c + " ? " + t + " : " + e + ")" }
-func (cppScope) Bool(v bool) string            { return fmt.Sprint(v) }
+func (cppScope) Ternary(x Ternary, c, t, e string) string {
+	return "(" + c + " ? " + t + " : " + e + ")"
+}
+func (cppScope) Bool(v bool) string { return fmt.Sprint(v) }
 
 func (s cppScope) print(src string) (string, error) {
 	e, err := s.m.expression(src)
@@ -365,10 +367,7 @@ func emitCpp(m *Machine) (string, error) {
 			}
 		}
 		for _, send := range br.Sends {
-			fields, err := m.sendFields(send)
-			if err != nil {
-				return fmt.Errorf("transition %s send %s: %w", t.Name, send.Msg, err)
-			}
+			fields := send.layout
 			fmt.Fprintf(&b, "%sstep.sends.push_back(Msg{MsgType::%s", indent, send.Msg)
 			for _, f := range fields {
 				text, err := printExpr(f.Expr, cppSendScope{scope})
@@ -632,4 +631,14 @@ func (s cppSendScope) Next(field string) (string, error) {
 		return "", fmt.Errorf("unknown next.%s", field)
 	}
 	return "step.vars." + field, nil
+}
+
+// C++ does not specify which function argument is evaluated first.
+// Sequence two supplier reads explicitly, as in Go. && and || already
+// evaluate left to right, including short circuiting.
+func (s cppScope) orderedOperands(x Binary, l, r string) (string, bool) {
+	if s.m.legacy || !s.m.ordered[x] {
+		return "", false
+	}
+	return "([&]() { auto lhs = " + l + "; auto rhs = " + r + "; return " + s.arithmeticExpr(x, "lhs", "rhs") + "; }())", true
 }

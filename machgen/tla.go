@@ -88,7 +88,7 @@ func (s tlaScope) Binary(op, l, r string) string {
 	return "(" + l + " " + op + " " + r + ")"
 }
 
-func (tlaScope) Ternary(c, t, e string) string {
+func (tlaScope) Ternary(x Ternary, c, t, e string) string {
 	return "(IF " + c + " THEN " + t + " ELSE " + e + ")"
 }
 
@@ -798,10 +798,7 @@ func tlaSends(m *Machine, t Transition, br Branch, scope tlaScope) (string, erro
 	ss := tlaSendScope{scope, updates}
 	var out []string
 	for _, send := range br.Sends {
-		fields, err := m.sendFields(send)
-		if err != nil {
-			return "", fmt.Errorf("transition %s send %s: %w", t.Name, send.Msg, err)
-		}
+		fields := send.layout
 		parts := []string{fmt.Sprintf("type |-> %q", send.Msg)}
 		for _, f := range fields {
 			text, err := printExpr(f.Expr, ss)

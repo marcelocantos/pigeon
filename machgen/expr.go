@@ -262,7 +262,7 @@ type Scope interface {
 	Msg(field string) (string, error)
 	Not(x string) string
 	Binary(op, l, r string) string
-	Ternary(c, t, e string) string
+	Ternary(x Ternary, c, t, e string) string
 	Bool(v bool) string
 }
 
@@ -307,6 +307,13 @@ func printExpr(e Expr, s Scope) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if scope, ok := s.(interface {
+			orderedOperands(Binary, string, string) (string, bool)
+		}); ok {
+			if text, ordered := scope.orderedOperands(e, l, r); ordered {
+				return text, nil
+			}
+		}
 		if e.Op == "+" || e.Op == "-" {
 			if a, ok := s.(interface {
 				arithmeticExpr(Binary, string, string) string
@@ -328,7 +335,7 @@ func printExpr(e Expr, s Scope) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return s.Ternary(c, t, el), nil
+		return s.Ternary(e, c, t, el), nil
 	}
 	return "", fmt.Errorf("unknown expression node %T", e)
 }

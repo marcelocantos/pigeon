@@ -88,13 +88,15 @@ type Machine struct {
 	Desc    string   `yaml:"desc"`
 	// proto is the protocol this machine is a role of, or nil for a
 	// machine defined in a file of its own (sqlpipe's machines/*.yaml).
-	proto      *Protocol
-	legacy     bool
-	fault      string
-	arithmetic map[Binary]string
-	resolved   map[string]Expr
-	domains    map[string][]int64
-	arguments  map[string]string
+	proto       *Protocol
+	legacy      bool
+	fault       string
+	ordered     map[Binary]bool
+	arithmetic  map[Binary]string
+	conditional map[Ternary]string
+	resolved    map[string]Expr
+	domains     map[string][]int64
+	arguments   map[string]string
 }
 
 // Property is something the machine must do whatever its environment

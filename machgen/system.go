@@ -59,13 +59,16 @@ func (sysScope) Msg(field string) (string, error) {
 	return "", fmt.Errorf("a system expression cannot read msg.%s", field)
 }
 
-func (sysScope) Not(x string) string           { return tlaScope{}.Not(x) }
-func (sysScope) Binary(op, l, r string) string { return tlaScope{}.Binary(op, l, r) }
-func (sysScope) Ternary(c, t, e string) string { return tlaScope{}.Ternary(c, t, e) }
-func (sysScope) Bool(v bool) string            { return tlaScope{}.Bool(v) }
+func (sysScope) Not(x string) string                      { return tlaScope{}.Not(x) }
+func (sysScope) Binary(op, l, r string) string            { return tlaScope{}.Binary(op, l, r) }
+func (sysScope) Ternary(x Ternary, c, t, e string) string { return tlaScope{}.Ternary(x, c, t, e) }
+func (sysScope) Bool(v bool) string                       { return tlaScope{}.Bool(v) }
 
+func (s sysScope) arithmeticExpr(x Binary, l, r string) string {
+	return newTLAScope(s.p.System.expressions).arithmeticExpr(x, l, r)
+}
 func (s sysScope) print(src string) (string, error) {
-	e, err := parseExpr(src)
+	e, err := s.p.System.expressions.expression(src)
 	if err != nil {
 		return "", err
 	}

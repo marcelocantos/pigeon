@@ -28,137 +28,58 @@ var goTypes = map[string]string{
 
 type goPrinter struct {
 	m *Machine
-	// next, when set, makes `next.<var>` mean the variable after the
-	// step's updates (in a send).
-	next bool
 }
 
-// expr prints an expression and says what type it has: a definition
-// type, "bool", or "" for a number with no type of its own. Go has no
-// conditional expression and no implicit conversions, so the printer
-// has to know.
-func (g goPrinter) expr(e Expr, want string) (string, string, error) {
+// Each backend prints the same resolved expressions. Only Go needs an
+// immediately invoked function for a conditional expression.
+func (g goPrinter) Name(k string) (string, error) {
 	m := g.m
-	switch e := e.(type) {
-	case Num:
-		return e.Text, "", nil
-	case Bool:
-		return fmt.Sprint(e.Value), "bool", nil
-	case Name:
-		switch {
-		case e.Ident == "state":
-			return "state", "state", nil
-		case m.Vars.Has(e.Ident):
-			return "v." + camel(e.Ident), m.Vars.Values[e.Ident].Type, nil
-		case m.hasState(e.Ident):
-			return m.Name + e.Ident, "state", nil
-		case m.Constants.Has(e.Ident):
-			return m.Constants.Values[e.Ident].Value(), "", nil
-		case m.hasSymbol(e.Ident):
-			return "Sym" + camel(e.Ident), "sym", nil
-		}
-		return "", "", fmt.Errorf("unknown name %q", e.Ident)
-	case Call:
-		if op, ok := m.Operators.Values[e.Ident]; ok {
-			parsed, err := m.expression(op.Expr)
-			if err != nil {
-				return "", "", err
-			}
-			text, typ, err := g.expr(parsed, want)
-			return "(" + text + ")", typ, err
-		}
-		if x, ok := m.Externs.Values[e.Ident]; ok {
-			return "read" + camel(e.Ident) + "()", x.Type, nil
-		}
-		return "", "", fmt.Errorf("unknown operator or extern %q", e.Ident)
-	case MsgRef:
-		f, ok := m.Input.Values[e.Field]
-		if !ok {
-			return "", "", fmt.Errorf("unknown input field msg.%s", e.Field)
-		}
-		return "msg." + camel(e.Field), f.Type, nil
-	case NextRef:
-		if !g.next || !m.Vars.Has(e.Field) {
-			return "", "", fmt.Errorf("next.%s is not meaningful here", e.Field)
-		}
-		return "step.Vars." + camel(e.Field), m.Vars.Values[e.Field].Type, nil
-	case Not:
-		x, _, err := g.expr(e.X, "bool")
-		return "!(" + x + ")", "bool", err
-	case Binary:
-		sub := ""
-		if e.Op == "+" || e.Op == "-" {
-			sub = want
-		}
-		l, lt, err := g.expr(e.L, sub)
-		if err != nil {
-			return "", "", err
-		}
-		r, rt, err := g.expr(e.R, sub)
-		if err != nil {
-			return "", "", err
-		}
-		typ := "bool"
-		if e.Op == "+" || e.Op == "-" {
-			typ = lt
-			if typ == "" {
-				typ = rt
-			}
-		}
-		if t := m.arithmetic[e]; t != "" {
-			return arithmeticName(e.Op, t) + "(" + l + ", " + r + ")", t, nil
-		}
-		return "(" + l + " " + e.Op + " " + r + ")", typ, nil
-	case Ternary:
-		c, _, err := g.expr(e.Cond, "bool")
-		if err != nil {
-			return "", "", err
-		}
-		t, tt, err := g.expr(e.Then, want)
-		if err != nil {
-			return "", "", err
-		}
-		el, et, err := g.expr(e.Else, want)
-		if err != nil {
-			return "", "", err
-		}
-		typ := tt
-		if typ == "" {
-			typ = et
-		}
-		if typ == "" {
-			typ = want
-		}
-		if typ == "" {
-			typ = "int"
-		}
-		gotype := goTypes[typ]
-		if typ == "state" {
-			gotype = m.Name + "State"
-		}
-		return fmt.Sprintf("func() %s {\n\t\tif %s {\n\t\t\treturn %s\n\t\t}\n\t\treturn %s\n\t}()", gotype, c, t, el), typ, nil
+	switch {
+	case k == "state":
+		return "state", nil
+	case m.Vars.Has(k):
+		return "v." + camel(k), nil
+	case m.hasState(k):
+		return m.Name + k, nil
+	case m.Constants.Has(k):
+		return m.Constants.Values[k].Value(), nil
+	default:
+		return "Sym" + camel(k), nil
 	}
-	return "", "", fmt.Errorf("unknown expression node %T", e)
+}
+func (g goPrinter) Call(k string) (string, error) {
+	if op, ok := g.m.Operators.Values[k]; ok {
+		body, err := printExpr(g.m.resolved[op.Expr], g)
+		return "(" + body + ")", err
+	}
+	return "read" + camel(k) + "()", nil
+}
+func (g goPrinter) Next(k string) (string, error) { return "step.Vars." + camel(k), nil }
+func (g goPrinter) Msg(k string) (string, error)  { return "msg." + camel(k), nil }
+func (goPrinter) Not(x string) string             { return "!(" + x + ")" }
+func (goPrinter) Bool(v bool) string              { return fmt.Sprint(v) }
+func (goPrinter) Binary(op, l, r string) string   { return "(" + l + " " + op + " " + r + ")" }
+func (g goPrinter) arithmeticExpr(x Binary, l, r string) string {
+	return arithmeticName(x.Op, g.m.arithmetic[x]) + "(" + l + ", " + r + ")"
+}
+func (g goPrinter) Ternary(x Ternary, c, t, el string) string {
+	typ := g.m.conditional[x]
+	gotype := goTypes[typ]
+	if typ == "state" {
+		gotype = g.m.Name + "State"
+	}
+	if typ == "" {
+		gotype = "int32"
+	}
+	return fmt.Sprintf("func() %s {\n\t\tif %s {\n\t\t\treturn %s\n\t\t}\n\t\treturn %s\n\t}()", gotype, c, t, el)
 }
 
-// as prints an expression as a value of one definition type.
-func (g goPrinter) as(src string, typ string) (string, error) {
-	e, err := g.m.expression(src)
-	if err != nil {
-		return "", err
-	}
-	return g.asExpr(e, typ)
+func (g goPrinter) as(src string) (string, error) {
+	return g.asExpr(g.m.resolved[src])
 }
-
-func (g goPrinter) asExpr(e Expr, typ string) (string, error) {
-	text, got, err := g.expr(e, typ)
-	if err != nil {
-		return "", err
-	}
-	if got != "" && got != typ && typ != "bool" {
-		return goTypes[typ] + "(" + text + ")", nil
-	}
-	return stripOuterParens(text), nil
+func (g goPrinter) asExpr(e Expr) (string, error) {
+	text, err := printExpr(e, g)
+	return stripOuterParens(text), err
 }
 
 func goEnum(b *strings.Builder, typ, prefix string, names []string, descs []string) {
@@ -453,7 +374,7 @@ func emitGoMachine(b *strings.Builder, m *Machine) error {
 	}
 	fmt.Fprintf(b, "}\n\nfunc %sInitialVars() %sVars {\n\treturn %sVars{\n", n, n, n)
 	for _, name := range m.Vars.Keys {
-		text, err := g.as(m.Vars.Values[name].Initial, m.Vars.Values[name].Type)
+		text, err := g.as(m.Vars.Values[name].Initial)
 		if err != nil {
 			return fmt.Errorf("var %s initial: %w", name, err)
 		}
@@ -463,7 +384,7 @@ func emitGoMachine(b *strings.Builder, m *Machine) error {
 
 	for _, name := range m.Derived.Keys {
 		d := m.Derived.Values[name]
-		text, err := g.as(d.Expr, d.Type)
+		text, err := g.as(d.Expr)
 		if err != nil {
 			return fmt.Errorf("derived %s: %w", name, err)
 		}
@@ -554,7 +475,7 @@ func emitGoMachine(b *strings.Builder, m *Machine) error {
 			if m.fault == "go-drop-update" && i == 0 {
 				continue
 			}
-			text, err := g.as(br.Updates.Values[name], m.Vars.Values[name].Type)
+			text, err := g.as(br.Updates.Values[name])
 			if err != nil {
 				return fmt.Errorf("transition %s update %s: %w", t.Name, name, err)
 			}
@@ -567,7 +488,7 @@ func emitGoMachine(b *strings.Builder, m *Machine) error {
 					if typ := m.arguments[a]; typ == "text" || typ == "code" {
 						fmt.Fprintf(b, ", %s: %q", camel(a), value)
 					} else {
-						text, err := g.as(value, typ)
+						text, err := g.as(value)
 						if err != nil {
 							return err
 						}
@@ -578,13 +499,10 @@ func emitGoMachine(b *strings.Builder, m *Machine) error {
 			b.WriteString("})\n")
 		}
 		for _, send := range br.Sends {
-			fields, err := m.sendFields(send)
-			if err != nil {
-				return fmt.Errorf("transition %s send %s: %w", t.Name, send.Msg, err)
-			}
+			fields := send.layout
 			fmt.Fprintf(b, "%sstep.Sends = append(step.Sends, Msg{Type: Msg%s", indent, camel(send.Msg))
 			for _, f := range fields {
-				text, err := goPrinter{m: m, next: true}.asExpr(f.Expr, f.Type)
+				text, err := g.asExpr(f.Expr)
 				if err != nil {
 					return fmt.Errorf("transition %s send %s.%s: %w", t.Name, send.Msg, f.Name, err)
 				}
@@ -610,7 +528,7 @@ func emitGoMachine(b *strings.Builder, m *Machine) error {
 			for _, sub := range br.Outcomes.Values[key] {
 				in := indent + "\t"
 				if sub.Guard != "" {
-					text, err := g.as(sub.Guard, "bool")
+					text, err := g.as(sub.Guard)
 					if err != nil {
 						return fmt.Errorf("transition %s guard: %w", t.Name, err)
 					}
@@ -642,7 +560,7 @@ func emitGoMachine(b *strings.Builder, m *Machine) error {
 				conds = append(conds, "("+strings.Join(states, " || ")+")")
 			}
 			if t.Guard != "" {
-				text, err := g.as(t.Guard, "bool")
+				text, err := g.as(t.Guard)
 				if err != nil {
 					return fmt.Errorf("transition %s guard: %w", t.Name, err)
 				}

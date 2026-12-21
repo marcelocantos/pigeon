@@ -127,7 +127,7 @@ func (m *Machine) randomDomain(typ string, nonzero bool) []int64 {
 		}
 		return out
 	case "u8":
-		if m.proto != nil && m.proto.Versions != nil {
+		if m.proto != nil && m.proto.Versions != nil && len(m.domains[typ]) == 0 {
 			v := m.proto.Versions
 			var out []int64
 			for i := v.Base; i <= v.Current; i++ {
@@ -140,9 +140,9 @@ func (m *Machine) randomDomain(typ string, nonzero bool) []int64 {
 	if typ == "seq" {
 		out = append(out, -1)
 	}
-	if typ == "u32" || typ == "int" {
+	if typ == "u32" || typ == "int" || typ == "u8" && m.proto != nil && m.proto.Versions != nil {
 		for _, k := range m.Constants.Keys {
-			if m.proto != nil && m.proto.Versions != nil && (k == "base_version" || k == "current_version") {
+			if typ != "u8" && m.proto != nil && m.proto.Versions != nil && (k == "base_version" || k == "current_version") {
 				continue
 			}
 			var n int64
