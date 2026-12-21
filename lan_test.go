@@ -155,8 +155,22 @@ func TestLANUnverifiedConnectionClosedAtDeadline(t *testing.T) {
 	requireClosed(t, silent, limit, "a connection that opened no stream")
 	requireClosed(t, noMessage, limit, "a stream that stopped inside the length")
 	requireClosed(t, noBody, limit, "a message that stopped after its length")
-	if n := lan.unverified.n.Load(); n != 0 {
-		t.Fatalf("unverified connections still counted: %d", n)
+	requireNoUnverified(t, lan, "the connections were closed")
+}
+
+// requireNoUnverified waits for the server to hold no unverified slots. A
+// peer sees its connection closed when the server sends the close, and the
+// server's handler gives the slot back only when it returns, a moment
+// later: reading the count the instant the peer sees the close fails on a
+// slow runner.
+func requireNoUnverified(t *testing.T, lan *LANServer, after string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for lan.unverified.n.Load() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("unverified connections still counted after %s: %d", after, lan.unverified.n.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -241,9 +255,7 @@ func TestLANUnverifiedConnectionCap(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("the LAN server did not verify the real client")
 	}
-	if n := lan.unverified.n.Load(); n != 0 {
-		t.Fatalf("a verified connection still holds an unverified slot: %d", n)
-	}
+	requireNoUnverified(t, lan, "the client was verified")
 }
 
 // A verified connection the session does not take (it has ended, or is
