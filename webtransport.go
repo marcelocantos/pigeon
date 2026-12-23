@@ -130,13 +130,28 @@ func (s *wtSession) Close() error {
 // bearerToken extracts a relay credential from a WebTransport upgrade
 // request: the "Bearer " Authorization header, or failing that the
 // ?token= query parameter. Returns "" when neither is present.
+//
+// The query form is deprecated: a URL is logged by proxies, load
+// balancers and browsers' histories, so a token in it leaks. It still
+// works for clients that have nothing else, and says so (once, never
+// with the token) in the relay's log.
 func bearerToken(r *http.Request) string {
 	const prefix = "Bearer "
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, prefix) {
 		return h[len(prefix):]
 	}
-	return r.URL.Query().Get("token")
+	token := r.URL.Query().Get("token")
+	if token != "" {
+		queryTokenWarning.Do(func() {
+			slog.Warn("pigeon: a relay token was sent in the URL (?token=), which proxies and logs keep; send it in the Authorization header (Bearer) instead. The query form is deprecated")
+		})
+	}
+	return token
 }
+
+// queryTokenWarning says the deprecation once a process, so a client
+// that cannot change cannot fill the relay's log.
+var queryTokenWarning sync.Once
 
 // generateID generates a random 128-bit instance ID as a hex string.
 func generateID() string {
