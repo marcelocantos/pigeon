@@ -482,3 +482,38 @@ func TestRelayAuthVector(t *testing.T) {
 		}
 	}
 }
+
+// The register ack for a requested ID is that ID and nothing else; a relay
+// that names another is refused, and the backend adopts nothing (P2).
+func TestRegisterAckMustEqualTheRequestedID(t *testing.T) {
+	const id = "0123456789abcdef0123456789abcdef"
+	got, capability, err := splitRegisterAck([]byte(id), id)
+	if err != nil || got != id || capability != nil {
+		t.Fatalf("the requested ID: %q %v %v", got, capability, err)
+	}
+	for name, ack := range map[string]string{
+		"another ID": "ffffffffffffffffffffffffffffffff",
+		"a prefix":   id[:len(id)-1],
+		"a suffix":   id + "0",
+		"empty":      "",
+	} {
+		if got, _, err := splitRegisterAck([]byte(ack), id); err == nil || got != "" {
+			t.Errorf("%s: adopted %q (%v)", name, got, err)
+		}
+	}
+	// A relay-assigned ID is still taken from the ack, with its capability.
+	assigned := append([]byte(id), make([]byte, listenCapabilitySize)...)
+	if got, capability, err := splitRegisterAck(assigned, ""); err != nil || got != id || len(capability) != listenCapabilitySize {
+		t.Errorf("an assigned ID: %q %d %v", got, len(capability), err)
+	}
+}
+
+// The listen ack echoes the ID that was asked for (P2, the same class).
+func TestListenAckMustEqualTheRequestedID(t *testing.T) {
+	const id = "0123456789abcdef0123456789abcdef"
+	for ack, ok := range map[string]bool{id: true, "ffffffffffffffffffffffffffffffff": false, id[:31]: false, id + "0": false, "": false} {
+		if err := checkListenAck([]byte(ack), id); (err == nil) != ok {
+			t.Errorf("ack %q: %v, accepted = %v", ack, err, ok)
+		}
+	}
+}

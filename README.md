@@ -584,7 +584,7 @@ WebTransport; the same greeting selects the role.
 | `--cert-out` | — | Write the generated self-signed certificate (PEM) to this file, for clients to trust explicitly ([Relay TLS](#relay-tls)) |
 | `--cert-san` | — | Comma-separated extra IP addresses / DNS names for the generated self-signed certificate (it always names `localhost` and the loopback addresses), e.g. the LAN address a device dials |
 | `--lan` | — | Start a LAN QUIC listener at this address (dev convenience). App backends pass `NewLANServer` via `RegisterArgs.LAN` for automatic upgrade (see [LAN Upgrade](#lan-upgrade)). |
-| `PIGEON_TOKEN` | — | Bearer token required for backend registration; open if unset. Wires through the default `BearerTokenAuth` verifier; replace with any custom `pigeon.Auth` for more complex admission policies. | <!-- claim: bearer-token-gates-registration -->
+| `PIGEON_TOKEN` | — | Bearer token required for backend registration; open if unset. Wires through the default `BearerTokenAuth` verifier; replace with any custom `pigeon.Auth` for more complex admission policies. Send the token in the `Authorization: Bearer` header; the `?token=` query form still works but is deprecated (URLs are logged by proxies) and the relay logs a warning when it sees one. | <!-- claim: bearer-token-gates-registration -->
 | `--greeting-timeout` | `10s` | Time a new connection has to send its greeting (at most 4 KiB) |
 | `--first-message-timeout` | `10s` | Time a client matched to a backend listen has to send its first message |
 | `--max-handshaking` | `256` | Connections allowed in the greeting or key-proof phase at once |

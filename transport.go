@@ -5,6 +5,7 @@ package pigeon
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -224,8 +225,18 @@ func listenHandshake(stream io.ReadWriter, instanceID string, c Config, cred rel
 	if err := answerRelayChallenge(stream, relayAuthRoleListen, instanceID, cred, binding); err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
-	if _, err := readMessage(stream); err != nil {
+	ack, err := readMessage(stream)
+	if err != nil {
 		return fmt.Errorf("listen: read ack: %w", err)
+	}
+	return checkListenAck(ack, instanceID)
+}
+
+// checkListenAck refuses a listen ack that is not the ID the listen asked
+// for: the relay echoes it, and only it.
+func checkListenAck(ack []byte, instanceID string) error {
+	if subtle.ConstantTimeCompare(ack, []byte(instanceID)) != 1 {
+		return fmt.Errorf("listen: ack names a different instance ID than the one requested")
 	}
 	return nil
 }

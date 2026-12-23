@@ -338,11 +338,16 @@ func answerRelayChallenge(rw io.ReadWriter, role byte, instanceID string, cred r
 }
 
 // splitRegisterAck parses the register ack. For a requested ID the ack
-// is the ID alone. For a relay-assigned ID (requestedID empty) it is
+// is that ID alone, and anything else is refused: a relay that names
+// another ID would have this backend believe it holds an identity it
+// did not ask for. For a relay-assigned ID (requestedID empty) it is
 // the ID followed by the listen capability.
 func splitRegisterAck(ack []byte, requestedID string) (string, []byte, error) {
 	if requestedID != "" {
-		return string(ack), nil, nil
+		if subtle.ConstantTimeCompare(ack, []byte(requestedID)) != 1 {
+			return "", nil, errors.New("register ack names a different instance ID than the one requested")
+		}
+		return requestedID, nil, nil
 	}
 	if len(ack) <= listenCapabilitySize {
 		return "", nil, fmt.Errorf("register ack is %d bytes, too short for an ID and a %d-byte listen capability", len(ack), listenCapabilitySize)

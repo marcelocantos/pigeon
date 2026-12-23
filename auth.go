@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/quic-go/quic-go"
@@ -104,7 +105,10 @@ func BearerTokenAuth(token string) Auth {
 
 // MutualTLSAuth returns an Auth that requires the peer to have
 // presented a client certificate signed by one of the roots in pool
-// during the TLS handshake.
+// during the TLS handshake, directly or through the intermediates it
+// sent after its own certificate. The certificate must be one for
+// client authentication (extended key usage clientAuth, or none):
+// a server certificate from the same CA is not a credential.
 //
 // The caller is responsible for configuring tls.Config.ClientAuth
 // (e.g. tls.RequireAndVerifyClientCert) and tls.Config.ClientCAs on
@@ -116,8 +120,17 @@ func MutualTLSAuth(pool *x509.CertPool) Auth {
 			if req.TLS == nil || len(req.TLS.PeerCertificates) == 0 {
 				return ErrUnauthorized
 			}
-			if _, err := req.TLS.PeerCertificates[0].Verify(x509.VerifyOptions{Roots: pool}); err != nil {
-				return err
+			peer := req.TLS.PeerCertificates
+			intermediates := x509.NewCertPool()
+			for _, c := range peer[1:] {
+				intermediates.AddCert(c)
+			}
+			if _, err := peer[0].Verify(x509.VerifyOptions{
+				Roots:         pool,
+				Intermediates: intermediates,
+				KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+			}); err != nil {
+				return fmt.Errorf("%w: %w", ErrUnauthorized, err)
 			}
 			return nil
 		},
