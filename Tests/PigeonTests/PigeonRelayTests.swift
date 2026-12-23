@@ -79,6 +79,9 @@ final class PigeonRelayTests: XCTestCase {
             "ffffffffffffffffffffffffffffffff",
             String(id.dropLast()),
             id + "0",
+            // Longer by a multiple of 256: the lengths agree in their low eight bits.
+            id + String(repeating: "0", count: 256),
+            id + String(repeating: "x", count: 512),
             "",
         ]
         for ack in refused {

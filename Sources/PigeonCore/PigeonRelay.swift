@@ -515,7 +515,9 @@ internal func decodeLengthPrefix(_ data: Data) -> UInt32 {
 func checkListenAck(_ ack: Data, instanceID: String) throws {
     let want = Array(instanceID.utf8)
     let got = Array(ack)
-    var diff = UInt8(truncatingIfNeeded: got.count ^ want.count)
+    // The lengths are compared whole: an xor cut to eight bits agrees for an
+    // ack longer by any multiple of 256 bytes.
+    var diff: UInt8 = got.count == want.count ? 0 : 1
     for i in 0..<min(got.count, want.count) {
         diff |= got[i] ^ want[i]
     }
