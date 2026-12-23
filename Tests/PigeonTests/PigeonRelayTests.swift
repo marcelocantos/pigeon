@@ -68,6 +68,30 @@ final class PigeonRelayTests: XCTestCase {
         }
     }
 
+    // MARK: - Listen ack (P2)
+
+    /// The listen ack echoes the ID that was asked for; another ID, a prefix, a
+    /// longer one and an empty one are refused, as Go and C refuse them.
+    func testListenAckMustEqualTheRequestedID() throws {
+        let id = "0123456789abcdef0123456789abcdef"
+        XCTAssertNoThrow(try checkListenAck(Data(id.utf8), instanceID: id))
+        let refused = [
+            "ffffffffffffffffffffffffffffffff",
+            String(id.dropLast()),
+            id + "0",
+            "",
+        ]
+        for ack in refused {
+            XCTAssertThrowsError(try checkListenAck(Data(ack.utf8), instanceID: id), "ack \(ack)") { error in
+                guard case PigeonRelayError.handshakeFailed = error else {
+                    return XCTFail("wrong error \(error)")
+                }
+            }
+        }
+        // A request with no ID names nothing an ack could echo.
+        XCTAssertThrowsError(try checkListenAck(Data(), instanceID: ""))
+    }
+
     // MARK: - Relay greeting construction (T45)
     //
     // Greetings now go through the protogen-generated PigeonWire

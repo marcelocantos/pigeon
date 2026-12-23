@@ -185,8 +185,17 @@ public final class PigeonConn: @unchecked Sendable {
         try await writeMessage(conn, listenCapability)
 
         // The relay acks the listen greeting (echoing the instance ID)
-        // once the slot is parked.
-        _ = try await readMessage(conn)
+        // once the slot is parked. An ack that names another ID is refused,
+        // as the Go and C clients refuse it: a relay that answers a listen
+        // for one instance with another's would have this one believe it is
+        // parked where it did not ask to be.
+        let ack = try await readMessage(conn)
+        do {
+            try checkListenAck(ack, instanceID: instanceID)
+        } catch {
+            conn.cancel()
+            throw error
+        }
 
         let pigeonConn = PigeonConn(connection: conn, queue: queue, instanceID: instanceID)
         pigeonConn.startDatagramReceiver()
@@ -498,3 +507,19 @@ internal func decodeLengthPrefix(_ data: Data) -> UInt32 {
 // register / listen / connect static methods above.
 
 #endif
+
+/// checkListenAck is the listen ack, which must be the instance ID that was
+/// asked for and nothing else (P2: the same check the Go and C clients make).
+/// The comparison is constant-time: the ack comes from the relay, but the ID
+/// may be a bearer of a listen.
+func checkListenAck(_ ack: Data, instanceID: String) throws {
+    let want = Array(instanceID.utf8)
+    let got = Array(ack)
+    var diff = UInt8(truncatingIfNeeded: got.count ^ want.count)
+    for i in 0..<min(got.count, want.count) {
+        diff |= got[i] ^ want[i]
+    }
+    guard diff == 0, !want.isEmpty else {
+        throw PigeonRelayError.handshakeFailed("listen ack names a different instance ID than the one requested")
+    }
+}
