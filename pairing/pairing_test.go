@@ -246,10 +246,16 @@ func TestExpiredTokenFailsOnBothSides(t *testing.T) {
 
 func startTestRelay(t *testing.T) string {
 	t.Helper()
+	return startTestRelayAuth(t, pigeon.Auth{})
+}
+
+// startTestRelayAuth is startTestRelay with the relay gated by auth.
+func startTestRelayAuth(t *testing.T, auth pigeon.Auth) string {
+	t.Helper()
 	cert := selfSignedCert(t)
 	tlsCfg := &tls.Config{Certificates: []tls.Certificate{cert}}
 
-	wtSrv, err := pigeon.NewWebTransportServer("127.0.0.1:0", tlsCfg, pigeon.Auth{})
+	wtSrv, err := pigeon.NewWebTransportServer("127.0.0.1:0", tlsCfg, auth)
 	if err != nil {
 		t.Fatalf("wt server: %v", err)
 	}
@@ -259,7 +265,7 @@ func startTestRelay(t *testing.T) string {
 		t.Fatalf("listen udp: %v", err)
 	}
 	port := udpConn.LocalAddr().(*net.UDPAddr).Port
-	qSrv := pigeon.NewQUICServer(fmt.Sprintf("127.0.0.1:%d", port), tlsCfg, pigeon.Auth{}, wtSrv.Hub())
+	qSrv := pigeon.NewQUICServer(fmt.Sprintf("127.0.0.1:%d", port), tlsCfg, auth, wtSrv.Hub())
 	go qSrv.ServeWithTLS(udpConn, tlsCfg)
 	t.Cleanup(func() {
 		_ = qSrv.Close()

@@ -100,6 +100,12 @@ type Args struct {
 	// hostname check (🎯T72.2).
 	TLS *tls.Config
 
+	// Token is the relay registration token, as pigeon.RegisterArgs.Token.
+	// Every ceremony's register and listen greetings carry it, so a relay
+	// that requires one (BearerTokenAuth) admits the pairing; empty sends
+	// none. Not part of the pairing token shown to the initiator.
+	Token string
+
 	// TokenTTL is how long each token stays valid; zero means
 	// DefaultTokenTTL.
 	TokenTTL time.Duration
@@ -176,6 +182,7 @@ func (p *Pairer) Accept(ctx context.Context) (*Ceremony, error) {
 	listener, err := pigeon.ListenPairing(ctx, &pigeon.PairingListenArgs{
 		Relay: p.args.Relay,
 		TLS:   p.args.TLS,
+		Token: p.args.Token,
 		Admit: cer.admit,
 	})
 	if err != nil {

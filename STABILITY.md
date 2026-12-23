@@ -551,7 +551,7 @@ records and code run in the C core via cwire. Records are
 const DefaultTokenTTL = 5 * time.Minute
 var ErrRejected, ErrTokenExpired, ErrTokenUsed, ErrHandshake, ErrNoCode, ErrDecided, ErrClosed error
 
-type Args struct { Relay string; Identity crypto.Identity; TLS *tls.Config; TokenTTL time.Duration }
+type Args struct { Relay string; Identity crypto.Identity; TLS *tls.Config; Token string; TokenTTL time.Duration }
 type InitiateArgs struct { Rendezvous string; Identity crypto.Identity; TLS *tls.Config }
 
 type Pairer struct { /* unexported fields */ }
