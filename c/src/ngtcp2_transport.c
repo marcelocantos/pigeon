@@ -1751,7 +1751,7 @@ static int read_greeting_ack(pigeon_ngtcp2_transport *t)
             // Adopting another would have this backend believe it holds an
             // identity it did not ask for (scan 2026-12-23, P2).
             if (plen != strlen(t->instance_id) ||
-                memcmp(payload, t->instance_id, plen) != 0) {
+                sodium_memcmp(payload, t->instance_id, plen) != 0) {
                 set_error(t, "register ack names a different instance ID");
                 return -1;
             }
@@ -1788,7 +1788,7 @@ static int read_greeting_ack(pigeon_ngtcp2_transport *t)
     }
     if (t->role == PIGEON_ROLE_LISTEN &&
         (plen != strlen(t->instance_id) ||
-         memcmp(payload, t->instance_id, plen) != 0)) {
+         sodium_memcmp(payload, t->instance_id, plen) != 0)) {
         // The relay echoes the ID the listen asked for, and only that.
         set_error(t, "listen ack names a different instance ID");
         return -1;

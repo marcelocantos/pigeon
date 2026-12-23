@@ -4,4 +4,4 @@
 // directory (dist/, c/src, c/include) and of c/vendor/pins.txt. Go's
 // build cache hashes this file, so the cached build of this package is
 // discarded when the C core changes. See internal/cgostamp.
-#define PIGEON_CGO_SOURCES_SHA256 "c20a2da053621e8b1bb987ff0345d8958b9184f9f12f0e5c6213b75216dbbd05"
+#define PIGEON_CGO_SOURCES_SHA256 "6df9bc4ae5be57a4c12ac7d5f4b8eb5f7e76b23b608d0f242e6966b67c31d4da"
