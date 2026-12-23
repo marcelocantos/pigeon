@@ -467,6 +467,55 @@ static void check_close_answered(void)
     seam_free(t);
 }
 
+// The relay's greeting ack names the ID the backend asked for, and only
+// that one (scan 2026-12-23, P2): a register or listen whose ack is another
+// ID fails and adopts nothing; a relay-assigned ID is still adopted.
+static int ack_read(pigeon_role role, const char *asked, const uint8_t *ack, size_t n,
+                    char *adopted, size_t adopted_cap)
+{
+    pigeon_ngtcp2_transport *t = seam_new();
+    t->stream_id = 0;
+    bind_primary(t);
+    t->role = role;
+    snprintf(t->instance_id, sizeof(t->instance_id), "%s", asked);
+    uint8_t frame[256];
+    frame[0] = 0; frame[1] = 0; frame[2] = (uint8_t)(n >> 8); frame[3] = (uint8_t)n;
+    memcpy(frame + 4, ack, n);
+    deliver(t, 0, frame, 4 + n, false);
+    int rv = read_greeting_ack(t);
+    snprintf(adopted, adopted_cap, "%s", t->instance_id);
+    seam_free(t);
+    return rv;
+}
+
+static void check_greeting_ack(void)
+{
+    char got[128];
+    const uint8_t mine[] = "abcdef0123456789abcdef0123456789";
+    const uint8_t other[] = "ffffff0123456789abcdef0123456789";
+    const char *want = "abcdef0123456789abcdef0123456789";
+    size_t n = sizeof(mine) - 1;
+    // Register with a requested ID: the same ID, and only that, is accepted.
+    CHECK(ack_read(PIGEON_ROLE_REGISTER, want, mine, n, got, sizeof(got)) == 0 && strcmp(got, want) == 0);
+    CHECK(ack_read(PIGEON_ROLE_REGISTER, want, other, n, got, sizeof(got)) == -1 && strcmp(got, want) == 0);
+    CHECK(ack_read(PIGEON_ROLE_REGISTER, want, mine, n - 1, got, sizeof(got)) == -1);  // shorter
+    CHECK(ack_read(PIGEON_ROLE_REGISTER, want, other, 0, got, sizeof(got)) == -1);     // empty
+    uint8_t longer[64];
+    memcpy(longer, mine, n);
+    longer[n] = 'x';
+    CHECK(ack_read(PIGEON_ROLE_REGISTER, want, longer, n + 1, got, sizeof(got)) == -1); // longer
+    // A relay-assigned ID (none requested) is the ID and then the capability.
+    uint8_t assigned[40 + PIGEON_LISTEN_CAPABILITY_LEN];
+    memset(assigned, 0xAB, sizeof(assigned));
+    memcpy(assigned, mine, n);
+    CHECK(ack_read(PIGEON_ROLE_REGISTER, "", assigned, n + PIGEON_LISTEN_CAPABILITY_LEN, got, sizeof(got)) == 0
+          && strcmp(got, want) == 0);
+    // Listen: the relay echoes the ID asked for.
+    CHECK(ack_read(PIGEON_ROLE_LISTEN, want, mine, n, got, sizeof(got)) == 0);
+    CHECK(ack_read(PIGEON_ROLE_LISTEN, want, other, n, got, sizeof(got)) == -1);
+    CHECK(ack_read(PIGEON_ROLE_LISTEN, want, mine, n - 1, got, sizeof(got)) == -1);
+}
+
 int main(void)
 {
     if (sodium_init() < 0) return 1;
@@ -488,6 +537,7 @@ int main(void)
     check_read_cap();
     check_no_early_data();
     check_close_answered();
+    check_greeting_ack();
     printf("ngtcp2 receive path, slots, deadline and datagram regressions: OK (%d checks)\n", checks);
     return 0;
 }

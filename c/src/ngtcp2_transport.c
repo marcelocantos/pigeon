@@ -1746,7 +1746,16 @@ static int read_greeting_ack(pigeon_ngtcp2_transport *t)
         // the listener and listen dials use the canonical value. A
         // relay-assigned ID carries the listen capability after it.
         size_t id_len = plen;
-        if (t->instance_id[0] == '\0') {
+        if (t->instance_id[0] != '\0') {
+            // An ID was asked for: the relay must name exactly that one.
+            // Adopting another would have this backend believe it holds an
+            // identity it did not ask for (scan 2026-12-23, P2).
+            if (plen != strlen(t->instance_id) ||
+                memcmp(payload, t->instance_id, plen) != 0) {
+                set_error(t, "register ack names a different instance ID");
+                return -1;
+            }
+        } else {
             if (plen <= PIGEON_LISTEN_CAPABILITY_LEN) {
                 set_error(t, "register ack lacks a listen capability");
                 return -1;
@@ -1777,7 +1786,13 @@ static int read_greeting_ack(pigeon_ngtcp2_transport *t)
         memcpy(t->admit_challenge, payload, PIGEON_ADMIT_CHALLENGE_LEN);
         t->has_admit_challenge = true;
     }
-    // LISTEN acks are consumed for their gating effect only.
+    if (t->role == PIGEON_ROLE_LISTEN &&
+        (plen != strlen(t->instance_id) ||
+         memcmp(payload, t->instance_id, plen) != 0)) {
+        // The relay echoes the ID the listen asked for, and only that.
+        set_error(t, "listen ack names a different instance ID");
+        return -1;
+    }
     return 0;
 }
 
